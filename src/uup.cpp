@@ -1,4 +1,5 @@
 #include "uup.hpp"
+#include "cabinet.hpp"
 #include "uup_api.hpp"
 #include "uup_http.hpp"
 #include "uup_image.hpp"
@@ -19,6 +20,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <set>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -30,6 +32,7 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <thread>
+#include <utility>
 #include <unistd.h>
 
 namespace {
@@ -592,47 +595,54 @@ J check_image(const J &u, const S &cache, const S &metadata, const S &which, Uup
     require(index > 0 && index <= INT32_MAX, "invalid WIM index");
     Fd dir(open(cache.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     require(flock(dir.n, LOCK_SH | LOCK_NB) == 0, "UUP cache busy");
-    std::map<S, uint64_t> images;
+    std::map<S, uint64_t> resources;
+    std::set<S> cabinets;
     uint64_t other = 0;
     for (const auto &f : u["files"]) {
-        auto name = f["name"].asString();
-        std::transform(name.begin(), name.end(), name.begin(),
+        auto n = f["name"].asString();
+        std::transform(n.begin(), n.end(), n.begin(),
                        [](unsigned char c) { return char(std::tolower(c)); });
-        if (!name.ends_with(".wim") && !name.ends_with(".esd")) {
+        bool cab = n.ends_with(".cab") && !n.ends_with("aggregatedmetadata.cab");
+        if (!cab && !n.ends_with(".esd") && !n.ends_with(".wim")) {
             ++other;
             continue;
         }
         auto sha = f["sha256"].asString();
-        require(digest_id(sha) && f["size"].isUInt64(), "invalid locked WIM resource");
-        auto [it, added] = images.emplace(sha, f["size"].asUInt64());
-        require(it->second == f["size"].asUInt64(), "conflicting WIM object sizes");
+        require(digest_id(sha) && f["size"].isUInt64(), "invalid locked resource");
+        auto [it, added] = resources.emplace(sha, f["size"].asUInt64());
+        require(it->second == f["size"].asUInt64(), "conflicting resource sizes");
+        if (cab)
+            cabinets.insert(sha);
     }
-    require(images.count(metadata), "selected metadata is not a WIM/ESD in this lock");
-    unsigned absent = 0;
-    std::vector<std::unique_ptr<Fd>> opened;
-    std::vector<int> fds;
-    auto acquire = [&](const S &sha, bool primary) {
-        auto n = openat(dir.n, sha.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-        if (n < 0 && errno == ENOENT && !primary) {
-            ++absent;
+    require(resources.count(metadata) && !cabinets.count(metadata),
+            "selected metadata is not a WIM/ESD in this lock");
+    std::vector<std::unique_ptr<Fd>> held;
+    std::vector<int> wims, cabs;
+    unsigned missing_wims = 0, missing_cabs = 0;
+    auto acquire = [&](const S &sha) {
+        int n = openat(dir.n, sha.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (n < 0 && errno == ENOENT) {
+            require(sha != metadata, "selected metadata WIM is not cached");
+            ++(cabinets.count(sha) ? missing_cabs : missing_wims);
             return;
         }
-        if (n < 0 && errno == ENOENT)
-            fail("selected metadata WIM is not cached");
-        auto f = std::make_unique<Fd>(n);
-        require(opened.size() < 256, "too many cached WIM/ESD resources for preflight");
-        require(file_size(n, false) == images.at(sha) && hash_fd(n, images.at(sha)) == sha,
-                "cached WIM failed SHA-256 verification");
-        fds.push_back(n);
-        opened.push_back(std::move(f));
-        progress("verify_resources", fds.size(), images.size());
+        auto fd = std::make_unique<Fd>(n);
+        require(held.size() < 512, "too many cached resources; select a single edition");
+        require(file_size(n, false) == resources.at(sha) && hash_fd(n, resources.at(sha)) == sha,
+                "cached resource failed SHA-256 verification");
+        (cabinets.count(sha) ? cabs : wims).push_back(n);
+        held.push_back(std::move(fd));
+        progress("verify_resources", held.size(), resources.size());
     };
-    acquire(metadata, true);
-    for (const auto &[sha, _] : images)
-        if (sha != metadata)
-            acquire(sha, false);
-    auto result = inspect_uup_image(fds, static_cast<unsigned>(index));
-    result["uncached_wim_files"] = absent;
+    acquire(metadata);
+    for (auto &[h, _] : resources)
+        if (h != metadata)
+            acquire(h);
+    UupImage image(wims);
+    image.attach_cabinets(index, cabs, progress);
+    auto result = image.inspect(index);
+    result["uncached_wim_files"] = missing_wims;
+    result["uncached_cab_files"] = missing_cabs;
     result["other_package_files"] = Json::UInt64(other);
     result["metadata_sha256"] = metadata;
     return result;
@@ -748,7 +758,7 @@ struct Transfer {
     }
 };
 bool download(const J &u, std::span<const S> pending, int dir, Locations &loc, UupProgress progress,
-              bool supplied, bool allow_http) {
+              bool supplied, bool allow_http, bool offline = false, int *verified = nullptr) {
     const auto &key = pending.front();
     auto &file = u["files"][key];
     S digest = file["sha256"].asString();
@@ -760,9 +770,14 @@ bool download(const J &u, std::span<const S> pending, int dir, Locations &loc, U
         Fd f(cached);
         require(file_size(f.n, false) == size && hash_fd(f.n, size) == digest,
                 "corrupt published cache object");
+        if (verified)
+            *verified = std::exchange(f.n, -1);
         return false;
     }
     require(errno == ENOENT, "cannot open cache object");
+    if (offline)
+        throw UupBuildError("cache_miss",
+                            "offline cache missing: " + file["name"].asString() + " (" + digest + ")");
     S part = digest + ".part";
     Fd f(openat(dir, part.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600));
     for (int retry = 0; retry < 4; ++retry) {
@@ -778,6 +793,8 @@ bool download(const J &u, std::span<const S> pending, int dir, Locations &loc, U
             require(renameat2(dir, part.c_str(), dir, digest.c_str(), RENAME_NOREPLACE) == 0 &&
                         fsync(dir) == 0,
                     "cannot publish verified object");
+            if (verified)
+                *verified = std::exchange(f.n, -1);
             return true;
         }
         if (auto it = loc.find(key);
@@ -887,15 +904,16 @@ J publish_catalog(const J &cat, const fs::path &path) {
 struct Components {
     J info{Json::objectValue};
     std::map<S, uint64_t> payload;
-    explicit Components(const S &file) {
-        auto xml = read_small(file);
+    bool canonical_payloads = true;
+    Components() = default;
+    explicit Components(const S &xml) {
         auto d = parse(xml);
         auto root = xmlDocGetRootElement(d.get());
         require(named(root, "CompDB"), "expected a Microsoft CompDB XML");
         Sha hash;
         hash.add(xml.data(), xml.size());
         info["sha256"] = hash.finish();
-        for (auto k : {"Name", "BuildArch", "BuildID", "BuildInfo", "OSVersion"})
+        for (auto k : {"Name", "BuildArch", "BuildID", "BuildInfo", "OSVersion", "Product", "Type"})
             info[k] = attr(root, k);
         if (auto tags = child(root, "Tags"))
             for (auto t = tags->children; t; t = t->next)
@@ -905,22 +923,352 @@ struct Components {
                         info["tags"][name] = attr(t, "Value");
                 }
         visit(child(root, "Packages"), "PayloadItem", [&](xmlNode *item) {
+            if (attr(item, "PayloadType") != "Canonical")
+                canonical_payloads = false;
             auto qty = attr(item, "PayloadSize");
             auto raw = attr(item, "PayloadHash");
             auto sha = digest_id(raw) ? raw : sha256_b64(raw);
             require(!sha.empty() && !qty.empty(), "CompDB payload lacks SHA-256 or size");
             auto n = number(qty);
+            auto path = attr(item, "Path");
+            std::replace(path.begin(), path.end(), '\\', '/');
+            if (path.size() > 12 && !strncasecmp(path.c_str(), "MetadataESD/", 12)) {
+                require(!info.isMember("metadata_sha256") || info["metadata_sha256"] == sha,
+                        "ambiguous metadata ESD");
+                info["metadata_sha256"] = sha;
+            }
             auto [it, added] = payload.emplace(sha, n);
             require(it->second == n, "conflicting CompDB payload size");
         });
         require(!payload.empty(), "CompDB has no package payloads");
         info["unique_files"] = Json::UInt64(payload.size());
+        info["canonical_payloads"] = canonical_payloads;
     }
 };
+J cached_variants(Cabinet &aggregate) {
+    constexpr std::string_view prefix = "desktoptargetcompdb_", suffix = ".xml.cab";
+    std::map<S, std::map<S, S>> available;
+    uint64_t expanded = 0;
+    for (size_t i = 0; i < aggregate.count(); ++i) {
+        S filename = aggregate.name(i), key = filename;
+        for (char &c : key)
+            if (c >= 'A' && c <= 'Z')
+                c += 32;
+        if (!key.starts_with(prefix) || !key.ends_with(suffix))
+            continue;
+        auto fields = key.substr(prefix.size(), key.size() - prefix.size() - suffix.size());
+        auto sep = fields.find('_');
+        if (sep == S::npos || sep == 0 || fields.find('_', sep + 1) != S::npos ||
+            fields.substr(0, sep) == "fod")
+            continue;
+        auto packed = aggregate.member(filename, 8U << 20);
+        Cabinet nested(packed);
+        auto raw = nested.member(filename.substr(0, filename.size() - 4), max_xml);
+        expanded += raw.size();
+        require(expanded <= (128ULL << 20), "CompDB enumeration exceeds memory budget");
+        auto d = parse(S(reinterpret_cast<const char *>(raw.data()), raw.size()));
+        auto root = xmlDocGetRootElement(d.get());
+        auto tags = child(root, "Tags");
+        if (!named(root, "CompDB") || attr(root, "Product") != "Desktop" ||
+            attr(root, "Type") != "Build" || !tags || attr(tags, "Type") != "Edition")
+            continue;
+        S lang, edition, kind;
+        for (auto tag = tags->children; tag; tag = tag->next)
+            if (named(tag, "Tag")) {
+                auto name = attr(tag, "Name"), v = attr(tag, "Value");
+                if (name == "Language")
+                    lang = v;
+                else if (name == "Edition")
+                    edition = v;
+                else if (name == "UpdateType")
+                    kind = v;
+            }
+        if (kind != "Canonical" || strcasecmp((edition + "_" + lang).c_str(), fields.c_str()))
+            continue;
+        available[lang][edition] = attr(root, "OSVersion");
+    }
+    J out;
+    out["source"] = "aggregated_metadata";
+    out["items"] = J(Json::arrayValue);
+    for (auto &[lang, editions] : available) {
+        J row;
+        row["language"]["id"] = lang;
+        row["language"]["name"] = lang;
+        row["editions"] = J(Json::arrayValue);
+        for (auto &[ed, version] : editions) {
+            J item;
+            item["id"] = ed;
+            item["name"] = ed;
+            item["base_version"] = version;
+            row["editions"].append(item);
+        }
+        out["items"].append(row);
+    }
+    return out;
+}
+S lowercase(S s) {
+    for (char &ch : s)
+        if (ch >= 'A' && ch <= 'Z')
+            ch += 32;
+    return s;
+}
+struct ComposeOptions {
+    S cache, output, language, edition;
+    unsigned size_mib = 40960;
+    bool offline = false, allow_http = false, base_only = false;
+    explicit ComposeOptions(const std::vector<S> &a) {
+        require(a.size() >= 3, "expected UUID REV or CATALOG LOCK for uup build");
+        const bool listing = a[0] == "variants";
+        std::set<S> seen;
+        for (size_t i = 3; i < a.size(); ++i) {
+            auto k = a[i];
+            require(!listing || k == "--offline" || k == "--allow-http" || k == "--cache-dir",
+                    "invalid cached variants option");
+            require(seen.insert(k).second, "repeated UUP build option: " + k);
+            if (k == "--offline")
+                offline = true;
+            else if (k == "--base-only")
+                base_only = true;
+            else if (k == "--allow-http")
+                allow_http = true;
+            else {
+                require(i + 1 < a.size(), "missing value for " + k);
+                auto v = a[++i];
+                if (k == "--cache-dir")
+                    cache = v;
+                else if (k == "--output")
+                    output = v;
+                else if (k == "--language")
+                    language = lowercase(v);
+                else if (k == "--edition")
+                    edition = lowercase(v);
+                else if (k == "--size-mib") {
+                    auto n = number(v);
+                    require(n >= 512 && n <= 262144, "invalid virtual capacity");
+                    size_mib = n;
+                } else
+                    fail("unknown UUP build option: " + k);
+            }
+        }
+        require(!cache.empty(), "--cache-dir required");
+        if (listing)
+            return;
+        require(!output.empty(), "--output required");
+        for (auto v : {language, edition})
+            require(!v.empty() && v.size() <= 96 &&
+                        v.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-_") == S::npos,
+                    "expected --language and --edition identifiers");
+        auto filename = fs::path(output).filename().string();
+        require(!filename.empty() && filename != "." && filename != "..", "invalid output filename");
+        struct stat st{};
+        require(lstat(output.c_str(), &st) < 0 && errno == ENOENT,
+                "output already exists or is inaccessible");
+    }
+};
+J build_uup(const std::vector<S> &args, UupProgress progress) {
+    ComposeOptions o(args);
+    if (args[0] == "build") {
+        auto parent = fs::path(o.output).parent_path();
+        Fd target_dir(open(parent.empty() ? "." : parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        Fd probe(openat(target_dir.n, ".", O_RDWR | O_TMPFILE | O_CLOEXEC, 0600));
+    }
+    if (!fs::is_directory(o.cache)) {
+        require(!o.offline, "offline cache directory does not exist");
+        fs::create_directories(o.cache);
+    }
+    Fd dir(open(o.cache.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    require(flock(dir.n, LOCK_EX | LOCK_NB) == 0, "UUP cache busy");
+    S lock;
+    J u;
+    if (uuid(args[1])) {
+        auto rev = number(args[2]);
+        require(rev > 0 && rev <= UINT32_MAX && std::to_string(rev) == args[2],
+                "invalid update revision");
+        auto key =
+            "revision-" + fingerprint(uup_api::endpoint()) + "-" + args[1] + "-" + args[2] + ".json";
+        struct stat st{};
+        if (fstatat(dir.n, key.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0) {
+            require(S_ISREG(st.st_mode), "invalid cached revision");
+            auto cat = read_catalog("/proc/self/fd/" + std::to_string(dir.n) + "/" + key);
+            auto ids = cat["updates"].getMemberNames();
+            require(ids.size() == 1, "invalid cached revision lock");
+            lock = ids.front();
+            u = std::move(cat["updates"][lock]);
+        } else {
+            require(errno == ENOENT && !o.offline, "locked revision unavailable in offline cache");
+            u = uup_api::plan({"plan", args[1], args[2], key}, progress);
+            lock = fingerprint(u);
+            J cat;
+            cat["schema"] = 1;
+            cat["updates"][lock] = u;
+            auto serialized = compact(cat);
+            require(serialized.size() <= max_xml, "revision too large");
+            publish(dir.n, key, serialized);
+        }
+        require(u["id"] == args[1] && u["revision"] == args[2] && u["api"] == uup_api::endpoint(),
+                "cached revision identity mismatch");
+    } else {
+        lock = args[2];
+        require(digest_id(lock), "expected catalog lock");
+        auto cat = read_catalog(args[1]);
+        require(cat["updates"].isMember(lock), "unknown update lock");
+        u = std::move(cat["updates"][lock]);
+    }
+    require(u["files"].isObject() && fingerprint(u) == lock, "catalog lock mismatch");
+    if (o.allow_http && !o.offline)
+        require(u["provider"] == "uup-v1" && u["api"] == uup_api::endpoint() &&
+                    u["api"].asString().starts_with("https://"),
+                "--allow-http requires a locked HTTPS v1 catalog");
+    const J &files = u["files"];
+    S aggregate;
+    std::map<S, S> keys;
+    for (auto &id : files.getMemberNames()) {
+        auto &f = files[id];
+        auto n = lowercase(f["name"].asString()), h = f["sha256"].asString();
+        require(digest_id(h) && f["size"].isUInt64() && f["size"].asUInt64() <= (1ULL << 40),
+                "invalid locked package");
+        auto [it, added] = keys.emplace(h, id);
+        require(added || files[it->second]["size"] == f["size"], "conflicting package sizes");
+        if (n == "aggregatedmetadata.cab" || n.ends_with(".aggregatedmetadata.cab")) {
+            require(aggregate.empty() || aggregate == id, "ambiguous aggregated metadata");
+            aggregate = id;
+        }
+    }
+    Locations locations;
+    unsigned fetched = 0, reused = 0;
+    auto acquire = [&](std::span<const S> pending) {
+        int fd = -1;
+        if (download(u, pending, dir.n, locations, progress, false, o.allow_http, o.offline, &fd))
+            ++fetched;
+        else
+            ++reused;
+        return std::make_unique<Fd>(fd);
+    };
+    progress("select_edition", 0, 0);
+    Components db;
+    if (!aggregate.empty()) {
+        auto ag = acquire(std::span<const S>(&aggregate, 1));
+        Cabinet container(ag->n);
+        if (args[0] == "variants")
+            return cached_variants(container);
+        S stem = "DesktopTargetCompDB_" + o.edition + "_" + o.language + ".xml";
+        auto nested = container.member(stem + ".cab", 8U << 20);
+        Cabinet embedded(nested);
+        auto xml = embedded.member(stem, max_xml);
+        db = Components(S(reinterpret_cast<const char *>(xml.data()), xml.size()));
+    } else {
+        // A lock produced by 'uup select' can contain a single, complete
+        // edition CompDB. Its content digest and file table are covered by the lock.
+        require(args[0] == "build" && digest_id(u["parent"].asString()) && u["components"].isObject() &&
+                    u["components"].size() == 1,
+                "use the full revision (with AggregatedMetadata.cab), or a single canonical-edition "
+                "selection");
+        auto hash = u["components"].getMemberNames().front();
+        db.info = u["components"][hash];
+        require(digest_id(hash) && db.info["sha256"] == hash && db.info["unique_files"].isUInt64() &&
+                    db.info["unique_files"].asUInt64() == keys.size(),
+                "invalid selected CompDB receipt");
+        db.canonical_payloads =
+            db.info["canonical_payloads"].isBool() && db.info["canonical_payloads"].asBool();
+        for (auto &[h, key] : keys)
+            db.payload[h] = files[key]["size"].asUInt64();
+    }
+    auto &info = db.info;
+    require(db.canonical_payloads && info["Type"] == "Build" && info["Product"] == "Desktop" &&
+                info["tags"]["UpdateType"] == "Canonical" &&
+                lowercase(info["tags"]["Edition"].asString()) == o.edition &&
+                lowercase(info["tags"]["Language"].asString()) == o.language,
+            "not a canonical CompDB for the requested desktop edition");
+    auto arch = u["arch_requested"].asString();
+    require(arch == "arm64" || arch == "amd64", "only ARM64 and AMD64 UEFI systems are supported");
+    auto dbarch = lowercase(info["BuildArch"].asString());
+    require(dbarch == arch || (dbarch == "x64" && arch == "amd64"), "CompDB architecture mismatch");
+    auto version = info["OSVersion"].asString(), build = u["build"].asString();
+    require(version.starts_with("10.0.") && !build.empty(), "missing catalog or base OS version");
+    if (version != "10.0." + build && !o.base_only)
+        throw UupBuildError("needs_servicing", "catalog build " + build +
+                                                   " requires servicing; canonical base is " + version +
+                                                   ". Use --base-only to build that exact OS version.");
+    const auto metadata = info["metadata_sha256"].asString();
+    require(digest_id(metadata) && db.payload.count(metadata),
+            "canonical edition does not specify a metadata ESD");
+    require(db.payload.size() <= 512, "canonical edition exceeds the open resource limit");
+    std::vector<S> objects;
+    uint64_t bytes = 0;
+    for (auto &[h, size] : db.payload) {
+        require(keys.count(h), "canonical payload missing from locked revision: " + h);
+        const auto &f = files[keys.at(h)];
+        require(f["size"].asUInt64() == size && size <= UINT64_MAX - bytes,
+                "invalid canonical payload length");
+        auto name = lowercase(f["name"].asString());
+        require(name.ends_with(".esd") || name.ends_with(".wim") || name.ends_with(".cab"),
+                "unsupported canonical package: " + name);
+        require(h != metadata || name.ends_with(".esd") || name.ends_with(".wim"),
+                "invalid metadata WIM/ESD");
+        bytes += size;
+        objects.push_back(keys.at(h));
+    }
+    std::sort(objects.begin(), objects.end());
+    progress("plan_download", 0, bytes);
+    check_capacity(dir.n, db.payload);
+    std::vector<std::unique_ptr<Fd>> hold;
+    std::vector<int> wims, cabs;
+    int primary = -1;
+    for (size_t i = 0; i < objects.size(); ++i) {
+        auto &f = files[objects[i]];
+        auto name = lowercase(f["name"].asString());
+        auto fd = acquire(std::span<const S>(objects).subspan(i));
+        auto n = fd->n;
+        if (f["sha256"] == metadata)
+            primary = n;
+        else if (name.ends_with(".esd") || name.ends_with(".wim"))
+            wims.push_back(n);
+        else if (name.ends_with(".cab"))
+            cabs.push_back(n);
+        else
+            fail("unsupported canonical package: " + f["name"].asString());
+        hold.push_back(std::move(fd));
+        progress("verified_files", i + 1, objects.size());
+    }
+    require(primary >= 0, "metadata ESD unavailable");
+    // Published objects are immutable to our cache writers. Held fds keep this
+    // build on the verified inodes while other workers start new downloads.
+    require(flock(dir.n, LOCK_UN) == 0, "cannot release UUP cache lock");
+    wims.insert(wims.begin(), primary);
+    progress("preflight_image", 0, 0);
+    UupImage image(wims);
+    auto index = image.select(arch, o.edition, o.language, version);
+    image.attach_cabinets(index, cabs, progress);
+    auto report = image.inspect(index);
+    if (!report["wim_resources_complete"].asBool())
+        throw UupBuildError("missing_wim_resource",
+                            "missing Windows WIM resource: " +
+                                report["first_missing_wim_blob_sha1"].asString());
+    require(report["missing_boot_paths"].empty(), "incomplete Windows UEFI boot resources");
+    report.removeMember("deployable");
+    report.removeMember("deployment_status");
+    report["catalog_lock"] = lock;
+    report["compdb_sha256"] = info["sha256"];
+    report["catalog_build"] = build;
+    report["image_version"] = version;
+    report["servicing_applied"] = false;
+    report["scope"] = "canonical_base";
+    report["selected_files"] = Json::UInt64(objects.size());
+    report["selected_bytes"] = Json::UInt64(bytes);
+    report["metadata_sha256"] = metadata;
+    report["catalog_id"] = u["id"];
+    report["catalog_revision"] = u["revision"];
+    report["downloaded_objects"] = fetched;
+    report["reused_objects"] = reused;
+    report["intermediate_images"] = 0;
+    return write_uup_disk(image.handle(), index, o.output, o.size_mib, std::move(report));
+}
 } // namespace
 Json::Value run_uup(const std::vector<std::string> &args, UupProgress progress) {
     auto a = args;
     require(!a.empty(), "missing UUP command");
+    if (a[0] == "build" || (a[0] == "variants" && a.size() > 3))
+        return build_uup(a, progress);
     if (a[0] == "updates" || a[0] == "variants" || a[0] == "packages")
         return uup_api::browse(a);
     if (a[0] == "plan") {
@@ -947,7 +1295,7 @@ Json::Value run_uup(const std::vector<std::string> &args, UupProgress progress) 
         return publish_catalog(cat, a.back());
     }
     if (a[0] == "compdb" && a.size() == 2)
-        return Components(a[1]).info;
+        return Components(read_small(a[1])).info;
     bool supplied = a[0] == "fetch-resolved";
     bool allow_http = false;
     if (a[0] == "fetch") {
@@ -980,7 +1328,7 @@ Json::Value run_uup(const std::vector<std::string> &args, UupProgress progress) 
         for (auto &key : u["files"].getMemberNames())
             by_hash[u["files"][key]["sha256"].asString()].push_back(key);
         for (size_t i = 4; i < a.size(); ++i) {
-            Components db(a[i]);
+            Components db(read_small(a[i]));
             auto arch = db.info["BuildArch"].asString();
             require(arch.empty() || arch == u["arch_requested"].asString() ||
                         (arch == "x64" && u["arch_requested"] == "amd64"),

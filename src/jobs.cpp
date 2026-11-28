@@ -226,10 +226,10 @@ struct Server {
         if (e["phase"] == "apply_windows")
             job.view["progress"]["unit"] = "uncompressed_bytes";
         else if (e["phase"] == "transfer" || e["phase"] == "resume_transfer" ||
-                 e["phase"] == "verify_package")
+                 e["phase"] == "verify_package" || e["phase"] == "plan_download")
             job.view["progress"]["unit"] = "bytes";
         else if (e["phase"] == "verified_files" || e["phase"] == "read_manifest" ||
-                 e["phase"] == "verify_resources")
+                 e["phase"] == "verify_resources" || e["phase"] == "index_cabinets")
             job.view["progress"]["unit"] = "files";
         else
             job.view["progress"].removeMember("unit");
@@ -336,9 +336,13 @@ struct Server {
         std::string src = plan.get("source", "").asString(), out = plan.get("output", "").asString();
         std::string operation = plan.get("operation", "build").asString();
         bool fetch = operation == "uup.fetch", check_image = operation == "uup.check-image";
+        bool composing = operation == "uup.build";
+        bool local_variants =
+            operation == "uup.variants" && (!fds.empty() || plan.isMember("cache_dir"));
         bool cache_job = fetch || check_image;
+        std::string cache;
         bool catalog = catalog_operation(operation), lock_plan = operation == "uup.plan";
-        if (!cache_job && !catalog && operation != "build" && operation != "plan" &&
+        if (!composing && !cache_job && !catalog && operation != "build" && operation != "plan" &&
             operation != "inspect")
             throw std::runtime_error("unknown job operation");
         bool build = operation == "build";
@@ -353,15 +357,65 @@ struct Server {
                 throw std::runtime_error("expected update lock and optional package SHA-256");
         }
         if (plan.isMember("allow_http")) {
-            if (!fetch || !plan["allow_http"].isBool())
-                throw std::runtime_error("allow_http must be a boolean on a UUP fetch job");
+            if ((!fetch && !composing && !local_variants) || !plan["allow_http"].isBool())
+                throw std::runtime_error("allow_http must be a boolean on a UUP download or build job");
             if (!plan["allow_http"].asBool())
                 plan.removeMember("allow_http");
         }
         if (check_image &&
             (!plan["sha256"].isString() || !plan["index"].isUInt() || !plan["index"].asUInt()))
             throw std::runtime_error("image check requires metadata SHA-256 and image index");
-        if (catalog) {
+        if (composing) {
+            bool online = plan.isMember("id");
+            for (auto &field : plan.getMemberNames()) {
+                if (field != "operation" && field != "source" && field != "output" &&
+                    field != "cache_dir" && field != "lock" && field != "id" && field != "revision" &&
+                    field != "language" && field != "edition" && field != "base_only" &&
+                    field != "offline" && field != "allow_http" && field != "size_mib")
+                    throw std::runtime_error("unknown UUP build option: " + field);
+            }
+            if (online && (!src.empty() || plan.isMember("lock") || !plan["id"].isString() ||
+                           !plan["revision"].isUInt() || !plan["revision"].asUInt()))
+                throw std::runtime_error("expected id and positive revision without a catalog");
+            if (!online && (!plan["lock"].isString() || plan.isMember("revision")))
+                throw std::runtime_error("expected catalog lock");
+            if (!plan["language"].isString() || !plan["edition"].isString() ||
+                !plan.get("size_mib", 40960).isUInt() || !plan.get("offline", false).isBool() ||
+                !plan.get("base_only", false).isBool())
+                throw std::runtime_error("invalid UUP build options");
+            cache = plan.get("cache_dir", "").asString();
+            if (fds.empty()) {
+                if ((!online && !fs::path(src).is_absolute()) || !fs::path(cache).is_absolute() ||
+                    !fs::path(out).is_absolute())
+                    throw std::runtime_error("expected absolute catalog, cache and output paths");
+            } else {
+                if (fds.size() != (online ? 2u : 3u) || !cache.empty() || !src.empty() || out.empty() ||
+                    out == "." || out == ".." || fs::path(out).filename() != out)
+                    throw std::runtime_error("expected optional catalog fd, cache directory fd, output "
+                                             "directory fd and new filename");
+                if (!online) {
+                    struct stat st{};
+                    auto fd = fds[0].v;
+                    int flags = fcntl(fd, F_GETFL);
+                    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || flags < 0 ||
+                        (flags & O_ACCMODE) != O_RDONLY)
+                        throw std::runtime_error("invalid read-only catalog fd");
+                    plan["source_identity"] = file_identity(st.st_dev, st.st_ino, st.st_size);
+                    src = "/proc/self/fd/" + std::to_string(fd);
+                }
+                auto dirpath = [&](int fd, const char *key) {
+                    struct stat st{};
+                    if (fstat(fd, &st) || !S_ISDIR(st.st_mode))
+                        throw std::runtime_error("expected directory descriptor");
+                    plan[key] = std::to_string(st.st_dev) + ":" + std::to_string(st.st_ino);
+                    return "/proc/self/fd/" + std::to_string(fd);
+                };
+                cache = dirpath(fds[fds.size() - 2].v, "cache_identity");
+                out = dirpath(fds.back().v, "directory_identity") + "/" + out;
+            }
+            if (online)
+                plan["api"] = uup_api::endpoint();
+        } else if (catalog) {
             // A misspelled selection field must not turn an edition plan into a whole-revision fetch.
             for (const auto &k : plan.getMemberNames()) {
                 bool common = k == "operation";
@@ -371,12 +425,28 @@ struct Server {
                     (operation == "uup.packages" || lock_plan) && (k == "language" || k == "edition");
                 bool page = (operation == "uup.packages" || operation == "uup.updates") &&
                             (k == "limit" || k == "cursor");
-                if (!(common || identity || search || filter || page || (lock_plan && k == "output")))
+                if (!(common || identity || search || filter || page || (lock_plan && k == "output") ||
+                      (local_variants && (k == "cache_dir" || k == "offline" || k == "allow_http"))))
                     throw std::runtime_error("unknown UUP catalog plan field");
             }
             if (!src.empty())
                 throw std::runtime_error("online catalog jobs do not take a source");
-            if (lock_plan) {
+            if (local_variants) {
+                cache = plan.get("cache_dir", "").asString();
+                if (!out.empty() || !plan.get("offline", false).isBool())
+                    throw std::runtime_error("invalid cached variants options");
+                if (fds.empty()) {
+                    if (!fs::path(cache).is_absolute())
+                        throw std::runtime_error("expected absolute cache directory");
+                } else {
+                    struct stat st{};
+                    if (fds.size() != 1 || !cache.empty() || fstat(fds[0].v, &st) ||
+                        !S_ISDIR(st.st_mode))
+                        throw std::runtime_error("expected cache directory fd");
+                    plan["cache_identity"] = std::to_string(st.st_dev) + ":" + std::to_string(st.st_ino);
+                    cache = "/proc/self/fd/" + std::to_string(fds[0].v);
+                }
+            } else if (lock_plan) {
                 if (fds.empty()) {
                     if (!fs::path(out).is_absolute() || fs::path(out).filename().empty())
                         throw std::runtime_error("plan output must be an absolute new filename");
@@ -437,9 +507,39 @@ struct Server {
         if (jobs.size() >= 256)
             throw std::runtime_error("job history full; forget completed jobs");
         std::vector<std::string> args;
-        if (catalog)
+        if (composing) {
+            bool online = plan.isMember("id");
+            args = {"wintool",
+                    "--uup-worker",
+                    "build",
+                    online ? plan["id"].asString() : src,
+                    online ? plan["revision"].asString() : plan["lock"].asString(),
+                    "--cache-dir",
+                    cache,
+                    "--output",
+                    out,
+                    "--language",
+                    plan["language"].asString(),
+                    "--edition",
+                    plan["edition"].asString(),
+                    "--size-mib",
+                    plan.get("size_mib", 40960).asString()};
+            if (plan.get("offline", false).asBool())
+                args.push_back("--offline");
+            if (plan.get("base_only", false).asBool())
+                args.push_back("--base-only");
+            if (plan.get("allow_http", false).asBool())
+                args.push_back("--allow-http");
+        } else if (catalog) {
             args = catalog_args(operation, plan, out);
-        else if (check_image) {
+            if (local_variants) {
+                args.insert(args.end(), {"--cache-dir", cache});
+                if (plan.get("offline", false).asBool())
+                    args.push_back("--offline");
+                if (plan.get("allow_http", false).asBool())
+                    args.push_back("--allow-http");
+            }
+        } else if (check_image) {
             args = {"wintool",
                     "--uup-worker",
                     "check-image",
@@ -485,7 +585,7 @@ struct Server {
         auto jid = id();
         auto parent = getpid();
         fs::path destination;
-        if (build)
+        if (build || composing)
             destination = fs::canonical(fs::path(out).parent_path()) / fs::path(out).filename();
         int ctrl[2];
         if (pipe2(ctrl, O_CLOEXEC))
@@ -559,7 +659,7 @@ struct Server {
             if (op == "submit")
                 result = submit(r, fds);
             else if (op == "inspect" || op == "plan" || op == "uup.fetch" || op == "uup.check-image" ||
-                     catalog_operation(op)) {
+                     op == "uup.build" || catalog_operation(op)) {
                 r["plan"]["operation"] = op;
                 result = submit(r, fds);
             } else if (op == "capabilities") {
@@ -568,7 +668,7 @@ struct Server {
                 result["fd_submit"] = true;
                 for (auto op : {"inspect", "plan", "submit", "status", "subscribe", "cancel", "forget",
                                 "uup.fetch", "uup.updates", "uup.variants", "uup.packages", "uup.plan",
-                                "uup.check-image"})
+                                "uup.check-image", "uup.build"})
                     result["operations"].append(op);
                 for (auto fmt : {"raw", "qcow2"})
                     result["output_formats"].append(fmt);

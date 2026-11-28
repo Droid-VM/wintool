@@ -22,3 +22,7 @@
 	path = libs/wimlib
 	url = https://github.com/ebiggers/wimlib.git
 	ignore = dirty
+[submodule "libmspack"]
+	path = libs/libmspack
+	url = https://github.com/kyz/libmspack.git
+	ignore = dirty

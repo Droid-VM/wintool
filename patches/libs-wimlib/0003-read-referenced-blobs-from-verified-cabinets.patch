@@ -1,0 +1,98 @@
+diff --git a/include/wimlib/blob_table.h b/include/wimlib/blob_table.h
+index 2c9aab1..e8650cf 100644
+--- a/include/wimlib/blob_table.h
++++ b/include/wimlib/blob_table.h
+@@ -26,6 +26,9 @@ enum blob_location {
+ 	 * pointed to by @attached_buffer.  */
+ 	BLOB_IN_ATTACHED_BUFFER,
+ 
++	/* An immutable external resource provided by the current wintool worker. */
++	BLOB_IN_WT_SOURCE,
++
+ #ifdef WITH_FUSE
+ 	/* The blob's data is available as the contents of the file with name
+ 	 * @staging_file_name relative to the open directory file descriptor
+@@ -183,6 +186,13 @@ struct blob_descriptor {
+ 
+ 				/* BLOB_IN_ATTACHED_BUFFER */
+ 				void *attached_buffer;
++				struct {
++					void *ctx;
++					u64 order;
++					int (*read)(void *, u64,
++						    int (*)(const void *, size_t, void *),
++						    void *);
++				} wt;
+ 
+ 			#ifdef WITH_FUSE
+ 				/* BLOB_IN_STAGING_FILE  */
+diff --git a/src/blob_table.c b/src/blob_table.c
+index 05e15c8..97cecff 100644
+--- a/src/blob_table.c
++++ b/src/blob_table.c
+@@ -416,6 +416,9 @@ cmp_blobs_by_sequential_order(const void *p1, const void *p2)
+ 		return v;
+ 
+ 	switch (blob1->blob_location) {
++	case BLOB_IN_WT_SOURCE:
++		return (blob1->wt.order > blob2->wt.order) -
++		       (blob1->wt.order < blob2->wt.order);
+ 	case BLOB_IN_WIM:
+ 		wim1 = blob1->rdesc->wim;
+ 		wim2 = blob2->rdesc->wim;
+@@ -1226,6 +1229,29 @@ write_blob_table_from_blob_list(struct list_head *blob_list,
+ 	return ret;
+ }
+ 
++/* The caller owns the reader context until this WIM is freed. */
++int
++wt_wim_reference_blob(WIMStruct *wim, const u8 *hash, u64 size, u64 order,
++		      void *ctx, int (*read)(void *, u64,
++				int (*)(const void *, size_t, void *), void *))
++{
++	struct blob_descriptor *blob = lookup_blob(wim->blob_table, hash);
++
++	if (blob)
++		return blob->size == size ? 0 : WIMLIB_ERR_INVALID_RESOURCE_HASH;
++	blob = new_blob_descriptor();
++	if (!blob)
++		return WIMLIB_ERR_NOMEM;
++	blob->blob_location = BLOB_IN_WT_SOURCE;
++	blob->size = size;
++	blob->wt.order = order;
++	blob->wt.ctx = ctx;
++	blob->wt.read = read;
++	copy_hash(blob->hash, hash);
++	blob_table_insert(wim->blob_table, blob);
++	return 0;
++}
++
+ /* Allocate a blob descriptor for the contents of the buffer, or re-use an
+  * existing descriptor in @blob_table for an identical blob.  */
+ struct blob_descriptor *
+diff --git a/src/resource.c b/src/resource.c
+index b9c10fa..c143649 100644
+--- a/src/resource.c
++++ b/src/resource.c
+@@ -747,6 +747,13 @@ read_buffer_prefix(const struct blob_descriptor *blob,
+ 	return consume_chunk(cb, blob->attached_buffer, size);
+ }
+ 
++static int
++read_wt_source_prefix(const struct blob_descriptor *blob, u64 size,
++		      const struct consume_chunk_callback *cb, bool recover_data)
++{
++	return blob->wt.read(blob->wt.ctx, size, cb->func, cb->ctx);
++}
++
+ typedef int (*read_blob_prefix_handler_t)(const struct blob_descriptor *blob,
+ 					  u64 size,
+ 					  const struct consume_chunk_callback *cb,
+@@ -772,6 +779,7 @@ read_blob_prefix(const struct blob_descriptor *blob, u64 size,
+ 		[BLOB_IN_WIM] = read_wim_blob_prefix,
+ 		[BLOB_IN_FILE_ON_DISK] = read_file_on_disk_prefix,
+ 		[BLOB_IN_ATTACHED_BUFFER] = read_buffer_prefix,
++		[BLOB_IN_WT_SOURCE] = read_wt_source_prefix,
+ 	#ifdef WITH_FUSE
+ 		[BLOB_IN_STAGING_FILE] = read_staging_file_prefix,
+ 	#endif

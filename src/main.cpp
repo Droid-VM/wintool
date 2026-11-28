@@ -4,6 +4,7 @@
 #include "volumes.h"
 #include "jobs.hpp"
 #include "uup.hpp"
+#include "uup_image.hpp"
 #include "receipt.hpp"
 #include <wimlib.h>
 #include <json/json.h>
@@ -127,14 +128,20 @@ static wimlib_progress_status progress(wimlib_progress_msg m, union wimlib_progr
 struct Wim {
     WIMStruct *w = nullptr;
     wimlib_wim_info info{};
+    bool own = true;
+    explicit Wim(WIMStruct *borrowed) : w(borrowed), own(false) {
+        wc(wimlib_get_wim_info(w, &info), "inspect UUP OS");
+    }
     explicit Wim(Source &s) {
         input = &s;
         wc(wimlib_open_wim("wintool:source", WIMLIB_OPEN_FLAG_ERROR_IF_SPLIT, &w), "open image");
         wc(wimlib_get_wim_info(w, &info), "inspect");
     }
     ~Wim() {
-        wimlib_free(w);
-        input = nullptr;
+        if (own) {
+            wimlib_free(w);
+            input = nullptr;
+        }
     }
     std::string prop(int i, const char *k) {
         auto *p = wimlib_get_image_property(w, i, k);
@@ -366,11 +373,9 @@ static uint64_t host_write_bytes() {
             return value;
     return 0;
 }
-static void build(const Options &o) {
+static Json::Value build_disk(Wim &w, const Options &o, Json::Value origin = Json::nullValue) {
     auto begin = std::chrono::steady_clock::now();
     auto before = host_write_bytes();
-    Source s(o.src);
-    Wim w(s);
     preflight(w, o.index, o.boot);
     checked();
     Output dst(o.out);
@@ -422,7 +427,25 @@ static void build(const Options &o) {
     struct rusage usage{};
     if (!getrusage(RUSAGE_SELF, &usage))
         v["peak_rss_kib"] = Json::Int64(usage.ru_maxrss);
-    std::cout << json(v) << '\n';
+    if (!origin.isNull())
+        v["source"] = std::move(origin);
+    return v;
+}
+static void build(const Options &o) {
+    Source source(o.src);
+    Wim w(source);
+    std::cout << json(build_disk(w, o)) << '\n';
+}
+Json::Value write_uup_disk(WIMStruct *image, unsigned index, const std::string &output,
+                           unsigned size_mib, Json::Value origin) {
+    signal(SIGINT, stop);
+    signal(SIGTERM, stop);
+    Wim w(image);
+    Options o;
+    o.index = index;
+    o.out = output;
+    o.mib = size_mib;
+    return build_disk(w, o, std::move(origin));
 }
 static Json::Value verify_file(const char *path, bool boot) {
     int f = open(path, O_RDONLY | O_CLOEXEC);
@@ -496,25 +519,29 @@ static Json::Value partition_estimate(unsigned mib) {
     return a;
 }
 static int usage() {
-    std::cerr << "wintool inspect SOURCE\nwintool plan|build SOURCE [--index N] [--size-mib N] "
-                 "[--format raw|qcow2] --output FILE [--data-only]\n"
-                 "wintool verify DISK [--data-only]\nwintool bcd list HIVE | bcd set INPUT NEW_OUTPUT "
-                 "OBJECT KEY VALUE\nwintool serve SOCKET | rpc SOCKET JSON\n"
-                 "wintool uup updates [--architecture ARCH] [--q TEXT] [--limit N] [--cursor TOKEN]\n"
-                 "wintool uup variants UUID REV\n"
-                 "wintool uup packages UUID REV [--language LANG] [--edition SKU] [--limit N] [--cursor "
-                 "TOKEN]\n"
-                 "wintool uup plan UUID REV NEW_CATALOG [--language LANG] [--edition SKU]\n"
-                 "wintool uup check-image CATALOG LOCK CACHE_DIR METADATA_SHA256 INDEX\n"
-                 "wintool uup fetch CATALOG LOCK CACHE_DIR [PACKAGE_SHA256] [--allow-http]\n"
-                 "  --allow-http: permit publisher-issued HTTP for public packages; requires an HTTPS "
-                 "v1 lock and SHA-256.\n"
-                 "wintool uup list CATALOG | files CATALOG LOCK\n"
-                 "Catalog endpoint: WINTOOL_UUP_API (default https://api.classfun.cn/uup/v1)\n"
-                 "Direct WU: scan ARCH CLIENT_BUILD NEW_CATALOG | import-sync ARCH CLIENT_BUILD "
-                 "SOAP_XML NEW_CATALOG\n"
-                 "Offline: compdb XML | select CATALOG LOCK NEW_CATALOG COMPDB_XML...\n"
-                 "         fetch-resolved CATALOG LOCK CACHE_DIR LOCATIONS_XML [PACKAGE_SHA256]\n";
+    std::cerr
+        << "wintool inspect SOURCE\nwintool plan|build SOURCE [--index N] [--size-mib N] "
+           "[--format raw|qcow2] --output FILE [--data-only]\n"
+           "wintool verify DISK [--data-only]\nwintool bcd list HIVE | bcd set INPUT NEW_OUTPUT "
+           "OBJECT KEY VALUE\nwintool serve SOCKET | rpc SOCKET JSON\n"
+           "wintool uup updates [--architecture ARCH] [--q TEXT] [--limit N] [--cursor TOKEN]\n"
+           "wintool uup variants UUID REV [--cache-dir DIR [--offline] [--allow-http]]\n"
+           "wintool uup packages UUID REV [--language LANG] [--edition SKU] [--limit N] [--cursor "
+           "TOKEN]\n"
+           "wintool uup plan UUID REV NEW_CATALOG [--language LANG] [--edition SKU]\n"
+           "wintool uup build (UUID REV | CATALOG LOCK) --cache-dir DIR --language LANG --edition SKU\n"
+           "    --output NEW.qcow2 [--size-mib N] [--offline] [--base-only] [--allow-http]\n"
+           "  --base-only: deploy the CompDB OSVersion, without slipstreaming a newer catalog update.\n"
+           "wintool uup check-image CATALOG LOCK CACHE_DIR METADATA_SHA256 INDEX\n"
+           "wintool uup fetch CATALOG LOCK CACHE_DIR [PACKAGE_SHA256] [--allow-http]\n"
+           "  --allow-http: permit publisher-issued HTTP for public packages; requires an HTTPS "
+           "v1 lock and SHA-256.\n"
+           "wintool uup list CATALOG | files CATALOG LOCK\n"
+           "Catalog endpoint: WINTOOL_UUP_API (default https://api.classfun.cn/uup/v1)\n"
+           "Direct WU: scan ARCH CLIENT_BUILD NEW_CATALOG | import-sync ARCH CLIENT_BUILD "
+           "SOAP_XML NEW_CATALOG\n"
+           "Offline: compdb XML | select CATALOG LOCK NEW_CATALOG COMPDB_XML...\n"
+           "         fetch-resolved CATALOG LOCK CACHE_DIR LOCATIONS_XML [PACKAGE_SHA256]\n";
     return 2;
 }
 int main(int argc, char **argv) {
@@ -525,6 +552,7 @@ int main(int argc, char **argv) {
         if (argc < 2)
             return usage();
         std::string cmd = argv[1];
+        bool uup_build = cmd == "uup" && argc > 2 && std::string_view(argv[2]) == "build";
         bool background = (cmd == "--worker" || cmd == "--inspect-worker" || cmd == "--plan-worker" ||
                            cmd == "--uup-worker");
         if (background) {
@@ -550,7 +578,7 @@ int main(int argc, char **argv) {
             usage();
             return argc == 2 ? 2 : 0;
         }
-        if (cmd == "uup" || cmd == "--uup-worker") {
+        if ((cmd == "uup" && !uup_build) || cmd == "--uup-worker") {
             auto progress = +[](const char *name, uint64_t done, uint64_t total) {
                 active_phase = name;
                 Json::Value e;
@@ -560,7 +588,19 @@ int main(int argc, char **argv) {
                     e["total"] = Json::UInt64(total);
                 std::cerr << json(e) << '\n';
             };
-            result(run_uup({argv + 2, argv + argc}, background ? phase : progress));
+            const bool compose = argc > 2 && std::string_view(argv[2]) == "build";
+            auto begin = std::chrono::steady_clock::now();
+            auto before = compose ? host_write_bytes() : 0;
+            auto v = run_uup({argv + 2, argv + argc}, background ? phase : progress);
+            if (compose) {
+                v["disk_stage_ms"] = v["elapsed_ms"];
+                v["disk_stage_write_bytes"] = v["host_write_bytes"];
+                v["elapsed_ms"] = Json::Int64(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                  std::chrono::steady_clock::now() - begin)
+                                                  .count());
+                v["host_write_bytes"] = Json::UInt64(host_write_bytes() - before);
+            }
+            result(std::move(v));
         } else if ((cmd == "inspect" || cmd == "--inspect-worker") && argc == 3) {
             Source s(argv[2]);
             Wim w(s);
@@ -590,8 +630,9 @@ int main(int argc, char **argv) {
             auto fields = partition_estimate(o.mib);
             v["partitions"] = fields;
             result(v);
-        } else if (cmd == "build") {
-            options(argc, argv, 2);
+        } else if (cmd == "build" || uup_build) {
+            if (!uup_build)
+                options(argc, argv, 2);
             struct sigaction sa{};
             sa.sa_handler = stop;
             sigemptyset(&sa.sa_mask);
@@ -604,7 +645,7 @@ int main(int argc, char **argv) {
             if (!pid) {
                 if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent)
                     _exit(125);
-                argv[1] = const_cast<char *>("--worker");
+                argv[1] = const_cast<char *>(uup_build ? "--uup-worker" : "--worker");
                 execv("/proc/self/exe", argv);
                 _exit(127);
             }
@@ -640,9 +681,11 @@ int main(int argc, char **argv) {
             v["error"] = e.what();
             auto *sys = dynamic_cast<const std::system_error *>(&e);
             int code = device_error ? device_error : (sys ? sys->code().value() : 0);
+            auto *uup = dynamic_cast<const UupBuildError *>(&e);
             v["failed_phase"] = active_phase;
             v["error_code"] = stop_requested                                   ? "cancelled"
                               : dynamic_cast<const UupHttpOptInRequired *>(&e) ? "http_opt_in_required"
+                              : uup                                            ? uup->code
                               : code == ENOSPC                                 ? "disk_full"
                               : code == EEXIST                                 ? "output_exists"
                                                                                : "operation_failed";
