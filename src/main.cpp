@@ -499,7 +499,20 @@ static int usage() {
     std::cerr << "wintool inspect SOURCE\nwintool plan|build SOURCE [--index N] [--size-mib N] "
                  "[--format raw|qcow2] --output FILE [--data-only]\n"
                  "wintool verify DISK [--data-only]\nwintool bcd list HIVE | bcd set INPUT NEW_OUTPUT "
-                 "OBJECT KEY VALUE\nwintool serve SOCKET | rpc SOCKET JSON\n";
+                 "OBJECT KEY VALUE\nwintool serve SOCKET | rpc SOCKET JSON\n"
+                 "wintool uup updates [--architecture ARCH] [--q TEXT] [--limit N] [--cursor TOKEN]\n"
+                 "wintool uup variants UUID REV\n"
+                 "wintool uup packages UUID REV [--language LANG] [--edition SKU] [--limit N] [--cursor "
+                 "TOKEN]\n"
+                 "wintool uup plan UUID REV NEW_CATALOG [--language LANG] [--edition SKU]\n"
+                 "wintool uup check-image CATALOG LOCK CACHE_DIR METADATA_SHA256 INDEX\n"
+                 "wintool uup fetch CATALOG LOCK CACHE_DIR [PACKAGE_SHA256]\n"
+                 "wintool uup list CATALOG | files CATALOG LOCK\n"
+                 "Catalog endpoint: WINTOOL_UUP_API (default https://api.classfun.cn/uup/v1)\n"
+                 "Direct WU: scan ARCH CLIENT_BUILD NEW_CATALOG | import-sync ARCH CLIENT_BUILD "
+                 "SOAP_XML NEW_CATALOG\n"
+                 "Offline: compdb XML | select CATALOG LOCK NEW_CATALOG COMPDB_XML...\n"
+                 "         fetch-resolved CATALOG LOCK CACHE_DIR LOCATIONS_XML [PACKAGE_SHA256]\n";
     return 2;
 }
 int main(int argc, char **argv) {
@@ -530,6 +543,11 @@ int main(int argc, char **argv) {
             }
             std::cout << json(v) << '\n';
         };
+        if (cmd == "uup" && (argc == 2 || (argc == 3 && (std::string_view(argv[2]) == "--help" ||
+                                                         std::string_view(argv[2]) == "-h")))) {
+            usage();
+            return argc == 2 ? 2 : 0;
+        }
         if (cmd == "uup" || cmd == "--uup-worker") {
             auto progress = +[](const char *name, uint64_t done, uint64_t total) {
                 active_phase = name;

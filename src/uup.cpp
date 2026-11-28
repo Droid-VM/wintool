@@ -1,4 +1,7 @@
 #include "uup.hpp"
+#include "uup_api.hpp"
+#include "uup_http.hpp"
+#include "uup_image.hpp"
 #include "wu_ca.hpp"
 #include <curl/curl.h>
 #include <libxml/parser.h>
@@ -17,6 +20,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <strings.h>
@@ -24,6 +28,7 @@
 #include <sys/file.h>
 #include <sys/random.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <thread>
 #include <unistd.h>
 
@@ -231,26 +236,7 @@ S message_id() {
     return s.substr(0, 8) + "-" + s.substr(8, 4) + "-" + s.substr(12, 4) + "-" + s.substr(16, 4) + "-" +
            s.substr(20);
 }
-struct Easy {
-    std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> h{curl_easy_init(), curl_easy_cleanup};
-    Easy() {
-        require(bool(h), "cannot initialize system libcurl");
-        set(CURLOPT_PROTOCOLS_STR, "https");
-        set(CURLOPT_NOSIGNAL, 1L);
-        set(CURLOPT_CONNECTTIMEOUT, 15L);
-        set(CURLOPT_LOW_SPEED_LIMIT, 1L);
-        set(CURLOPT_LOW_SPEED_TIME, 30L);
-        set(CURLOPT_USERAGENT, "Windows-Update-Agent/10.0.10011.16384 Client-Protocol/2.0");
-    }
-    template <class T> void set(CURLoption k, T v) {
-        require(curl_easy_setopt(h.get(), k, v) == CURLE_OK, "cannot set transport option");
-    }
-    long status() {
-        long n = 0;
-        curl_easy_getinfo(h.get(), CURLINFO_RESPONSE_CODE, &n);
-        return n;
-    }
-};
+using uup_http::Easy;
 size_t collect(char *p, size_t a, size_t b, void *ctx) noexcept {
     auto &s = *static_cast<S *>(ctx);
     size_t n = a * b;
@@ -483,6 +469,28 @@ J summary(const J &cat) {
         row["revision"] = u["revision"];
         row["title"] = u["title"];
         row["files"] = u["files"].size();
+        if (u["provider"] == "uup-v1") {
+            row["provider"] = u["provider"];
+            row["build"] = u["build"];
+            row["architecture"] = u["arch_requested"];
+            for (auto k : {"language", "edition"})
+                if (u.isMember(k))
+                    row[k] = u[k];
+            std::map<S, uint64_t> objects;
+            uint64_t bytes = 0;
+            for (const auto &f : u["files"]) {
+                const auto size = f["size"].asUInt64();
+                auto [it, fresh] = objects.emplace(f["sha256"].asString(), size);
+                require(it->second == size, "conflicting lengths for one SHA-256");
+                if (fresh) {
+                    require(size <= UINT64_MAX - bytes, "package size overflow");
+                    bytes += size;
+                }
+            }
+            row["unique_files"] = Json::UInt64(objects.size());
+            row["download_bytes"] = Json::UInt64(bytes);
+            row["deployment_status"] = "not_validated";
+        }
         row["deployable"] = false;
         rows.append(row);
     }
@@ -522,7 +530,7 @@ S cdn_url(S url) {
     require(url.find_first_of("\r\n\\") == url.npos && url.find('\0') == url.npos, "invalid URL");
     return url;
 }
-using Locations = std::map<S, S>;
+using Locations = uup_api::Locations;
 Locations read_locations(const Doc &doc, const J &u) {
     auto r = result(doc, "GetExtendedUpdateInfo2");
     require(child(r, "FileLocations"), "not a Microsoft file-location response");
@@ -531,7 +539,7 @@ Locations read_locations(const Doc &doc, const J &u) {
         auto digest = value(child(f, "FileDigest"));
         auto url = value(child(f, "Url"));
         if (u["files"].isMember(digest) && !url.empty())
-            loc.emplace(digest, std::move(url));
+            loc.emplace(digest, uup_api::DeliveryLink{std::move(url)});
     });
     return loc;
 }
@@ -567,6 +575,95 @@ uint64_t file_size(int f, bool writable) {
                 (!writable || (st.st_uid == geteuid() && st.st_nlink == 1)),
             "invalid cache object");
     return st.st_size;
+}
+// Never hand wimlib an unchecked cache pathname; hold the verified descriptors for the whole inspection.
+J check_image(const J &u, const S &cache, const S &metadata, const S &which, UupProgress progress) {
+    require(digest_id(metadata), "expected metadata WIM SHA-256");
+    auto index = number(which);
+    require(index > 0 && index <= INT32_MAX, "invalid WIM index");
+    Fd dir(open(cache.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    require(flock(dir.n, LOCK_SH | LOCK_NB) == 0, "UUP cache busy");
+    std::map<S, uint64_t> images;
+    uint64_t other = 0;
+    for (const auto &f : u["files"]) {
+        auto name = f["name"].asString();
+        std::transform(name.begin(), name.end(), name.begin(),
+                       [](unsigned char c) { return char(std::tolower(c)); });
+        if (!name.ends_with(".wim") && !name.ends_with(".esd")) {
+            ++other;
+            continue;
+        }
+        auto sha = f["sha256"].asString();
+        require(digest_id(sha) && f["size"].isUInt64(), "invalid locked WIM resource");
+        auto [it, added] = images.emplace(sha, f["size"].asUInt64());
+        require(it->second == f["size"].asUInt64(), "conflicting WIM object sizes");
+    }
+    require(images.count(metadata), "selected metadata is not a WIM/ESD in this lock");
+    unsigned absent = 0;
+    std::vector<std::unique_ptr<Fd>> opened;
+    std::vector<int> fds;
+    auto acquire = [&](const S &sha, bool primary) {
+        auto n = openat(dir.n, sha.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+        if (n < 0 && errno == ENOENT && !primary) {
+            ++absent;
+            return;
+        }
+        if (n < 0 && errno == ENOENT)
+            fail("selected metadata WIM is not cached");
+        auto f = std::make_unique<Fd>(n);
+        require(opened.size() < 256, "too many cached WIM/ESD resources for preflight");
+        require(file_size(n, false) == images.at(sha) && hash_fd(n, images.at(sha)) == sha,
+                "cached WIM failed SHA-256 verification");
+        fds.push_back(n);
+        opened.push_back(std::move(f));
+        progress("verify_resources", fds.size(), images.size());
+    };
+    acquire(metadata, true);
+    for (const auto &[sha, _] : images)
+        if (sha != metadata)
+            acquire(sha, false);
+    auto result = inspect_uup_image(fds, static_cast<unsigned>(index));
+    result["uncached_wim_files"] = absent;
+    result["other_package_files"] = Json::UInt64(other);
+    result["metadata_sha256"] = metadata;
+    return result;
+}
+// Fail before downloading when the remaining payload alone cannot fit. This is
+// a lower bound: allocation granularity, filesystem metadata and other writers
+// can still exhaust space during a transfer.
+void check_capacity(int dir, const std::map<S, uint64_t> &objects) {
+    uint64_t remaining = 0;
+    auto object_size = [&](const S &name) -> std::optional<uint64_t> {
+        struct stat st{};
+        if (fstatat(dir, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) < 0) {
+            if (errno == ENOENT)
+                return std::nullopt;
+            throw std::system_error(errno, std::generic_category(), "stat UUP cache object");
+        }
+        require(S_ISREG(st.st_mode) && st.st_size >= 0, "invalid UUP cache object");
+        return uint64_t(st.st_size);
+    };
+    for (const auto &[sha, size] : objects) {
+        if (auto saved = object_size(sha)) {
+            require(*saved == size, "published cache object has wrong length");
+            continue;
+        }
+        auto part = object_size(sha + ".part").value_or(0);
+        require(part <= size, "oversized partial object");
+        remaining += size - part; // Caller has already checked the sum of all sizes.
+    }
+    if (!remaining)
+        return;
+    struct statvfs fs{};
+    if (fstatvfs(dir, &fs) != 0)
+        throw std::system_error(errno, std::generic_category(), "query UUP cache capacity");
+    uint64_t available = 0;
+    if (__builtin_mul_overflow(uint64_t(fs.f_bavail), uint64_t(fs.f_frsize), &available))
+        available = UINT64_MAX;
+    if (remaining > available)
+        throw std::system_error(ENOSPC, std::generic_category(),
+                                "UUP cache requires at least " + std::to_string(remaining) +
+                                    " additional bytes; available " + std::to_string(available));
 }
 struct Transfer {
     Easy &curl;
@@ -639,7 +736,9 @@ struct Transfer {
         }
     }
 };
-bool download(const J &u, const S &key, int dir, Locations &loc, UupProgress progress, bool supplied) {
+bool download(const J &u, std::span<const S> pending, int dir, Locations &loc, UupProgress progress,
+              bool supplied) {
+    const auto &key = pending.front();
     auto &file = u["files"][key];
     S digest = file["sha256"].asString();
     require(digest_id(digest), "missing SHA-256");
@@ -670,19 +769,36 @@ bool download(const J &u, const S &key, int dir, Locations &loc, UupProgress pro
                     "cannot publish verified object");
             return true;
         }
+        if (auto it = loc.find(key);
+            it != loc.end() && it->second.expires && it->second.expires <= time(nullptr) + 10)
+            loc.erase(it);
         if (!loc.count(key)) {
             require(!supplied, "missing or expired Microsoft link; supply a fresh locations response");
             progress("resolve", 0, 0);
-            loc = resolve(u);
+            if (u["provider"] == "uup-v1") {
+                std::vector<S> ids{key};
+                for (const auto &next : pending.subspan(1)) {
+                    if (ids.size() == 32)
+                        break;
+                    struct stat st{};
+                    const auto hash = u["files"][next]["sha256"].asString();
+                    if (fstatat(dir, hash.c_str(), &st, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT)
+                        ids.push_back(next);
+                }
+                loc = uup_api::resolve(u, ids);
+            } else
+                loc = resolve(u);
         }
         require(loc.count(key), "file digest missing from Microsoft response");
-        S next = cdn_url(loc.at(key));
+        S next = cdn_url(loc.at(key).url);
         bool complete = false;
         for (int redirects = 0; redirects <= 4; ++redirects) {
             Easy c;
             Transfer t{c, f.n, offset, size, offset, progress};
             S range = std::to_string(offset) + "-";
             c.set(CURLOPT_URL, next.c_str());
+            c.set(CURLOPT_ACCEPT_ENCODING, "identity");
+            c.set(CURLOPT_HTTP_CONTENT_DECODING, 0L);
             if (offset)
                 c.set(CURLOPT_RANGE, range.c_str());
             c.set(CURLOPT_HEADERFUNCTION, Transfer::header);
@@ -692,6 +808,10 @@ bool download(const J &u, const S &key, int dir, Locations &loc, UupProgress pro
             auto err = curl_easy_perform(c.h.get());
             if (t.error)
                 std::rethrow_exception(t.error);
+            if (err == CURLE_PEER_FAILED_VERIFICATION) {
+                auto host = next.substr(8, next.find('/', 8) - 8);
+                fail("TLS certificate verification failed for " + host + "; package not published");
+            }
             auto status = c.status();
             if (err == CURLE_OK && (status == 200 || status == 206) && t.begun && t.pos == size) {
                 complete = true;
@@ -739,8 +859,9 @@ J publish_catalog(const J &cat, const fs::path &path) {
                 O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     auto bytes = compact(cat);
     require(bytes.size() <= max_xml, "catalog too large");
+    auto result = summary(cat);
     publish(dir.n, path.filename(), bytes);
-    return summary(cat);
+    return result;
 }
 struct Components {
     J info{Json::objectValue};
@@ -778,6 +899,16 @@ struct Components {
 } // namespace
 Json::Value run_uup(const std::vector<std::string> &a, UupProgress progress) {
     require(!a.empty(), "missing UUP command");
+    if (a[0] == "updates" || a[0] == "variants" || a[0] == "packages")
+        return uup_api::browse(a);
+    if (a[0] == "plan") {
+        auto u = uup_api::plan(a, progress);
+        J cat;
+        cat["schema"] = 1;
+        auto lock = fingerprint(u);
+        cat["updates"][lock] = std::move(u);
+        return publish_catalog(cat, a[3]);
+    }
     if ((a[0] == "scan" && a.size() == 4) || (a[0] == "import-sync" && a.size() == 5)) {
         profile(a[1], a[2]);
         J cat;
@@ -799,6 +930,7 @@ Json::Value run_uup(const std::vector<std::string> &a, UupProgress progress) {
     require((supplied && (a.size() == 5 || a.size() == 6)) ||
                 (a[0] == "select" && a.size() >= 5 && a.size() <= 68) ||
                 (a[0] == "list" && a.size() == 2) || (a[0] == "files" && a.size() == 3) ||
+                (a[0] == "check-image" && a.size() == 6) ||
                 (a[0] == "fetch" && (a.size() == 4 || a.size() == 5)),
             "invalid UUP arguments");
     auto cat = read_catalog(a[1]);
@@ -807,6 +939,8 @@ Json::Value run_uup(const std::vector<std::string> &a, UupProgress progress) {
     require(digest_id(a[2]) && cat["updates"].isMember(a[2]), "unknown update lock");
     const auto &u = cat["updates"][a[2]];
     require(fingerprint(u) == a[2] && u["files"].isObject(), "catalog lock mismatch");
+    if (a[0] == "check-image")
+        return check_image(u, a[3], a[4], a[5], progress);
     if (a[0] == "select") {
         J subset = u;
         subset.removeMember("files");
@@ -855,6 +989,7 @@ Json::Value run_uup(const std::vector<std::string> &a, UupProgress progress) {
         require(digest_id(sha) && f["size"].isUInt64(),
                 "update includes a file without a strong digest or size");
         auto n = f["size"].asUInt64();
+        require(n <= (1ULL << 40), "invalid package size");
         auto [it, inserted] = selected.emplace(sha, n);
         require(it->second == n, "conflicting lengths for one SHA-256");
         if (!inserted)
@@ -864,12 +999,16 @@ Json::Value run_uup(const std::vector<std::string> &a, UupProgress progress) {
         keys.push_back(key);
     }
     require(!keys.empty(), "no matching package");
+    check_capacity(dir.n, selected);
     Locations locations;
-    if (supplied)
+    if (supplied) {
+        require(u["provider"] != "uup-v1", "v1 manifests use the configured catalog service for links");
         locations = read_locations(parse(read_small(a[4])), u);
+    }
     unsigned fetched = 0, verified = 0;
-    for (auto &key : keys) {
-        fetched += download(u, key, dir.n, locations, progress, supplied);
+    for (size_t i = 0; i < keys.size(); ++i) {
+        fetched +=
+            download(u, std::span<const S>(keys).subspan(i), dir.n, locations, progress, supplied);
         progress("verified_files", ++verified, keys.size());
     }
     if (!single) {
