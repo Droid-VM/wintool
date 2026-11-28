@@ -509,15 +509,21 @@ J read_catalog(const S &path) {
             "invalid UUP catalog");
     return j;
 }
-S cdn_url(S url) {
-    require(url.size() <= 16384, "invalid delivery URL");
-    if (url.starts_with("http://"))
-        url.replace(0, 4, "https");
-    require(url.starts_with("https://"), "non-HTTPS delivery URL");
-    auto end = url.find_first_of("/?#", 8);
+S cdn_host(const S &url) {
+    auto start = url.find("://") + 3;
+    return url.substr(start, url.find_first_of("/?#", start) - start);
+}
+S cdn_url(S url, bool allow_http) {
+    require(url.size() <= 16384 && url.find_first_of(" \t\r\n\\#") == url.npos &&
+                url.find('\0') == url.npos,
+            "invalid delivery URL");
+    bool http = url.starts_with("http://");
+    require(http || url.starts_with("https://"), "invalid delivery URL scheme");
+    const size_t start = http ? 7 : 8;
+    const auto end = url.find_first_of("/?#", start);
     require(end != url.npos && url[end] == '/', "invalid delivery authority");
-    auto host = url.substr(8, end - 8);
-    require(host.size() <= 253 &&
+    auto host = url.substr(start, end - start);
+    require(!host.empty() && host.size() <= 253 &&
                 host.find_first_not_of(
                     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-") == host.npos,
             "invalid delivery hostname");
@@ -527,7 +533,10 @@ S cdn_url(S url) {
                 host.ends_with(".download.windowsupdate.com") || host == "download.windowsupdate.com" ||
                 host == "download.microsoft.com",
             "unexpected delivery host");
-    require(url.find_first_of("\r\n\\") == url.npos && url.find('\0') == url.npos, "invalid URL");
+    if (http && !allow_http)
+        throw UupHttpOptInRequired(
+            "Microsoft supplied an HTTP delivery URL; HTTPS is required by default "
+            "(for a public package in a verified HTTPS v1 catalog, use fetch --allow-http)");
     return url;
 }
 using Locations = uup_api::Locations;
@@ -713,6 +722,8 @@ struct Transfer {
                                                                 std::to_string(t.size - 1) + "/" +
                                                                 std::to_string(t.size),
                             "inconsistent Content-Range");
+                    if (t.offset)
+                        t.progress("resume_transfer", t.offset, t.size);
                 } else {
                     require(!t.range_seen && ftruncate(t.fd, 0) == 0, "cannot restart cache object");
                     t.pos = 0;
@@ -737,7 +748,7 @@ struct Transfer {
     }
 };
 bool download(const J &u, std::span<const S> pending, int dir, Locations &loc, UupProgress progress,
-              bool supplied) {
+              bool supplied, bool allow_http) {
     const auto &key = pending.front();
     auto &file = u["files"][key];
     S digest = file["sha256"].asString();
@@ -790,12 +801,15 @@ bool download(const J &u, std::span<const S> pending, int dir, Locations &loc, U
                 loc = resolve(u);
         }
         require(loc.count(key), "file digest missing from Microsoft response");
-        S next = cdn_url(loc.at(key).url);
+        S next = cdn_url(loc.at(key).url, allow_http);
         bool complete = false;
         for (int redirects = 0; redirects <= 4; ++redirects) {
             Easy c;
             Transfer t{c, f.n, offset, size, offset, progress};
             S range = std::to_string(offset) + "-";
+            const bool http = next.starts_with("http://");
+            if (http)
+                c.set(CURLOPT_PROTOCOLS_STR, "http");
             c.set(CURLOPT_URL, next.c_str());
             c.set(CURLOPT_ACCEPT_ENCODING, "identity");
             c.set(CURLOPT_HTTP_CONTENT_DECODING, 0L);
@@ -809,7 +823,7 @@ bool download(const J &u, std::span<const S> pending, int dir, Locations &loc, U
             if (t.error)
                 std::rethrow_exception(t.error);
             if (err == CURLE_PEER_FAILED_VERIFICATION) {
-                auto host = next.substr(8, next.find('/', 8) - 8);
+                auto host = cdn_host(next);
                 fail("TLS certificate verification failed for " + host + "; package not published");
             }
             auto status = c.status();
@@ -821,7 +835,14 @@ bool download(const J &u, std::span<const S> pending, int dir, Locations &loc, U
                 char *redirect = nullptr;
                 curl_easy_getinfo(c.h.get(), CURLINFO_REDIRECT_URL, &redirect);
                 require(redirect && redirects < 4, "invalid delivery redirect");
-                next = cdn_url(redirect);
+                // A redirect cannot opt in on the publisher's behalf or downgrade HTTPS.
+                require(http || !std::string_view(redirect).starts_with("http://"),
+                        "HTTPS-to-HTTP delivery redirect rejected");
+                auto target = cdn_url(redirect, http && allow_http);
+                require(!target.starts_with("http://") ||
+                            !strcasecmp(cdn_host(target).c_str(), cdn_host(next).c_str()),
+                        "cross-host HTTP delivery redirect rejected");
+                next = std::move(target);
                 continue;
             }
             if (status == 401 || status == 403) {
@@ -897,7 +918,8 @@ struct Components {
     }
 };
 } // namespace
-Json::Value run_uup(const std::vector<std::string> &a, UupProgress progress) {
+Json::Value run_uup(const std::vector<std::string> &args, UupProgress progress) {
+    auto a = args;
     require(!a.empty(), "missing UUP command");
     if (a[0] == "updates" || a[0] == "variants" || a[0] == "packages")
         return uup_api::browse(a);
@@ -927,6 +949,15 @@ Json::Value run_uup(const std::vector<std::string> &a, UupProgress progress) {
     if (a[0] == "compdb" && a.size() == 2)
         return Components(a[1]).info;
     bool supplied = a[0] == "fetch-resolved";
+    bool allow_http = false;
+    if (a[0] == "fetch") {
+        auto flag = std::find(a.begin() + 1, a.end(), "--allow-http");
+        if (flag != a.end()) {
+            require(std::find(flag + 1, a.end(), "--allow-http") == a.end(), "duplicate --allow-http");
+            a.erase(flag);
+            allow_http = true;
+        }
+    }
     require((supplied && (a.size() == 5 || a.size() == 6)) ||
                 (a[0] == "select" && a.size() >= 5 && a.size() <= 68) ||
                 (a[0] == "list" && a.size() == 2) || (a[0] == "files" && a.size() == 3) ||
@@ -974,8 +1005,13 @@ Json::Value run_uup(const std::vector<std::string> &a, UupProgress progress) {
     }
     if (a[0] == "files")
         return u;
+    if (allow_http)
+        require(u["provider"] == "uup-v1" && u["api"] == uup_api::endpoint() &&
+                    u["api"].asString().starts_with("https://"),
+                "--allow-http requires a locked catalog from the configured HTTPS v1 API");
     bool single = a.size() == (supplied ? 6u : 5u);
-    require(!single || digest_id(a.back()), "expected package SHA-256");
+    const S &last = a.back();
+    require(!single || digest_id(last), "expected package SHA-256");
     Fd dir(open(a[3].c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     require(flock(dir.n, LOCK_EX | LOCK_NB) == 0, "UUP cache busy");
     std::map<S, uint64_t> selected;
@@ -984,7 +1020,7 @@ Json::Value run_uup(const std::vector<std::string> &a, UupProgress progress) {
     for (auto &key : u["files"].getMemberNames()) {
         const auto &f = u["files"][key];
         auto sha = f["sha256"].asString();
-        if (single && sha != a.back())
+        if (single && sha != last)
             continue;
         require(digest_id(sha) && f["size"].isUInt64(),
                 "update includes a file without a strong digest or size");
@@ -1007,8 +1043,8 @@ Json::Value run_uup(const std::vector<std::string> &a, UupProgress progress) {
     }
     unsigned fetched = 0, verified = 0;
     for (size_t i = 0; i < keys.size(); ++i) {
-        fetched +=
-            download(u, std::span<const S>(keys).subspan(i), dir.n, locations, progress, supplied);
+        fetched += download(u, std::span<const S>(keys).subspan(i), dir.n, locations, progress, supplied,
+                            allow_http);
         progress("verified_files", ++verified, keys.size());
     }
     if (!single) {

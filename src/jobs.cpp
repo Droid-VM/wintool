@@ -225,7 +225,8 @@ struct Server {
         job.view["progress"]["total"] = e["total"];
         if (e["phase"] == "apply_windows")
             job.view["progress"]["unit"] = "uncompressed_bytes";
-        else if (e["phase"] == "transfer" || e["phase"] == "verify_package")
+        else if (e["phase"] == "transfer" || e["phase"] == "resume_transfer" ||
+                 e["phase"] == "verify_package")
             job.view["progress"]["unit"] = "bytes";
         else if (e["phase"] == "verified_files" || e["phase"] == "read_manifest" ||
                  e["phase"] == "verify_resources")
@@ -351,6 +352,12 @@ struct Server {
             if (!valid_hash(plan["lock"]) || (plan.isMember("sha256") && !valid_hash(plan["sha256"])))
                 throw std::runtime_error("expected update lock and optional package SHA-256");
         }
+        if (plan.isMember("allow_http")) {
+            if (!fetch || !plan["allow_http"].isBool())
+                throw std::runtime_error("allow_http must be a boolean on a UUP fetch job");
+            if (!plan["allow_http"].asBool())
+                plan.removeMember("allow_http");
+        }
         if (check_image &&
             (!plan["sha256"].isString() || !plan["index"].isUInt() || !plan["index"].asUInt()))
             throw std::runtime_error("image check requires metadata SHA-256 and image index");
@@ -445,6 +452,8 @@ struct Server {
             args = {"wintool", "--uup-worker", "fetch", src, plan["lock"].asString(), out};
             if (plan.isMember("sha256"))
                 args.push_back(plan["sha256"].asString());
+            if (plan.get("allow_http", false).asBool())
+                args.emplace_back("--allow-http");
         } else {
             std::string fmt = plan.get("format", "qcow2").asString();
             auto index = plan.get("index", 1);

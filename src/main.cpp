@@ -506,7 +506,9 @@ static int usage() {
                  "TOKEN]\n"
                  "wintool uup plan UUID REV NEW_CATALOG [--language LANG] [--edition SKU]\n"
                  "wintool uup check-image CATALOG LOCK CACHE_DIR METADATA_SHA256 INDEX\n"
-                 "wintool uup fetch CATALOG LOCK CACHE_DIR [PACKAGE_SHA256]\n"
+                 "wintool uup fetch CATALOG LOCK CACHE_DIR [PACKAGE_SHA256] [--allow-http]\n"
+                 "  --allow-http: permit publisher-issued HTTP for public packages; requires an HTTPS "
+                 "v1 lock and SHA-256.\n"
                  "wintool uup list CATALOG | files CATALOG LOCK\n"
                  "Catalog endpoint: WINTOOL_UUP_API (default https://api.classfun.cn/uup/v1)\n"
                  "Direct WU: scan ARCH CLIENT_BUILD NEW_CATALOG | import-sync ARCH CLIENT_BUILD "
@@ -639,10 +641,11 @@ int main(int argc, char **argv) {
             auto *sys = dynamic_cast<const std::system_error *>(&e);
             int code = device_error ? device_error : (sys ? sys->code().value() : 0);
             v["failed_phase"] = active_phase;
-            v["error_code"] = stop_requested   ? "cancelled"
-                              : code == ENOSPC ? "disk_full"
-                              : code == EEXIST ? "output_exists"
-                                               : "operation_failed";
+            v["error_code"] = stop_requested                                   ? "cancelled"
+                              : dynamic_cast<const UupHttpOptInRequired *>(&e) ? "http_opt_in_required"
+                              : code == ENOSPC                                 ? "disk_full"
+                              : code == EEXIST                                 ? "output_exists"
+                                                                               : "operation_failed";
             std::cout << json(v) << '\n' << std::flush;
         }
         std::cerr << "wintool: " << e.what() << '\n';
