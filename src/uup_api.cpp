@@ -268,6 +268,29 @@ S endpoint() {
           "UUP API must use HTTPS (HTTP permitted only on loopback)");
     return url;
 }
+J select_build(const S &architecture, const S &catalog_build) {
+    Api api(endpoint());
+    Options options({}, 0, {});
+    options.query = {{"architecture", architecture}, {"limit", catalog_build.empty() ? "1" : "200"}};
+    if (!catalog_build.empty())
+        options.query["q"] = catalog_build;
+    std::set<S> cursors;
+    for (;;) {
+        auto page = readPage(api, "/updates", options, true);
+        for (const auto &row : page["items"]) {
+            check(row["architecture"] == architecture, "catalog returned an unexpected architecture");
+            if (catalog_build.empty() || row["build"] == catalog_build)
+                return row;
+        }
+        if (page["nextCursor"].isNull())
+            break;
+        auto cursor = page["nextCursor"].asString();
+        check(cursors.size() < 512 && cursors.insert(cursor).second, "invalid update cursor sequence");
+        options.query["cursor"] = cursor;
+    }
+    throw std::runtime_error("no catalog update matches " + architecture +
+                             (catalog_build.empty() ? "" : " build " + catalog_build));
+}
 J browse(const std::vector<S> &a) {
     Api api(endpoint());
     if (a[0] == "updates") {

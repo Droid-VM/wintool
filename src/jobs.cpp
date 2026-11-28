@@ -366,34 +366,37 @@ struct Server {
             (!plan["sha256"].isString() || !plan["index"].isUInt() || !plan["index"].asUInt()))
             throw std::runtime_error("image check requires metadata SHA-256 and image index");
         if (composing) {
-            bool online = plan.isMember("id");
+            bool automatic = !plan.isMember("lock");
             for (auto &field : plan.getMemberNames()) {
                 if (field != "operation" && field != "source" && field != "output" &&
-                    field != "cache_dir" && field != "lock" && field != "id" && field != "revision" &&
-                    field != "language" && field != "edition" && field != "base_only" &&
-                    field != "offline" && field != "allow_http" && field != "size_mib")
+                    field != "cache_dir" && field != "lock" && field != "architecture" &&
+                    field != "catalog_build" && field != "language" && field != "edition" &&
+                    field != "base_only" && field != "offline" && field != "allow_http" &&
+                    field != "size_mib")
                     throw std::runtime_error("unknown UUP build option: " + field);
             }
-            if (online && (!src.empty() || plan.isMember("lock") || !plan["id"].isString() ||
-                           !plan["revision"].isUInt() || !plan["revision"].asUInt()))
-                throw std::runtime_error("expected id and positive revision without a catalog");
-            if (!online && (!plan["lock"].isString() || plan.isMember("revision")))
-                throw std::runtime_error("expected catalog lock");
+            if (automatic) {
+                if (!src.empty() || !plan.get("architecture", "arm64").isString() ||
+                    !plan.get("catalog_build", "").isString())
+                    throw std::runtime_error("invalid automatic UUP build selection");
+            } else if (!plan["lock"].isString() || plan.isMember("architecture") ||
+                       plan.isMember("catalog_build"))
+                throw std::runtime_error("expected a catalog lock without automatic selection options");
             if (!plan["language"].isString() || !plan["edition"].isString() ||
                 !plan.get("size_mib", 40960).isUInt() || !plan.get("offline", false).isBool() ||
                 !plan.get("base_only", false).isBool())
                 throw std::runtime_error("invalid UUP build options");
             cache = plan.get("cache_dir", "").asString();
             if (fds.empty()) {
-                if ((!online && !fs::path(src).is_absolute()) || !fs::path(cache).is_absolute() ||
+                if ((!automatic && !fs::path(src).is_absolute()) || !fs::path(cache).is_absolute() ||
                     !fs::path(out).is_absolute())
                     throw std::runtime_error("expected absolute catalog, cache and output paths");
             } else {
-                if (fds.size() != (online ? 2u : 3u) || !cache.empty() || !src.empty() || out.empty() ||
-                    out == "." || out == ".." || fs::path(out).filename() != out)
+                if (fds.size() != (automatic ? 2u : 3u) || !cache.empty() || !src.empty() ||
+                    out.empty() || out == "." || out == ".." || fs::path(out).filename() != out)
                     throw std::runtime_error("expected optional catalog fd, cache directory fd, output "
                                              "directory fd and new filename");
-                if (!online) {
+                if (!automatic) {
                     struct stat st{};
                     auto fd = fds[0].v;
                     int flags = fcntl(fd, F_GETFL);
@@ -413,7 +416,7 @@ struct Server {
                 cache = dirpath(fds[fds.size() - 2].v, "cache_identity");
                 out = dirpath(fds.back().v, "directory_identity") + "/" + out;
             }
-            if (online)
+            if (automatic)
                 plan["api"] = uup_api::endpoint();
         } else if (catalog) {
             // A misspelled selection field must not turn an edition plan into a whole-revision fetch.
@@ -508,22 +511,19 @@ struct Server {
             throw std::runtime_error("job history full; forget completed jobs");
         std::vector<std::string> args;
         if (composing) {
-            bool online = plan.isMember("id");
-            args = {"wintool",
-                    "--uup-worker",
-                    "build",
-                    online ? plan["id"].asString() : src,
-                    online ? plan["revision"].asString() : plan["lock"].asString(),
-                    "--cache-dir",
-                    cache,
-                    "--output",
-                    out,
-                    "--language",
-                    plan["language"].asString(),
-                    "--edition",
-                    plan["edition"].asString(),
-                    "--size-mib",
-                    plan.get("size_mib", 40960).asString()};
+            args = {"wintool", "--uup-worker", "build"};
+            if (plan.isMember("lock"))
+                args.insert(args.end(), {src, plan["lock"].asString()});
+            else {
+                if (plan.isMember("architecture"))
+                    args.insert(args.end(), {"--architecture", plan["architecture"].asString()});
+                if (plan.isMember("catalog_build"))
+                    args.insert(args.end(), {"--catalog-build", plan["catalog_build"].asString()});
+            }
+            args.insert(args.end(),
+                        {"--cache-dir", cache, "--output", out, "--language",
+                         plan["language"].asString(), "--edition", plan["edition"].asString(),
+                         "--size-mib", plan.get("size_mib", 40960).asString()});
             if (plan.get("offline", false).asBool())
                 args.push_back("--offline");
             if (plan.get("base_only", false).asBool())

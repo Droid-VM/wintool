@@ -1013,14 +1013,21 @@ S lowercase(S s) {
     return s;
 }
 struct ComposeOptions {
-    S cache, output, language, edition;
+    S cache, output, language, edition, architecture = "arm64", catalog_build;
+    bool automatic = false;
     unsigned size_mib = 40960;
     bool offline = false, allow_http = false, base_only = false;
     explicit ComposeOptions(const std::vector<S> &a) {
-        require(a.size() >= 3, "expected UUID REV or CATALOG LOCK for uup build");
         const bool listing = a[0] == "variants";
+        automatic = !listing && (a.size() == 1 || a[1].starts_with("--"));
+        if (!automatic) {
+            require(a.size() >= 3, listing ? "expected update revision or catalog lock"
+                                           : "expected CATALOG LOCK or build options");
+            if (!listing)
+                require(digest_id(a[2]), "build takes options directly, or an explicit CATALOG LOCK");
+        }
         std::set<S> seen;
-        for (size_t i = 3; i < a.size(); ++i) {
+        for (size_t i = automatic ? 1 : 3; i < a.size(); ++i) {
             auto k = a[i];
             require(!listing || k == "--offline" || k == "--allow-http" || k == "--cache-dir",
                     "invalid cached variants option");
@@ -1034,7 +1041,19 @@ struct ComposeOptions {
             else {
                 require(i + 1 < a.size(), "missing value for " + k);
                 auto v = a[++i];
-                if (k == "--cache-dir")
+                if (k == "--architecture" && automatic) {
+                    architecture = lowercase(v);
+                    require(architecture == "arm64" || architecture == "amd64",
+                            "expected --architecture arm64 or amd64");
+                } else if (k == "--catalog-build" && automatic) {
+                    auto dot = v.find('.');
+                    require(v.size() <= 21 && dot != S::npos &&
+                                v.find_first_not_of("0123456789.") == S::npos &&
+                                number(v.substr(0, dot)) <= UINT32_MAX &&
+                                number(v.substr(dot + 1)) <= UINT32_MAX,
+                            "expected --catalog-build BUILD.REVISION");
+                    catalog_build = v;
+                } else if (k == "--cache-dir")
                     cache = v;
                 else if (k == "--output")
                     output = v;
@@ -1065,6 +1084,54 @@ struct ComposeOptions {
                 "output already exists or is inaccessible");
     }
 };
+// Read the existing on-disk revision format; automatic selection merely names the same locked inode.
+J cached_revision(int dir, const S &name, S &lock) {
+    auto cat = read_catalog("/proc/self/fd/" + std::to_string(dir) + "/" + name);
+    auto ids = cat["updates"].getMemberNames();
+    require(ids.size() == 1 && digest_id(ids.front()), "invalid cached revision lock");
+    lock = ids.front();
+    auto u = std::move(cat["updates"][lock]);
+    require(u["provider"] == "uup-v1" && u["api"] == uup_api::endpoint() && u["files"].isObject() &&
+                fingerprint(u) == lock,
+            "cached revision identity mismatch");
+    return u;
+}
+bool cached_file(int dir, const S &name) {
+    struct stat st{};
+    if (fstatat(dir, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0) {
+        require(S_ISREG(st.st_mode), "invalid cached revision");
+        return true;
+    }
+    if (errno != ENOENT)
+        throw std::system_error(errno, std::generic_category(), "stat cached revision");
+    return false;
+}
+bool matches_build(const J &u, const ComposeOptions &o) {
+    return u["arch_requested"] == o.architecture &&
+           (o.catalog_build.empty() || u["build"] == o.catalog_build);
+}
+J offline_build(int dir, const S &prefix, const ComposeOptions &o, S &lock) {
+    J found;
+    for (const auto &e : fs::directory_iterator("/proc/self/fd/" + std::to_string(dir))) {
+        auto name = e.path().filename().string();
+        if (!name.starts_with(prefix) || !name.ends_with(".json") || !cached_file(dir, name))
+            continue;
+        S candidate_lock;
+        auto u = cached_revision(dir, name, candidate_lock);
+        require(uuid(u["id"].asString()) &&
+                    name == prefix + u["id"].asString() + "-" + u["revision"].asString() + ".json",
+                "cached revision filename mismatch");
+        if (!matches_build(u, o))
+            continue;
+        require(found.isNull(),
+                "multiple matching cached revisions; specify --catalog-build or use CATALOG LOCK");
+        found = std::move(u);
+        lock = std::move(candidate_lock);
+    }
+    if (found.isNull())
+        throw UupBuildError("cache_miss", "no matching revision in offline cache");
+    return found;
+}
 J build_uup(const std::vector<S> &args, UupProgress progress) {
     ComposeOptions o(args);
     if (args[0] == "build") {
@@ -1078,35 +1145,55 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
     }
     Fd dir(open(o.cache.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     require(flock(dir.n, LOCK_EX | LOCK_NB) == 0, "UUP cache busy");
-    S lock;
+    S lock, pin, key;
     J u;
-    if (uuid(args[1])) {
-        auto rev = number(args[2]);
-        require(rev > 0 && rev <= UINT32_MAX && std::to_string(rev) == args[2],
-                "invalid update revision");
-        auto key =
-            "revision-" + fingerprint(uup_api::endpoint()) + "-" + args[1] + "-" + args[2] + ".json";
-        struct stat st{};
-        if (fstatat(dir.n, key.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0) {
-            require(S_ISREG(st.st_mode), "invalid cached revision");
-            auto cat = read_catalog("/proc/self/fd/" + std::to_string(dir.n) + "/" + key);
-            auto ids = cat["updates"].getMemberNames();
-            require(ids.size() == 1, "invalid cached revision lock");
-            lock = ids.front();
-            u = std::move(cat["updates"][lock]);
+    if (o.automatic || (args[0] == "variants" && uuid(args[1]))) {
+        const S service = fingerprint(uup_api::endpoint());
+        const S prefix = "revision-" + service + "-";
+        S id, revision, expected_build;
+        if (o.automatic) {
+            pin = "build-" + service + "-" + o.architecture +
+                  (o.catalog_build.empty() ? "" : "-" + o.catalog_build) + ".json";
+            if (cached_file(dir.n, pin)) {
+                u = cached_revision(dir.n, pin, lock);
+                pin.clear();
+            } else if (o.offline) {
+                u = offline_build(dir.n, prefix, o, lock);
+                pin.clear();
+            } else {
+                progress("select_revision", 0, 0);
+                auto row = uup_api::select_build(o.architecture, o.catalog_build);
+                id = row["id"].asString();
+                revision = row["revision"].asString();
+                expected_build = row["build"].asString();
+            }
         } else {
-            require(errno == ENOENT && !o.offline, "locked revision unavailable in offline cache");
-            u = uup_api::plan({"plan", args[1], args[2], key}, progress);
-            lock = fingerprint(u);
-            J cat;
-            cat["schema"] = 1;
-            cat["updates"][lock] = u;
-            auto serialized = compact(cat);
-            require(serialized.size() <= max_xml, "revision too large");
-            publish(dir.n, key, serialized);
+            id = args[1];
+            revision = args[2];
         }
-        require(u["id"] == args[1] && u["revision"] == args[2] && u["api"] == uup_api::endpoint(),
-                "cached revision identity mismatch");
+        if (u.isNull()) {
+            auto rev = number(revision);
+            require(rev > 0 && rev <= UINT32_MAX && std::to_string(rev) == revision,
+                    "invalid update revision");
+            key = prefix + id + "-" + revision + ".json";
+            if (cached_file(dir.n, key))
+                u = cached_revision(dir.n, key, lock);
+            else {
+                require(!o.offline, "locked revision unavailable in offline cache");
+                u = uup_api::plan({"plan", id, revision, key}, progress);
+                lock = fingerprint(u);
+                J cat;
+                cat["schema"] = 1;
+                cat["updates"][lock] = u;
+                auto serialized = compact(cat);
+                require(serialized.size() <= max_xml, "revision too large");
+                publish(dir.n, key, serialized);
+            }
+            require(u["id"] == id && u["revision"] == revision &&
+                        (expected_build.empty() || u["build"] == expected_build),
+                    "catalog revision identity mismatch");
+        }
+        require(!o.automatic || matches_build(u, o), "cached revision does not match build selection");
     } else {
         lock = args[2];
         require(digest_id(lock), "expected catalog lock");
@@ -1211,6 +1298,10 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
     std::sort(objects.begin(), objects.end());
     progress("plan_download", 0, bytes);
     check_capacity(dir.n, db.payload);
+    if (!pin.empty()) {
+        if (linkat(dir.n, key.c_str(), dir.n, pin.c_str(), 0) < 0 || fsync(dir.n) < 0)
+            throw std::system_error(errno, std::generic_category(), "pin automatic UUP selection");
+    }
     std::vector<std::unique_ptr<Fd>> hold;
     std::vector<int> wims, cabs;
     int primary = -1;
