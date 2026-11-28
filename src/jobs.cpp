@@ -224,6 +224,10 @@ struct Server {
         job.view["progress"]["total"] = e["total"];
         if (e["phase"] == "apply_windows")
             job.view["progress"]["unit"] = "uncompressed_bytes";
+        else if (e["phase"] == "transfer" || e["phase"] == "verify_package")
+            job.view["progress"]["unit"] = "bytes";
+        else if (e["phase"] == "verified_files")
+            job.view["progress"]["unit"] = "files";
         else
             job.view["progress"].removeMember("unit");
         if (e.isMember("error")) {
@@ -288,13 +292,24 @@ struct Server {
         std::string key = r.get("key", "").asString();
         std::string src = plan.get("source", "").asString(), out = plan.get("output", "").asString();
         std::string operation = plan.get("operation", "build").asString();
-        if (operation != "build" && operation != "plan" && operation != "inspect")
+        bool fetch = operation == "uup.fetch";
+        if (!fetch && operation != "build" && operation != "plan" && operation != "inspect")
             throw std::runtime_error("unknown job operation");
         bool build = operation == "build";
-        if (!fds.empty() && fds.size() != (build ? 2u : 1u))
+        if (fetch) {
+            auto valid_hash = [](const J &v) {
+                if (!v.isString())
+                    return false;
+                auto s = v.asString();
+                return s.size() == 64 && s.find_first_not_of("0123456789abcdef") == s.npos;
+            };
+            if (!valid_hash(plan["lock"]) || (plan.isMember("sha256") && !valid_hash(plan["sha256"])))
+                throw std::runtime_error("expected update lock and optional package SHA-256");
+        }
+        if (!fds.empty() && fds.size() != ((build || fetch) ? 2u : 1u))
             throw std::runtime_error("expected source fd and destination directory fd");
         if (fds.empty()) {
-            if (!fs::path(src).is_absolute() || (build && !fs::path(out).is_absolute()))
+            if (!fs::path(src).is_absolute() || ((build || fetch) && !fs::path(out).is_absolute()))
                 throw std::runtime_error("local path submissions require absolute paths");
         } else {
             struct stat a{}, b{};
@@ -305,7 +320,12 @@ struct Server {
                 throw std::runtime_error("expected a read-only source");
             plan["source_identity"] = file_identity(a.st_dev, a.st_ino, a.st_size);
             src = "/proc/self/fd/" + std::to_string(fds[0].v);
-            if (build) {
+            if (fetch) {
+                if (!out.empty() || fstat(fds[1].v, &b) || !S_ISDIR(b.st_mode))
+                    throw std::runtime_error("expected cache directory fd without a path");
+                plan["directory_identity"] = std::to_string(b.st_dev) + ":" + std::to_string(b.st_ino);
+                out = "/proc/self/fd/" + std::to_string(fds[1].v);
+            } else if (build) {
                 if (fstat(fds[1].v, &b) || !S_ISDIR(b.st_mode) || out.empty() || out == "." ||
                     out == ".." || out != fs::path(out).filename())
                     throw std::runtime_error("invalid destination directory or filename");
@@ -325,21 +345,27 @@ struct Server {
             throw std::runtime_error("worker busy");
         if (jobs.size() >= 256)
             throw std::runtime_error("job history full; forget completed jobs");
-        std::string fmt = plan.get("format", "qcow2").asString();
-        auto index = plan.get("index", 1);
-        auto size = plan.get("size_mib", 40960);
-        if (!index.isUInt() || !size.isUInt() || (fmt != "qcow2" && fmt != "raw"))
-            throw std::runtime_error("invalid plan options");
-        std::vector<std::string> args = {
-            "wintool",    "--worker",      src,       "--output",      out, "--format", fmt,
-            "--size-mib", size.asString(), "--index", index.asString()};
-        if (plan.get("data_only", false).asBool())
-            args.emplace_back("--data-only");
-        if (!build) {
-            args[1] = operation == "inspect" ? "--inspect-worker" : "--plan-worker";
+        std::vector<std::string> args;
+        if (fetch) {
+            args = {"wintool", "--uup-worker", "fetch", src, plan["lock"].asString(), out};
+            if (plan.isMember("sha256"))
+                args.push_back(plan["sha256"].asString());
+        } else {
+            std::string fmt = plan.get("format", "qcow2").asString();
+            auto index = plan.get("index", 1);
+            auto size = plan.get("size_mib", 40960);
+            if (!index.isUInt() || !size.isUInt() || (fmt != "qcow2" && fmt != "raw"))
+                throw std::runtime_error("invalid plan options");
+            args = {"wintool",    "--worker",      src,       "--output",      out, "--format", fmt,
+                    "--size-mib", size.asString(), "--index", index.asString()};
+            if (plan.get("data_only", false).asBool())
+                args.emplace_back("--data-only");
+            if (!build) {
+                args[1] = operation == "inspect" ? "--inspect-worker" : "--plan-worker";
+            }
+            if (operation == "inspect")
+                args.resize(3);
         }
-        if (operation == "inspect")
-            args.resize(3);
         for (auto &s : args)
             if (s.find('\0') != s.npos)
                 throw std::runtime_error("NUL in argument");
@@ -390,7 +416,7 @@ struct Server {
         j.view["job_id"] = jid;
         j.view["seq"] = Json::UInt64(1);
         j.view["state"] = "running";
-        j.view["phase"] = "inspect";
+        j.view["phase"] = fetch ? "resolve" : "inspect";
         j.view["progress"] = Json::objectValue;
         if (!key.empty())
             keys[key] = jid;
@@ -428,14 +454,15 @@ struct Server {
             J result;
             if (op == "submit")
                 result = submit(r, fds);
-            else if (op == "inspect" || op == "plan") {
+            else if (op == "inspect" || op == "plan" || op == "uup.fetch") {
                 r["plan"]["operation"] = op;
                 result = submit(r, fds);
             } else if (op == "capabilities") {
                 result["version"] = 1;
                 result["concurrent_workers"] = 1;
                 result["fd_submit"] = true;
-                for (auto op : {"inspect", "plan", "submit", "status", "subscribe", "cancel", "forget"})
+                for (auto op : {"inspect", "plan", "submit", "status", "subscribe", "cancel", "forget",
+                                "uup.fetch"})
                     result["operations"].append(op);
                 for (auto fmt : {"raw", "qcow2"})
                     result["output_formats"].append(fmt);

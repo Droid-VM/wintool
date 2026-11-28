@@ -3,6 +3,7 @@
 #include "bcd.hpp"
 #include "volumes.h"
 #include "jobs.hpp"
+#include "uup.hpp"
 #include "receipt.hpp"
 #include <wimlib.h>
 #include <json/json.h>
@@ -509,7 +510,8 @@ int main(int argc, char **argv) {
         if (argc < 2)
             return usage();
         std::string cmd = argv[1];
-        bool background = (cmd == "--worker" || cmd == "--inspect-worker" || cmd == "--plan-worker");
+        bool background = (cmd == "--worker" || cmd == "--inspect-worker" || cmd == "--plan-worker" ||
+                           cmd == "--uup-worker");
         if (background) {
             struct rlimit lim{};
             if (!getrlimit(RLIMIT_AS, &lim)) {
@@ -528,7 +530,18 @@ int main(int argc, char **argv) {
             }
             std::cout << json(v) << '\n';
         };
-        if ((cmd == "inspect" || cmd == "--inspect-worker") && argc == 3) {
+        if (cmd == "uup" || cmd == "--uup-worker") {
+            auto progress = +[](const char *name, uint64_t done, uint64_t total) {
+                active_phase = name;
+                Json::Value e;
+                e["phase"] = name;
+                e["done"] = Json::UInt64(done);
+                if (total)
+                    e["total"] = Json::UInt64(total);
+                std::cerr << json(e) << '\n';
+            };
+            result(run_uup({argv + 2, argv + argc}, background ? phase : progress));
+        } else if ((cmd == "inspect" || cmd == "--inspect-worker") && argc == 3) {
             Source s(argv[2]);
             Wim w(s);
             Json::Value v;

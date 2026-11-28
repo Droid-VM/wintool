@@ -1,0 +1,895 @@
+#include "uup.hpp"
+#include "wu_ca.hpp"
+#include <curl/curl.h>
+#include <libxml/parser.h>
+#include <openssl/evp.h>
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <charconv>
+#include <chrono>
+#include <cctype>
+#include <cstdlib>
+#include <ctime>
+#include <exception>
+#include <fcntl.h>
+#include <filesystem>
+#include <functional>
+#include <map>
+#include <memory>
+#include <stdexcept>
+#include <string_view>
+#include <strings.h>
+#include <system_error>
+#include <sys/file.h>
+#include <sys/random.h>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
+
+namespace {
+using J = Json::Value;
+using S = std::string;
+using namespace std::string_literals;
+using namespace std::chrono_literals;
+namespace fs = std::filesystem;
+constexpr size_t max_xml = 32 << 20;
+constexpr auto endpoint = "https://fe3.delivery.mp.microsoft.com/ClientWebService/client.asmx";
+constexpr auto service = "http://www.microsoft.com/SoftwareDistribution/Server/ClientWebService";
+[[noreturn]] void fail(const S &s) {
+    throw std::runtime_error(s);
+}
+void require(bool ok, const S &why) {
+    if (!ok)
+        fail(why);
+}
+struct Fd {
+    int n;
+    explicit Fd(int f) : n(f) {
+        if (f < 0)
+            throw std::system_error(errno, std::generic_category(), "open UUP file");
+    }
+    ~Fd() {
+        close(n);
+    }
+    Fd(const Fd &) = delete;
+};
+S compact(const J &j) {
+    Json::StreamWriterBuilder w;
+    w["indentation"] = "";
+    w["emitUTF8"] = true;
+    return Json::writeString(w, j);
+}
+S hex(const unsigned char *s, size_t n) {
+    constexpr char digits[] = "0123456789abcdef";
+    S out;
+    for (size_t i = 0; i < n; i++) {
+        out += digits[s[i] >> 4];
+        out += digits[s[i] & 15];
+    }
+    return out;
+}
+bool digest_id(const S &v) {
+    return v.size() == 64 && v.find_first_not_of("0123456789abcdef") == v.npos;
+}
+bool uuid(const S &v) {
+    if (v.size() != 36)
+        return false;
+    for (size_t i = 0; i < v.size(); ++i)
+        if ((i == 8 || i == 13 || i == 18 || i == 23) ? v[i] != '-'
+                                                      : !std::isxdigit((unsigned char)v[i]))
+            return false;
+    return true;
+}
+uint64_t number(const S &v) {
+    uint64_t n = 0;
+    auto [end, err] = std::from_chars(v.data(), v.data() + v.size(), n);
+    require(!v.empty() && err == std::errc{} && end == v.data() + v.size(), "invalid UUP number");
+    return n;
+}
+struct Sha {
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx{EVP_MD_CTX_new(), EVP_MD_CTX_free};
+    Sha() {
+        require(ctx && EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) == 1, "initialize SHA-256");
+    }
+    void add(const void *p, size_t n) {
+        require(EVP_DigestUpdate(ctx.get(), p, n) == 1, "update SHA-256");
+    }
+    S finish() {
+        unsigned char b[32];
+        unsigned n = 0;
+        require(EVP_DigestFinal_ex(ctx.get(), b, &n) == 1 && n == 32, "finish SHA-256");
+        return hex(b, n);
+    }
+};
+S fingerprint(const J &j) {
+    auto bytes = compact(j);
+    Sha h;
+    h.add(bytes.data(), bytes.size());
+    return h.finish();
+}
+S sha256_b64(const S &v) {
+    if (v.size() != 44 || v.back() != '=')
+        return {};
+    unsigned char out[36];
+    if (EVP_DecodeBlock(out, (const unsigned char *)v.data(), 44) != 33)
+        return {};
+    unsigned char canonical[45];
+    EVP_EncodeBlock(canonical, out, 32);
+    return v == (const char *)canonical ? hex(out, 32) : S{};
+}
+void write_all(int fd, const void *p, size_t n) {
+    auto b = (const char *)p;
+    while (n) {
+        auto k = write(fd, b, n);
+        if (k < 0 && errno == EINTR)
+            continue;
+        if (k <= 0)
+            throw std::system_error(errno, std::generic_category(), "write UUP file");
+        b += k;
+        n -= k;
+    }
+}
+void publish(int dir, const S &name, const S &bytes) {
+    Fd fd(openat(dir, ".", O_TMPFILE | O_WRONLY | O_CLOEXEC, 0600));
+    write_all(fd.n, bytes.data(), bytes.size());
+    require(fsync(fd.n) == 0, "cannot sync UUP file");
+    auto src = "/proc/self/fd/" + std::to_string(fd.n);
+    if (linkat(AT_FDCWD, src.c_str(), dir, name.c_str(), AT_SYMLINK_FOLLOW) < 0)
+        throw std::system_error(errno, std::generic_category(), "publish UUP file");
+    require(fsync(dir) == 0, "cannot sync UUP directory");
+}
+S read_small(const S &path, bool private_ticket = false) {
+    Fd f(open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | (private_ticket ? O_NOFOLLOW : 0)));
+    struct stat st{};
+    require(!fstat(f.n, &st) && S_ISREG(st.st_mode) && st.st_size > 0 && uint64_t(st.st_size) <= max_xml,
+            "invalid UUP metadata size");
+    if (private_ticket)
+        require(st.st_uid == geteuid() && !(st.st_mode & 0077) && st.st_size <= 65536,
+                "WU device ticket must be an owner-only regular file up to 64 KiB");
+    S b(st.st_size, '\0');
+    size_t done = 0;
+    while (done < b.size()) {
+        auto n = read(f.n, b.data() + done, b.size() - done);
+        if (n < 0 && errno == EINTR)
+            continue;
+        require(n > 0, "short metadata read");
+        done += n;
+    }
+    return b;
+}
+using Doc = std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)>;
+Doc parse(const S &s) {
+    require(s.size() <= max_xml && s.find("<!DOCTYPE") == s.npos, "invalid UUP XML");
+    Doc d(xmlReadMemory(s.data(), int(s.size()), nullptr, "UTF-8",
+                        XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING),
+          xmlFreeDoc);
+    require(d && !d->intSubset && !d->extSubset, "invalid UUP XML");
+    return d;
+}
+bool named(xmlNode *p, const char *name) {
+    return p && p->type == XML_ELEMENT_NODE && xmlStrEqual(p->name, BAD_CAST name);
+}
+void visit(xmlNode *p, const char *name, const std::function<void(xmlNode *)> &f) {
+    for (; p; p = p->next)
+        if (p->type == XML_ELEMENT_NODE) {
+            if (named(p, name))
+                f(p);
+            else
+                visit(p->children, name, f);
+        }
+}
+xmlNode *child(xmlNode *p, const char *name) {
+    for (auto n = p ? p->children : nullptr; n; n = n->next)
+        if (named(n, name))
+            return n;
+    return nullptr;
+}
+S take(xmlChar *p) {
+    if (!p)
+        return {};
+    S out((const char *)p);
+    xmlFree(p);
+    return out;
+}
+S value(xmlNode *p) {
+    return p ? take(xmlNodeGetContent(p)) : S{};
+}
+S attr(xmlNode *p, const char *key) {
+    return take(xmlGetProp(p, BAD_CAST key));
+}
+S escape(const S &s) {
+    S out;
+    for (char c : s) {
+        if (c == '&')
+            out += "&amp;";
+        else if (c == '<')
+            out += "&lt;";
+        else if (c == '>')
+            out += "&gt;";
+        else
+            out += c;
+    }
+    return out;
+}
+S tag(const S &k, const S &v) {
+    return "<" + k + ">" + escape(v) + "</" + k + ">";
+}
+S iso(time_t t) {
+    struct tm tm{};
+    gmtime_r(&t, &tm);
+    char b[32];
+    strftime(b, sizeof b, "%Y-%m-%dT%H:%M:%SZ", &tm);
+    return b;
+}
+S message_id() {
+    unsigned char b[16];
+    require(getrandom(b, 16, 0) == 16, "cannot create message ID");
+    b[6] = (b[6] & 15) | 64;
+    b[8] = (b[8] & 63) | 128;
+    auto s = hex(b, 16);
+    return s.substr(0, 8) + "-" + s.substr(8, 4) + "-" + s.substr(12, 4) + "-" + s.substr(16, 4) + "-" +
+           s.substr(20);
+}
+struct Easy {
+    std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> h{curl_easy_init(), curl_easy_cleanup};
+    Easy() {
+        require(bool(h), "cannot initialize system libcurl");
+        set(CURLOPT_PROTOCOLS_STR, "https");
+        set(CURLOPT_NOSIGNAL, 1L);
+        set(CURLOPT_CONNECTTIMEOUT, 15L);
+        set(CURLOPT_LOW_SPEED_LIMIT, 1L);
+        set(CURLOPT_LOW_SPEED_TIME, 30L);
+        set(CURLOPT_USERAGENT, "Windows-Update-Agent/10.0.10011.16384 Client-Protocol/2.0");
+    }
+    template <class T> void set(CURLoption k, T v) {
+        require(curl_easy_setopt(h.get(), k, v) == CURLE_OK, "cannot set transport option");
+    }
+    long status() {
+        long n = 0;
+        curl_easy_getinfo(h.get(), CURLINFO_RESPONSE_CODE, &n);
+        return n;
+    }
+};
+size_t collect(char *p, size_t a, size_t b, void *ctx) noexcept {
+    auto &s = *static_cast<S *>(ctx);
+    size_t n = a * b;
+    if (n > max_xml - s.size())
+        return 0;
+    try {
+        s.append(p, n);
+        return n;
+    } catch (...) {
+        return 0;
+    }
+}
+Doc soap(const S &op, const S &body, bool secured = false) {
+    S url = endpoint + (secured ? "/secured"s : ""s);
+    auto now = time(nullptr);
+    S credentials;
+    if (const char *path = getenv("WINTOOL_WU_DEVICE_TICKET_FILE")) {
+        S token = read_small(path, true);
+        while (!token.empty() && (token.back() == '\n' || token.back() == '\r'))
+            token.pop_back();
+        require(!token.empty() && std::all_of(token.begin(), token.end(),
+                                              [](unsigned char c) { return c >= 0x20 && c <= 0x7e; }),
+                "invalid WU device ticket");
+        credentials = tag("Device", token);
+    }
+    S xml =
+        "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" "
+        "xmlns:a=\"http://www.w3.org/2005/08/addressing\"><s:Header><a:Action s:mustUnderstand=\"1\">" +
+        S(service) + "/" + op + "</a:Action>" + tag("a:MessageID", "urn:uuid:" + message_id()) +
+        "<a:To s:mustUnderstand=\"1\">" + url +
+        "</a:To><o:Security s:mustUnderstand=\"1\" "
+        "xmlns:o=\"http://docs.oasis-open.org/wss/2004/01/"
+        "oasis-200401-wss-wssecurity-secext-1.0.xsd\"><u:Timestamp "
+        "xmlns:u=\"http://docs.oasis-open.org/wss/2004/01/"
+        "oasis-200401-wss-wssecurity-utility-1.0.xsd\">" +
+        tag("u:Created", iso(now)) + tag("u:Expires", iso(now + 120)) +
+        "</u:Timestamp><w:WindowsUpdateTicketsToken "
+        "xmlns:w=\"http://schemas.microsoft.com/msus/2014/10/WindowsUpdateAuthorization\" "
+        "xmlns:u=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd\" "
+        "u:id=\"ClientMSA\"><TicketType Name=\"MSA\" Version=\"1.0\" "
+        "Policy=\"MBI_SSL\">" +
+        credentials + "</TicketType></w:WindowsUpdateTicketsToken></o:Security></s:Header><s:Body><" +
+        op + " xmlns=\"" + service + "\">" + body + "</" + op + "></s:Body></s:Envelope>";
+    Easy c;
+    curl_blob root{const_cast<char *>(wu_root_ca), sizeof(wu_root_ca) - 1, CURL_BLOB_NOCOPY};
+    c.set(CURLOPT_CAINFO_BLOB, &root);
+
+    std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headers(
+        curl_slist_append(nullptr, "Content-Type: application/soap+xml; charset=utf-8"),
+        curl_slist_free_all);
+    S reply;
+    c.set(CURLOPT_URL, url.c_str());
+    c.set(CURLOPT_HTTPHEADER, headers.get());
+    c.set(CURLOPT_POSTFIELDS, xml.c_str());
+    c.set(CURLOPT_TIMEOUT, 90L);
+    c.set(CURLOPT_WRITEFUNCTION, collect);
+    c.set(CURLOPT_WRITEDATA, &reply);
+    auto e = curl_easy_perform(c.h.get());
+    require(e == CURLE_OK, op + ": " + curl_easy_strerror(e));
+    if (c.status() != 200) {
+        S fault;
+        if (!reply.empty() && reply.front() == '<') {
+            try {
+                auto xml = parse(reply);
+                auto node = child(child(xmlDocGetRootElement(xml.get()), "Body"), "Fault");
+                auto subcode = value(child(child(child(node, "Code"), "Subcode"), "Value"));
+                if (subcode == "InvalidSecurity" || subcode.ends_with(":InvalidSecurity"))
+                    fault =
+                        " (InvalidSecurity: check the system clock and WINTOOL_WU_DEVICE_TICKET_FILE)";
+                visit(node, "ErrorCode", [&](xmlNode *n) {
+                    auto code = value(n);
+                    if (!code.empty() && code.size() <= 64 &&
+                        code.find_first_not_of(
+                            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-.") ==
+                            code.npos)
+                        fault = " (" + code + ")";
+                });
+            } catch (const std::runtime_error &) {
+            }
+        }
+        fail(op + ": Microsoft returned HTTP " + std::to_string(c.status()) + fault);
+    }
+    auto d = parse(reply);
+    auto b = child(xmlDocGetRootElement(d.get()), "Body");
+    require(child(child(b, (op + "Response").c_str()), (op + "Result").c_str()),
+            op + ": missing Microsoft SOAP result");
+    return d;
+}
+xmlNode *result(const Doc &d, const S &op) {
+    return child(child(child(xmlDocGetRootElement(d.get()), "Body"), (op + "Response").c_str()),
+                 (op + "Result").c_str());
+}
+void profile(const S &arch, const S &build) {
+    require(arch == "arm64" || arch == "amd64", "supported architectures: arm64, amd64");
+    auto dot = build.find('.', 5);
+    require(build.size() <= 22 && build.starts_with("10.0.") && dot != build.npos &&
+                number(build.substr(5, dot - 5)) >= 17763 &&
+                number(build.substr(dot + 1)) <= 0xffffffffU,
+            "expected a Windows build such as 10.0.26100.1");
+}
+S device(const S &arch, const S &build) {
+    profile(arch, build);
+    return "E:App=WU_OS&AppVer=" + build + "&OSVersion=" + build + "&OSArchitecture=" + arch +
+           "&DeviceFamily=Windows.Desktop&InstallationType=Client&ProductType=WinNT&OSSkuId=48&"
+           "FlightRing=Retail&IsRetailOS=1&IsFlightingEnabled=0&InstallLanguage=en-US&OSUILocale=en-US&"
+           "AllowInPlaceUpgrade=1";
+}
+void fragment(xmlNode *entry, const std::function<void(xmlNode *)> &f) {
+    auto x = child(entry, "Xml");
+    if (!x)
+        return;
+    if (xmlFirstElementChild(x)) {
+        f(x->children);
+        return;
+    }
+    auto s = value(x);
+    if (s.empty())
+        return;
+    auto d = parse("<Fragment>" + s + "</Fragment>");
+    f(xmlDocGetRootElement(d.get())->children);
+}
+J catalog(xmlNode *root, const S &arch, const S &build) {
+    std::map<S, J> updates;
+    for (const char *kind : {"UpdateInfo", "Update"}) {
+        visit(root, kind, [&](xmlNode *entry) {
+            auto key = value(child(entry, "ID"));
+            if (key.empty())
+                return;
+            (void)number(key);
+            require(updates.size() < 65536, "too many update records");
+            auto &u = updates[key];
+            fragment(entry, [&](xmlNode *nodes) {
+                // Prerequisites and bundled updates also contain UpdateIdentity.
+                // Only the identity of this revision's core fragment belongs to this row.
+                for (auto n = nodes; n; n = n->next) {
+                    auto identity = named(n, "UpdateIdentity")
+                                        ? n
+                                        : (named(n, "Update") ? child(n, "UpdateIdentity") : nullptr);
+                    if (!identity)
+                        continue;
+                    auto id = attr(identity, "UpdateID"), rev = attr(identity, "RevisionNumber");
+                    require(uuid(id) && number(rev) > 0, "invalid revision identity");
+                    require(!u.isMember("id") || (u["id"] == id && u["revision"] == rev),
+                            "conflicting revision identity");
+                    u["id"] = id;
+                    u["revision"] = rev;
+                }
+                visit(nodes, "Title", [&](xmlNode *n) {
+                    if (!u.isMember("title"))
+                        u["title"] = value(n).substr(0, 512);
+                });
+                visit(nodes, "Files", [&](xmlNode *n) {
+                    for (auto f = n->children; f; f = f->next)
+                        if (named(f, "File")) {
+                            auto name = attr(f, "FileName"), key = attr(f, "Digest");
+                            require(!name.empty() && name.size() <= 1024 && !key.empty() &&
+                                        key.size() <= 100,
+                                    "invalid file identity");
+                            J file;
+                            file["name"] = name;
+                            file["digest"] = key;
+                            file["size"] = Json::UInt64(number(attr(f, "Size")));
+                            if (attr(f, "DigestAlgorithm") == "SHA256")
+                                file["sha256"] = sha256_b64(key);
+                            for (auto a = f->children; a; a = a->next)
+                                if (named(a, "AdditionalDigest") && attr(a, "Algorithm") == "SHA256")
+                                    file["sha256"] = sha256_b64(value(a));
+                            require(!u["files"].isMember(key) || u["files"][key] == file,
+                                    "conflicting records for one file digest");
+                            u["files"][key] = std::move(file);
+                        }
+                });
+            });
+        });
+    }
+    J out(Json::objectValue);
+    out["schema"] = 1;
+    out["updates"] = J(Json::objectValue);
+    for (auto &[_, u] : updates)
+        if (u.isMember("id") && !u["files"].empty()) {
+            u["arch_requested"] = arch;
+            u["client_build"] = build;
+            u["schema"] = 1;
+            auto lock = fingerprint(u);
+            out["updates"][lock] = std::move(u);
+        }
+    return out;
+}
+S cookie_xml(xmlNode *n) {
+    auto expires = value(child(n, "Expiration")), data = value(child(n, "EncryptedData"));
+    require(!expires.empty() && !data.empty() && data.size() < 65536, "invalid Windows Update cookie");
+    return "<cookie>" + tag("Expiration", expires) + tag("EncryptedData", data) + "</cookie>";
+}
+J scan(const S &arch, const S &build) {
+    auto attrs = device(arch, build);
+    auto now = iso(time(nullptr));
+    auto cookie = soap("GetCookie", "<oldCookie>" + tag("Expiration", now) + "</oldCookie>" +
+                                        tag("lastChange", now) + tag("currentTime", now) +
+                                        tag("protocolVersion", "2.0"));
+    auto products =
+        "PN=Client.OS.rs2." + arch + "&PrimaryOSProduct=1&Repairable=1&V=" + build + "&ReofferUpdate=1";
+    auto body = cookie_xml(result(cookie, "GetCookie")) +
+                "<parameters><ExpressQuery>false</ExpressQuery><InstalledNonLeafUpdateIDs><int>1</"
+                "int><int>10</int><int>11</int></InstalledNonLeafUpdateIDs><OtherCachedUpdateIDs/"
+                "><SkipSoftwareSync>false</SkipSoftwareSync><NeedTwoGroupOutOfScopeUpdates>true</"
+                "NeedTwoGroupOutOfScopeUpdates><AlsoPerformRegularSync>true</"
+                "AlsoPerformRegularSync><ComputerSpec/"
+                "><ExtendedUpdateInfoParameters><XmlUpdateFragmentTypes><XmlUpdateFragmentType>Extended<"
+                "/XmlUpdateFragmentType><XmlUpdateFragmentType>LocalizedProperties</"
+                "XmlUpdateFragmentType></XmlUpdateFragmentTypes><Locales><string>en-US</string></"
+                "Locales></ExtendedUpdateInfoParameters><ClientPreferredLanguages/"
+                "><ProductsParameters><SyncCurrentVersionOnly>false</SyncCurrentVersionOnly>" +
+                tag("DeviceAttributes", attrs) +
+                tag("CallerAttributes",
+                    "E:Profile=AUv2&Acquisition=1&Interactive=1&IsSeeker=1&Id=MoUpdateOrchestrator") +
+                tag("Products", products) + "</ProductsParameters></parameters>";
+    auto reply = soap("SyncUpdates", body);
+    auto r = result(reply, "SyncUpdates");
+    require(value(child(r, "Truncated")) != "true",
+            "Microsoft truncated this sync response; full catalog unavailable");
+    return catalog(r, arch, build);
+}
+J summary(const J &cat) {
+    J rows(Json::arrayValue);
+    for (const auto &lock : cat["updates"].getMemberNames()) {
+        const auto &u = cat["updates"][lock];
+        J row;
+        row["lock"] = lock;
+        row["id"] = u["id"];
+        row["revision"] = u["revision"];
+        row["title"] = u["title"];
+        row["files"] = u["files"].size();
+        row["deployable"] = false;
+        rows.append(row);
+    }
+    return rows;
+}
+J read_catalog(const S &path) {
+    auto text = read_small(path);
+    Json::CharReaderBuilder b;
+    b["rejectDupKeys"] = true;
+    b["failIfExtra"] = true;
+    std::unique_ptr<Json::CharReader> r(b.newCharReader());
+    J j;
+    S error;
+    require(r->parse(text.data(), text.data() + text.size(), &j, &error) && j["schema"] == 1 &&
+                j["updates"].isObject(),
+            "invalid UUP catalog");
+    return j;
+}
+S cdn_url(S url) {
+    require(url.size() <= 16384, "invalid delivery URL");
+    if (url.starts_with("http://"))
+        url.replace(0, 4, "https");
+    require(url.starts_with("https://"), "non-HTTPS delivery URL");
+    auto end = url.find_first_of("/?#", 8);
+    require(end != url.npos && url[end] == '/', "invalid delivery authority");
+    auto host = url.substr(8, end - 8);
+    require(host.size() <= 253 &&
+                host.find_first_not_of(
+                    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-") == host.npos,
+            "invalid delivery hostname");
+    std::transform(host.begin(), host.end(), host.begin(),
+                   [](unsigned char c) { return char(std::tolower(c)); });
+    require(host.ends_with(".delivery.mp.microsoft.com") ||
+                host.ends_with(".download.windowsupdate.com") || host == "download.windowsupdate.com" ||
+                host == "download.microsoft.com",
+            "unexpected delivery host");
+    require(url.find_first_of("\r\n\\") == url.npos && url.find('\0') == url.npos, "invalid URL");
+    return url;
+}
+using Locations = std::map<S, S>;
+Locations read_locations(const Doc &doc, const J &u) {
+    auto r = result(doc, "GetExtendedUpdateInfo2");
+    require(child(r, "FileLocations"), "not a Microsoft file-location response");
+    Locations loc;
+    visit(child(r, "FileLocations"), "FileLocation", [&](xmlNode *f) {
+        auto digest = value(child(f, "FileDigest"));
+        auto url = value(child(f, "Url"));
+        if (u["files"].isMember(digest) && !url.empty())
+            loc.emplace(digest, std::move(url));
+    });
+    return loc;
+}
+Locations resolve(const J &u) {
+    auto id = u["id"].asString(), rev = u["revision"].asString();
+    require(uuid(id), "invalid update ID");
+    (void)number(rev);
+    S body =
+        "<updateIDs><UpdateIdentity>" + tag("UpdateID", id) + tag("RevisionNumber", rev) +
+        "</UpdateIdentity></updateIDs><infoTypes><XmlUpdateFragmentType>FileUrl</"
+        "XmlUpdateFragmentType></infoTypes>" +
+        tag("deviceAttributes", device(u["arch_requested"].asString(), u["client_build"].asString()));
+    auto doc = soap("GetExtendedUpdateInfo2", body, true);
+    return read_locations(doc, u);
+}
+S hash_fd(int f, uint64_t size) {
+    require(lseek(f, 0, SEEK_SET) == 0, "cannot rewind cache object");
+    Sha h;
+    std::array<char, 65536> b;
+    while (size) {
+        auto n = read(f, b.data(), std::min<uint64_t>(b.size(), size));
+        if (n < 0 && errno == EINTR)
+            continue;
+        require(n > 0, "short cache object");
+        h.add(b.data(), n);
+        size -= n;
+    }
+    return h.finish();
+}
+uint64_t file_size(int f, bool writable) {
+    struct stat st{};
+    require(!fstat(f, &st) && S_ISREG(st.st_mode) && st.st_size >= 0 &&
+                (!writable || (st.st_uid == geteuid() && st.st_nlink == 1)),
+            "invalid cache object");
+    return st.st_size;
+}
+struct Transfer {
+    Easy &curl;
+    int fd;
+    uint64_t offset, size, pos;
+    UupProgress progress;
+    S range;
+    bool begun = false, range_seen = false;
+    std::exception_ptr error;
+    std::chrono::steady_clock::time_point last{};
+    static size_t header(char *p, size_t a, size_t b, void *opaque) noexcept {
+        auto &t = *static_cast<Transfer *>(opaque);
+        size_t n = a * b;
+        try {
+            std::string_view s(p, n);
+            if (s.starts_with("HTTP/")) {
+                t.range.clear();
+                t.range_seen = false;
+            }
+            auto k = s.find(':');
+            if (k != s.npos && k == 13 && !strncasecmp(p, "Content-Range", 13)) {
+                require(!t.range_seen, "duplicate Content-Range");
+                t.range_seen = true;
+                s.remove_prefix(k + 1);
+                while (!s.empty() && (s.front() == ' ' || s.front() == '\t'))
+                    s.remove_prefix(1);
+                while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' '))
+                    s.remove_suffix(1);
+                t.range = s;
+            }
+            return n;
+        } catch (...) {
+            t.error = std::current_exception();
+            return 0;
+        }
+    }
+    static size_t body(char *p, size_t a, size_t b, void *opaque) noexcept {
+        auto &t = *static_cast<Transfer *>(opaque);
+        size_t n = a * b;
+        try {
+            auto code = t.curl.status();
+            if (code != 200 && code != 206)
+                return n;
+            if (!t.begun) {
+                if (code == 206) {
+                    require(t.offset < t.size && t.range == "bytes " + std::to_string(t.offset) + "-" +
+                                                                std::to_string(t.size - 1) + "/" +
+                                                                std::to_string(t.size),
+                            "inconsistent Content-Range");
+                } else {
+                    require(!t.range_seen && ftruncate(t.fd, 0) == 0, "cannot restart cache object");
+                    t.pos = 0;
+                }
+                require(lseek(t.fd, t.pos, SEEK_SET) == static_cast<off_t>(t.pos),
+                        "cannot seek cache object");
+                t.begun = true;
+            }
+            require(n <= t.size - t.pos, "payload exceeds declared size");
+            write_all(t.fd, p, n);
+            t.pos += n;
+            auto now = std::chrono::steady_clock::now();
+            if (now - t.last >= 1s) {
+                t.progress("transfer", t.pos, t.size);
+                t.last = now;
+            }
+            return n;
+        } catch (...) {
+            t.error = std::current_exception();
+            return 0;
+        }
+    }
+};
+bool download(const J &u, const S &key, int dir, Locations &loc, UupProgress progress, bool supplied) {
+    auto &file = u["files"][key];
+    S digest = file["sha256"].asString();
+    require(digest_id(digest), "missing SHA-256");
+    require(file["size"].isUInt64() && file["size"].asUInt64() <= (1ULL << 40), "invalid package size");
+    auto size = file["size"].asUInt64();
+    int cached = openat(dir, digest.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (cached >= 0) {
+        Fd f(cached);
+        require(file_size(f.n, false) == size && hash_fd(f.n, size) == digest,
+                "corrupt published cache object");
+        return false;
+    }
+    require(errno == ENOENT, "cannot open cache object");
+    S part = digest + ".part";
+    Fd f(openat(dir, part.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600));
+    for (int retry = 0; retry < 4; ++retry) {
+        auto offset = file_size(f.n, true);
+        require(offset <= size, "oversized partial object");
+        if (offset == size) {
+            progress("verify_package", 0, size);
+            if (hash_fd(f.n, size) != digest) {
+                require(ftruncate(f.n, 0) == 0, "cannot discard corrupt partial");
+                fail("SHA-256 mismatch; partial discarded");
+            }
+            require(fsync(f.n) == 0, "cannot sync downloaded object");
+            require(renameat2(dir, part.c_str(), dir, digest.c_str(), RENAME_NOREPLACE) == 0 &&
+                        fsync(dir) == 0,
+                    "cannot publish verified object");
+            return true;
+        }
+        if (!loc.count(key)) {
+            require(!supplied, "missing or expired Microsoft link; supply a fresh locations response");
+            progress("resolve", 0, 0);
+            loc = resolve(u);
+        }
+        require(loc.count(key), "file digest missing from Microsoft response");
+        S next = cdn_url(loc.at(key));
+        bool complete = false;
+        for (int redirects = 0; redirects <= 4; ++redirects) {
+            Easy c;
+            Transfer t{c, f.n, offset, size, offset, progress};
+            S range = std::to_string(offset) + "-";
+            c.set(CURLOPT_URL, next.c_str());
+            if (offset)
+                c.set(CURLOPT_RANGE, range.c_str());
+            c.set(CURLOPT_HEADERFUNCTION, Transfer::header);
+            c.set(CURLOPT_HEADERDATA, &t);
+            c.set(CURLOPT_WRITEFUNCTION, Transfer::body);
+            c.set(CURLOPT_WRITEDATA, &t);
+            auto err = curl_easy_perform(c.h.get());
+            if (t.error)
+                std::rethrow_exception(t.error);
+            auto status = c.status();
+            if (err == CURLE_OK && (status == 200 || status == 206) && t.begun && t.pos == size) {
+                complete = true;
+                break;
+            }
+            if (err == CURLE_OK && status >= 300 && status < 400) {
+                char *redirect = nullptr;
+                curl_easy_getinfo(c.h.get(), CURLINFO_REDIRECT_URL, &redirect);
+                require(redirect && redirects < 4, "invalid delivery redirect");
+                next = cdn_url(redirect);
+                continue;
+            }
+            if (status == 401 || status == 403) {
+                loc.clear();
+                break;
+            }
+            if (status == 416 && offset) {
+                require(ftruncate(f.n, 0) == 0, "cannot reset partial");
+                break;
+            }
+            if (status == 429 || status == 503) {
+                curl_off_t sec = 0;
+                curl_easy_getinfo(c.h.get(), CURLINFO_RETRY_AFTER, &sec);
+                require(sec <= 30, "delivery rate limited; retry later");
+                std::this_thread::sleep_for(std::chrono::seconds(std::max<curl_off_t>(1, sec)));
+                break;
+            }
+            require(err != CURLE_OK || status >= 500 || status == 200 || status == 206,
+                    "delivery HTTP " + std::to_string(status));
+            if (retry == 3)
+                fail("download interrupted: HTTP " + std::to_string(status) + ", " +
+                     curl_easy_strerror(err));
+            std::this_thread::sleep_for(1s);
+            break;
+        }
+        if (complete) {
+            --retry;
+            continue;
+        }
+    }
+    fail("delivery retry limit reached; partial retained");
+}
+J publish_catalog(const J &cat, const fs::path &path) {
+    Fd dir(open((path.has_parent_path() ? path.parent_path() : fs::path(".")).c_str(),
+                O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    auto bytes = compact(cat);
+    require(bytes.size() <= max_xml, "catalog too large");
+    publish(dir.n, path.filename(), bytes);
+    return summary(cat);
+}
+struct Components {
+    J info{Json::objectValue};
+    std::map<S, uint64_t> payload;
+    explicit Components(const S &file) {
+        auto xml = read_small(file);
+        auto d = parse(xml);
+        auto root = xmlDocGetRootElement(d.get());
+        require(named(root, "CompDB"), "expected a Microsoft CompDB XML");
+        Sha hash;
+        hash.add(xml.data(), xml.size());
+        info["sha256"] = hash.finish();
+        for (auto k : {"Name", "BuildArch", "BuildID", "BuildInfo", "OSVersion"})
+            info[k] = attr(root, k);
+        if (auto tags = child(root, "Tags"))
+            for (auto t = tags->children; t; t = t->next)
+                if (named(t, "Tag")) {
+                    auto name = attr(t, "Name");
+                    if (!name.empty())
+                        info["tags"][name] = attr(t, "Value");
+                }
+        visit(child(root, "Packages"), "PayloadItem", [&](xmlNode *item) {
+            auto qty = attr(item, "PayloadSize");
+            auto raw = attr(item, "PayloadHash");
+            auto sha = digest_id(raw) ? raw : sha256_b64(raw);
+            require(!sha.empty() && !qty.empty(), "CompDB payload lacks SHA-256 or size");
+            auto n = number(qty);
+            auto [it, added] = payload.emplace(sha, n);
+            require(it->second == n, "conflicting CompDB payload size");
+        });
+        require(!payload.empty(), "CompDB has no package payloads");
+        info["unique_files"] = Json::UInt64(payload.size());
+    }
+};
+} // namespace
+Json::Value run_uup(const std::vector<std::string> &a, UupProgress progress) {
+    require(!a.empty(), "missing UUP command");
+    if ((a[0] == "scan" && a.size() == 4) || (a[0] == "import-sync" && a.size() == 5)) {
+        profile(a[1], a[2]);
+        J cat;
+        if (a[0] == "scan") {
+            progress("sync_updates", 0, 0);
+            cat = scan(a[1], a[2]);
+        } else {
+            auto d = parse(read_small(a[3]));
+            auto r = result(d, "SyncUpdates");
+            require(r, "not a Microsoft SyncUpdates response");
+            require(value(child(r, "Truncated")) != "true", "truncated sync response");
+            cat = catalog(r, a[1], a[2]);
+        }
+        return publish_catalog(cat, a.back());
+    }
+    if (a[0] == "compdb" && a.size() == 2)
+        return Components(a[1]).info;
+    bool supplied = a[0] == "fetch-resolved";
+    require((supplied && (a.size() == 5 || a.size() == 6)) ||
+                (a[0] == "select" && a.size() >= 5 && a.size() <= 68) ||
+                (a[0] == "list" && a.size() == 2) || (a[0] == "files" && a.size() == 3) ||
+                (a[0] == "fetch" && (a.size() == 4 || a.size() == 5)),
+            "invalid UUP arguments");
+    auto cat = read_catalog(a[1]);
+    if (a[0] == "list")
+        return summary(cat);
+    require(digest_id(a[2]) && cat["updates"].isMember(a[2]), "unknown update lock");
+    const auto &u = cat["updates"][a[2]];
+    require(fingerprint(u) == a[2] && u["files"].isObject(), "catalog lock mismatch");
+    if (a[0] == "select") {
+        J subset = u;
+        subset.removeMember("files");
+        subset["parent"] = a[2];
+        std::map<S, std::vector<S>> by_hash;
+        for (auto &key : u["files"].getMemberNames())
+            by_hash[u["files"][key]["sha256"].asString()].push_back(key);
+        for (size_t i = 4; i < a.size(); ++i) {
+            Components db(a[i]);
+            auto arch = db.info["BuildArch"].asString();
+            require(arch.empty() || arch == u["arch_requested"].asString() ||
+                        (arch == "x64" && u["arch_requested"] == "amd64"),
+                    "CompDB architecture mismatch");
+            subset["components"][db.info["sha256"].asString()] = db.info;
+            for (auto &[sha, bytes] : db.payload) {
+                auto it = by_hash.find(sha);
+                require(it != by_hash.end(), "CompDB payload absent from update: " + sha);
+                for (auto &key : it->second) {
+                    const auto &f = u["files"][key];
+                    require(f["size"].isUInt64() && f["size"].asUInt64() == bytes,
+                            "CompDB and FE3 disagree on payload size");
+                    subset["files"][key] = f;
+                }
+            }
+        }
+        J narrowed;
+        narrowed["schema"] = 1;
+        auto lock = fingerprint(subset);
+        narrowed["updates"][lock] = std::move(subset);
+        return publish_catalog(narrowed, a[3]);
+    }
+    if (a[0] == "files")
+        return u;
+    bool single = a.size() == (supplied ? 6u : 5u);
+    require(!single || digest_id(a.back()), "expected package SHA-256");
+    Fd dir(open(a[3].c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    require(flock(dir.n, LOCK_EX | LOCK_NB) == 0, "UUP cache busy");
+    std::map<S, uint64_t> selected;
+    std::vector<S> keys;
+    uint64_t total = 0;
+    for (auto &key : u["files"].getMemberNames()) {
+        const auto &f = u["files"][key];
+        auto sha = f["sha256"].asString();
+        if (single && sha != a.back())
+            continue;
+        require(digest_id(sha) && f["size"].isUInt64(),
+                "update includes a file without a strong digest or size");
+        auto n = f["size"].asUInt64();
+        auto [it, inserted] = selected.emplace(sha, n);
+        require(it->second == n, "conflicting lengths for one SHA-256");
+        if (!inserted)
+            continue;
+        require(n <= UINT64_MAX - total, "size overflow");
+        total += n;
+        keys.push_back(key);
+    }
+    require(!keys.empty(), "no matching package");
+    Locations locations;
+    if (supplied)
+        locations = read_locations(parse(read_small(a[4])), u);
+    unsigned fetched = 0, verified = 0;
+    for (auto &key : keys) {
+        fetched += download(u, key, dir.n, locations, progress, supplied);
+        progress("verified_files", ++verified, keys.size());
+    }
+    if (!single) {
+        auto name = a[2] + ".json";
+        auto data = compact(u);
+        try {
+            publish(dir.n, name, data);
+        } catch (const std::system_error &e) {
+            if (e.code().value() != EEXIST)
+                throw;
+            require(read_small("/proc/self/fd/" + std::to_string(dir.n) + "/" + name) == data,
+                    "conflicting offline manifest");
+        }
+    }
+    J r;
+    r["lock"] = a[2];
+    r["complete"] = !single;
+    r["verified_files"] = verified;
+    r["downloaded_files"] = fetched;
+    r["bytes"] = Json::UInt64(total);
+    r["deployable"] = false;
+    return r;
+}
