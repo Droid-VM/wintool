@@ -1,0 +1,105 @@
+#include "volumes.h"
+#include "ff.h"
+#include "diskio.h"
+#include <string.h>
+static FATFS fs;
+DSTATUS disk_initialize(BYTE drive) {
+    return drive ? STA_NOINIT : 0;
+}
+DSTATUS disk_status(BYTE drive) {
+    return disk_initialize(drive);
+}
+DRESULT disk_read(BYTE drive, BYTE *p, LBA_t sector, UINT n) {
+    return drive || !n                                                   ? RES_PARERR
+           : wt_read(WT_ESP, (uint64_t)sector * 512, p, (size_t)n * 512) ? RES_ERROR
+                                                                         : RES_OK;
+}
+DRESULT disk_write(BYTE drive, const BYTE *p, LBA_t sector, UINT n) {
+    return drive || !n                                                    ? RES_PARERR
+           : wt_write(WT_ESP, (uint64_t)sector * 512, p, (size_t)n * 512) ? RES_ERROR
+                                                                          : RES_OK;
+}
+DRESULT disk_ioctl(BYTE drive, BYTE cmd, void *b) {
+    if (drive)
+        return RES_PARERR;
+    switch (cmd) {
+    case CTRL_SYNC:
+        return wt_sync() ? RES_ERROR : RES_OK;
+    case GET_SECTOR_COUNT:
+        *(LBA_t *)b = wt_size(WT_ESP) / 512;
+        return RES_OK;
+    case GET_BLOCK_SIZE:
+        *(DWORD *)b = 1;
+        return RES_OK;
+    case GET_SECTOR_SIZE:
+        *(WORD *)b = 512;
+        return RES_OK;
+    default:
+        return RES_PARERR;
+    }
+}
+int wt_format_esp(void) {
+    MKFS_PARM opts = {0};
+    opts.fmt = FM_FAT32 | FM_SFD;
+    opts.n_fat = 2;
+    opts.au_size = 2048;
+    BYTE work[16384];
+    return f_mkfs("0:", &opts, work, sizeof work);
+}
+int wt_fat_open(void) {
+    return f_mount(&fs, "0:", 1);
+}
+int wt_fat_close(void) {
+    return f_mount(NULL, "0:", 0);
+}
+int wt_fat_dir(const char *name) {
+    FRESULT r = f_mkdir(name);
+    return r == FR_EXIST ? 0 : r;
+}
+int wt_fat_put(const char *name, const void *data, size_t size) {
+    FIL file;
+    FRESULT r = f_open(&file, name, FA_WRITE | FA_CREATE_NEW);
+    if (r)
+        return r;
+    const BYTE *p = data;
+    while (size) {
+        UINT n = size > 65536 ? 65536 : (UINT)size, w = 0;
+        r = f_write(&file, p, n, &w);
+        if (r || w != n) {
+            if (!r)
+                r = FR_DISK_ERR;
+            break;
+        }
+        p += n;
+        size -= n;
+    }
+    FRESULT close = f_close(&file);
+    return r ? r : close;
+}
+#include <stdlib.h>
+int wt_fat_get(const char *name, void **data, size_t *size, size_t limit) {
+    FIL f;
+    FRESULT r = f_open(&f, name, FA_READ);
+    if (r)
+        return r;
+    FSIZE_t n = f_size(&f);
+    if (n > limit) {
+        f_close(&f);
+        return FR_INVALID_PARAMETER;
+    }
+    BYTE *p = malloc(n ? n : 1);
+    if (!p) {
+        f_close(&f);
+        return FR_NOT_ENOUGH_CORE;
+    }
+    UINT got = 0;
+    r = f_read(&f, p, (UINT)n, &got);
+    FRESULT closed = f_close(&f);
+    if (r || closed || got != n) {
+        free(p);
+        return r ? r : FR_DISK_ERR;
+    }
+    *data = p;
+    *size = n;
+    return 0;
+}

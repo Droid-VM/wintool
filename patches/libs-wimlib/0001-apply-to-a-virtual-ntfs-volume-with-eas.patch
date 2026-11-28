@@ -1,0 +1,80 @@
+diff --git a/src/ntfs-3g_apply.c b/src/ntfs-3g_apply.c
+index 036906d..eefeaaa 100644
+--- a/src/ntfs-3g_apply.c
++++ b/src/ntfs-3g_apply.c
+@@ -51,6 +51,48 @@
+ #include "wimlib/reparse.h"
+ #include "wimlib/security.h"
+ 
++#include "wimlib/xattr.h"
++#include <ntfs-3g/ea.h>
++
++/* A WIM xattr has a four-byte header; an on-volume NTFS EA has an
++ * eight-byte header and an aligned length (also for the final entry).
++ * libntfs-3g updates $EA_INFORMATION together with the $EA data. */
++static int
++wt_set_eas(ntfs_inode *ni, const struct wim_inode *inode)
++{
++        u32 len = 0;
++        const u8 *p = inode_get_xattrs(inode, &len);
++        if (!p) return inode_get_xattrs_old(inode, NULL) ? WIMLIB_ERR_INVALID_XATTR : 0;
++        if (!len) return 0;
++        const u8 *end = p + len;
++        size_t size = 0;
++        for (const u8 *it = p; it < end;) {
++                const struct wim_xattr_entry *e = (const void *)it;
++                if (!valid_xattr_entry(e, end - it)) return WIMLIB_ERR_INVALID_XATTR;
++                size += ALIGN(4 + xattr_entry_size(e), 4);
++                if (size > 65536) return WIMLIB_ERR_INVALID_XATTR;
++                it += xattr_entry_size(e);
++        }
++        u8 *buf = CALLOC(1, size);
++        if (!buf) return WIMLIB_ERR_NOMEM;
++        size_t pos = 0;
++        while (p < end) {
++                const struct wim_xattr_entry *e = (const void *)p;
++                size_t n = xattr_entry_size(e), span = ALIGN(4+n, 4);
++                EA_ATTR *a = (EA_ATTR *)(buf + pos);
++                a->next_entry_offset = cpu_to_le32(span);
++                a->flags = e->flags;
++                a->name_length = e->name_len;
++                a->value_length = e->value_len;
++                memcpy(a->name, e->name, n - sizeof(*e));
++                p += n;
++                pos += span;
++        }
++        int ret = ntfs_set_ntfs_ea(ni, (const char *)buf, size, 0);
++        FREE(buf);
++        return ret ? WIMLIB_ERR_NTFS_3G : 0;
++}
++
+ static int
+ ntfs_3g_get_supported_features(const char *target,
+ 			       struct wim_features *supported_features)
+@@ -63,6 +105,7 @@ ntfs_3g_get_supported_features(const char *target,
+ 	supported_features->not_context_indexed_files = 1;
+ 	supported_features->sparse_files              = 1;
+ 	supported_features->named_data_streams        = 1;
++	supported_features->xattrs = 1;
+ 	supported_features->hard_links                = 1;
+ 	supported_features->reparse_points            = 1;
+ 	supported_features->security_descriptors      = 1;
+@@ -308,6 +351,8 @@ ntfs_3g_set_metadata(ntfs_inode *ni, const struct wim_inode *inode,
+ 	struct wim_dentry *one_dentry;
+ 	int ret;
+ 
++	ret = wt_set_eas(ni, inode);
++	if (ret) return ret;
+ 	extract_flags = ctx->common.extract_flags;
+ 	sd = wim_get_current_security_data(ctx->common.wim);
+ 	one_dentry = inode_first_extraction_dentry(inode);
+@@ -970,7 +1015,8 @@ ntfs_3g_extract(struct list_head *dentry_list, struct apply_ctx *_ctx)
+ 				d_extraction_list_node);
+ 
+ 	/* Mount the NTFS volume.  */
+-	vol = ntfs_mount(ctx->common.target, 0);
++	extern ntfs_volume *wt_mount_target(void);
++	vol = wt_mount_target();
+ 	if (!vol) {
+ 		ERROR_WITH_ERRNO("Failed to mount \"%s\" with NTFS-3G",
+ 				 ctx->common.target);

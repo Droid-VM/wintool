@@ -1,0 +1,38 @@
+diff --git a/ntfsprogs/mkntfs.c b/ntfsprogs/mkntfs.c
+index 3e127a3..d5935de 100644
+--- a/ntfsprogs/mkntfs.c
++++ b/ntfsprogs/mkntfs.c
+@@ -3464,7 +3464,8 @@ static BOOL mkntfs_open_partition(ntfs_volume *vol)
+ 	 * Allocate and initialize an ntfs device structure and attach it to
+ 	 * the volume.
+ 	 */
+-	vol->dev = ntfs_device_alloc(opts.dev_name, 0, &ntfs_device_default_io_ops, NULL);
++	extern struct ntfs_device *wt_ntfs_device(void);
++	vol->dev = wt_ntfs_device();
+ 	if (!vol->dev) {
+ 		ntfs_log_perror("Could not create device");
+ 		goto done;
+@@ -3529,7 +3530,8 @@ static BOOL mkntfs_open_partition(ntfs_volume *vol)
+ #endif
+ 	}
+ 	/* Make sure the file system is not mounted. */
+-	if (ntfs_check_if_mounted(vol->dev->d_name, &mnt_flags)) {
++	mnt_flags = 0; /* Private virtual device; never a host mount. */
++	if (0) {
+ 		ntfs_log_perror("Failed to determine whether %s is mounted", vol->dev->d_name);
+ 	} else if (mnt_flags & NTFS_MF_MOUNTED) {
+ 		ntfs_log_error("%s is mounted.\n", vol->dev->d_name);
+@@ -5174,11 +5176,11 @@ done:
+  * Return:  0  Success, the program worked
+  *	    1  Error, something went wrong
+  */
+-int main(int argc, char *argv[])
++int wt_mkntfs(int argc, char *argv[])
+ {
+ 	int result = 1;
+ 
+-	ntfs_log_set_handler(ntfs_log_handler_outerr);
++	ntfs_log_set_handler(ntfs_log_handler_stderr);
+ 	utils_set_locale();
+ 
+ 	mkntfs_init_options(&opts);			/* Set up the options */

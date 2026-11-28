@@ -1,0 +1,24 @@
+[submodule "fatfs"]
+	path = libs/fatfs
+	url = https://github.com/abbrev/fatfs.git
+	ignore = dirty
+[submodule "hivex"]
+	path = libs/hivex
+	url = https://salsa.debian.org/libvirt-team/hivex.git
+	ignore = dirty
+[submodule "jsoncpp"]
+	path = libs/jsoncpp
+	url = https://github.com/open-source-parsers/jsoncpp.git
+	ignore = dirty
+[submodule "libudfread"]
+	path = libs/libudfread
+	url = https://code.videolan.org/videolan/libudfread.git
+	ignore = dirty
+[submodule "ntfs-3g"]
+	path = libs/ntfs-3g
+	url = https://github.com/tuxera/ntfs-3g.git
+	ignore = dirty
+[submodule "wimlib"]
+	path = libs/wimlib
+	url = https://github.com/ebiggers/wimlib.git
+	ignore = dirty

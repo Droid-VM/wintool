@@ -1,0 +1,96 @@
+diff --git a/include/wimlib/file_io.h b/include/wimlib/file_io.h
+index 8dbdb12..df186aa 100644
+--- a/include/wimlib/file_io.h
++++ b/include/wimlib/file_io.h
+@@ -10,6 +10,7 @@
+  * file descriptor is a pipe or not.  */
+ struct filedes {
+ 	int fd;
++	unsigned int wt_media : 1;
+ 	unsigned int is_pipe : 1;
+ 	off_t offset;
+ };
+@@ -41,6 +42,7 @@ static inline void filedes_init(struct filedes *fd, int raw_fd)
+ 	fd->fd = raw_fd;
+ 	fd->offset = 0;
+ 	fd->is_pipe = 0;
++	fd->wt_media = 0;
+ }
+ 
+ static inline void filedes_invalidate(struct filedes *fd)
+diff --git a/src/file_io.c b/src/file_io.c
+index e553662..2c1fc5b 100644
+--- a/src/file_io.c
++++ b/src/file_io.c
+@@ -50,6 +50,11 @@
+ int
+ full_read(struct filedes *fd, void *buf, size_t count)
+ {
++        if (fd->wt_media) {
++                int ret = full_pread(fd, buf, count, fd->offset);
++                if (!ret) fd->offset += count;
++                return ret;
++        }
+ 	while (count) {
+ 		ssize_t ret = read(fd->fd, buf, count);
+ 		if (unlikely(ret <= 0)) {
+@@ -113,8 +118,12 @@ pipe_read(struct filedes *fd, void *buf, size_t count, off_t offset)
+ int
+ full_pread(struct filedes *fd, void *buf, size_t count, off_t offset)
+ {
+-	if (fd->is_pipe)
+-		goto is_pipe;
++	if (fd->wt_media) {
++                extern int wt_media_pread(void *, size_t, off_t);
++                return wt_media_pread(buf, count, offset) ? WIMLIB_ERR_READ : 0;
++        }
++        if (fd->is_pipe)
++                goto is_pipe;
+ 
+ 	while (count) {
+ 		ssize_t ret = pread(fd->fd, buf, count, offset);
+@@ -198,6 +207,7 @@ off_t filedes_seek(struct filedes *fd, off_t offset)
+ 		errno = ESPIPE;
+ 		return -1;
+ 	}
++	if (fd->wt_media) return fd->offset = offset;
+ 	if (fd->offset != offset) {
+ 		if (lseek(fd->fd, offset, SEEK_SET) == -1)
+ 			return -1;
+diff --git a/src/header.c b/src/header.c
+index 8472fe7..64d83ab 100644
+--- a/src/header.c
++++ b/src/header.c
+@@ -90,6 +90,7 @@ read_wim_header(WIMStruct *wim, struct wim_header *hdr)
+ 			 * actually reading from a pipe.  */
+ 			if (!in_fd->is_pipe) {
+ 				ret = WIMLIB_ERR_READ;
++				if (in_fd->wt_media) return WIMLIB_ERR_UNSUPPORTED;
+ 				if (-1 == lseek(in_fd->fd, -WIM_HEADER_DISK_SIZE, SEEK_END))
+ 					goto read_error;
+ 				ret = full_read(in_fd, &disk_hdr, sizeof(disk_hdr));
+diff --git a/src/wim.c b/src/wim.c
+index a954c4d..9843cd8 100644
+--- a/src/wim.c
++++ b/src/wim.c
+@@ -640,7 +640,19 @@ begin_read(WIMStruct *wim, const void *wim_filename_or_fd, int open_flags)
+ 	int ret;
+ 	const tchar *wimfile;
+ 
+-	if (open_flags & WIMLIB_OPEN_FLAG_FROM_PIPE) {
++	if (!(open_flags & WIMLIB_OPEN_FLAG_FROM_PIPE) &&
++            !strcmp(wim_filename_or_fd, "wintool:source")) {
++                extern int wt_media_dup_fd(void);
++                extern u64 wt_media_size(void);
++                wimfile = "wintool:source";
++                int fd = wt_media_dup_fd();
++                if (fd < 0) return WIMLIB_ERR_OPEN;
++                filedes_init(&wim->in_fd, fd);
++                wim->in_fd.wt_media = 1;
++                wim->file_size = wt_media_size();
++                wim->filename = STRDUP(wimfile);
++                if (!wim->filename) return WIMLIB_ERR_NOMEM;
++        } else if (open_flags & WIMLIB_OPEN_FLAG_FROM_PIPE) {
+ 		wimfile = NULL;
+ 		filedes_init(&wim->in_fd, *(const int*)wim_filename_or_fd);
+ 		wim->in_fd.is_pipe = 1;
