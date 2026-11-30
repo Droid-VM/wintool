@@ -20,6 +20,8 @@ struct SysprepRegistryActions {
     std::string stage, order;
     std::vector<std::pair<std::string, std::string>>
         entries; // In Setup order; an empty name denotes deleteKey.
+    // fileActions: entries are (deleteFile path, "") of any component.
+    bool files = false;
 };
 std::vector<uint8_t> rebind_sysprep_registry(std::span<const uint8_t> before, const CsiIdentity &old,
                                              const CsiIdentity &updated,

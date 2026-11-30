@@ -47,10 +47,14 @@ Doc action_document(std::span<const uint8_t> before) {
 std::vector<uint8_t> rebind_sysprep_registry(std::span<const uint8_t> before, const CsiIdentity &old,
                                              const CsiIdentity &updated,
                                              const SysprepRegistryActions &declaration) {
+    // Equal versions re-verify an entry already bound to this version.
     need(old.name == updated.name && old.arch == updated.arch && old.token == updated.token &&
-         old.version != updated.version && !declaration.entries.empty() &&
+         !declaration.entries.empty() &&
          declaration.entries.size() <= 128 &&
-         ((old.name == "Microsoft-Windows-WofUtil" && (old.arch == "arm64" || old.arch == "arm64.x86") &&
+         ((declaration.files && (old.arch == "arm64" || old.arch == "arm64.x86") &&
+           (declaration.stage == "Generalize" || declaration.stage == "Specialize" ||
+            declaration.stage == "Cleanup")) ||
+          (old.name == "Microsoft-Windows-WofUtil" && (old.arch == "arm64" || old.arch == "arm64.x86") &&
            declaration.stage == "Specialize" && declaration.entries.size() == 2) ||
           (old.name == "Microsoft-Windows-TPM-Driver-WMI" &&
            (old.arch == "arm64" || old.arch == "arm64.x86") && declaration.stage == "Generalize")));
@@ -70,7 +74,11 @@ std::vector<uint8_t> rebind_sysprep_registry(std::span<const uint8_t> before, co
         auto id = only(op, "assemblyIdentity");
         if (prop(id, "name") != old.name || prop(id, "processorArchitecture") != old.arch)
             continue;
-        auto order = only(op, "sysprepOrder"), actions = only(op, "registryActions");
+        auto order = only(op, "sysprepOrder"),
+             actions = only(op, declaration.files ? "fileActions" : "registryActions");
+        if (!found && prop(id, "version") != old.version)
+            throw std::runtime_error("Sysprep registration of " + old.name + " (" + old.arch + ") is bound to " +
+                                     prop(id, "version") + ", not the predecessor " + old.version);
         need(
             !found && fields(op, {"exclude"}) && prop(op, "exclude").empty() &&
             xmlChildElementCount(op) == 3 &&
@@ -83,14 +91,19 @@ std::vector<uint8_t> rebind_sysprep_registry(std::span<const uint8_t> before, co
         size_t i = 0;
         for (auto row = xmlFirstElementChild(actions); row; row = xmlNextElementSibling(row), ++i) {
             const auto &[path, name] = declaration.entries.at(i);
-            need((name.empty() ? is(row, "deleteKey") && fields(row, {"path"})
-                               : is(row, "deleteValue") && fields(row, {"path", "name"})) &&
-                 !xmlChildElementCount(row) && prop(row, "path") == path && prop(row, "name") == name);
+            if (declaration.files)
+                need(is(row, "deleteFile") && fields(row, {"path"}) && !xmlChildElementCount(row) &&
+                     prop(row, "path") == path);
+            else
+                need((name.empty() ? is(row, "deleteKey") && fields(row, {"path"})
+                                   : is(row, "deleteValue") && fields(row, {"path", "name"})) &&
+                     !xmlChildElementCount(row) && prop(row, "path") == path && prop(row, "name") == name);
         }
         need(xmlSetProp(id, BAD_CAST "version", BAD_CAST updated.version.c_str()) != nullptr);
         found = true;
     }
-    need(found);
+    if (!found)
+        throw std::runtime_error("no Sysprep registration of " + old.name + " (" + old.arch + ")");
     xmlChar *raw = nullptr;
     int len = 0;
     xmlDocDumpMemory(doc.get(), &raw, &len);

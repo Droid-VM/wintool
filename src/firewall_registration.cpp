@@ -48,8 +48,10 @@ bool read_firewall_rule(xmlNode *n, FirewallRegistration &out) {
             v.find_first_of("|\r\n") != S::npos || !fields.emplace(key, v).second)
             return false;
     }
+    // A rule can ship disabled (Active=FALSE); the stored string records that.
+    const auto active = fold(fields["active"]);
     if (!identifier(fields["internalname"]) || fold(fields["action"]) != "allow" ||
-        fold(fields["active"]) != "true" || (fields["dir"] != "In" && fields["dir"] != "Out") ||
+        (active != "true" && active != "false") || (fields["dir"] != "In" && fields["dir"] != "Out") ||
         fields["name"].empty() || fields["desc"].empty() || fields["group"].empty())
         return false;
     auto proto = fold(fields["protocol"]);
@@ -59,7 +61,8 @@ bool read_firewall_rule(xmlNode *n, FirewallRegistration &out) {
         proto = "17";
     if (proto != "6" && proto != "17")
         return false;
-    S encoded = "v2.33|Action=Allow|Active=TRUE|Dir=" + fields["dir"] + "|Protocol=" + proto + "|";
+    S encoded = "v2.33|Action=Allow|Active=" + S(active == "true" ? "TRUE" : "FALSE") + "|Dir=" + fields["dir"] +
+                "|Protocol=" + proto + "|";
     auto add = [&](const S &k, const S &v) { encoded += k + "=" + v + "|"; };
     auto split = [&](const char *k, auto item) {
         if (!fields.contains(k))
@@ -69,6 +72,11 @@ bool read_firewall_rule(xmlNode *n, FirewallRegistration &out) {
         for (size_t pos = 0;;) {
             auto end = list.find(',', pos);
             auto v = list.substr(pos, end - pos);
+            // Lists may separate items with ", " ("Domain, Private, Public").
+            while (!v.empty() && v.front() == ' ')
+                v.erase(0, 1);
+            while (!v.empty() && v.back() == ' ')
+                v.pop_back();
             if (!seen.insert(v).second || seen.size() > 128 || !item(v))
                 return false;
             if (end == S::npos)

@@ -66,8 +66,13 @@ ClassicCounters parse_classic_counters(View ini, View header) {
                  "unexpected or duplicate section");
             return;
         }
+        // lodctr reads the INI through the profile API, which ignores
+        // everything before the first section (rasctrs.ini starts with a
+        // /*++ ... --*/ copyright block).
+        if (section.empty())
+            return;
         auto eq = s.find('=');
-        need(!section.empty() && eq != S::npos, "bad assignment");
+        need(eq != S::npos, "bad assignment");
         auto k = trim(s.substr(0, eq));
         need(token(k) && fields[section].size() < 8192 &&
                  fields[section].emplace(k, trim(s.substr(eq + 1))).second,
@@ -75,8 +80,10 @@ ClassicCounters parse_classic_counters(View ini, View header) {
     });
     ClassicCounters out;
     auto &info = fields["info"];
-    need(fields.size() == 4 && info.size() == 3 && info.contains("drivername") &&
-             info.contains("symbolfile") && info.contains("trusted") && info.at("trusted").empty(),
+    // "trusted=" is optional (rasctrs.ini omits it); nothing else may appear.
+    const bool trusted = info.contains("trusted");
+    need(fields.size() == 4 && info.size() == (trusted ? 3U : 2U) && info.contains("drivername") &&
+             info.contains("symbolfile") && (!trusted || info.at("trusted").empty()),
          "unsupported driver info");
     out.service = info.at("drivername");
     out.header = info.at("symbolfile");

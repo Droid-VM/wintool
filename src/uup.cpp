@@ -1347,9 +1347,13 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                     auto def = c.file_sddl.find(descriptor);
                     require(def != c.file_sddl.end(), "missing CSI directory security");
                     if (def->second != "(inherit)") {
-                        if(c.borrowed_directories.contains(dir) || (def->second.starts_with("D:") && def->second.find(':',2)==S::npos))
-                            sd=existing_directory_security_descriptor(def->second,trial.directory_security(dest));
-                        else sd=file_security_descriptor(def->second);
+                        try {
+                            if(c.borrowed_directories.contains(dir) || (def->second.starts_with("D:") && def->second.find(':',2)==S::npos))
+                                sd=existing_directory_security_descriptor(def->second,trial.directory_security(dest));
+                            else sd=file_security_descriptor(def->second);
+                        } catch (const std::runtime_error &e) {
+                            throw std::runtime_error(S(e.what()) + ": " + c.identity + " " + dir + " " + def->second);
+                        }
                     }
                 }
                 trial.directory(dest, sd, !c.borrowed_directories.contains(dir),

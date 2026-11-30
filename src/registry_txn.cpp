@@ -9,6 +9,7 @@
 #include "windows_guid.hpp"
 #include "mof_schema.hpp"
 #include "mof_tpm.hpp"
+#include "mof_compiler.hpp"
 #include "perf_ini.hpp"
 #include "sysprep.hpp"
 #include <map>
@@ -33,6 +34,28 @@ struct State {
     HiveEdit edit;
     explicit State(Bytes raw) : original(std::move(raw)), edit(original) {}
 };
+// A registered MOF is retained when compiling it against the live repository
+// changes nothing: every class it declares is already stored as compiled.
+// Instances cannot be checked this way, so a source with instances is refused.
+void verify_retained_mof_classes(ServicingDisk &disk, std::span<const uint8_t> source) {
+    const S root = "/Windows/System32/wbem/Repository/";
+    auto file = [&](const char *leaf) { return disk.read(root + leaf, 256U << 20); };
+    wmi::Repository repo({file("MAPPING1.MAP"), file("MAPPING2.MAP"), file("MAPPING3.MAP")}, file("INDEX.BTR"),
+                         file("OBJECTS.DATA"));
+    auto mof = wmi::parse_mof(source);
+    need(mof.instances.empty() && !mof.classes.empty(), "retained MOF declares instances or no class");
+    auto report = wmi::compile_mof_classes(repo, {&mof}, 0);
+    need(report.added == 0 && report.changed == 0, "retained MOF classes differ from the WMI repository");
+}
+// The manifest form of a file digest: base64 of its SHA-256.
+S base64_sha256(std::span<const uint8_t> bytes) {
+    unsigned char hash[32], encoded[45]{};
+    unsigned length = 0;
+    need(EVP_Digest(bytes.data(), bytes.size(), hash, &length, EVP_sha256(), nullptr) && length == 32 &&
+             EVP_EncodeBlock(encoded, hash, 32) == 44,
+         "cannot hash file");
+    return reinterpret_cast<const char *>(encoded);
+}
 uint32_t number(const std::optional<HiveValue> &v) {
     need(v && v->type == 4 && v->bytes.size() == 4, "invalid offline control-set number");
     uint32_t n = 0;
@@ -96,6 +119,13 @@ S staged_family_version(const HiveEdit &inventory, const S &family,
 struct RegistryTransaction::Impl {
     ServicingDisk &disk;
     std::map<S, std::unique_ptr<State>> states;
+    // Changed MOF/MFL sources the mof installer compiles into the native WMI
+    // repository once their files are projected (in commit order).
+    struct PendingMof {
+        S path, digest, label;
+        std::vector<wmi::MofInstance> instances; // of the registered predecessor
+    };
+    std::vector<PendingMof> pending_mofs;
     std::map<S, S> runtime;
     using Channels = std::map<S, CompiledChannel>;
     std::map<std::pair<S, S>, std::map<S, Channels>> pending_templates;
@@ -474,6 +504,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
     if (install) {
         for (const auto &[kind, _] : c.staged_declarations) {
             if ((kind == "registryKeys" && c.inherited_xml.contains(kind)) ||
+                (kind == "mof" && !c.retained_mofs.empty()) ||
                 (kind == "networkComponents" && c.inherited_xml.contains(kind) &&
                  (!c.network_protocols.empty() || !c.network_filters.empty())))
                 continue;
@@ -646,7 +677,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
     }
     if (c.os_loader_group || c.inherited_migration || c.inherited_directories || c.language_pack ||
         !c.inherited_xml.empty() || !c.tasks.empty() || !c.resource_aliases.empty() ||
-        c.mui_cache || !c.classic_counter_ini.empty() || !c.profile_actions.empty() || !c.retained_profile_keys.empty() || !c.firewall.rules.empty() ||
+        c.mui_cache || !c.classic_counter_ini.empty() || !c.retained_counter_inis.empty() ||
+        !c.profile_actions.empty() || !c.retained_profile_keys.empty() || !c.firewall.rules.empty() ||
         !c.firewall.authenticated_execute_url.empty() || deferred) {
         // Inherit only from a registered, hash-verified manifest in the same family.
         const auto &inventory = impl->state("COMPONENTS").edit;
@@ -692,6 +724,18 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         auto xml = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
         if (xml.size() >= 4 && !memcmp(xml.data(), "DCM\1", 4))
             xml = decode_manifest(dictionary, xml);
+        if (!c.retained_counter_inis.empty()) {
+            // lodctr loads localized counter text; the registered predecessor
+            // already loaded byte-identical sources.
+            auto incoming = c.stored_manifest;
+            if (incoming.size() >= 4 && !memcmp(incoming.data(), "DCM\1", 4))
+                incoming = decode_manifest(dictionary, incoming);
+            for (const auto &[dir, leaf] : c.retained_counter_inis) {
+                auto before = manifest_wbem_digest(xml, leaf, dir), after = manifest_wbem_digest(incoming, leaf, dir);
+                if (!before || !after || *before != *after)
+                    throw std::runtime_error("changed localized counter text needs lodctr: " + leaf);
+            }
+        }
         if (!c.retained_mofs.empty()) {
             // The registered predecessor's MOF compilation is current only for
             // byte-identical sources (equal signed digests in both manifests).
@@ -702,8 +746,16 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 auto before = manifest_wbem_digest(xml, leaf, dir), after = manifest_wbem_digest(incoming, leaf, dir);
                 if (!before || !after)
                     throw std::runtime_error("MOF source is not a single signed WBEM member: " + leaf);
-                if (*before != *after)
-                    throw std::runtime_error("changed MOF needs compilation into the WMI repository: " + leaf);
+                if (*before == *after || !install)
+                    continue; // a staged-only source is not compiled
+                // The live file is the predecessor's signed source; its classes
+                // are recompiled from the new source at commit, its instances
+                // must stay exactly the same.
+                auto path = impl->disk.destination(dir, c.assembly.arch) + "/" + leaf;
+                auto live = impl->disk.read(path, 16U << 20);
+                if (base64_sha256(live) != *before)
+                    throw std::runtime_error("live MOF differs from its signed predecessor: " + leaf);
+                impl->pending_mofs.push_back({path, *after, c.identity + "/" + leaf, wmi::parse_mof(live).instances});
             }
         }
         if (!c.profile_actions.empty()) {
@@ -819,7 +871,21 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                          "counter INI or header no longer matches signed predecessor");
                     return data;
                 };
-                auto hdr = ini.substr(0, ini.size() - 4) + ".h";
+                // The symbol header need not share the INI's name (rasctrs.ini
+                // uses rasctrnm.h): take the one header owned next to the INI
+                // directory; the parser checks it is the INI's symbolfile.
+                S hdr;
+                if (auto f = c.files.find(ini); f != c.files.end()) {
+                    auto dir = folded(f->second.destination);
+                    need(dir.ends_with("\\0000\\"), "counter INI has wrong destination");
+                    dir.resize(dir.size() - 5);
+                    for (const auto &[leaf, file] : c.files)
+                        if (leaf.ends_with(".h") && folded(file.destination) == dir) {
+                            need(hdr.empty(), "ambiguous owned counter header");
+                            hdr = leaf;
+                        }
+                }
+                need(!hdr.empty(), "missing owned counter file");
                 auto def = parse_classic_counters(member(ini), member(hdr));
                 const auto inf = "$(runtime.inf)\\" + folded(def.service) + "\\";
                 need(folded(def.header) == hdr && folded(c.files.at(hdr).destination) == inf &&
@@ -946,7 +1012,13 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                          "duplicate TPM provider module verification");
                     impl->disk.prove_wmi_retention(mof, bytes);
                 } else
-                    verify_etw_mof(bytes, maps, read_page);
+                    try {
+                        verify_etw_mof(bytes, maps, read_page);
+                    } catch (const std::runtime_error &) {
+                        // The narrow ETW checker rejects some valid syntax; the
+                        // full compiler proves the same retention semantically.
+                        verify_retained_mof_classes(impl->disk, bytes);
+                    }
             }
         }
         if (!c.firewall.rules.empty() || !c.firewall.authenticated_execute_url.empty()) {
@@ -1021,6 +1093,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                         continue;
                     }
                     const auto module = impl->disk.prove_task_retention(sw, t);
+                    if (module.empty() && !t.com_class.empty())
+                        continue; // a service-hosted (AppID) handler, retained unchanged
                     auto owned = c.files.find(module);
                     auto check_module = [&](const Bytes &image) {
                         if (t.com_class.empty())
@@ -1197,8 +1271,12 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                             [](const auto &p) { return !p.control_guid.empty(); })) {
                 publisher_changes = changed_controlled_publishers(xml, current, old, c);
             } else {
-                need(install && c.event_message_table && !c.event_providers.empty(),
-                     "changed inherited service or event declaration");
+                if (!(install && c.event_message_table && !c.event_providers.empty())) {
+                    S which;
+                    for (const auto &n : inherited_xml_differences(xml, old, c))
+                        which += (which.empty() ? "" : ", ") + n;
+                    throw std::runtime_error("changed inherited declaration: " + which);
+                }
                 auto messages = added_event_messages(xml, current, old, c);
                 S module = folded(c.event_providers.front().module);
                 auto leaf = module.substr(module.rfind('\\') + 1);
@@ -1223,7 +1301,10 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             const auto &stage = c.sysprep_registry->stage;
             auto before = impl->disk.read("/Windows/System32/Sysprep/ActionFiles/" + stage + ".xml", 4U << 20);
             auto updated = rebind_sysprep_registry(before, old, c.assembly, *c.sysprep_registry);
-            impl->disk.replace_sysprep(stage, before, updated);
+            // A reinstalled version is verified in place; libxml would only
+            // re-serialize the unchanged document.
+            if (old.version != c.assembly.version)
+                impl->disk.replace_sysprep(stage, before, updated);
         }
         for (const auto &[module, exports] : c.setup_exports) {
             auto &needed=impl->setup_exports[{c.identity,module}];
@@ -1562,7 +1643,10 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 id = number(edit.read(ref, "Id"));
                 need(id >= 16 && id <= 255, "invalid custom event channel id");
                 expected->at(ch.name).id = id;
-                if (ch.imported) {
+                // An imported channel whose owner is not part of this edition has
+                // no Channels key at all; Windows keeps the dangling reference
+                // (checked below). An existing channel must have a real owner.
+                if (ch.imported && edit.has_key(base + "Channels\\" + ch.name)) {
                     auto owner = edit.read(base + "Channels\\" + ch.name, "OwningPublisher");
                     need(owner && owner->type == 1, "missing imported event channel owner");
                     S g = folded(reg_text(*owner));
@@ -2488,12 +2572,15 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                     // Keep its target-specific setting only when both the
                     // prior service and its explicit override contract match.
                     auto winner = impl->previous_winners.find(c.identity);
-                    need(policy && !driver && svc.start >= 2 && number(configured) >= 2 &&
-                             number(configured) <= 4 && c.inherited_xml.contains("memberships") &&
-                             winner != impl->previous_winners.end() &&
-                             previous_type == reg_dword(svc.type) &&
+                    need(!driver && svc.start >= 2 && number(configured) >= 2 && number(configured) <= 4,
+                         "service has a configured WCM start override outside the service range");
+                    // The predecessor must have declared Start overridable
+                    // (checked below) for the same service binding.
+                    need(winner != impl->previous_winners.end(),
+                         "service has a configured WCM start override but no previous winner");
+                    need(previous_type == reg_dword(svc.type) &&
                              sys.read(key, "ImagePath") == HiveValue{2, reg_utf16(svc.command)},
-                         "service has a configured WCM start override");
+                         "service has a configured WCM start override and a different binding");
                     auto prior = c.assembly;
                     prior.version = winner->second;
                     auto stem = prior.store_name();
@@ -3022,7 +3109,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
     const auto *model = model_it == impl->selected_driver_models.end() ? nullptr : &model_it->second;
     const auto foreign = foreign_driver_keys(c, dictionary);
     need(c.assembly.arch == "arm64" || c.assembly.arch == "amd64" || c.assembly.arch == "x86" ||
-             c.assembly.arch == "arm64.x86" || c.assembly.arch == "neutral",
+             c.assembly.arch == "arm64.x86" || c.assembly.arch == "wow64" || c.assembly.arch == "neutral",
          "registry view needs WOW64 redirection");
     for (const auto &a : c.registry) {
         if (foreign.contains(folded(a.name)) ||
@@ -3174,13 +3261,29 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 for (const auto &item : registry_multi_items(encoded)) {
                     auto name = reg_text({1, item});
                     auto command = "%systemroot%\\system32\\svchost.exe -k " + folded(v.name);
-                    need(std::any_of(c.services.begin(), c.services.end(),
-                                     [&](const auto &svc) {
-                                         return folded(svc.name) == folded(name) &&
-                                                (folded(svc.command) == command ||
-                                                 folded(svc.command) == command + " -p");
-                                     }),
-                         "Svchost append has no matching declared service command");
+                    auto hosted = [&](const S &image) { return image == command || image == command + " -p"; };
+                    bool declared = std::any_of(c.services.begin(), c.services.end(), [&](const auto &svc) {
+                        return folded(svc.name) == folded(name) && hosted(folded(svc.command));
+                    });
+                    if (!declared) {
+                        // A retained (unchanged) service membership is not parsed
+                        // again. Append is idempotent: accept only a member that
+                        // is already listed and whose live service uses this group.
+                        need(c.inherited_xml.contains("memberships"),
+                             "Svchost append has no matching declared service command");
+                        auto current = edit.read(target.key, v.name);
+                        bool listed = current && current->type == 7 &&
+                                      std::ranges::any_of(registry_multi_items(*current), [&](const auto &x) {
+                                          return folded(reg_text({1, x})) == folded(name);
+                                      });
+                        impl->select_control();
+                        char cs[20];
+                        snprintf(cs, sizeof cs, "ControlSet%03u", impl->control);
+                        auto image = impl->state("SYSTEM").edit.read(S(cs) + "\\Services\\" + name, "ImagePath");
+                        need(listed && image && (image->type == 1 || image->type == 2) &&
+                                 hosted(folded(reg_text(*image))),
+                             "Svchost append has no matching declared or live service");
+                    }
                     names.push_back(std::move(name));
                 }
                 need(!names.empty(), "empty Svchost append");
@@ -3248,19 +3351,26 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             if (incoming.size() >= 4 && !memcmp(incoming.data(), "DCM\1", 4))
                 incoming = decode_manifest(dictionary, incoming);
             auto before = inbox_app_keys(xml), after = inbox_app_keys(incoming);
-            need(before.size() == 1 && after.size() == 1, "unexpected inbox application registrations");
-            const auto &[old_leaf, old_values] = *before.begin();
-            const auto &[new_leaf, new_values] = *after.begin();
-            const S from = "_" + old.version + "_", to = "_" + c.assembly.version + "_";
-            auto at = old_leaf.find(from);
-            need(at != S::npos && old_leaf.find(from, at + 1) == S::npos &&
-                     old_leaf.substr(0, at) + to + old_leaf.substr(at + from.size()) == new_leaf &&
-                     old_values == new_values,
-                 "inbox application registration is not a version successor");
+            need(!before.empty() && before.size() == after.size(),
+                 "unexpected inbox application registrations");
+            // Pair each package by its family (full name without the version);
+            // each version must belong to its component version.
+            std::map<S, std::pair<S, std::set<S>>> successors;
+            for (const auto &[leaf, values] : after) {
+                auto family = inbox_package_family(leaf, c.assembly.version);
+                need(family && successors.emplace(*family, std::make_pair(leaf, values)).second,
+                     "inbox application registration is not a version successor");
+            }
             auto &sw = impl->state("SOFTWARE").edit;
             const S root = "Microsoft\\Windows\\CurrentVersion\\Appx\\AppxAllUserStore\\InboxApplications\\";
-            need(sw.has_key(root + new_leaf), "new inbox application entry missing");
-            sw.retire_versioned_key(root + old_leaf, old_values);
+            for (const auto &[old_leaf, old_values] : before) {
+                auto family = inbox_package_family(old_leaf, old.version);
+                auto next = family ? successors.find(*family) : successors.end();
+                need(next != successors.end() && next->second.second == old_values && next->second.first != old_leaf,
+                     "inbox application registration is not a version successor");
+                need(sw.has_key(root + next->second.first), "new inbox application entry missing");
+                sw.retire_versioned_key(root + old_leaf, old_values);
+            }
         }
     }
 }
@@ -3866,6 +3976,51 @@ Json::Value RegistryTransaction::commit() {
     r["values"] = Json::UInt64(impl->entries);
     r["versioned_component_records"] = Json::UInt64(impl->assemblies);
     r["file_references"] = Json::UInt64(impl->file_refs);
+    if (!impl->pending_mofs.empty()) {
+        // The mof installer's work: compile the projected sources' classes, in
+        // order, into one new generation of the native repository.
+        const S root = "/Windows/System32/wbem/Repository/";
+        std::map<S, Bytes> before;
+        for (const char *leaf : {"INDEX.BTR", "OBJECTS.DATA", "MAPPING1.MAP", "MAPPING2.MAP", "MAPPING3.MAP"})
+            before.emplace(leaf, impl->disk.read(root + leaf, 256U << 20));
+        wmi::Repository repo({before.at("MAPPING1.MAP"), before.at("MAPPING2.MAP"), before.at("MAPPING3.MAP")},
+                             before.at("INDEX.BTR"), before.at("OBJECTS.DATA"));
+        std::vector<wmi::MofSource> sources;
+        for (const auto &p : impl->pending_mofs) {
+            auto bytes = impl->disk.read(p.path, 16U << 20);
+            if (base64_sha256(bytes) != p.digest)
+                throw std::runtime_error("projected MOF differs from its signed source: " + p.label);
+            auto source = wmi::parse_mof(bytes);
+            if (source.instances != p.instances)
+                throw std::runtime_error("changed MOF instances need instance compilation: " + p.label);
+            sources.push_back(std::move(source));
+        }
+        std::vector<const wmi::MofSource *> order;
+        for (const auto &s : sources)
+            order.push_back(&s);
+        auto now = std::chrono::duration_cast<std::chrono::microseconds>(
+                       std::chrono::system_clock::now().time_since_epoch())
+                       .count();
+        auto report = wmi::compile_mof_classes(repo, order, 116444736000000000ULL + uint64_t(now) * 10);
+        Json::Value w;
+        w["sources"] = Json::UInt64(sources.size());
+        w["new_classes"] = Json::UInt64(report.added);
+        w["changed_classes"] = Json::UInt64(report.changed);
+        w["unchanged_classes"] = Json::UInt64(report.unchanged);
+        if (repo.changed()) {
+            auto files = repo.commit();
+            w["generation"] = Json::UInt(repo.generation());
+            std::map<S, const Bytes *> after{{"INDEX.BTR", &files.index}, {"OBJECTS.DATA", &files.objects}};
+            for (size_t i = 0; i < files.mappings.size(); i++)
+                after.emplace("MAPPING" + std::to_string(i + 1) + ".MAP", &*files.mappings[i]);
+            // Data pages first, the mapping that makes them current last.
+            for (const char *leaf : {"OBJECTS.DATA", "INDEX.BTR", "MAPPING1.MAP", "MAPPING2.MAP", "MAPPING3.MAP"})
+                if (*after.at(leaf) != before.at(leaf))
+                    impl->disk.replace_wmi_file(leaf, before.at(leaf), *after.at(leaf));
+        }
+        r["wmi_repository"] = std::move(w);
+        impl->pending_mofs.clear();
+    }
     r["changed_hives"] = Json::Value(Json::arrayValue);
     // Verify every serialized buffer before the first write. The outer
     // unpublished disk transaction also covers failures during NTFS readback.

@@ -8,6 +8,7 @@
 #include "psf.hpp"
 #include "servicing_disk.hpp"
 #include "wmi_baseline.hpp"
+#include "mof_compiler.hpp"
 #include "task_registration.hpp"
 #include "catdb.hpp"
 #include "csi_paths.hpp"
@@ -837,7 +838,7 @@ bool ServicingDisk::empty_system_mui_cache() const {
 std::vector<uint8_t> ServicingDisk::directory_security(const std::string &dir) const {
     if ((!dir.starts_with("/Windows/") && (!impl->paths || !impl->paths->permits(dir))) ||
         dir.find_first_of(":$\\") != dir.npos)
-        throw std::runtime_error("invalid CSI directory security path");
+        throw std::runtime_error("invalid CSI directory security path: " + dir);
     for (const auto &part : fs::path(dir))
         if (part == "." || part == "..")
             throw std::runtime_error("invalid CSI directory traversal");
@@ -1223,6 +1224,16 @@ void ServicingDisk::replace_hive(const std::string &name, std::span<const uint8_
         throw std::system_error(errno, std::generic_category(), "replace offline " + name + " hive");
     if (!std::ranges::equal(hive(name), after))
         throw std::runtime_error("NTFS hive readback mismatch: " + name);
+}
+void ServicingDisk::replace_wmi_file(const std::string &leaf, std::span<const uint8_t> before,
+                                     std::span<const uint8_t> after) {
+    {
+        TargetScope scope(impl->layout, false);
+        if (wt_replace_wmi(leaf.c_str(), before.data(), before.size(), after.data(), after.size()))
+            throw std::system_error(errno, std::generic_category(), "replace WMI repository file " + leaf);
+    }
+    if (!std::ranges::equal(read("/Windows/System32/wbem/Repository/" + leaf, 256U << 20), after))
+        throw std::runtime_error("WMI repository readback mismatch: " + leaf);
 }
 void ServicingDisk::replace_sysprep(const std::string &stage,std::span<const uint8_t> before, std::span<const uint8_t> after) {
     TargetScope scope(impl->layout, false);
@@ -1726,6 +1737,8 @@ int main(int argc, char **argv) {
         if (argc < 2)
             return usage();
         std::string cmd = argv[1];
+        if (cmd == "wmi")
+            return wmi::wmi_command(argc - 1, argv + 1);
         bool uup_build = cmd == "uup" && argc > 2 && std::string_view(argv[2]) == "build";
         bool background = (cmd == "--worker" || cmd == "--inspect-worker" || cmd == "--plan-worker" ||
                            cmd == "--uup-worker");

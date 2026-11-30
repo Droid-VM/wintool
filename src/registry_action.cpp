@@ -212,7 +212,7 @@ RegistryTarget machine_key_view(const S &path, unsigned control, const S &arch) 
         return result;
     // arm64.x86 components run in the x86 guest view on ARM64. Keep that
     // architecture in the CSI identity, but use Win32's registry rules here.
-    need(arch == "x86" || arch == "arm64.x86", "unsupported component registry view");
+    need(arch == "x86" || arch == "arm64.x86" || arch == "wow64", "unsupported component registry view");
     if (result.hive != "SOFTWARE")
         return result;
     auto key = lower(result.key);

@@ -32,6 +32,9 @@ struct CbsDependency {
     bool install;
     bool resource_satellite = false;
     std::optional<CsiIdentity> localized_family;
+    // An offline prerequisite on a language-neutral component (declared with
+    // language "*"): satisfied when that exact component is in the payload.
+    bool payload_prerequisite = false;
 };
 struct EventReference {
     std::string name;
@@ -136,6 +139,9 @@ struct CbsComponent {
     // component projects and declares for compilation. They are retained
     // only when the signed predecessor projected byte-identical sources.
     std::vector<std::pair<std::string, std::string>> retained_mofs;
+    // (lowercase destination, leaf) of localized lodctr INIs; lodctr has
+    // nothing to do when the source equals the registered predecessor's.
+    std::vector<std::pair<std::string, std::string>> retained_counter_inis;
     std::string classic_counter_ini;
     std::array<uint8_t,32> classic_counter_declaration{};
     std::optional<WcmContract> wcm;
@@ -209,6 +215,11 @@ std::optional<std::string> manifest_wbem_digest(std::span<const uint8_t> manifes
 std::optional<std::string> declared_service_start(std::span<const uint8_t> manifest, const std::string &service);
 // InboxApplications subkey name -> lowercase value names declared by the manifest.
 std::map<std::string, std::set<std::string>> inbox_app_keys(std::span<const uint8_t> manifest);
+// An AppX package full name (Name_Version_Arch_ResourceId_PublisherId) whose
+// version belongs to a component version: equal, or the same build and
+// revision (1000.26100.1742.0 for 10.0.26100.1742). Returns the name with the
+// version replaced by "*", or nullopt.
+std::optional<std::string> inbox_package_family(const std::string &full_name, const std::string &component_version);
 bool same_mutable_file(std::span<const uint8_t> manifest, const CsiIdentity &owner,
                        const ComponentFile &updated);
 bool same_registered_file(std::span<const uint8_t> manifest,const CsiIdentity &owner,
@@ -250,6 +261,9 @@ bool same_driver_resource_keys(std::span<const uint8_t> previous, std::span<cons
                                const std::set<std::string> &keys);
 bool same_inherited_xml(std::span<const uint8_t> manifest, const CsiIdentity &expected,
                         const CbsComponent &updated);
+// The inherited sections (names) whose predecessor declaration differs.
+std::vector<std::string> inherited_xml_differences(std::span<const uint8_t> manifest, const CsiIdentity &expected,
+                                                   const CbsComponent &updated);
 bool same_native_contracts(std::span<const uint8_t> manifest, const CsiIdentity &expected,
                            const CbsComponent &wow);
 std::map<std::string, HiveValue> registered_time_zone_values(std::span<const uint8_t> manifest,

@@ -15,7 +15,8 @@ void need(bool v, const S &why) {
         throw std::runtime_error(why);
 }
 bool wow_view(const S &arch) {
-    if (arch == "x86" || arch == "arm64.x86")
+    // wow64_ components (e.g. the x86 .NET ClickOnce shim) live in the x86 view.
+    if (arch == "x86" || arch == "arm64.x86" || arch == "wow64")
         return true;
     need(arch == "arm64" || arch == "amd64" || arch == "neutral",
          "unsupported CSI architecture: " + arch);
@@ -58,6 +59,7 @@ CsiPaths CsiPaths::canonical() {
                   {"runtime.commonfilesx86", "/Program Files (x86)/Common Files"},
                   {"runtime.programdata", "/ProgramData"},
                   {"runtime.startmenu", "/ProgramData/Microsoft/Windows/Start Menu"},
+                  {"runtime.startup", "/ProgramData/Microsoft/Windows/Start Menu/Programs/StartUp"},
                   {"runtime.documentssettings", "/Users"},
                   {"runtime.public", "/Users/Public"},
                   {"runtime.userprofile", "/Users/Default"}};
@@ -137,7 +139,11 @@ CsiPaths CsiPaths::installed(const HiveEdit &h) {
     auto menu = value(cv + "\\Explorer\\User Shell Folders", "Common Start Menu");
     if (menu.empty())
         menu = value(cv + "\\Explorer\\Shell Folders", "Common Start Menu");
+    auto startup = value(cv + "\\Explorer\\User Shell Folders", "Common Startup");
+    if (startup.empty())
+        startup = value(cv + "\\Explorer\\Shell Folders", "Common Startup");
     for (auto *view : {&out.native, &out.wow}) {
+        record(*view, "runtime.startup", startup);
         record(*view, "runtime.programdata", pd);
         record(*view, "runtime.userprofile", value(profile, "Default"));
         record(*view, "runtime.documentssettings", value(profile, "ProfilesDirectory"));

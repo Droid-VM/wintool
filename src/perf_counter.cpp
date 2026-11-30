@@ -167,10 +167,12 @@ bool counter_block(xmlNode *set, PerfSet &s, bool user_mode, std::map<uint32_t, 
                 return false;
             attributes |= flag;
         }
+        // Kernel providers may mark a counter by reference too (fvevol.sys).
         if (list && (user_mode ? (!(attributes & 1) &&
                                   !(attributes == 2 && attr(n, "type") == "perf_average_base"))
                                : !((attributes == 9 && attr(n, "type") == "perf_average_bulk") ||
-                                   (attributes == 2 && attr(n, "type") == "perf_average_base"))))
+                                   (attributes == 2 && attr(n, "type") == "perf_average_base") ||
+                                   attributes == 1)))
             return false;
         auto type = types.find(attr(n, "type"));
         uint32_t id, name, desc, base;
@@ -244,8 +246,10 @@ bool read_perf_providers(xmlNode *group, std::vector<PerfProvider> &out) {
             module.replace(0, 8, "%systemroot%");
         bool driver = module.starts_with(drivers) && module.ends_with(".sys");
         bool bare = item.user_mode && module.ends_with(".dll") && module.find('\\') == S::npos;
+        // A user-mode provider's resource module may be its executable (Taskmgr.exe).
+        bool native = module.starts_with(sys) && (module.ends_with(".dll") || (item.user_mode && module.ends_with(".exe")));
         if (!guid(item.guid) || !providers.insert(item.guid).second || (driver && item.user_mode) ||
-            (!driver && !bare && !(module.starts_with(sys) && module.ends_with(".dll"))))
+            (!driver && !bare && !native))
             return false;
         auto leaf = module.substr(bare ? 0 : driver ? drivers.size() : sys.size());
         if (leaf.empty() || leaf.size() > 255 ||

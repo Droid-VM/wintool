@@ -58,7 +58,8 @@ bool name(const S &s, bool spaces = false) {
     return !s.empty() && s.size() <= 200 && s != "." && s != ".." && s.front() != ' ' &&
            s.back() != ' ' && s.back() != '.' && std::all_of(s.begin(), s.end(), [&](unsigned char c) {
                return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-                      c == '-' || c == '_' || c == '.' || (spaces && c == ' ');
+                      c == '-' || c == '_' || c == '.' ||
+                      (spaces && (c == ' ' || c == '(' || c == ')')); // task path segments
            });
 }
 bool guid(const S &s) {
@@ -721,7 +722,12 @@ RegisteredTask canonical_task(xmlNode *n) {
     t.uri = uri->second;
     if (!t.uri.starts_with('\\'))
         t.uri = "\\" + t.uri;
-    need(t.uri.starts_with("\\Microsoft\\Windows\\") && t.uri.size() <= 512,
+    // Task paths are case-insensitive (one manifest writes \microsoft\windows\...).
+    S folded_uri = t.uri;
+    for (auto &ch : folded_uri)
+        if (ch >= 'A' && ch <= 'Z')
+            ch = char(ch + 32);
+    need(folded_uri.starts_with("\\microsoft\\windows\\") && t.uri.size() <= 512,
          "not a Windows system task");
     for (size_t p = 1; p < t.uri.size();) {
         auto end = t.uri.find('\\', p);
@@ -1166,7 +1172,19 @@ S check_canonical_task(const HiveEdit &h, const HiveEdit &base, const Registered
     verify_actions(binary(h, task, "Actions"), t);
     if (t.com_class.empty())
         return t.module;
-    auto server = "Classes\\CLSID\\" + t.com_class + "\\InprocServer32";
+    const auto clsid = "Classes\\CLSID\\" + t.com_class;
+    if (!base.has_key(clsid + "\\InprocServer32") && !h.has_key(clsid + "\\InprocServer32")) {
+        // A handler hosted by a service through its AppID (no in-process
+        // server). Retained only with the whole class and AppID registration
+        // unchanged from the canonical image; there is no module to bind.
+        auto app = base.read(clsid, "AppID");
+        need(app && app->type == 1 && guid(reg_text(*app)) && h.read(clsid, "AppID") == app,
+             "task handler has neither an in-process server nor an AppID");
+        same_task_subtree(base, h, clsid);
+        same_task_subtree(base, h, "Classes\\AppID\\" + reg_text(*app));
+        return {};
+    }
+    auto server = clsid + "\\InprocServer32";
     auto module = task_server(h, server);
     need(module == task_server(base, server) &&
              base.read(server, "ThreadingModel") == h.read(server, "ThreadingModel") &&

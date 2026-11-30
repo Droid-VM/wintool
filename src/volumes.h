@@ -32,6 +32,9 @@ int wt_replace_catalog_db(int map, const void *before, size_t old_size, const vo
 int wt_replace_sysprep(const char *stage,const void *before, size_t old_size, const void *after, size_t new_size);
 int wt_replace_hive(const char *name, const void *before, size_t old_size, const void *after,
                     size_t new_size);
+/* One file of the native WMI repository (INDEX.BTR, OBJECTS.DATA, MAPPING1-3.MAP). */
+int wt_replace_wmi(const char *leaf, const void *before, size_t old_size, const void *after,
+                   size_t new_size);
 int wt_make_csi_dir(const char *path, const void *security, size_t size,int uncompressed, uint32_t attributes);
 int wt_check_csi_dir(const char *path,int uncompressed, uint32_t attributes);
 int wt_pending_servicing_xml(void);

@@ -1017,6 +1017,19 @@ int wt_replace_hive(const char *name, const void *before, size_t old_size, const
     else snprintf(path, sizeof path, "/Windows/System32/config/%s", name);
     return wt_replace_checked_file(path, before, old_size, after, new_size);
 }
+int wt_replace_wmi(const char *leaf, const void *before, size_t old_size, const void *after,
+                   size_t new_size) {
+    if (wt_readonly() || !leaf ||
+        (strcmp(leaf, "INDEX.BTR") && strcmp(leaf, "OBJECTS.DATA") && strcmp(leaf, "MAPPING1.MAP") &&
+         strcmp(leaf, "MAPPING2.MAP") && strcmp(leaf, "MAPPING3.MAP")) ||
+        !before || !after || !old_size || !new_size || old_size > 256U << 20 || new_size > 256U << 20) {
+        errno = EINVAL;
+        return -1;
+    }
+    char path[96];
+    snprintf(path, sizeof path, "/Windows/System32/wbem/Repository/%s", leaf);
+    return wt_replace_checked_file(path, before, old_size, after, new_size);
+}
 int wt_replace_sysprep(const char *stage,const void *before, size_t old_size, const void *after, size_t new_size) {
     if (wt_readonly() || !stage || !before || !after || !old_size || !new_size || old_size > 4U << 20 ||
         new_size > 4U << 20) {
