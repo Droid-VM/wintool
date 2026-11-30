@@ -759,9 +759,18 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 // An unchanged empty-key declaration does not reset values or
                 // change permissions in the template or in existing profiles.
                 HiveEdit profile(impl->disk.default_user_hive());
-                for (const auto &key : c.retained_profile_keys)
-                    if (!profile.has_key(key))
+                std::unique_ptr<HiveEdit> system_default;
+                constexpr std::string_view dot_default = ".default\\";
+                for (const auto &key : c.retained_profile_keys) {
+                    if (key.starts_with(dot_default)) {
+                        if (!system_default)
+                            system_default = std::make_unique<HiveEdit>(
+                                impl->disk.read("/Windows/System32/config/DEFAULT", 128U << 20));
+                        if (!system_default->has_key(key.substr(dot_default.size())))
+                            throw std::runtime_error("missing registered key in the DEFAULT hive: " + key);
+                    } else if (!profile.has_key(key))
                         throw std::runtime_error("missing registered key in the default user profile: " + key);
+                }
             }
         }
         if (install && !c.retained_security_provider.empty()) {
@@ -2472,7 +2481,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                            folded(p.name) == "start";
                 });
             bool retain_start = false;
-            if ((policy || c.wcm) && existed) {
+            if (policy && existed) {
                 auto configured = sys.read(key, "Start");
                 if (configured && *configured != reg_dword(svc.start)) {
                     // The edition can override an unchanged service default.

@@ -3054,13 +3054,22 @@ namespace {
 std::string empty_profile_key(xmlNode *n) {
     if (!is(n, asm3, "registryKey") || !only_attrs(n, {"keyName"}) || xmlChildElementCount(n))
         return {};
+    // An empty per-user key: HKCU (the default user template, NTUSER.DAT) or
+    // HKEY_USERS\.DEFAULT (the DEFAULT hive, returned with a ".default\" prefix).
     auto path = lower(attr(n, "keyName"));
-    constexpr std::string_view root = "hkey_current_user\\";
-    if (!path.starts_with("hkey_current_user\\software\\microsoft\\") || path.size() > 1024 ||
-        path.ends_with('\\') || path.find("\\\\") != S::npos ||
+    if (path.ends_with('\\'))
+        path.pop_back();
+    constexpr std::string_view root = "hkey_current_user\\", users = "hkey_users\\";
+    S rest;
+    if (path.starts_with(root))
+        rest = path.substr(root.size());
+    else if (path.starts_with("hkey_users\\.default\\"))
+        rest = path.substr(users.size());
+    if (rest.empty() || rest.starts_with('\\') || path.size() > 1024 || path.ends_with('\\') ||
+        path.find("\\\\") != S::npos ||
         path.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789 -_.\\") != S::npos)
         return {};
-    return path.substr(root.size());
+    return rest;
 }
 } // namespace
 bool same_profile_declarations(std::span<const uint8_t> raw, const CsiIdentity &expected,
@@ -3089,13 +3098,9 @@ bool same_profile_keys(std::span<const uint8_t> raw, const CsiIdentity &expected
     auto group = unique(root, asm3, "registryKeys", false);
     std::set<S> found;
     for (auto n = xmlFirstElementChild(group); n; n = xmlNextElementSibling(n)) {
-        auto full = lower(attr(n, "keyName"));
-        constexpr std::string_view user = "hkey_current_user\\";
-        if (full.starts_with(user) && keys.contains(full.substr(user.size()))) {
-            auto key = empty_profile_key(n);
-            if (key.empty() || !found.insert(key).second)
-                return false;
-        }
+        auto key = empty_profile_key(n);
+        if (!key.empty() && keys.contains(key) && !found.insert(key).second)
+            return false;
     }
     return found == keys;
 }
@@ -3932,15 +3937,14 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                                {}};
             bool winhttp_resource = attr(i, "name") == "Microsoft.Windows.WinHTTP.Resources" &&
                                     winhttp_version(out.assembly, attr(i, "version"), "6.0.");
-            // resourceType="Resources" with language="*" names a satellite
-            // family, whether or not it is discoverable or ends in .Resources;
-            // apply() requires a localized winner for each installed language.
-            if ((discover == "no" || discover == "yes") && (kind.empty() || lower(kind) == "prerequisite") &&
+            if (discover == "no" && (kind.empty() || lower(kind) == "prerequisite") &&
                 lower(attr(f, "resourceType")) == "resources" && attr(i, "language") == "*" &&
                 out.assembly.language == "neutral" &&
                 (attr(i, "version") == out.assembly.version || winhttp_resource) &&
                 attr(i, "processorArchitecture") == out.assembly.arch &&
-                attr(i, "publicKeyToken") == out.assembly.token && service_name(attr(i, "name")) &&
+                attr(i, "publicKeyToken") == out.assembly.token &&
+                (lower(attr(i, "name")) == lower(out.assembly.name) + ".resources" ||
+                 (service_name(attr(i, "name")) && lower(attr(i, "name")).ends_with(".resources"))) &&
                 !xmlChildElementCount(i) &&
                 only_attrs(i, {"name", "language", "processorArchitecture", "publicKeyToken", "version",
                                "versionScope", "buildType"}) &&
@@ -4155,7 +4159,7 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
             for (auto k = f->children; k; k = k->next) {
                 if (k->type != XML_ELEMENT_NODE)
                     continue;
-                if (out.assembly.arch == "arm64") {
+                if (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86") {
                     auto profile = empty_profile_key(k);
                     if (!profile.empty()) {
                         need(out.retained_profile_keys.insert(profile).second,
@@ -4277,7 +4281,8 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                     !action.require_existing_owner && !action.retain_offline_dacl &&
                     std::all_of(action.entries.begin(), action.entries.end(), [](const auto &e) {
                         return e.hint.empty() && e.value.find("$(") == S::npos &&
-                               (e.type == "REG_SZ" || e.type == "REG_BINARY" || e.type == "REG_DWORD");
+                               (e.type == "REG_SZ" || e.type == "REG_EXPAND_SZ" || e.type == "REG_BINARY" ||
+                                e.type == "REG_DWORD");
                     })) {
                     need(
                         out.profile_declarations.emplace(lower(action.name), alias_hash(k, out.assembly))

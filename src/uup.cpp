@@ -1507,6 +1507,11 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                     // A complete verified plain predecessor supplies recovery;
                     // the CSI record stays 1 and no n/ or r/ file is created.
                     registry.verify_carried_recovery_file(c, file, data, dict);
+                } else if (kind == 0) {
+                    // A complete (non-delta) payload, verified against the
+                    // manifest digest above, is stored plain: the factory
+                    // records it as 1 with no n/ or r/ recovery file.
+                    require(sidecar.empty() && flags == 1, "unexpected recovery data for a full payload");
                 } else {
                     require((kind == 1 || kind == 2) && !sidecar.empty(),
                             "unsupported BootRecovery payload without a verified delta: " + name);

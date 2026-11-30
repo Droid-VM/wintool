@@ -174,7 +174,9 @@ S CsiPaths::destination(const S &raw, const S &arch) const {
     if (dest.ends_with('/'))
         dest.pop_back();
     validate(dest);
-    need(permits(dest), "destination outside configured Windows roots: " + raw);
+    // Top-level system-drive directories that inbox components own.
+    const bool boot_root = macro == "runtime.bootdrive" && below(fold(dest), fold(S("/PerfLogs")));
+    need(boot_root || permits(dest), "destination outside configured Windows roots: " + raw);
     return dest;
 }
 std::map<S, S> CsiPaths::registry_macros(const S &arch) const {
