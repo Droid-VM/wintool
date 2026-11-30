@@ -679,10 +679,27 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
     pe.put(pe.dirs + 8 * 8, 4, gp);
     pe.put(pe.opt + 64, 4, 0);
     auto window = OffsetMap::window(from, changes, to);
-    for (auto [pos, d] : cli_window.entries())
-        window.add(pos, d);
-    if (!cli_window.entries().empty())
-        window.order();
+    if (!cli_window.entries().empty()) {
+        // MSDelta's combined rift (verified against Microsoft-serviced targets:
+        // a WinMD and an IL assembly): inside the target metadata only the CLR
+        // window counts, so section rifts there are dropped. Of the remaining
+        // section rifts only actual shift changes are kept; a boundary that
+        // repeats the previous shift would wrongly end the CLR window's last
+        // shift past the metadata.
+        const int64_t first = cli->directory[0], last = first + int64_t(cli->directory[1]);
+        OffsetMap merged;
+        std::optional<int64_t> previous;
+        for (auto [pos, d] : window.entries()) {
+            if ((pos >= first && pos < last) || previous == d)
+                continue;
+            merged.add(pos, d);
+            previous = d;
+        }
+        for (auto [pos, d] : cli_window.entries()) // metadata and IL method body anchors
+            merged.add(pos, d);
+        merged.order();
+        window = std::move(merged);
+    }
     return {std::move(pe.b), std::move(window)};
 }
 } // namespace psfx::detail
