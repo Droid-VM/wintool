@@ -93,20 +93,27 @@ Bytes encoded_string(const U16 &s) {
     put(b, 0, latin ? 1 : 2);
     return b;
 }
+// repdrvfs heaps hold every referenced item once per reference, laid out in
+// reference order with each block before the items it references (a property
+// definition, then its qualifier strings; an array, then its elements).
+// Windows rejects classes whose heaps are laid out otherwise, so the writer
+// reproduces that layout: no string sharing, blocks reserved first.
 struct Heap {
     Bytes b;
-    std::map<U16, uint32_t> strings;
     uint32_t string(const U16 &s) {
-        auto [it, fresh] = strings.emplace(s, uint32_t(b.size()));
-        if (fresh) {
-            auto e = encoded_string(s);
-            b.insert(b.end(), e.begin(), e.end());
-        }
-        return it->second;
+        auto off = uint32_t(b.size());
+        auto e = encoded_string(s);
+        b.insert(b.end(), e.begin(), e.end());
+        return off;
     }
     uint32_t blob(View data) {
         auto off = uint32_t(b.size());
         b.insert(b.end(), data.begin(), data.end());
+        return off;
+    }
+    uint32_t reserve(size_t n) {
+        auto off = uint32_t(b.size());
+        b.resize(b.size() + n);
         return off;
     }
 };
@@ -200,13 +207,18 @@ Bytes write_value(uint32_t type, const Value &v, Heap &heap) {
     auto base = type & ~(array_flag | override_flag);
     if (type & array_flag) {
         need(v.kind == Value::list, "array value expected");
+        // The array block first, then what its elements reference.
+        const size_t size = 4 + size_t(value_size(base)) * v.items.size();
+        auto at = heap.reserve(size);
         Bytes items;
         put32(items, uint32_t(v.items.size()));
         for (const auto &x : v.items) {
             auto e = write_value(base, x, heap);
             items.insert(items.end(), e.begin(), e.end());
         }
-        put32(out, heap.blob(items));
+        need(items.size() == size, "array layout");
+        std::copy(items.begin(), items.end(), heap.b.begin() + at);
+        put32(out, at);
         return out;
     }
     switch (base) {
@@ -362,6 +374,10 @@ Bytes write_class_part(const ClassPart &c) {
     Bytes table;
     for (const auto &p : c.properties) {
         auto pn = name_ref(p.name, heap);
+        // The definition block first, then the strings its qualifiers use.
+        Heap sizing;
+        const size_t size = 18 + write_qualifiers(p.qualifiers, sizing).size();
+        auto at = heap.reserve(size);
         auto pq = write_qualifiers(p.qualifiers, heap);
         Bytes def;
         put32(def, p.type);
@@ -370,8 +386,10 @@ Bytes write_class_part(const ClassPart &c) {
         put32(def, p.level);
         put32(def, uint32_t(4 + pq.size()));
         def.insert(def.end(), pq.begin(), pq.end());
+        need(def.size() == size, "property definition layout");
+        std::copy(def.begin(), def.end(), heap.b.begin() + at);
         put32(table, pn);
-        put32(table, heap.blob(def));
+        put32(table, at);
     }
     auto dv = write_defaults(c.state, c.slots, heap);
     Bytes body;
@@ -452,6 +470,8 @@ Bytes write_object(const EmbeddedObject &o) {
     body.insert(body.end(), server.begin(), server.end());
     body.insert(body.end(), ns.begin(), ns.end());
     for (const auto &[cls, methods] : o.parts) {
+        // Microsoft's embedded parameter class parts carry spare heap space;
+        // Windows reads exact-size parts too (boot-verified), so none is added.
         auto c = write_class_part(cls), m = write_method_part(methods);
         body.insert(body.end(), c.begin(), c.end());
         body.insert(body.end(), m.begin(), m.end());
@@ -462,15 +482,22 @@ Bytes write_object(const EmbeddedObject &o) {
     return out;
 }
 Bytes write_method_part(const std::vector<Method> &methods) {
+    // repdrvfs lays each method out contiguously: its name, its qualifier set,
+    // the strings that set references, then the in and out objects. Strings
+    // are not shared between methods.
     Heap heap;
     Bytes table;
     for (const auto &m : methods) {
         auto name = heap.string(m.name);
+        Heap sizing;
+        const auto reserved = 4 + write_qualifiers(m.qualifiers, sizing).size();
+        auto q = heap.reserve(reserved);
         auto quals = write_qualifiers(m.qualifiers, heap);
         Bytes qs;
         put32(qs, uint32_t(4 + quals.size()));
         qs.insert(qs.end(), quals.begin(), quals.end());
-        auto q = heap.blob(qs);
+        need(qs.size() == reserved, "method qualifier layout");
+        std::copy(qs.begin(), qs.end(), heap.b.begin() + q);
         // An absent parameter set is a zero-length object, never 0xffffffff
         // (repdrvfs-written records always reference an object).
         uint32_t refs[2]{};

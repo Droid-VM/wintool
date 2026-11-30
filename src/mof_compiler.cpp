@@ -628,9 +628,7 @@ class Compiler {
                    propagated.begin();
         };
         std::stable_sort(first.begin(), first.end(), [&](auto &a, auto &b) { return rank(a) < rank(b); });
-        if (update)
-            std::stable_sort(rest.begin(), rest.end(),
-                             [](auto &a, auto &b) { return folded(a.name) < folded(b.name); });
+        (void)update; // updates keep MOF order too (byte-identical to repdrvfs records)
         first.insert(first.end(), rest.begin(), rest.end());
         return first;
     }
