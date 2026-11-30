@@ -636,9 +636,15 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
         auto md = uint32_t(pe.get(header + 8, 4)), size = uint32_t(pe.get(header + 12, 4));
         // Nonlinear table/heap moves have their own signed target file offsets;
         // the native section rift alone need not map the old metadata root.
-        need(size && uint64_t(cli->directory[0]) + cli->directory[1] <= target_size &&
-                 (cli->mapped || to.map(changes.map(md)) == cli->directory[0]),
+        need(size && uint64_t(cli->directory[0]) + cli->directory[1] <= target_size,
              "incompatible managed PE mapping");
+        // An unmapped layout whose metadata root moved apart from the section
+        // rift (a satellite assembly whose managed resources grew): the window
+        // follows the metadata root itself (verified by the target digest).
+        if (!cli->mapped && to.map(changes.map(md)) != cli->directory[0]) {
+            const int64_t at = cli->directory[0];
+            cli_window.add(at, int64_t(pe.offset(md, size)) - at);
+        }
         const auto cli_flags = pe.get(header + 16, 4);
         bool metadata_only = !has_code && !pe.get(pe.opt + 16, 4) && !(cli_flags & 0x10) &&
                              !pe.get(header + 20, 4) && !pe.get(header + 64, 8);
@@ -681,16 +687,20 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
     auto window = OffsetMap::window(from, changes, to);
     if (!cli_window.entries().empty()) {
         // MSDelta's combined rift (verified against Microsoft-serviced targets:
-        // a WinMD and an IL assembly): inside the target metadata only the CLR
-        // window counts, so section rifts there are dropped. Of the remaining
-        // section rifts only actual shift changes are kept; a boundary that
-        // repeats the previous shift would wrongly end the CLR window's last
-        // shift past the metadata.
+        // WinMDs and an IL assembly): inside the target metadata only the CLR
+        // window counts, so section rifts there are dropped. Outside it, a rift
+        // stays when its shift changes or when it starts a target section (e.g.
+        // .rsrc after the metadata, which ends the CLR window's last shift);
+        // an RVA-rift boundary inside a section that repeats the previous shift
+        // is no rift at all.
         const int64_t first = cli->directory[0], last = first + int64_t(cli->directory[1]);
+        std::set<int64_t> section_starts;
+        for (auto [rva, d] : to.entries())
+            section_starts.insert(rva + d);
         OffsetMap merged;
         std::optional<int64_t> previous;
         for (auto [pos, d] : window.entries()) {
-            if ((pos >= first && pos < last) || previous == d)
+            if ((pos >= first && pos < last) || (previous == d && !section_starts.contains(pos)))
                 continue;
             merged.add(pos, d);
             previous = d;
