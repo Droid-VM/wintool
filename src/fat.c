@@ -107,6 +107,33 @@ int wt_fat_get(const char *name, void **data, size_t *size, size_t limit) {
     return 0;
 }
 
+// Bring one boot file on an existing ESP up to date (the boot file servicing
+// action). Identical files are left untouched; the result is read back.
+int wt_fat_sync(const char *name, const void *data, size_t size) {
+    if (wt_readonly() || !name || (!data && size) || size > (64U << 20))
+        return FR_INVALID_PARAMETER;
+    void *old = NULL;
+    size_t old_len = 0;
+    int rc = wt_fat_get(name, &old, &old_len, 64U << 20);
+    if (!rc && old_len == size && (!size || !memcmp(old, data, size))) {
+        free(old);
+        return 0;
+    }
+    free(old);
+    if (rc && rc != FR_NO_FILE)
+        return rc;
+    rc = put_file(name, data, size, FA_CREATE_ALWAYS);
+    if (rc)
+        return rc;
+    void *check = NULL;
+    size_t check_len = 0;
+    rc = wt_fat_get(name, &check, &check_len, 64U << 20);
+    if (!rc && (check_len != size || (size && memcmp(check, data, size))))
+        rc = FR_DISK_ERR;
+    free(check);
+    return rc;
+}
+
 // Refresh only a declared transport in an existing private disk overlay.
 // Refuse to overwrite a third-party boot file. The BCD is never opened for writing.
 int wt_fat_refresh_transport(const char *file, const void *previous, size_t old_size, const void *image,

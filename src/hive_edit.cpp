@@ -119,7 +119,7 @@ struct HiveEdit::Impl {
     size_t changes = 0;
     std::map<std::string, hive_node_h> moved;
     std::set<std::string> removed;
-    std::set<std::string> disable_recurse;
+    std::set<std::string> disable_recurse, disable_virtualization;
     std::set<std::string> keys;
     std::map<std::string, std::vector<uint8_t>> descriptors;
     std::map<std::pair<std::string, std::string>, HiveValue> wanted;
@@ -200,6 +200,13 @@ void HiveEdit::require_disable_recurse(const std::string &path) {
          "existing registry key lacks the recursive no-virtualization policy");
     impl->disable_recurse.insert(path);
 }
+void HiveEdit::require_disable_virtualization(const std::string &path) {
+    auto h = impl->h.get();
+    auto node = find(h, path);
+    int flags = node ? wt_hive_virtualization_flags(h, node) : -1;
+    need(flags >= 0 && (flags & 0x2), "existing registry key lacks the no-virtualization policy");
+    impl->disable_virtualization.insert(path);
+}
 void HiveEdit::ensure(const std::string &path) {
     auto h = impl->h.get();
     if (!find(h, path)) {
@@ -240,6 +247,21 @@ void HiveEdit::retire_publisher_leaf(const std::string &guid,
         need(read(path, name) == value, "existing publisher differs from its signed registration");
     auto h = impl->h.get();
     sys(hivex_node_delete_child(h, find(h, path)) == 0, "retire previous generated event publisher");
+    impl->removed.insert(path);
+    ++impl->changes;
+}
+void HiveEdit::retire_versioned_key(const std::string &path, const std::set<std::string> &names) {
+    need(has_key(path) && children(path).empty(), "refusing to retire a nonleaf versioned key");
+    std::set<std::string> present;
+    for (auto name : values(path)) {
+        for (auto &c : name)
+            if (c >= 'A' && c <= 'Z')
+                c += 32;
+        present.insert(name);
+    }
+    need(present == names, "superseded key differs from its signed registration");
+    auto h = impl->h.get();
+    sys(hivex_node_delete_child(h, find(h, path)) == 0, "retire superseded versioned key");
     impl->removed.insert(path);
     ++impl->changes;
 }
@@ -386,6 +408,11 @@ std::vector<uint8_t> HiveEdit::finish() const {
         auto node = find(verify.get(), path);
         need(node && wt_hive_virtualization_flags(verify.get(), node) == 0xa,
              "registry key virtualization policy lost during commit");
+    }
+    for (const auto &path : impl->disable_virtualization) {
+        auto node = find(verify.get(), path);
+        int flags = node ? wt_hive_virtualization_flags(verify.get(), node) : -1;
+        need(flags >= 0 && (flags & 0x2), "registry key virtualization policy lost during commit");
     }
     for (const auto &[loc, value] : impl->wanted)
         need(get(verify.get(), find(verify.get(), loc.first), loc.second) == value,

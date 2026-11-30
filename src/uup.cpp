@@ -1318,7 +1318,12 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
     std::set<S> labels;
     size_t total = 0;
     for (auto &c : payload.components) {
-        if (!c.other_actions.empty() || c.specialize_policy) {
+        // Advanced installers run only when a component is installed (becomes
+        // live). A staged component is only added to the component store, so
+        // its declarations need no native installer until it is enabled.
+        const bool may_install =
+            intent == CbsIntent::install && payload.live_components.contains(c.identity);
+        if (may_install && (!c.other_actions.empty() || c.specialize_policy)) {
             S missing;
             for (const auto &kind : c.other_actions)
                 missing += (missing.empty() ? "" : ", ") + kind;
@@ -1440,7 +1445,8 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
             }
             if (file.mutable_system_data) {
                 trial.versioned_file(c.identity, file.name, data, sd);
-                trial.check_mutable_template(c.identity, lowercase(file.name), sd);
+                trial.check_mutable_template(c.identity, lowercase(file.name), sd,
+                                             trial.destination(file.destination, c.assembly.arch));
             } else if (nested) {
                 if (!dest.empty())
                     trial.put(c.identity, file.name, dest, data, sd);
@@ -1514,6 +1520,8 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
         if (!c.driver_inf.empty() && active.contains(c.identity))
             registry.verify_driver(c);
         registry.stage_content(c, file_flags);
+        if (active.contains(c.identity) && c.inherited_xml.contains("bfsvc"))
+            trial.service_boot_files();
     }
     for (const auto &c : payload.components) {
         auto [it, fresh] = prior.emplace(c.identity, c.identity);

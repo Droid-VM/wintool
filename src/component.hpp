@@ -132,9 +132,20 @@ struct CbsComponent {
     std::string retained_network_provider;
     std::string retained_security_provider;
     std::set<std::string> registered_mofs;
+    // MOF/MFL sources (normalized lowercase destination, file) that this
+    // component projects and declares for compilation. They are retained
+    // only when the signed predecessor projected byte-identical sources.
+    std::vector<std::pair<std::string, std::string>> retained_mofs;
     std::string classic_counter_ini;
     std::array<uint8_t,32> classic_counter_declaration{};
     std::optional<WcmContract> wcm;
+    // A WCM configuration the native compiler does not model. It is retained
+    // only when equal to the registered predecessor's: the compiled schema
+    // is then re-keyed to this version (registry_txn apply()).
+    bool opaque_wcm = false;
+    // <appxRegistration/> of an inbox app: its versioned InboxApplications key
+    // replaces the predecessor's; AppX registers it from that list at logon.
+    bool appx_inbox = false;
     std::map<std::string, uint32_t> transform_versions;
     std::set<std::string> other_actions;
     uint32_t version_index_flags = 0;
@@ -190,6 +201,14 @@ bool same_active_time_zone(std::span<const uint8_t> previous, std::span<const ui
 bool manifest_projects_file(std::span<const uint8_t> manifest, const std::string &store,
                             const std::string &file, const std::string &destination,
                             std::span<const uint8_t> image,const std::string &arch="arm64");
+// The signed SHA-256 (base64) of the single <file> named `file` that the
+// manifest projects to `destination` (both lowercase, WBEM macros normalized).
+std::optional<std::string> manifest_wbem_digest(std::span<const uint8_t> manifest,
+                                                const std::string &file, const std::string &destination);
+// The start attribute of the manifest's serviceData for `service` (case-insensitive), if unique.
+std::optional<std::string> declared_service_start(std::span<const uint8_t> manifest, const std::string &service);
+// InboxApplications subkey name -> lowercase value names declared by the manifest.
+std::map<std::string, std::set<std::string>> inbox_app_keys(std::span<const uint8_t> manifest);
 bool same_mutable_file(std::span<const uint8_t> manifest, const CsiIdentity &owner,
                        const ComponentFile &updated);
 bool same_registered_file(std::span<const uint8_t> manifest,const CsiIdentity &owner,

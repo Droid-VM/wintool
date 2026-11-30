@@ -700,10 +700,13 @@ RegisteredTask canonical_task(xmlNode *n) {
              handler && !handler->properties && xmlChildElementCount(handler) >= 1 &&
              xmlChildElementCount(handler) <= 2 && (is(handler, "ComHandler") || is(handler, "Exec")),
          "unrecognized retained task action");
+    // A retained task may run as any principal: check_canonical_task() requires
+    // the target's registration, including the persisted principal and action
+    // context, to match the authenticated base image and the signed XML hash.
     t.principal = attr(principal, "id");
-    need((t.principal == "LocalSystem" || t.principal == "System" || t.principal == "SYSTEM") &&
-             value(principal, "UserId") == "S-1-5-18" && attr(actions, "Context") == t.principal,
-         "retained COM task is not bound to the declared system principal");
+    need(name(t.principal) && attr(actions, "Context") == t.principal &&
+             (one(principal, "UserId", false) || one(principal, "GroupId", false)),
+         "retained task is not bound to its declared principal");
     for (auto k = xmlFirstElementChild(reg); k; k = xmlNextElementSibling(k)) {
         S label(reinterpret_cast<const char *>(k->name));
         const std::set<S> allowed{"URI",  "Author",  "Source",       "Description", "SecurityDescriptor",
@@ -737,10 +740,19 @@ RegisteredTask canonical_task(xmlNode *n) {
         else
             plain(handler, 1);
     } else {
-        // Only retain a direct, argument-free native executable. Actions with
-        // arguments, working directories, or other bindings need their own proof.
-        plain(handler, 1);
+        // A native System32 executable. Arguments and the working directory are
+        // compared with the persisted action record by verify_actions().
+        for (auto k = xmlFirstElementChild(handler); k; k = xmlNextElementSibling(k)) {
+            S label(reinterpret_cast<const char *>(k->name));
+            need((label == "Command" || label == "Arguments" || label == "WorkingDirectory") &&
+                     is(k, label.c_str()) && !k->properties && !xmlChildElementCount(k),
+                 "unknown task executable field");
+        }
         t.command = value(handler, "Command");
+        if (one(handler, "Arguments", false))
+            t.arguments = value(handler, "Arguments");
+        if (one(handler, "WorkingDirectory", false))
+            t.working_directory = value(handler, "WorkingDirectory");
         auto path = t.command;
         for (auto &c : path)
             if (c >= 'A' && c <= 'Z')
@@ -800,7 +812,7 @@ void verify_actions(const B &b, const RegisteredTask &t) {
     need(num(2) == 0x6666 && num(4) == 0, "unexpected task action type or ID");
     text(t.command);
     text(t.arguments);
-    text("");
+    text(t.working_directory);
     need(num(2) == 0 && pos == b.size(), "unexpected version 3 action flags or additional task actions");
 }
 void verify_triggers(const B &b, const RegisteredTask &t) {

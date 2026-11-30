@@ -352,6 +352,14 @@ HiveValue registry_data(const RegistryEntry &e, const std::map<S, S> &runtime) {
             bytes.resize(bytes.size() + 2);
             return {7, std::move(bytes)};
         }
+        // Without quotes the whole (expanded) value is one element, e.g. a
+        // $(runtime.system32)\module.dll path.
+        if (!s.empty() && s.front() != '"' && s.find('"') == S::npos && s.size() <= 32767 &&
+            std::none_of(s.begin(), s.end(), [](unsigned char c) { return c < 32; })) {
+            bytes = reg_utf16(s);
+            bytes.resize(bytes.size() + 2);
+            return {7, std::move(bytes)};
+        }
         // CBS serializes a REG_MULTI_SZ as comma-separated quoted elements.
         for (size_t p = 0; p < s.size();) {
             need(s[p++] == '"', "unquoted CBS multi-string");

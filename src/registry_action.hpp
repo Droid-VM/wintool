@@ -15,6 +15,7 @@ struct RegistryKeyAction {
     std::vector<RegistryEntry> entries;
     std::string security;
     bool disable_recurse = false;
+    bool disable_virtualization = false;
     bool require_existing_owner = false;
     bool shared_provider_order = false;
     bool retain_local_admin_acl = false;

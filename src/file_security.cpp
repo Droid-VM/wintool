@@ -271,7 +271,10 @@ std::vector<uint8_t> borrowed_directory_security_descriptor(S text) {
     return descriptor(text, false, {}, false, true);
 }
 std::vector<uint8_t> existing_directory_security_descriptor(S text, std::span<const uint8_t> previous) {
-    need(!previous.empty() && text.find("D:") != text.npos, "expected an existing directory DACL");
+    // An owner/group-only descriptor keeps the directory's existing DACL.
+    need(!previous.empty() &&
+             (text.find("D:") != text.npos || text.starts_with("O:") || text.starts_with("G:")),
+         "expected an existing directory DACL");
     return descriptor(text, false, previous, false, true);
 }
 std::vector<uint8_t> service_security_descriptor(S text, std::span<const uint8_t> previous) {

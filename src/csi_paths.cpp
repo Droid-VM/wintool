@@ -53,7 +53,9 @@ CsiPaths CsiPaths::canonical() {
                   {"runtime.fonts", "/Windows/Fonts"},
                   {"runtime.help", "/Windows/Help"},
                   {"runtime.programfiles", "/Program Files"},
+                  {"runtime.programfilesx86", "/Program Files (x86)"},
                   {"runtime.commonfiles", "/Program Files/Common Files"},
+                  {"runtime.commonfilesx86", "/Program Files (x86)/Common Files"},
                   {"runtime.programdata", "/ProgramData"},
                   {"runtime.startmenu", "/ProgramData/Microsoft/Windows/Start Menu"},
                   {"runtime.documentssettings", "/Users"},
@@ -115,6 +117,11 @@ CsiPaths CsiPaths::installed(const HiveEdit &h) {
           std::tuple{"runtime.commonfiles", "CommonFilesDir", "CommonFilesDir (x86)"}}) {
         record(out.native, label, value(cv, native));
         record(out.wow, label, value(cv, x86));
+    }
+    // The explicit x86 locations are the same in both views.
+    for (auto *view : {&out.native, &out.wow}) {
+        record(*view, "runtime.programfilesx86", value(cv, "ProgramFilesDir (x86)"));
+        record(*view, "runtime.commonfilesx86", value(cv, "CommonFilesDir (x86)"));
     }
     auto add_var = [&](const S &k, const S &v) {
         auto g = guest(v);

@@ -16,6 +16,7 @@ int wt_fat_open(void);
 int wt_fat_dir(const char *name);
 int wt_fat_put(const char *name, const void *data, size_t size);
 int wt_fat_close(void);
+int wt_fat_sync(const char *name, const void *data, size_t size);
 int wt_fat_refresh_transport(const char *file,const void *previous,size_t old_size,
                              const void *image,size_t size);
 int wt_project_file(const char *store_dir, const char *name, const char *dest_dir, const char *dest_name,

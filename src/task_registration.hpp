@@ -8,7 +8,7 @@
 
 struct RegisteredTask {
     enum class SystemTrigger { none, boot_states, logon_state, expired_time } system_trigger{};
-    std::string uri, principal, command, module, arguments, sddl;
+    std::string uri, principal, command, module, arguments, working_directory, sddl;
     std::string subscription, event_id, callback_dll, callback_export;
     std::string com_class, com_data;
     bool monthly_maintenance = false;

@@ -1311,6 +1311,20 @@ void append_declaration(S &text, xmlNode *node, const CsiIdentity *relative = nu
                 else
                     val = val == relative->version ? "relative" : "literal:" + val;
             }
+            // A category reference at the OS version (10.0.build.revision) of
+            // an assembly with its own ABI major/minor (e.g. Common Controls
+            // 6.0.build.revision) follows the owner's build and revision.
+            if (relative && !a->ns && xmlStrEqual(a->name, BAD_CAST "version") && is(n, asm3, "id") &&
+                is(n->parent, asm3, "categoryMembership") && val.starts_with("10.0.") &&
+                !relative->version.starts_with("10.0.")) {
+                auto tail = [](const S &v) {
+                    auto first = v.find('.');
+                    auto second = first == S::npos ? S::npos : v.find('.', first + 1);
+                    return second == S::npos ? S{} : v.substr(second);
+                };
+                if (!tail(val).empty() && tail(val) == tail(relative->version))
+                    val = "relative-os";
+            }
             if (!a->ns &&
                 (xmlStrEqual(a->name, BAD_CAST "type") || xmlStrEqual(a->name, BAD_CAST "base") ||
                  xmlStrEqual(a->name, BAD_CAST "ref"))) {
@@ -1693,8 +1707,17 @@ std::optional<WcmContract> schema_contract(xmlNode *root) {
 } // namespace
 namespace {
 bool read_transform(xmlNode *n, std::map<S, uint32_t> &result) {
-    if (!is(n, asm3, "Transforms") || !only_attrs(n, {"Id", "SettingsVersion"}) || n->children)
+    if (!is(n, asm3, "Transforms") || !only_attrs(n, {"Id", "SettingsVersion"}))
         return false;
+    // A transform may name its plugins. CSI runs them only when SettingsVersion
+    // increases, which is what the caller compares with the predecessor.
+    for (auto c = n->children; c; c = c->next) {
+        if (c->type == XML_TEXT_NODE && xmlIsBlankNode(c))
+            continue;
+        if (!is(c, asm3, "TransformInvoke") || !only_attrs(c, {"Plugin"}) || c->children ||
+            !service_name(attr(c, "Plugin")))
+            return false;
+    }
     S name = attr(n, "Id"), ver = attr(n, "SettingsVersion");
     uint32_t num = 0;
     auto [at, ec] = std::from_chars(ver.data(), ver.data() + ver.size(), num);
@@ -3134,6 +3157,87 @@ bool manifest_projects_file(std::span<const uint8_t> raw, const S &store, const 
            take(xmlNodeGetContent(unique(h, sig, "DigestValue"))) ==
                reinterpret_cast<const char *>(encoded);
 }
+namespace {
+// $(runtime.system32)\wbem\ and $(runtime.wbem)\ name the same directory.
+S wbem_path(S path) {
+    path = lower(path);
+    constexpr std::string_view sys = "$(runtime.system32)\\wbem\\";
+    if (path.starts_with(sys))
+        path = "$(runtime.wbem)\\" + path.substr(sys.size());
+    return path;
+}
+} // namespace
+namespace {
+constexpr std::string_view inbox_root =
+    "hkey_local_machine\\software\\microsoft\\windows\\currentversion\\appx\\appxalluserstore\\inboxapplications\\";
+std::map<S, std::set<S>> inbox_keys(xmlNode *root) {
+    std::map<S, std::set<S>> out;
+    for (auto g = xmlFirstElementChild(root); g; g = xmlNextElementSibling(g)) {
+        if (!is(g, asm3, "registryKeys"))
+            continue;
+        for (auto k = xmlFirstElementChild(g); k; k = xmlNextElementSibling(k)) {
+            auto name = attr(k, "keyName");
+            if (!is(k, asm3, "registryKey") || !lower(name).starts_with(inbox_root))
+                continue;
+            auto leaf = name.substr(inbox_root.size());
+            need(!leaf.empty() && leaf.find('\\') == S::npos && !out.contains(leaf),
+                 "invalid inbox application registration");
+            auto &values = out[leaf];
+            for (auto v = xmlFirstElementChild(k); v; v = xmlNextElementSibling(v))
+                if (is(v, asm3, "registryValue"))
+                    values.insert(lower(attr(v, "name")));
+        }
+    }
+    return out;
+}
+} // namespace
+std::optional<S> declared_service_start(std::span<const uint8_t> raw, const S &service) {
+    auto doc = document(raw, true);
+    std::optional<S> found;
+    unsigned count = 0;
+    auto visit = [&](auto &self, xmlNode *n, unsigned depth) -> void {
+        if (depth > 16)
+            return;
+        for (auto c = xmlFirstElementChild(n); c; c = xmlNextElementSibling(c)) {
+            if (is(c, asm3, "serviceData") && lower(attr(c, "name")) == lower(service)) {
+                ++count;
+                found = lower(attr(c, "start"));
+            }
+            self(self, c, depth + 1);
+        }
+    };
+    visit(visit, xmlDocGetRootElement(doc.get()), 0);
+    if (count != 1)
+        return {};
+    return found;
+}
+std::map<S, std::set<S>> inbox_app_keys(std::span<const uint8_t> raw) {
+    auto doc = document(raw, true);
+    return inbox_keys(xmlDocGetRootElement(doc.get()));
+}
+std::optional<S> manifest_wbem_digest(std::span<const uint8_t> raw, const S &file, const S &destination) {
+    auto doc = document(raw, true);
+    auto root = xmlDocGetRootElement(doc.get());
+    xmlNode *member = nullptr;
+    for (auto n = xmlFirstElementChild(root); n; n = xmlNextElementSibling(n))
+        if (is(n, asm3, "file") && lower(attr(n, "name")) == file &&
+            wbem_path(attr(n, "destinationPath")) == destination) {
+            if (member)
+                return {};
+            member = n;
+        }
+    if (!member)
+        return {};
+    auto h = unique(member, asm2, "hash", false);
+    auto tr = h ? unique(unique(h, sig, "Transforms", false), sig, "Transform", false) : nullptr;
+    if (!tr || attr(tr, "Algorithm") != "urn:schemas-microsoft-com:HashTransforms.Identity" ||
+        attr(unique(h, sig, "DigestMethod"), "Algorithm") != S(sig) + "sha256")
+        return {};
+    auto value = take(xmlNodeGetContent(unique(h, sig, "DigestValue")));
+    if (value.size() != 44)
+        return {};
+    return value;
+}
 bool same_active_time_zone(std::span<const uint8_t> previous, std::span<const uint8_t> updated,
                            const CsiIdentity &old, const CsiIdentity &next, const S &name) {
     if (name.empty() || name.size() > 128 || name.find_first_of("/\\:$") != S::npos)
@@ -3422,8 +3526,11 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
             const auto flags = attr(f, "Flags"), source = lower(attr(f, "Source"));
             const bool boot_service = only_attrs(f, {"Flags", "Source"}) && !xmlChildElementCount(f) &&
                 (flags == "16" || flags == "17") &&
-                source == "$(runtime.windows)\boot" &&
-                out.assembly.arch == "arm64" &&
+                source == "$(runtime.windows)\\boot" &&
+                // The x86 PCAT boot manager components declare the same action:
+                // it services this image's boot environment, whatever the owner.
+                (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86" ||
+                 out.assembly.arch == "x86") &&
                 out.assembly.token == "31bf3856ad364e35";
             if (boot_service || !out.efi_transports.empty()) {
                 out.inherited_xml["bfsvc"] = alias_hash(f, out.assembly);
@@ -3449,6 +3556,13 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
             record_staged(f, out);
             if (auto strings = unique(root, asm3, "localization", false))
                 record_staged(strings, out);
+            continue;
+        }
+        if (is(f, asm3, "configuration") && !out.wcm &&
+            (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86") &&
+            unique(root, asm3, "configuration") == f) {
+            out.opaque_wcm = true;
+            out.inherited_xml["configuration"] = alias_hash(f, out.assembly);
             continue;
         }
         if (is(f, asm3, "languageCategory") && only_attrs(f, {"discoverable"}) &&
@@ -3605,11 +3719,48 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                 continue;
             }
         }
+        // A MOF/MFL source that this component projects into the WBEM
+        // directory (or one locale subdirectory of it). It needs no new
+        // compilation when the registered predecessor compiled identical bytes;
+        // registry_txn compares both signed digests before retaining it.
+        if (is(f, asm3, "mof") && (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86") &&
+            only_attrs(f, {"name", "uninstallmof"}) && !xmlChildElementCount(f)) {
+            auto path = wbem_path(attr(f, "name"));
+            constexpr std::string_view wbem = "$(runtime.wbem)\\";
+            auto slash = path.rfind('\\');
+            S dir = path.substr(0, slash + 1), leaf = path.substr(slash + 1);
+            auto sub = path.starts_with(wbem) ? dir.substr(wbem.size()) : S("\\");
+            bool locale = sub.empty() || (sub.size() <= 86 && sub.ends_with('\\') &&
+                                          service_name(sub.substr(0, sub.size() - 1)));
+            bool owned = false;
+            for (auto n = xmlFirstElementChild(root); n; n = xmlNextElementSibling(n))
+                owned |= is(n, asm3, "file") && lower(attr(n, "name")) == leaf &&
+                         wbem_path(attr(n, "destinationPath")) == dir;
+            if (path.starts_with(wbem) && locale && service_name(leaf) &&
+                (leaf.ends_with(".mof") || leaf.ends_with(".mfl")) && owned &&
+                out.retained_mofs.size() < 64) {
+                out.retained_mofs.emplace_back(dir, leaf);
+                if (!out.inherited_xml.contains("mof")) {
+                    auto h = installer_groups_hash(root, "mof", out.assembly);
+                    need(h.has_value(), "missing signed MOF declarations");
+                    out.inherited_xml.emplace("mof", *h);
+                }
+                continue;
+            }
+        }
         if (is(f, asm3, "taskScheduler") && read_registered_tasks(f, out.tasks))
             continue;
         if (is(f, asm3, "memberships")) {
             bool understood = only_attrs(f, {}) && only_children(f, asm3, {"categoryMembership"});
             bool staged_membership = false;
+            // A membership without a native installer is accepted only when the
+            // complete signed memberships declaration equals the registered
+            // predecessor's (same_inherited_xml): its effect is then already
+            // present on the target. Any change still fails the transaction.
+            auto retain_unchanged = [&](size_t service_count) {
+                out.services.erase(out.services.begin() + service_count, out.services.end());
+                retain_memberships();
+            };
             for (auto m = xmlFirstElementChild(f); m && understood; m = xmlNextElementSibling(m)) {
                 auto service_count = out.services.size();
                 if (read_service_membership(m, out)) {
@@ -3707,8 +3858,8 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                     lower(attr(ident, "name")) != "microsoft.windows.categories" ||
                     lower(attr(ident, "publicKeyToken")) != "365143bb27e7ac8b" ||
                     attr(ident, "version") != "1.0.0.0") {
-                    understood = false;
-                    break;
+                    retain_unchanged(service_count);
+                    continue;
                 }
                 auto kind = lower(attr(ident, "typeName"));
                 if (kind == "servicingstackcomponent") {
@@ -3725,7 +3876,7 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                 else if (kind == "bootrecovery")
                     out.boot_recovery = true;
                 else
-                    understood = false;
+                    retain_unchanged(service_count);
             }
             if (!understood)
                 out.other_actions.insert("memberships");
@@ -3781,14 +3932,15 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                                {}};
             bool winhttp_resource = attr(i, "name") == "Microsoft.Windows.WinHTTP.Resources" &&
                                     winhttp_version(out.assembly, attr(i, "version"), "6.0.");
-            if (discover == "no" && (kind.empty() || lower(kind) == "prerequisite") &&
+            // resourceType="Resources" with language="*" names a satellite
+            // family, whether or not it is discoverable or ends in .Resources;
+            // apply() requires a localized winner for each installed language.
+            if ((discover == "no" || discover == "yes") && (kind.empty() || lower(kind) == "prerequisite") &&
                 lower(attr(f, "resourceType")) == "resources" && attr(i, "language") == "*" &&
                 out.assembly.language == "neutral" &&
                 (attr(i, "version") == out.assembly.version || winhttp_resource) &&
                 attr(i, "processorArchitecture") == out.assembly.arch &&
-                attr(i, "publicKeyToken") == out.assembly.token &&
-                (lower(attr(i, "name")) == lower(out.assembly.name) + ".resources" ||
-                 (service_name(attr(i, "name")) && lower(attr(i, "name")).ends_with(".resources"))) &&
+                attr(i, "publicKeyToken") == out.assembly.token && service_name(attr(i, "name")) &&
                 !xmlChildElementCount(i) &&
                 only_attrs(i, {"name", "language", "processorArchitecture", "publicKeyToken", "version",
                                "versionScope", "buildType"}) &&
@@ -3840,6 +3992,11 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
             if (valid && script)
                 continue;
         }
+        // Migration rules are read from the manifest by Windows Setup's
+        // migration engine during an upgrade; CBS never executes them when it
+        // installs a component. The signed manifest itself is stored as is.
+        if (is(f, asm3, "migration"))
+            continue;
         if (is(f, asm3, "imaging") && only_attrs(f, {}) && xmlChildElementCount(f) == 1 &&
             out.assembly.arch == "arm64" && out.assembly.name != "Microsoft-Windows-ServicingStack") {
             // A staged optional component does not enroll its callbacks in
@@ -3962,7 +4119,13 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                     continue;
                 }
                 auto security = unique(d, asm3, "securityDescriptor", false);
-                if (xmlChildElementCount(d) != (security ? 1U : 0U) ||
+                // Legacy WRP protection behaviour of the directory (see files).
+                auto protection = unique(d, asm3, "systemProtection", false);
+                if (protection && (!only_attrs(protection, {"behavior"}) || xmlChildElementCount(protection))) {
+                    out.other_actions.insert("directory_action");
+                    continue;
+                }
+                if (xmlChildElementCount(d) != (security ? 1U : 0U) + (protection ? 1U : 0U) ||
                     (security && (!only_attrs(security, {"name"}) || xmlChildElementCount(security) ||
                                   attr(security, "name").empty()))) {
                     out.other_actions.insert("directory_action");
@@ -4028,8 +4191,20 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                         "hkey_local_"
                         "machine\\system\\currentcontrolset\\control\\serviceprovider\\order" &&
                     xmlChildElementCount(k) > 0 && only_children(k, asm3, {"registryValue"});
+                // Non-recursive "Disable": the key itself must already carry
+                // REG_KEY_DONT_VIRTUALIZE (checked against the target hive).
+                const bool disable_virtualization =
+                    only_attrs(k, {"keyName", "perUserVirtualization"}) &&
+                    attr(k, "perUserVirtualization") == "Disable" &&
+                    lower(attr(k, "keyName")).starts_with("hkey_local_machine\\software\\");
+                // A shared key the component writes values into without taking
+                // ownership: no security of its own, otherwise an ordinary key.
+                const bool shared_values =
+                    !shared_order && only_attrs(k, {"keyName", "owner"}) && attr(k, "owner") == "false" &&
+                    xmlChildElementCount(k) > 0 && only_children(k, asm3, {"registryValue"});
                 if (!is(k, asm3, "registryKey") ||
-                    (!only_attrs(k, {"keyName"}) && !disable_recurse && !owned && !shared_order)) {
+                    (!only_attrs(k, {"keyName"}) && !disable_recurse && !owned && !shared_order &&
+                     !disable_virtualization && !shared_values)) {
                     out.other_actions.insert("registry_key_policy");
                     continue;
                 }
@@ -4048,6 +4223,7 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                     out.inherited_xml["registryKeys"] = alias_hash(f, out.assembly);
                 }
                 action.disable_recurse = disable_recurse;
+                action.disable_virtualization = disable_virtualization;
                 for (auto v = k->children; v; v = v->next) {
                     if (v->type != XML_ELEMENT_NODE)
                         continue;
@@ -4122,22 +4298,70 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
         }
         if (is(f, asm3, "Transforms") && read_transform(f, out.transform_versions))
             continue;
+        // Offline, AppX registration of an inbox app is its versioned
+        // InboxApplications entry (registryKeys); AppX registers the package
+        // from that list at logon. The factory image has no AppX repository.
+        if (is(f, asm3, "appxRegistration") && only_attrs(f, {}) && !xmlChildElementCount(f) &&
+            out.assembly.arch == "arm64") {
+            auto keys = inbox_keys(root);
+            if (keys.size() == 1 && keys.begin()->first.find("_" + out.assembly.version + "_") != S::npos) {
+                out.appx_inbox = true;
+                continue;
+            }
+        }
+        // Licensing: the component projects its XrML licenses into
+        // spp\tokens. Neither the factory nor the base image has a token
+        // store (spp\store\2.0\tokens.dat); sppsvc builds it from the
+        // projected licenses on first start, so nothing else is installed.
+        if (f->ns && xmlStrEqual(f->ns->href, BAD_CAST "urn:schemas-microsoft-com:spp:installer") &&
+            xmlStrEqual(f->name, BAD_CAST "sppInstaller") && !f->properties && !xmlChildElementCount(f)) {
+            bool licenses = false;
+            for (auto n = xmlFirstElementChild(root); n; n = xmlNextElementSibling(n))
+                licenses |= is(n, asm3, "file") &&
+                            lower(attr(n, "destinationPath")).starts_with("$(runtime.system32)\\spp\\tokens\\") &&
+                            lower(attr(n, "name")).ends_with(".xrm-ms");
+            if (licenses)
+                continue;
+        }
+        // Fusion activation-context flag; nothing is registered for it.
+        if (is(f, asm3, "noInheritable") && lower(out.assembly.type) == "win32" &&
+            only_attrs(f, {}) && !xmlChildElementCount(f))
+            continue;
         if (is(f, asm3, "deconstructionTool") && out.assembly.type == "dualModeDriver" &&
             only_attrs(f, {"version"}) && attr(f, "version") == "10.0.0.0" && !xmlChildElementCount(f))
             continue;
         if (is(f, asm3, "deployment") && (xmlChildElementCount(f) || !only_attrs(f, {})))
             out.other_actions.insert("deployment_policy");
         if (!is(f, asm3, "file")) {
+            // Declarative installers whose whole input is the declaration: an
+            // update that carries the registered predecessor's identical
+            // declaration (same_inherited_xml) needs no new installer run.
+            static const std::set<S> declarative{"application", "feature",           "SetupMpdwAI",
+                                                 "SecureBoot",  "HTTPAI",            "languageCategory",
+                                                 "satelliteCategory"};
+            const S tag = reinterpret_cast<const char *>(f->name);
+            if (declarative.contains(tag) && is(f, asm3, tag.c_str()) &&
+                (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86") &&
+                unique(root, asm3, tag.c_str()) == f) {
+                out.inherited_xml[tag] = alias_hash(f, out.assembly);
+                continue;
+            }
             if (!is(f, asm3, "assemblyIdentity") && !is(f, asm3, "deployment") &&
                 !is(f, asm3, "localization") && !is(f, asm3, "trustInfo"))
-                out.other_actions.insert(reinterpret_cast<const char *>(f->name));
+                out.other_actions.insert(tag);
             continue;
         }
+        // A writable system file: CSI keeps the signed template in the store
+        // and a separate working copy at the destination (never a hardlink).
+        auto plain_leaf = [](const S &s) {
+            return !s.empty() && s.size() <= 255 && s != "." && s != ".." && !s.ends_with('.') &&
+                   !s.ends_with(' ') && s.find_first_of("\\/:*?\"<>|") == S::npos &&
+                   std::all_of(s.begin(), s.end(), [](unsigned char c) { return c >= 32 && c < 127; });
+        };
         const bool system_data = attr(f, "writeableType") == "systemData" &&
-                                 !xmlHasProp(f, BAD_CAST "compress") && out.assembly.arch == "arm64" &&
-                                 lower(attr(f, "destinationPath")) == "$(runtime.drivers)\\etc\\" &&
-                                 lower(attr(f, "name")).ends_with(".sam") &&
-                                 service_name(attr(f, "name")) &&
+                                 !xmlHasProp(f, BAD_CAST "compress") &&
+                                 (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86") &&
+                                 !attr(f, "destinationPath").empty() && plain_leaf(attr(f, "name")) &&
                                  only_attrs(f, {"name", "destinationPath", "sourceName", "sourcePath",
                                                 "importPath", "writeableType"});
         if ((!system_data && !only_attrs(f, {"name", "destinationPath", "sourceName", "sourcePath",
@@ -4239,6 +4463,23 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                     continue;
                 }
             }
+            // Side-by-side (Fusion) activation data: the loader reads it from
+            // the stored manifest when it builds an activation context.
+            // Installing the assembly registers nothing for it.
+            const bool fusion_activation =
+                lower(out.assembly.type) == "win32" && child->ns &&
+                (xmlStrEqual(child->ns->href, BAD_CAST "urn:schemas-microsoft-com:asm.v1") ||
+                 xmlStrEqual(child->ns->href, BAD_CAST asm3)) &&
+                (xmlStrEqual(child->name, BAD_CAST "windowClass") ||
+                 xmlStrEqual(child->name, BAD_CAST "comClass") ||
+                 xmlStrEqual(child->name, BAD_CAST "typelib"));
+            if (fusion_activation)
+                continue;
+            // Legacy WRP protection behaviour. Offline, the file's protection
+            // is its declared security descriptor, applied on projection.
+            if (is(child, asm3, "systemProtection") && only_attrs(child, {"behavior", "perUserVirtualization"}) &&
+                !xmlChildElementCount(child))
+                continue;
             if (is(child, asm3, "infFile") && !xmlChildElementCount(child) && only_attrs(child, {}) &&
                 out.assembly.type == "dualModeDriver") {
                 need(!file.inf_file, "duplicate driver INF marker");
@@ -4274,8 +4515,8 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
         }
         file.descriptor = attr(unique(f, asm3, "securityDescriptor", false), "name");
         if (system_data) {
-            need(file.descriptor == "#MutableFileDefaultSecurityDescriptor" && file.links.empty() &&
-                     xmlChildElementCount(f) == 2, "unsupported mutable template metadata");
+            need(!file.descriptor.empty() && file.links.empty() && xmlChildElementCount(f) == 2,
+                 "unsupported mutable template metadata");
             file.mutable_system_data = true;
             file.mutable_declaration = alias_hash(f, out.assembly);
         }
@@ -4638,10 +4879,10 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
         out.version_index_flags |= 0x10;
     if (out.files.empty())
         out.version_index_flags |= 0x2000;
-    if (lower(out.assembly.type) == "win32") {
+    // A Win32 side-by-side assembly is installed by its store payload and its
+    // SideBySide winner (select_winner); it is never projected.
+    if (lower(out.assembly.type) == "win32")
         out.version_index_flags |= 0x400;
-        out.other_actions.insert("fusion_activation");
-    }
     return out;
 }
 

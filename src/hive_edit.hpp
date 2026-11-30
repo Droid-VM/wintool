@@ -3,6 +3,7 @@
 #include <memory>
 #include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <vector>
@@ -21,6 +22,8 @@ class HiveEdit {
     ~HiveEdit();
     bool has_key(const std::string &path) const;
     void require_disable_recurse(const std::string &path);
+    // The existing key must not be virtualized (REG_KEY_DONT_VIRTUALIZE).
+    void require_disable_virtualization(const std::string &path);
     void carry_driver_config(const std::string &old_repository, const std::string &new_repository,
                              const std::string &configuration);
     std::vector<std::string> children(const std::string &path, const std::string &with_value = {}) const;
@@ -32,6 +35,8 @@ class HiveEdit {
     void set(const std::string &path, const std::string &name, const HiveValue &value);
     void retire_publisher_leaf(const std::string &guid,
                                const std::map<std::string, HiveValue> &expected);
+    // Delete a superseded leaf key whose (lowercase) value names are exactly `names`.
+    void retire_versioned_key(const std::string &path, const std::set<std::string> &names);
     // Transfer the existing component-family index without rewriting all of
     // its immutable descendants. Only a one-child, value-free sibling is valid.
     void move_version_index(const std::string &old_name, const std::string &new_name);

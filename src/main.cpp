@@ -600,6 +600,7 @@ struct ServicingDisk::Impl {
     WmiBaseline *wmi_baseline = nullptr;
     TaskBaseline *task_baseline = nullptr;
     bool provision_new_esp=false;
+    bool boot_files = false;
     std::set<std::string> efi_files;
 
     std::optional<CsiPaths> paths;
@@ -859,8 +860,18 @@ void ServicingDisk::directory(const std::string &dir, std::span<const uint8_t> s
         if (part == "." || part == "..")
             throw std::runtime_error("invalid CSI directory traversal");
     TargetScope scope(impl->layout, !owned);
-    if (owned ? wt_make_csi_dir(dir.c_str(), security.data(), security.size(), uncompressed, attributes)
-              : wt_check_csi_dir(dir.c_str(), uncompressed, attributes))
+    bool resolved = owned ? !wt_make_csi_dir(dir.c_str(), security.data(), security.size(), uncompressed,
+                                             attributes)
+                          : !wt_check_csi_dir(dir.c_str(), uncompressed, attributes);
+    // CSI creates a declared directory it does not own when it is missing,
+    // with the security inherited from its parent; it never takes ownership.
+    if (!resolved && !owned && errno == ENOENT && security.empty()) {
+        readonly = false;
+        resolved = !wt_make_csi_dir(dir.c_str(), nullptr, 0, uncompressed, attributes);
+        readonly = true;
+        resolved = resolved && !wt_check_csi_dir(dir.c_str(), uncompressed, attributes);
+    }
+    if (!resolved)
         throw std::system_error(errno, std::generic_category(), "resolve CSI directory " + dir);
     if (owned && (uncompressed || attributes)) {
         readonly = true;
@@ -964,7 +975,21 @@ void ServicingDisk::verify_package_catalog(const std::string &package,
         throw std::runtime_error("catalog not enrolled: " + file);
     impl->trust->verify(file, bytes, it->second.first, it->second.second);
 }
+static void service_existing_boot_files();
+void ServicingDisk::service_boot_files() {
+    impl->boot_files = true;
+}
 void ServicingDisk::flush_catalogs() {
+    // Boot file servicing (bfsvc) runs once, after every component of the
+    // transaction has projected its \Windows\Boot files. A new ESP is built
+    // from those files after servicing, so only an existing one is updated.
+    if (impl->boot_files) {
+        if (!impl->provision_new_esp) {
+            TargetScope scope(impl->layout, false);
+            service_existing_boot_files();
+        }
+        impl->boot_files = false;
+    }
     if (!impl->trust)
         return;
     if (impl->trust->changed_pages()) {
@@ -1058,17 +1083,35 @@ bool ServicingDisk::member_projects_to(const std::string &component, const std::
     return !wt_same_ntfs_inode(("/Windows/WinSxS/" + component + "/" + file).c_str(),
                                (destination + "/" + file).c_str());
 }
+static bool template_leaf(const std::string &s) {
+    return !s.empty() && s.size() <= 255 && s != "." && s != ".." &&
+           s.find_first_of("\\/:*?\"<>|") == s.npos &&
+           std::all_of(s.begin(), s.end(), [](unsigned char c) { return c >= 32 && c < 127; });
+}
+std::vector<uint8_t> ServicingDisk::store_file_security(const std::string &component,
+                                                        const std::string &file) const {
+    if (!template_leaf(component) || component.find(' ') != component.npos || !template_leaf(file))
+        throw std::runtime_error("invalid component store file");
+    TargetScope scope(impl->layout, true);
+    std::vector<uint8_t> sd(65536);
+    int n = wt_file_descriptor(("/Windows/WinSxS/" + component + "/" + file).c_str(), sd.data(), sd.size());
+    if (n <= 0)
+        throw std::runtime_error("cannot read component store file security: " + component + "/" + file);
+    sd.resize(n);
+    return sd;
+}
 void ServicingDisk::check_mutable_template(const std::string &component, const std::string &file,
-                                          std::span<const uint8_t> sd) const {
-    auto leaf = [](const std::string &s) {
-        return !s.empty() && s.size() <= 255 &&
-               s.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") == s.npos;
-    };
-    if (!leaf(component) || !component.starts_with("arm64_") || !leaf(file) ||
-        !file.ends_with(".sam") || sd.empty())
+                                          std::span<const uint8_t> sd,
+                                          const std::string &working_dir) const {
+    if (!template_leaf(component) || component.find(' ') != component.npos ||
+        !(component.starts_with("arm64_") || component.starts_with("arm64.x86_")) || !template_leaf(file) ||
+        sd.empty() || !working_dir.starts_with("/") || working_dir.find_first_of(":\\") != working_dir.npos)
         throw std::runtime_error("invalid writable system template");
+    for (auto &p : fs::path(working_dir))
+        if (p == "." || p == "..")
+            throw std::runtime_error("invalid writable system template destination");
     const auto store = "/Windows/WinSxS/" + component + "/" + file;
-    const auto working = "/Windows/System32/drivers/etc/" + file;
+    const auto working = working_dir + "/" + file;
     TargetScope scope(impl->layout, true);
     std::vector<uint8_t> actual(65536);
     int n = wt_file_descriptor(store.c_str(), actual.data(), actual.size());
@@ -1246,7 +1289,8 @@ static void fatok(int r) {
     if (r)
         throw std::runtime_error("FatFs error " + std::to_string(r));
 }
-static void copy_boot_tree(const std::string &source, const std::string &dest, bool required, bool verify = false) {
+static void copy_boot_tree(const std::string &source, const std::string &dest, bool required, bool verify = false,
+                           bool sync = false) {
     struct Entry {
         std::string name;
         bool dir;
@@ -1302,10 +1346,77 @@ static void copy_boot_tree(const std::string &source, const std::string &dest, b
                     std::unique_ptr<void,decltype(&free)> hold(raw,free);
                     if(size!=bytes.size() || (size && memcmp(raw,bytes.data(),size)))
                         throw std::runtime_error("serviced EFI resource differs from Windows: "+rel);
-                }else fatok(wt_fat_put((dest + rel).c_str(), bytes.data(), bytes.size()));
+                } else if (sync)
+                    fatok(wt_fat_sync((dest + rel).c_str(), bytes.data(), bytes.size()));
+                else
+                    fatok(wt_fat_put((dest + rel).c_str(), bytes.data(), bytes.size()));
             }
         }
     }
+}
+// The bfsvc action on an existing boot environment: refresh the boot manager,
+// its resources and fonts from \Windows\Boot, and the removable-media fallback
+// loader when it is the Microsoft boot manager this ESP carried. The BCD store
+// is not modified. Without a BCD there is no boot environment to service.
+static void service_existing_boot_files() {
+    constexpr int fat_no_file = 4; // FR_NO_FILE
+    auto get = [](const char *p, Bytes &out) {
+        void *raw = nullptr;
+        size_t size = 0;
+        int rc = wt_fat_get(p, &raw, &size, 64U << 20);
+        std::unique_ptr<void, decltype(&free)> hold(raw, free);
+        if (!rc)
+            out.assign(static_cast<uint8_t *>(raw), static_cast<uint8_t *>(raw) + size);
+        return rc;
+    };
+    fatok(wt_fat_open());
+    try {
+        Bytes bcd, bootmgr;
+        int rc = get("EFI/Microsoft/Boot/BCD", bcd);
+        if (rc == fat_no_file) {
+            fatok(wt_fat_close());
+            return;
+        }
+        fatok(rc);
+        if (bcd.size() < 4096 || memcmp(bcd.data(), "regf", 4))
+            throw std::runtime_error("boot file servicing found an invalid BCD store");
+        fatok(get("EFI/Microsoft/Boot/bootmgfw.efi", bootmgr));
+        std::vector<std::string> fallbacks;
+        for (auto p : {"EFI/BOOT/BOOTAA64.EFI", "EFI/BOOT/BOOTX64.EFI"}) {
+            Bytes current;
+            rc = get(p, current);
+            if (rc == fat_no_file)
+                continue;
+            fatok(rc);
+            if (current == bootmgr)
+                fallbacks.push_back(p);
+        }
+        copy_boot_tree("/Windows/Boot/EFI", "EFI/Microsoft/Boot", true, false, true);
+        copy_boot_tree("/Windows/Boot/Fonts", "EFI/Microsoft/Boot/Fonts", false, false, true);
+        copy_boot_tree("/Windows/Boot/Resources", "EFI/Microsoft/Boot/Resources", false, false, true);
+        auto serviced = file_from_windows("/Windows/Boot/EFI/bootmgfw.efi");
+        for (const auto &p : fallbacks)
+            fatok(wt_fat_sync(p.c_str(), serviced.data(), serviced.size()));
+        Bytes after;
+        fatok(get("EFI/Microsoft/Boot/BCD", after));
+        if (after != bcd)
+            throw std::runtime_error("boot file servicing changed the BCD store");
+        fatok(wt_fat_close());
+    } catch (...) {
+        wt_fat_close();
+        throw;
+    }
+    // Independent readback through a new FAT mount.
+    fatok(wt_fat_open());
+    try {
+        copy_boot_tree("/Windows/Boot/EFI", "EFI/Microsoft/Boot", true, true);
+        copy_boot_tree("/Windows/Boot/Fonts", "EFI/Microsoft/Boot/Fonts", false, true);
+        copy_boot_tree("/Windows/Boot/Resources", "EFI/Microsoft/Boot/Resources", false, true);
+    } catch (...) {
+        wt_fat_close();
+        throw;
+    }
+    fatok(wt_fat_close());
 }
 static void install_boot(Wim &w, unsigned index, const Layout &l) {
     auto efi = file_from_windows("/Windows/Boot/EFI/bootmgfw.efi");

@@ -58,6 +58,8 @@ class ServicingDisk {
     void catalog_link(const std::string &package, const std::string &store_digest = {});
     void package_catalog(const std::string &package, std::span<const uint8_t> bytes);
     void verify_package_catalog(const std::string &package, std::span<const uint8_t> bytes) const;
+    // Request the boot file servicing (bfsvc) action; it runs in flush_catalogs().
+    void service_boot_files();
     void flush_catalogs();
     const CatalogBindings &catalog_bindings() const;
     void verify_catalog_bindings(const CatalogBindings &bindings) const;
@@ -66,8 +68,12 @@ class ServicingDisk {
     std::vector<uint8_t> read(const std::string &guest_path, size_t limit) const;
     bool member_projects_to(const std::string &component, const std::string &file,
                             const std::string &destination) const;
+    // The store template has `expected_security`, one link, and a separate
+    // (or absent) working copy in `working_dir` (a resolved guest directory).
     void check_mutable_template(const std::string &component, const std::string &file,
-                                std::span<const uint8_t> expected_security) const;
+                                std::span<const uint8_t> expected_security,
+                                const std::string &working_dir) const;
+    std::vector<uint8_t> store_file_security(const std::string &component, const std::string &file) const;
     std::vector<uint8_t> hive(const std::string &name) const;
     std::vector<uint8_t> default_user_hive() const;
     std::vector<std::vector<uint8_t>> wmi_mappings() const;

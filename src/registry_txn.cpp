@@ -692,6 +692,20 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         auto xml = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
         if (xml.size() >= 4 && !memcmp(xml.data(), "DCM\1", 4))
             xml = decode_manifest(dictionary, xml);
+        if (!c.retained_mofs.empty()) {
+            // The registered predecessor's MOF compilation is current only for
+            // byte-identical sources (equal signed digests in both manifests).
+            auto incoming = c.stored_manifest;
+            if (incoming.size() >= 4 && !memcmp(incoming.data(), "DCM\1", 4))
+                incoming = decode_manifest(dictionary, incoming);
+            for (const auto &[dir, leaf] : c.retained_mofs) {
+                auto before = manifest_wbem_digest(xml, leaf, dir), after = manifest_wbem_digest(incoming, leaf, dir);
+                if (!before || !after)
+                    throw std::runtime_error("MOF source is not a single signed WBEM member: " + leaf);
+                if (*before != *after)
+                    throw std::runtime_error("changed MOF needs compilation into the WMI repository: " + leaf);
+            }
+        }
         if (!c.profile_actions.empty()) {
             need(same_profile_declarations(xml, old, c),
                  "user or logon template declaration changed from predecessor");
@@ -724,9 +738,15 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                     }
                     if (!a.security.empty()) {
                         auto sd = c.file_sddl.find(a.security);
-                        need(sd != c.file_sddl.end() &&
-                                 matches_protected_registry_dacl(sd->second, p->security(t->key)),
-                             "profile key DACL differs from signed declaration");
+                        need(sd != c.file_sddl.end(), "unresolved profile key security");
+                        // A protected DACL-only descriptor is compared exactly.
+                        // Other forms (owner/group, auto-inherited) were applied by
+                        // the factory install of the identical predecessor
+                        // declaration (same_profile_declarations); nothing here
+                        // rewrites the template's security.
+                        if (sd->second.starts_with("D:P(") && sd->second.find(':', 2) == S::npos)
+                            need(matches_protected_registry_dacl(sd->second, p->security(t->key)),
+                                 "profile key DACL differs from signed declaration");
                     }
                 }
             }
@@ -1119,15 +1139,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                  "registered UI language does not match the language-pack sequence");
         }
         // A monthly update of the same offline OS does not run a setup
-        // upgrade/data migration. Preserve the declaration for future setup.
-        if (c.inherited_migration && installed_upgrade_migration(xml, old) != c.inherited_migration &&
-            !(c.data_migration && migration_accepts_previous(xml, old, *c.data_migration))) {
-            auto incoming = c.stored_manifest;
-            if (incoming.size() >= 4 && !memcmp(incoming.data(), "DCM\1", 4))
-                incoming = decode_manifest(dictionary, incoming);
-            need(additive_feature_migration(xml, incoming, old, c.assembly),
-                 "new or changed upgrade/data migration contract");
-        }
+        // upgrade/data migration, changed or not. The signed manifest keeps
+        // the declaration for a future Setup upgrade.
         if (!c.resource_aliases.empty())
             need(same_resource_aliases(xml, old, c), "new or changed localized resource family alias");
         if (c.mui_cache) {
@@ -1628,15 +1641,11 @@ RegistryTransaction::mutable_template_security(const CbsComponent &c, const Comp
              manifest_projects_file(xml, stem, name, folded(file.destination), bytes, old.arch),
          "mutable system template or policy differs from signed predecessor");
     // The writable descriptor belongs to the working copy, never the store.
-    // Both baseline and factory WIM use the protected WRP owner/group/DACL
-    // on the template without the audit SACL of a projected WRP system file.
-    auto def = c.file_sddl.find("WRP_FILE_DEFAULT_SDDL");
-    need(c.file_sddl.at(file.descriptor) == "O:SYG:SYD:AIS:" && def != c.file_sddl.end(),
-         "unsupported mutable template descriptor");
-    constexpr std::string_view audit = "S:(AU;FASA;0x000D0116;;;WD)";
-    need(def->second.ends_with(audit), "unrecognized WRP audit declaration for mutable template");
-    auto sd = file_security_descriptor(def->second.substr(0, def->second.size() - audit.size()));
-    impl->disk.check_mutable_template(stem, name, sd);
+    // The new store template takes the security CSI gave the registered
+    // predecessor's template (which has one link and its own working copy).
+    need(c.file_sddl.contains(file.descriptor), "unresolved mutable template descriptor");
+    auto sd = impl->disk.store_file_security(stem, name);
+    impl->disk.check_mutable_template(stem, name, sd, impl->disk.destination(file.destination, c.assembly.arch));
     return sd;
 }
 void RegistryTransaction::verify_carried_recovery_file(const CbsComponent &c, const ComponentFile &file,
@@ -2492,6 +2501,34 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                         "service start was not overridable in its predecessor");
                     retain_start = true;
                 }
+            } else if (existed && !driver) {
+                // CSI applies a service's declared start type as a default.
+                // An update keeps the configured start type unless the
+                // configured value is the predecessor's default and the
+                // default itself changed (the factory image keeps
+                // TrustedInstaller at automatic over its "demand" default).
+                auto configured = sys.read(key, "Start");
+                auto winner = impl->previous_winners.find(c.identity);
+                if (configured && *configured != reg_dword(svc.start) && winner != impl->previous_winners.end()) {
+                    need(number(configured) <= 4 && previous_type == reg_dword(svc.type) &&
+                             sys.read(key, "ImagePath") == HiveValue{2, reg_utf16(svc.command)},
+                         "configured service changed identity");
+                    auto prior = c.assembly;
+                    prior.version = winner->second;
+                    auto stem = prior.store_name();
+                    verify_registered_components(
+                        [&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem}, dictionary);
+                    auto old = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
+                    if (old.size() >= 4 && !memcmp(old.data(), "DCM\1", 4))
+                        old = decode_manifest(dictionary, old);
+                    auto incoming = c.stored_manifest;
+                    if (incoming.size() >= 4 && !memcmp(incoming.data(), "DCM\1", 4))
+                        incoming = decode_manifest(dictionary, incoming);
+                    auto before = declared_service_start(old, svc.name),
+                         after = declared_service_start(incoming, svc.name);
+                    need(before && after, "service start default is not declared once");
+                    retain_start = *before == *after;
+                }
             }
             if (!retain_start)
                 sys.set(key, "Start", reg_dword(svc.start));
@@ -2920,6 +2957,47 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                            {string_type, reg_utf16(*builtin)});
         }
     }
+    if (c.opaque_wcm) {
+        // The signed configuration equals the registered predecessor's
+        // (inherited_xml), so its compiled schema is current. CSI keys the
+        // compiled family by version: move it to this version.
+        auto &schema = impl->state("SCHEMA").edit;
+        const auto &id = c.assembly;
+        need(id.type.empty() && id.type_name.empty() && !id.language.empty() && !id.scope.empty(),
+             "unsupported WCM assembly identity");
+        const S wcm_arch = id.arch == "arm64.x86" ? "x86" : id.arch;
+        const S pre = "wcm://" + id.name + "?version=",
+                post = "&language=" + id.language + "&processorArchitecture=" + wcm_arch +
+                       "&publicKeyToken=" + id.token + "&versionScope=" + id.scope + "&scope=allUsers";
+        S before, version;
+        for (const auto &k : schema.children("")) {
+            if (k.size() <= pre.size() + post.size() || !folded(k).starts_with(folded(pre)) ||
+                !folded(k).ends_with(folded(post)))
+                continue;
+            need(before.empty(), "ambiguous registered WCM family");
+            before = k;
+            version = k.substr(pre.size(), k.size() - pre.size() - post.size());
+        }
+        need(!before.empty() && version.size() <= 32 &&
+                 std::count(version.begin(), version.end(), '.') == 3 &&
+                 version.find_first_not_of("0123456789.") == S::npos,
+             "no matching compiled WCM predecessor");
+        constexpr uint32_t string_type = 0x1000000c;
+        const S meta = before + "\\metadata";
+        need(schema.read(meta, "@version") == HiveValue{string_type, reg_utf16(version)},
+             "inconsistent compiled WCM identity");
+        if (version != id.version) {
+            auto prior = impl->previous_winners.find(c.identity);
+            need(prior != impl->previous_winners.end() && prior->second == version,
+                 "compiled WCM schema does not belong to the verified predecessor");
+            auto after = before.substr(0, pre.size()) + id.version + before.substr(pre.size() + version.size());
+            schema.move_wcm_schema(before, after);
+            schema.set(after + "\\metadata", "@version", {string_type, reg_utf16(id.version)});
+            need(schema.read(after + "\\metadata", "@version") == HiveValue{string_type, reg_utf16(id.version)} &&
+                     !schema.has_key(before),
+                 "WCM schema re-key readback failed");
+        }
+    }
     if (c.registry.empty())
         return;
     const bool included_media = c.assembly.arch == "arm64" && c.driver_inf == "ks.inf";
@@ -2967,6 +3045,8 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
         need(++impl->keys <= 200000, "excessive registry keys");
         if (a.disable_recurse)
             edit.require_disable_recurse(target.key);
+        if (a.disable_virtualization)
+            edit.require_disable_virtualization(target.key);
         if (a.require_existing_owner || a.retain_local_admin_acl || a.retain_offline_dacl)
             need(edit.has_key(target.key), "missing previously owned CSI registry key");
         if (!edit.has_key(target.key) && a.security.empty() && !a.entries.empty() &&
@@ -3142,6 +3222,38 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
     }
     if (!feature_predecessor.empty())
         impl->disk.update_feature_tasks(impl->state("SOFTWARE").edit, feature_predecessor, c.tasks);
+    if (c.appx_inbox) {
+        // Replace the predecessor's versioned InboxApplications entry with ours.
+        auto prior = impl->previous_winners.find(c.identity);
+        need(prior != impl->previous_winners.end(), "inbox application has no installed predecessor");
+        auto old = c.assembly;
+        old.version = prior->second;
+        if (old.version != c.assembly.version) {
+            const auto stem = old.store_name();
+            verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
+                                         dictionary);
+            auto xml = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
+            if (xml.size() >= 4 && !memcmp(xml.data(), "DCM\1", 4))
+                xml = decode_manifest(dictionary, xml);
+            auto incoming = c.stored_manifest;
+            if (incoming.size() >= 4 && !memcmp(incoming.data(), "DCM\1", 4))
+                incoming = decode_manifest(dictionary, incoming);
+            auto before = inbox_app_keys(xml), after = inbox_app_keys(incoming);
+            need(before.size() == 1 && after.size() == 1, "unexpected inbox application registrations");
+            const auto &[old_leaf, old_values] = *before.begin();
+            const auto &[new_leaf, new_values] = *after.begin();
+            const S from = "_" + old.version + "_", to = "_" + c.assembly.version + "_";
+            auto at = old_leaf.find(from);
+            need(at != S::npos && old_leaf.find(from, at + 1) == S::npos &&
+                     old_leaf.substr(0, at) + to + old_leaf.substr(at + from.size()) == new_leaf &&
+                     old_values == new_values,
+                 "inbox application registration is not a version successor");
+            auto &sw = impl->state("SOFTWARE").edit;
+            const S root = "Microsoft\\Windows\\CurrentVersion\\Appx\\AppxAllUserStore\\InboxApplications\\";
+            need(sw.has_key(root + new_leaf), "new inbox application entry missing");
+            sw.retire_versioned_key(root + old_leaf, old_values);
+        }
+    }
 }
 void RegistryTransaction::stage_content(const CbsComponent &c, const std::map<S, uint32_t> &file_flags) {
     auto &edit = impl->state("COMPONENTS").edit;
