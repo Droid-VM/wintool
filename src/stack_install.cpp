@@ -96,7 +96,7 @@ Json::Value stage_stack(ServicingDisk &disk, StackContents &archive, const Stack
             // Keep them explicit until their CSI registration has been verified.
             for (const auto &a : component.other_actions) {
                 need(a == "memberships" || a == "imaging" || a == "migration" ||
-                         (a == "conditional_dependency" || a == "registry_overridable_declaration"),
+                         (a.starts_with("conditional_dependency") || a == "registry_overridable_declaration"),
                      "unsupported servicing-stack component action: " + a);
                 report["retained_manifest_actions"][a] =
                     report["retained_manifest_actions"].get(a, 0).asUInt() + 1;

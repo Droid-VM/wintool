@@ -93,12 +93,25 @@ ClassicCounters parse_classic_counters(View ini, View header) {
     std::map<S, uint32_t> offsets;
     std::set<uint32_t> ids;
     S guard;
-    bool define = false, closed = false;
+    // rasctrnm.h opens with a /*++ ... --*/ block and has no include guard.
+    bool define = false, closed = false, guardless = false, comment = false;
     lines(header, [&](const S &s) {
-        if (guard.empty()) {
-            need(s.starts_with("#ifndef ") && token(trim(s.substr(8))), "bad header guard");
-            guard = trim(s.substr(8));
+        if (comment) {
+            comment = s.find("*/") == S::npos;
             return;
+        }
+        if (s.starts_with("/*")) {
+            comment = s.find("*/", 2) == S::npos;
+            return;
+        }
+        if (guard.empty() && !guardless) {
+            if (s.starts_with("#ifndef ")) {
+                need(token(trim(s.substr(8))), "bad header guard");
+                guard = trim(s.substr(8));
+                return;
+            }
+            need(s.starts_with("#define "), "bad header guard");
+            guardless = define = true;
         }
         if (!define) {
             need(s == "#define " + guard, "wrong header guard");
@@ -106,7 +119,7 @@ ClassicCounters parse_classic_counters(View ini, View header) {
             return;
         }
         need(!closed, "data after header guard");
-        if (s == "#endif") {
+        if (s == "#endif" && !guardless) {
             closed = true;
             return;
         }
@@ -126,7 +139,8 @@ ClassicCounters parse_classic_counters(View ini, View header) {
             offsets[key] = offsets.at(v);
         }
     });
-    need(closed && !ids.empty() && ids.contains(0), "missing header or first counter");
+    need((closed || guardless) && !comment && !ids.empty() && ids.contains(0),
+         "missing header or first counter");
     const auto &langs = fields["languages"];
     const auto &objects = fields["objects"];
     const auto &texts = fields["text"];

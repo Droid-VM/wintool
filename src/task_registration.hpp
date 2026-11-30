@@ -9,6 +9,12 @@
 struct RegisteredTask {
     enum class SystemTrigger { none, boot_states, logon_state, expired_time } system_trigger{};
     std::string uri, principal, command, module, arguments, working_directory, sddl;
+    std::string action_id; // the Exec element's optional id attribute
+    // Further Exec actions of a multi-action task (MareBackup), in order.
+    struct ExecAction {
+        std::string id, command, arguments, working_directory, module;
+    };
+    std::vector<ExecAction> more_actions;
     std::string subscription, event_id, callback_dll, callback_export;
     std::string com_class, com_data;
     bool monthly_maintenance = false;

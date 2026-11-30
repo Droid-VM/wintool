@@ -712,10 +712,22 @@ RegisteredTask canonical_task(xmlNode *n) {
          principal = one(principals, "Principal"), actions = one(n, "Actions"),
          handler = xmlFirstElementChild(actions);
     plain(principals, 1);
-    need(!reg->properties && xmlChildElementCount(reg) <= 12 && xmlChildElementCount(actions) == 1 &&
-             handler && !handler->properties && xmlChildElementCount(handler) >= 1 &&
-             xmlChildElementCount(handler) <= 2 && (is(handler, "ComHandler") || is(handler, "Exec")),
+    // An Exec action may carry an id (RemoteAssistance); the action cache
+    // stores it, so verify_actions compares it.
+    const bool action_id = handler && is(handler, "Exec") && handler->properties && !handler->properties->ns &&
+                           !handler->properties->next && xmlStrEqual(handler->properties->name, BAD_CAST "id");
+    // Several actions are accepted only as Exec actions of one System32 program.
+    const auto action_count = xmlChildElementCount(actions);
+    need(!reg->properties && xmlChildElementCount(reg) <= 12 && action_count >= 1 && action_count <= 8 &&
+             (action_count == 1 || (handler && is(handler, "Exec"))) &&
+             handler && (!handler->properties || action_id) && xmlChildElementCount(handler) >= 1 &&
+             xmlChildElementCount(handler) <= (is(handler, "Exec") ? 3U : 2U) &&
+             (is(handler, "ComHandler") || is(handler, "Exec")),
          "unrecognized retained task action");
+    if (action_id) {
+        t.action_id = attr(handler, "id");
+        need(!t.action_id.empty() && t.action_id.size() <= 256, "invalid task action id");
+    }
     // A retained task may run as any principal: check_canonical_task() requires
     // the target's registration, including the persisted principal and action
     // context, to match the authenticated base image and the signed XML hash.
@@ -767,26 +779,43 @@ RegisteredTask canonical_task(xmlNode *n) {
     } else {
         // A native System32 executable. Arguments and the working directory are
         // compared with the persisted action record by verify_actions().
-        for (auto k = xmlFirstElementChild(handler); k; k = xmlNextElementSibling(k)) {
-            S label(reinterpret_cast<const char *>(k->name));
-            need((label == "Command" || label == "Arguments" || label == "WorkingDirectory") &&
-                     is(k, label.c_str()) && !k->properties && !xmlChildElementCount(k),
-                 "unknown task executable field");
+        auto exec = [&](xmlNode *h) {
+            RegisteredTask::ExecAction a;
+            for (auto k = xmlFirstElementChild(h); k; k = xmlNextElementSibling(k)) {
+                S label(reinterpret_cast<const char *>(k->name));
+                need((label == "Command" || label == "Arguments" || label == "WorkingDirectory") &&
+                         is(k, label.c_str()) && !k->properties && !xmlChildElementCount(k),
+                     "unknown task executable field");
+            }
+            a.command = value(h, "Command");
+            if (one(h, "Arguments", false))
+                a.arguments = value(h, "Arguments");
+            if (one(h, "WorkingDirectory", false))
+                a.working_directory = value(h, "WorkingDirectory");
+            auto path = a.command;
+            for (auto &c : path)
+                if (c >= 'A' && c <= 'Z')
+                    c = char(c + 32);
+            for (std::string_view prefix : {"%windir%\\system32\\", "%systemroot%\\system32\\"})
+                if (path.starts_with(prefix))
+                    a.module = path.substr(prefix.size());
+            need(name(a.module) && a.module.ends_with(".exe"),
+                 "task command is not a direct System32 executable");
+            return a;
+        };
+        auto first = exec(handler);
+        t.command = first.command;
+        t.arguments = first.arguments;
+        t.working_directory = first.working_directory;
+        t.module = first.module;
+        for (auto more = xmlNextElementSibling(handler); more; more = xmlNextElementSibling(more)) {
+            need(is(more, "Exec") && !more->properties && xmlChildElementCount(more) >= 1 &&
+                     xmlChildElementCount(more) <= 3,
+                 "unrecognized retained task action");
+            auto a = exec(more);
+            need(a.module == t.module, "multi-action task runs different executables");
+            t.more_actions.push_back(std::move(a));
         }
-        t.command = value(handler, "Command");
-        if (one(handler, "Arguments", false))
-            t.arguments = value(handler, "Arguments");
-        if (one(handler, "WorkingDirectory", false))
-            t.working_directory = value(handler, "WorkingDirectory");
-        auto path = t.command;
-        for (auto &c : path)
-            if (c >= 'A' && c <= 'Z')
-                c = char(c + 32);
-        for (std::string_view prefix : {"%windir%\\system32\\", "%systemroot%\\system32\\"})
-            if (path.starts_with(prefix))
-                t.module = path.substr(prefix.size());
-        need(name(t.module) && t.module.ends_with(".exe"),
-             "task command is not a direct System32 executable");
     }
     if (auto it = t.registration.find("SecurityDescriptor"); it != t.registration.end())
         t.sddl = it->second;
@@ -834,11 +863,19 @@ void verify_actions(const B &b, const RegisteredTask &t) {
         need(pos == b.size(), "additional system COM task action");
         return;
     }
-    need(num(2) == 0x6666 && num(4) == 0, "unexpected task action type or ID");
-    text(t.command);
-    text(t.arguments);
-    text(t.working_directory);
-    need(num(2) == 0 && pos == b.size(), "unexpected version 3 action flags or additional task actions");
+    // Each Exec record: type, id, command, arguments, directory, u16 flags (0).
+    auto exec = [&](const S &id, const S &command, const S &arguments, const S &directory) {
+        need(num(2) == 0x6666, "unexpected task action type");
+        text(id); // empty unless the Exec element declares an id
+        text(command);
+        text(arguments);
+        text(directory);
+        need(num(2) == 0, "unexpected version 3 action flags");
+    };
+    exec(t.action_id, t.command, t.arguments, t.working_directory);
+    for (const auto &a : t.more_actions)
+        exec(a.id, a.command, a.arguments, a.working_directory);
+    need(pos == b.size(), "additional task actions");
 }
 void verify_triggers(const B &b, const RegisteredTask &t) {
     // Version 23's JobBucket has 8-byte-aligned fields. Only compare semantic

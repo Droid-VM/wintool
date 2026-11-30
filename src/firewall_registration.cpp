@@ -95,6 +95,12 @@ bool read_firewall_rule(xmlNode *n, FirewallRegistration &out) {
         if (!split(fold(k).c_str(), [&](const S &v) {
                 if (v == "Ply2Disc" && S(k) == "LPort")
                     add("LPort2_20", v);
+                // Port keywords are stored in canonical spelling (wininitext
+                // declares "RPC" and "rpc-epmap").
+                else if (fold(v) == "rpc")
+                    add(k, "RPC");
+                else if (fold(v) == "rpc-epmap")
+                    add(k, "RPC-EPMap");
                 else if (port(v))
                     add(k, v);
                 else
@@ -114,8 +120,27 @@ bool read_firewall_rule(xmlNode *n, FirewallRegistration &out) {
         }
     auto binary = fields["binary"], module = fold(binary);
     constexpr std::string_view sys = "%systemroot%\\system32\\";
+    // Program Files binaries (wmplayer.exe) keep their declared spelling in App=.
+    auto program_files = [](const S &m) {
+        S rest;
+        for (std::string_view root : {"%programfiles%\\", "%programfiles(x86)%\\"})
+            if (m.starts_with(root))
+                rest = m.substr(root.size());
+        if (rest.empty() || !rest.ends_with(".exe") || rest.size() > 260)
+            return false;
+        for (size_t p = 0; p < rest.size();) {
+            auto q = std::min(rest.find('\\', p), rest.size());
+            auto seg = rest.substr(p, q - p);
+            if (seg.empty() || seg == "." || seg == ".." || seg.front() == ' ' || seg.back() == ' ' ||
+                seg.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789 -_.()") != S::npos)
+                return false;
+            p = q + 1;
+        }
+        return true;
+    };
     if (binary != "System" &&
-        !(module.starts_with(sys) && module.ends_with(".exe") && identifier(module.substr(sys.size()))))
+        !(module.starts_with(sys) && module.ends_with(".exe") && identifier(module.substr(sys.size()))) &&
+        !program_files(module))
         return false;
     add("App", binary);
     if (fields.contains("svc")) {
