@@ -56,9 +56,9 @@ int wt_fat_dir(const char *name) {
     FRESULT r = f_mkdir(name);
     return r == FR_EXIST ? 0 : r;
 }
-int wt_fat_put(const char *name, const void *data, size_t size) {
+static int put_file(const char *name, const void *data, size_t size, BYTE create_mode) {
     FIL file;
-    FRESULT r = f_open(&file, name, FA_WRITE | FA_CREATE_NEW);
+    FRESULT r = f_open(&file, name, FA_WRITE | create_mode);
     if (r)
         return r;
     const BYTE *p = data;
@@ -75,6 +75,9 @@ int wt_fat_put(const char *name, const void *data, size_t size) {
     }
     FRESULT close = f_close(&file);
     return r ? r : close;
+}
+int wt_fat_put(const char *name,const void *data,size_t size) {
+    return put_file(name,data,size,FA_CREATE_NEW);
 }
 #include <stdlib.h>
 int wt_fat_get(const char *name, void **data, size_t *size, size_t limit) {
@@ -102,4 +105,53 @@ int wt_fat_get(const char *name, void **data, size_t *size, size_t limit) {
     *data = p;
     *size = n;
     return 0;
+}
+
+// Refresh only a declared transport in an existing private disk overlay.
+// Refuse to overwrite a third-party boot file. The BCD is never opened for writing.
+int wt_fat_refresh_transport(const char *file, const void *previous, size_t old_size, const void *image,
+                             size_t size) {
+    const char *prefix = "EFI/Microsoft/Boot/";
+    char path[300];
+    size_t n = file ? strlen(file) : 0;
+    if (wt_readonly() || !previous || !image || !old_size || !size || old_size > (16U << 20) ||
+        size > (16U << 20) || n < 7 || n > 255 || strncmp(file, "kd", 2) ||
+        strcmp(file + n - 4, ".dll") || strspn(file, "abcdefghijklmnopqrstuvwxyz0123456789._-") != n)
+        return FR_INVALID_PARAMETER;
+    memcpy(path, prefix, strlen(prefix));
+    memcpy(path + strlen(prefix), file, n + 1);
+    int rc = wt_fat_open();
+    if (rc)
+        return rc;
+    void *bcd = NULL, *old = NULL, *check = NULL;
+    size_t bcd_size = 0, old_len = 0, check_len = 0;
+    rc = wt_fat_get("EFI/Microsoft/Boot/BCD", &bcd, &bcd_size, 32U << 20);
+    if (!rc && (bcd_size < 4096 || memcmp(bcd, "regf", 4)))
+        rc = FR_INVALID_OBJECT;
+    if (!rc) {
+        rc = wt_fat_get(path, &old, &old_len, 16U << 20);
+        if (rc == FR_NO_FILE)
+            rc = wt_fat_put(path, image, size);
+        else if (!rc && !(old_len == size && !memcmp(old, image, size))) {
+            if (old_len != old_size || memcmp(old, previous, old_size))
+                rc = FR_DENIED;
+            else
+                rc = put_file(path, image, size, FA_CREATE_ALWAYS);
+        }
+    }
+    if (!rc)
+        rc = wt_fat_get(path, &check, &check_len, 16U << 20);
+    if (!rc && (check_len != size || memcmp(check, image, size)))
+        rc = FR_DISK_ERR;
+    free(check);
+    check = NULL;
+    if (!rc)
+        rc = wt_fat_get("EFI/Microsoft/Boot/BCD", &check, &check_len, 32U << 20);
+    if (!rc && (check_len != bcd_size || memcmp(check, bcd, bcd_size)))
+        rc = FR_DISK_ERR;
+    free(bcd);
+    free(old);
+    free(check);
+    int close = wt_fat_close();
+    return rc ? rc : close;
 }

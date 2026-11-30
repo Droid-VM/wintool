@@ -1,0 +1,281 @@
+#pragma once
+#include "inf_media.hpp"
+#include "update_metadata.hpp"
+#include "csi_identity.hpp"
+#include "registry_action.hpp"
+#include "winsock.hpp"
+#include "network_protocol.hpp"
+#include "firewall_registration.hpp"
+#include "perf_counter.hpp"
+#include "task_registration.hpp"
+#include "sysprep.hpp"
+#include <array>
+#include <map>
+#include <optional>
+#include <set>
+
+enum class PeCatalogTrust { none, image, image_and_pages };
+struct ComponentFile {
+    std::string name, destination, descriptor;
+    std::vector<std::string> links;
+    bool inf_file = false;
+    bool nested_print_file = false;
+    uint32_t dos_attributes = 0;
+    bool mutable_system_data = false;
+    std::array<uint8_t, 32> mutable_declaration{};
+    PeCatalogTrust pe_trust = PeCatalogTrust::none;
+    std::optional<uint32_t> drm_level;
+    std::array<uint8_t, 32> digest{};
+};
+struct CbsDependency {
+    std::string identity;
+    bool install;
+    bool resource_satellite = false;
+    std::optional<CsiIdentity> localized_family;
+};
+struct EventReference {
+    std::string name;
+    uint32_t id, type;
+    bool imported;
+    std::optional<bool> enabled;
+    unsigned isolation = 0;
+    std::string access;
+    std::map<std::string, uint32_t> settings;
+};
+struct EventProvider {
+    std::string guid, provider, module, parameters;
+    std::vector<EventReference> channels;
+    bool check_template = false;
+    bool compiled_message = false;
+    bool check_shared_import = false;
+    bool has_code_namespace = false;
+    bool inherited_channel_access = false;
+    // Empty string denotes the provider's message; other keys are channel names.
+    std::set<std::string> inherited_message_refs;
+    std::string control_guid;
+};
+struct ServiceTrigger {
+    uint32_t type{}, action{}, data_type{};
+    std::vector<uint8_t> subtype, data;
+};
+struct ServiceEntry {
+    std::string name, display, description, command, account, descriptor, group;
+    std::vector<std::string> dependencies;
+    bool async_start = false, sync_start = false, inherited_driver = false;
+    bool verify_existing_service = false;
+    bool verify_legacy_acl = false;
+    bool inherited_recovery_defaults = false;
+    bool default_driver_path = false;
+    bool retained_unnamed_driver = false;
+    std::string protected_executable;
+    bool paired_display_driver = false;
+    std::string group_sibling, alias;
+    std::optional<bool> recovery_on_non_crash;
+    std::vector<std::string> privileges;
+    std::vector<ServiceTrigger> triggers;
+    uint32_t type{}, start{}, error{};
+    std::optional<uint32_t> sid, reset, tag;
+    std::vector<std::pair<uint32_t, uint32_t>> recovery;
+};
+struct ServiceGroup {
+    std::string group, service;
+};
+struct WcmBinding {
+    std::string name, handler, legacy_name, legacy_type, passes, sub_scope, xsd_type, scope;
+    std::optional<uint32_t> data_default;
+    std::optional<std::string> string_default;
+    bool legacy_name_present = false, visible_machine_setting = false, setting_visible = true;
+    bool hidden_user_tree = false;
+};
+struct WcmContract {
+    std::string name_space, digest, structural_digest;
+    std::map<std::string, std::string> descriptions, display_names, deprecations;
+    std::map<std::string, std::pair<std::string, std::vector<uint8_t>>> binary_defaults;
+    std::vector<WcmBinding> bindings;
+    std::map<std::string, std::string> plain_strings;
+    // Fully compiled value sets for unchanged schemas of simple registry
+    // settings. These can be retained without invoking the WCM compiler.
+    std::map<std::string,std::map<std::string,HiveValue>> flat_settings;
+    std::map<std::string, HiveValue> integer_enumerations;
+};
+struct RegistryPolicy {
+    std::string key, name, type;
+};
+struct DataMigration {
+    std::string module, from, to;
+};
+struct LanguagePackPolicy {
+    std::string language, fallback;
+    std::array<uint8_t, 32> digest{};
+    bool operator==(const LanguagePackPolicy &) const = default;
+};
+struct MuiCachePolicy {
+    bool marker{};
+    // Lowercase member -> (declared destination, boot sequence or zero).
+    std::map<std::string, std::pair<std::string, unsigned>> files;
+    bool operator==(const MuiCachePolicy &) const = default;
+};
+struct CbsComponent {
+    std::string identity, manifest_sha256;
+    CsiIdentity assembly;
+    std::string driver_inf, driver_repository;
+    std::vector<uint8_t> stored_manifest;
+    std::vector<RegisteredTask> tasks;
+    std::vector<CbsDependency> dependencies;
+    std::vector<EventProvider> event_providers;
+    std::vector<PerfProvider> performance;
+    std::vector<WinsockTransport> transports;
+    std::optional<WinsockNamespace> namespace_service;
+    std::optional<WinsockApp> winsock_application;
+    std::vector<ServiceEntry> services;
+    std::vector<ServiceGroup> service_groups;
+    std::string retained_network_provider;
+    std::string retained_security_provider;
+    std::set<std::string> registered_mofs;
+    std::string classic_counter_ini;
+    std::array<uint8_t,32> classic_counter_declaration{};
+    std::optional<WcmContract> wcm;
+    std::map<std::string, uint32_t> transform_versions;
+    std::set<std::string> other_actions;
+    uint32_t version_index_flags = 0;
+    bool stack_member = false, specialize_policy = false, device_install = false, boot_recovery = false;
+    std::optional<std::array<uint8_t, 32>> inherited_migration;
+    std::optional<std::array<uint8_t, 32>> inherited_directories;
+    std::map<std::string, std::array<uint8_t, 32>> inherited_xml;
+    std::set<std::string> native_contracts;
+    std::vector<NetworkProtocol> network_protocols;
+    std::vector<NetworkFilter> network_filters;
+    FirewallRegistration firewall;
+    std::optional<DataMigration> data_migration;
+    std::optional<LanguagePackPolicy> language_pack;
+    // Non-live NetSetup and publisher declarations are retained by CSI in the
+    // versioned manifest. Never use them to synthesize live registrations.
+    std::map<std::string, std::array<uint8_t, 32>> staged_declarations;
+    std::set<std::string> staged_services, staged_publishers, staged_channels;
+    std::string staged_container_config;
+    std::set<std::string> staged_mofs;
+    std::map<std::string, std::set<std::string>> staged_sysprep;
+    std::map<std::string, SysprepHook> sysprep_hooks;
+    std::optional<SysprepRegistryActions> sysprep_registry;
+    std::map<std::string, std::set<std::string>> setup_exports;
+    std::map<std::string,std::set<std::string>> external_setup_exports;
+    // Names and destinations in a deferred shell shortcut must correspond
+    // to owned streams, even when the feature is only staged.
+    std::map<std::string, std::string> staged_shortcut_files;
+    std::map<std::string, std::array<uint8_t, 32>> staged_clr_files;
+    std::map<std::string, std::array<uint8_t, 32>> resource_aliases;
+    std::optional<MuiCachePolicy> mui_cache;
+    bool os_loader_group = false;
+    std::map<std::string, std::string> category_groups; // Category name -> declared architecture.
+    std::set<std::string> efi_transports;
+    std::vector<RegistryKeyAction> registry;
+    std::vector<RegistryPolicy> registry_policies, inherited_policies;
+    std::map<std::string, ComponentFile> files;
+    std::map<std::string, std::string> directories;
+    std::set<std::string> borrowed_directories, uncompressed_directories;
+    std::map<std::string, uint32_t> directory_attributes;
+    std::map<std::string, std::string> file_sddl;
+    std::map<std::string, std::string> external_modules; // file -> native destination macro
+    std::set<std::string> wow_setup_launchers; // resolve these in the callback's 32-bit view
+    bool time_zone_update = false, self_category = false, event_message_table = false;
+    bool no_event_localization = false;
+    bool requires_software_hive = false;
+    bool requires_control_set = false;
+    std::set<std::string> retained_profile_keys;
+    std::map<std::string,std::array<uint8_t,32>> profile_declarations;
+    std::vector<RegistryKeyAction> profile_actions;
+};
+bool same_active_time_zone(std::span<const uint8_t> previous, std::span<const uint8_t> updated,
+                           const CsiIdentity &old, const CsiIdentity &next, const std::string &name);
+bool manifest_projects_file(std::span<const uint8_t> manifest, const std::string &store,
+                            const std::string &file, const std::string &destination,
+                            std::span<const uint8_t> image,const std::string &arch="arm64");
+bool same_mutable_file(std::span<const uint8_t> manifest, const CsiIdentity &owner,
+                       const ComponentFile &updated);
+bool same_registered_file(std::span<const uint8_t> manifest,const CsiIdentity &owner,
+                          const std::string &leaf,const std::array<uint8_t,32>&signature);
+bool same_profile_keys(std::span<const uint8_t> manifest, const CsiIdentity &owner,
+                       const std::set<std::string> &keys);
+bool same_profile_declarations(std::span<const uint8_t> manifest,const CsiIdentity &owner,
+                               const CbsComponent &updated);
+std::set<std::string> added_machine_keys(std::span<const uint8_t> previous,
+                                        std::span<const uint8_t> incoming,
+                                        const CsiIdentity &old,const CbsComponent &updated);
+bool same_firewall_registration(std::span<const uint8_t> manifest, const CsiIdentity &expected,
+                                const FirewallRegistration &updated);
+std::vector<PerfProvider> registered_perf_declarations(std::span<const uint8_t> manifest);
+bool manifest_declares_override(std::span<const uint8_t> manifest, const RegistryPolicy &policy);
+std::optional<std::array<uint8_t, 32>> installed_upgrade_migration(std::span<const uint8_t> manifest,
+                                                                   const CsiIdentity &expected);
+bool manifest_declares_os_loader(std::span<const uint8_t> manifest, const CsiIdentity &expected);
+bool additive_feature_migration(std::span<const uint8_t> previous, std::span<const uint8_t> incoming,
+                                const CsiIdentity &old, const CsiIdentity &next);
+bool migration_accepts_previous(std::span<const uint8_t> manifest, const CsiIdentity &expected,
+                                const DataMigration &migration);
+bool same_staged_declarations(std::span<const uint8_t> manifest, const CsiIdentity &expected,
+                              const CbsComponent &updated);
+std::vector<RegisteredTask> predecessor_tasks(std::span<const uint8_t> manifest,
+                                              const CsiIdentity &expected);
+bool same_language_pack(std::span<const uint8_t> manifest, const CsiIdentity &expected,
+                        const LanguagePackPolicy &updated);
+MediaInfValues localized_media_values(std::span<const uint8_t> manifest, const CsiIdentity &identity,
+                                    const std::set<std::pair<std::string, std::string>> &requested);
+bool same_selected_driver_configurations(std::span<const uint8_t> previous,
+                                         std::span<const uint8_t> updated,
+                                         const CsiIdentity &old, const CsiIdentity &next,
+                                         const std::string &old_repository,
+                                         const std::string &new_repository,
+                                         const std::set<std::string> &selected);
+bool same_driver_resource_keys(std::span<const uint8_t> previous, std::span<const uint8_t> updated,
+                               const CsiIdentity &old, const CsiIdentity &next,
+                               const std::set<std::string> &keys);
+bool same_inherited_xml(std::span<const uint8_t> manifest, const CsiIdentity &expected,
+                        const CbsComponent &updated);
+bool same_native_contracts(std::span<const uint8_t> manifest, const CsiIdentity &expected,
+                           const CbsComponent &wow);
+std::map<std::string, HiveValue> registered_time_zone_values(std::span<const uint8_t> manifest,
+                                                             const CsiIdentity &expected,
+                                                             const std::string &zone);
+std::map<std::string, std::pair<std::string, std::string>>
+changed_controlled_publishers(std::span<const uint8_t> previous, std::span<const uint8_t> updated,
+                              const CsiIdentity &old, const CbsComponent &next);
+std::map<uint32_t, std::string> added_event_messages(std::span<const uint8_t> previous,
+                                                     std::span<const uint8_t> manifest,
+                                                     const CsiIdentity &old,
+                                                     const CbsComponent &updated);
+bool same_directory_declarations(std::span<const uint8_t> manifest, const CsiIdentity &expected,
+                                 const std::array<uint8_t, 32> &digest);
+bool same_resource_aliases(std::span<const uint8_t> manifest, const CsiIdentity &expected,
+                           const CbsComponent &updated);
+bool same_cached_mui_resources(std::span<const uint8_t> manifest, const CsiIdentity &expected,
+                               const MuiCachePolicy &policy);
+std::map<std::string, uint32_t> installed_transform_markers(std::span<const uint8_t> manifest);
+std::string wcm_multistring_description(std::span<const uint8_t> stack_manifest,
+                                        std::span<const uint8_t> schema);
+std::optional<WcmContract> installed_wcm_contract(std::span<const uint8_t> manifest);
+bool same_efi_transport_action(std::span<const uint8_t> manifest, const CsiIdentity &expected,
+                               const std::set<std::string> &files);
+std::set<std::string> added_wcm_strings(std::span<const uint8_t> raw, const CsiIdentity &expected,
+                                        const WcmContract &prior);
+CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t> dictionary,
+                            const std::string &store_name);
+struct CbsDeployment {
+    std::string identity, update;
+    bool live;
+    CsiIdentity assembly;
+};
+struct CbsPayload {
+    std::string package_identity;
+    bool self_update = false;
+    std::vector<uint8_t> mum, catalog;
+    std::vector<CbsComponent> components;
+    std::vector<CbsDeployment> deployment_roots;
+    std::set<std::string> live_components;
+    std::set<std::string> external_dependencies;
+};
+CbsPayload resolve_payload(const PackageMetadata &meta, std::span<const uint8_t> dictionary,
+                           const std::string &owner, bool servicing_stack = false,
+                           const std::map<std::string, uint32_t> *selection = nullptr);
+bool mum_names_deployment(std::span<const uint8_t> mum, const std::string &package,
+                          const std::string &update, const std::string &deployment);
+std::string component_destination(const std::string &path, const std::string &arch);

@@ -1,0 +1,535 @@
+#include "delta_cli.hpp"
+#include <algorithm>
+#include <bit>
+#include <map>
+#include <set>
+#include <string>
+
+namespace psfx::detail {
+std::optional<CliLayout> CliLayout::read(Bits &b) {
+    if (!b.bits(1))
+        return {};
+    CliLayout layout;
+    for (auto &v : layout.directory)
+        v = uint32_t(b.bits(32));
+    layout.heap_widths = uint32_t(b.bits(3));
+    layout.valid = b.bits(64);
+    for (unsigned i = 0; i < 64; ++i)
+        if ((layout.valid >> i) & 1)
+            layout.rows[i] = uint32_t(b.bits(32));
+    return layout;
+}
+namespace {
+// PA31 normalizes signature blobs in place. This is the codec's prefix
+// traversal, not a CLR signature rewriter: it retains the source encoding
+// length and does not visit generic arguments or instantiate any types.
+class Signature {
+    std::span<uint8_t> bytes;
+    const std::array<OffsetMap, 68> &maps;
+    size_t pos = 0;
+    uint64_t &budget;
+    uint8_t next() {
+        need(pos < bytes.size() && budget, "truncated or excessive CLR signature");
+        --budget;
+        return bytes[pos++];
+    }
+    uint32_t integer() {
+        auto a = next();
+        if (a < 0x80)
+            return a;
+        if (a < 0xc0)
+            return uint32_t(a & 0x3f) << 8 | next();
+        need(a < 0xe0, "invalid CLR compressed integer");
+        uint32_t v = a & 0x1f;
+        for (unsigned i = 0; i < 3; ++i)
+            v = (v << 8) | next();
+        return v;
+    }
+    void type_token() {
+        size_t start = pos;
+        uint32_t v = integer(), tag = v & 3;
+        if (tag == 3)
+            return;
+        // MSDelta maps both packed TypeDef and TypeRef signature tags via
+        // the TypeDef rift. Ordinary metadata columns use their actual tags.
+        int64_t row = maps[tag == 2 ? 31 : 6].map(v >> 2);
+        if (row < 0 || row >= (1 << 27))
+            return;
+        v = uint32_t(row) * 4 + tag;
+        unsigned n = v < 0x80 ? 1 : v < 0x4000 ? 2 : 4;
+        if (n > pos - start)
+            return;
+        for (unsigned i = n; i; --i) {
+            bytes[start + i - 1] = uint8_t(v);
+            v >>= 8;
+        }
+        bytes[start] |= n == 4 ? 0xc0 : n == 2 ? 0x80 : 0;
+    }
+    void modifiers() {
+        while (pos < bytes.size()) {
+            auto k = bytes[pos];
+            if ((k & 0xf0) == 0x40)
+                next();
+            else if (k == 0x1f || k == 0x20) {
+                next();
+                type_token();
+            } else
+                return;
+        }
+    }
+    bool type() {
+        size_t arrays = 0;
+        bool generic = false;
+        while (pos < bytes.size()) {
+            auto k = next();
+            if (k == 0x15) {
+                generic = true;
+                continue;
+            }
+            if (k == 0x14) {
+                ++arrays;
+                continue;
+            }
+            if (k == 0x0f || k == 0x1d) {
+                modifiers();
+                continue;
+            }
+            if (k == 0x11 || k == 0x12)
+                type_token();
+            else if (k == 0x13 || k == 0x1e)
+                integer();
+            else if (!((k >= 1 && k <= 14) || k == 0x18 || k == 0x19 || k == 0x1c))
+                return false;
+            while (!generic && arrays) {
+                --arrays;
+                integer();
+                for (unsigned group = 0; group < 2; ++group) {
+                    auto count = integer();
+                    need(count <= bytes.size() - pos, "invalid CLR array shape");
+                    for (uint32_t i = 0; i < count; ++i)
+                        integer();
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+    bool param() {
+        modifiers();
+        if (pos < bytes.size()) {
+            if (bytes[pos] == 1 || bytes[pos] == 0x16)
+                return true;
+            if (bytes[pos] == 0x10)
+                next();
+        }
+        return type();
+    }
+
+  public:
+    Signature(std::span<uint8_t> heap, const std::array<OffsetMap, 68> &m, uint64_t &limit)
+        : bytes(heap), maps(m), budget(limit) {
+        auto n = integer();
+        need(n <= bytes.size() - pos, "invalid CLR signature blob size");
+        bytes = bytes.subspan(pos, n);
+        pos = 0;
+    }
+    void apply(unsigned table) {
+        if (bytes.empty())
+            return;
+        if (table == 27) {
+            type();
+            return;
+        }
+        auto kind = next();
+        if (table == 17 && kind == 7) {
+            integer();
+            while (pos < bytes.size() && (bytes[pos] & 0xf0) == 0x40)
+                next();
+            if (pos < bytes.size() && bytes[pos] == 0x10)
+                next();
+            type();
+            return;
+        }
+        if (table == 4 || kind == 6) {
+            modifiers();
+            type();
+            return;
+        }
+        unsigned n = integer();
+        need(n <= 65535, "excessive CLR signature arity");
+        if (table == 23 ? !type() : !param())
+            return;
+        while (n-- && param()) {
+            need(budget, "excessive CLR parameter traversal");
+            --budget;
+        }
+    }
+};
+void normalize_signatures(std::span<uint8_t> heap, const std::map<uint32_t, unsigned> &list,
+                          const std::array<OffsetMap, 68> &maps) {
+    uint64_t budget = 8 * uint64_t(heap.size()) + 1024;
+    for (auto [offset, table] : list) {
+        need(offset < heap.size(), "CLR signature outside blob heap");
+        Signature(heap.subspan(offset), maps, budget).apply(table);
+    }
+}
+void map_il(Bytes &image, uint32_t va, const std::function<size_t(uint32_t, size_t)> &locate,
+            const std::array<OffsetMap, 68> &maps, uint64_t &budget) {
+    auto head = locate(va, 1);
+    size_t header, size;
+    if ((image[head] & 3) == 2) {
+        header = 1;
+        size = image[head] >> 2;
+    } else {
+        head = locate(va, 12);
+        need((image[head] & 3) == 3, "invalid IL method header");
+        header = 4 * (image[head + 1] >> 4);
+        need(header >= 12, "invalid IL method header length");
+        size = 0;
+        for (unsigned j = 0; j < 4; ++j)
+            size |= size_t(image[head + 4 + j]) << (j * 8);
+    }
+    need(size <= budget && size <= image.size() && header <= image.size() - size,
+         "excessive or invalid managed method span");
+    budget -= size;
+    head = locate(va, header + size);
+    const auto end = head + header + size;
+    for (size_t p = head + header; p < end;) {
+        unsigned op = image[p++], bytes = 0;
+        bool token = false;
+        if (op == 0xfe) {
+            need(p < end, "truncated two-byte IL instruction");
+            op = 0x100 + image[p++];
+        }
+        if (op == 0x27 || op == 0x28 || op == 0x6f || (op >= 0x70 && op <= 0x75) || op == 0x79 ||
+            (op >= 0x7b && op <= 0x81) || op == 0x8c || op == 0x8d || op == 0x8f ||
+            (op >= 0xa3 && op <= 0xa5) || op == 0xc2 || op == 0xc6 || op == 0xd0 || op == 0x106 ||
+            op == 0x107 || op == 0x115 || op == 0x116 || op == 0x11c) {
+            token = true;
+            bytes = 4;
+        } else if (op == 0x20 || op == 0x22 || op == 0x29 || (op >= 0x38 && op <= 0x45) || op == 0xdd)
+            bytes = 4;
+        else if (op == 0x21 || op == 0x23)
+            bytes = 8;
+        else if (op >= 0x109 && op <= 0x10e)
+            bytes = 2;
+        else if ((op >= 0x0e && op <= 0x13) || op == 0x1f || (op >= 0x2b && op <= 0x37) || op == 0xde ||
+                 op == 0x112 || op == 0x119)
+            bytes = 1;
+        need(bytes <= end - p, "truncated IL operand");
+        if (token && (image[p + 3] < 64 || image[p + 3] == 0x70)) {
+            unsigned table = image[p + 3];
+            auto rid = image[p] | uint32_t(image[p + 1]) << 8 | uint32_t(image[p + 2]) << 16;
+            auto value = maps[table == 0x70 ? 1 : 4 + table].map(rid);
+            need(value >= 0 && value <= 0xffffff, "invalid mapped IL token");
+            for (unsigned j = 0; j < 3; ++j)
+                image[p + j] = uint8_t(uint32_t(value) >> (j * 8));
+        }
+        if (op == 0x45) {
+            uint32_t count = 0;
+            for (unsigned j = 0; j < 4; ++j)
+                count |= uint32_t(image[p + j]) << (j * 8);
+            need(count <= (end - p - 4) / 4, "invalid IL switch extent");
+            p += size_t(count) * 4;
+        }
+        p += bytes;
+    }
+}
+} // namespace
+void CliLayout::normalize_tables(Bytes &image, size_t start, size_t length, const OffsetMap &rvas,
+                                 const std::function<size_t(uint32_t, size_t)> &locate,
+                                 OffsetMap &window) const {
+    size_t anchor_budget = 1U << 20;
+    auto add = [&](int64_t src, int64_t dst) {
+        need(anchor_budget > 0, "excessive managed file offset map");
+        --anchor_budget;
+        window.add(dst, src - dst);
+    };
+    uint64_t il_budget = uint64_t(image.size()) * 4;
+    // LZX slot 3 follows correspondence between file offsets. Token rifts
+    // are indexed by source RID, while this map is indexed by target byte.
+    auto anchor = [&](int64_t src, int64_t target, unsigned unit, int first, const OffsetMap &indices) {
+        if (!mapped)
+            return;
+
+        add(src, target + unit * indices.delta(first));
+        for (const auto &[pos, delta] : indices.entries()) {
+            if (pos > first)
+                add(src + (pos - first) * unit, target + (pos - first + delta) * unit);
+        }
+    };
+    need(!directory[2] && uint64_t(directory[0]) + directory[1] <= max_file && start <= image.size() &&
+             length <= image.size() - start && length >= 24 && (length == directory[1] || mapped),
+         "incompatible CLR metadata extent");
+    auto get = [&](size_t pos, unsigned width) {
+        need(pos <= length && width <= length - pos, "truncated CLR metadata");
+        uint32_t value = 0;
+        for (unsigned i = 0; i < width; ++i)
+            value |= uint32_t(image[start + pos + i]) << (i * 8);
+        return value;
+    };
+    need(get(0, 4) == 0x424a5342, "missing CLR metadata signature");
+    size_t vers = get(12, 4);
+    need(vers > 0 && vers <= length - 20 && vers % 4 == 0, "invalid CLR version header");
+    size_t p = 16 + vers;
+    auto count = get(p + 2, 2);
+    need(count == directory[3] && count <= 8 && uint64_t(directory[0]) + p + 4 == directory[4],
+         "incompatible CLR stream header");
+    p += 4;
+    const std::map<std::string, unsigned> slots{
+        {"#Strings", 5}, {"#US", 7}, {"#Blob", 9}, {"#GUID", 11}, {"#~", 13}};
+    std::map<std::string, std::pair<size_t, size_t>> streams;
+    for (unsigned i = 0; i < count; ++i) {
+        size_t off = get(p, 4), size = get(p + 4, 4);
+        p += 8;
+        std::string name;
+        while (auto ch = get(p++, 1)) {
+            need(name.size() < 32, "invalid CLR stream name");
+            name += char(ch);
+        }
+        p = (p + 3) & ~size_t(3);
+        auto slot = slots.find(name);
+        need(slot != slots.end() && off <= length && size <= length - off &&
+                 directory[slot->second] >= directory[0] &&
+                 uint64_t(directory[slot->second]) + directory[slot->second + 1] <=
+                     uint64_t(directory[0]) + directory[1] &&
+                 (mapped || uint64_t(directory[0]) + off == directory[slot->second]) &&
+                 (size == directory[slot->second + 1] || mapped) &&
+                 streams.emplace(name, std::pair{off, size}).second,
+             "changed or unsupported CLR stream layout");
+    }
+    need(streams.contains("#~"), "missing compressed CLR tables");
+    for (const auto &[name, span] : streams) {
+        need(span.first >= p, "CLR stream overlaps its headers");
+        auto slot = slots.at(name);
+        need(directory[slot] >= uint64_t(directory[0]) + p, "target CLR stream overlaps its headers");
+        for (const auto &[other, s] : streams) {
+            need(other == name || span.first + span.second <= s.first ||
+                     s.first + s.second <= span.first,
+                 "overlapping CLR streams");
+            auto k = slots.at(other);
+            need(name == other || uint64_t(directory[slot]) + directory[slot+1] <= directory[k] ||
+                     uint64_t(directory[k]) + directory[k+1] <= directory[slot],
+                 "overlapping target CLR streams");
+        }
+    }
+    for (const auto &[name, span] : streams) {
+        if (name == "#~")
+            continue;
+        unsigned slot = (slots.at(name) - 5) / 2;
+        anchor(start + span.first, directory[slots.at(name)], slot == 3 ? 16 : 1, slot == 3,
+               indices[slot]);
+    }
+    auto [tables, size] = streams.at("#~");
+    need(size >= 24, "truncated CLR tables");
+    auto old_widths = get(tables + 6, 1);
+    auto source_valid = get(tables + 8, 4) | (uint64_t(get(tables + 12, 4)) << 32);
+    need(old_widths <= 7 && (mapped || (old_widths == heap_widths && source_valid == valid)),
+         "incompatible CLR table header");
+    size_t at = tables + 24, end = tables + size;
+    std::array<uint32_t, 64> before{};
+    for (unsigned i = 0; i < 64; ++i)
+        if ((source_valid >> i) & 1) {
+            need(at <= end && end - at >= 4, "truncated CLR row counts");
+            before[i] = get(at, 4);
+            at += 4;
+            need(mapped || before[i] == rows[i], "changed CLR table row count");
+        }
+    if (rvas.entries().empty() && !mapped)
+        return;
+    // Column numbers below 64 are simple table indices. Named columns are
+    // fixed fields, heap offsets, or tagged (coded) table indices, ECMA-335 II.22.
+    enum : unsigned {
+        W = 64,
+        D,
+        RVA,
+        Str,
+        Guid,
+        Blob,
+        TypeRef,
+        Constant,
+        Attribute,
+        Marshal,
+        Security,
+        MemberParent,
+        Semantics,
+        Method,
+        Forwarded,
+        Impl,
+        AttrType,
+        Scope,
+        Owner
+    };
+    static const std::vector<std::vector<unsigned>> columns{{W, Str, Guid, Guid, Guid},
+                                                            {Scope, Str, Str},
+                                                            {D, Str, Str, TypeRef, 4, 6},
+                                                            {4},
+                                                            {W, Str, Blob},
+                                                            {6},
+                                                            {RVA, W, W, Str, Blob, 8},
+                                                            {8},
+                                                            {W, W, Str},
+                                                            {2, TypeRef},
+                                                            {MemberParent, Str, Blob},
+                                                            {W, Constant, Blob},
+                                                            {Attribute, AttrType, Blob},
+                                                            {Marshal, Blob},
+                                                            {W, Security, Blob},
+                                                            {W, D, 2},
+                                                            {D, 4},
+                                                            {Blob},
+                                                            {2, 20},
+                                                            {20},
+                                                            {W, Str, TypeRef},
+                                                            {2, 23},
+                                                            {23},
+                                                            {W, Str, Blob},
+                                                            {W, 6, Semantics},
+                                                            {2, Method, Method},
+                                                            {Str},
+                                                            {Blob},
+                                                            {W, Forwarded, Str, 26},
+                                                            {RVA, 4},
+                                                            {D, D},
+                                                            {D},
+                                                            {D, W, W, W, W, D, Blob, Str, Str},
+                                                            {D},
+                                                            {D, D, D},
+                                                            {W, W, W, W, D, Blob, Str, Str, Blob},
+                                                            {D, 35},
+                                                            {D, D, D, 35},
+                                                            {D, Str, Blob},
+                                                            {D, D, Str, Str, Impl},
+                                                            {D, D, Str, Impl},
+                                                            {2, 2},
+                                                            {W, W, Owner, Str},
+                                                            {Method, Blob},
+                                                            {42, TypeRef}};
+    struct Coded {
+        unsigned bits;
+        std::vector<unsigned> tables;
+    };
+    static const Coded coded[] = {
+        {2, {2, 1, 27}},
+        {2, {4, 8, 23}},
+        {5, {6, 4, 1, 2, 8, 9, 10, 0, 14, 23, 20, 17, 26, 27, 32, 35, 38, 39, 40, 42, 44, 43}},
+        {1, {4, 8}},
+        {2, {2, 6, 32}},
+        {3, {2, 1, 26, 6, 27}},
+        {1, {20, 23}},
+        {1, {6, 10}},
+        {1, {4, 6}},
+        {2, {38, 35, 39}},
+        {3, {64, 64, 6, 10}},
+        {2, {0, 26, 35, 1}},
+        {1, {2, 6}}};
+    auto width = [&](unsigned c, const auto &counts, unsigned heaps) -> unsigned {
+        if (c < W)
+            return counts[c] >= 65536 ? 4 : 2;
+        if (c == W)
+            return 2;
+        if (c == D || c == RVA)
+            return 4;
+        if (c == Str || c == Guid || c == Blob)
+            return (heaps & (1U << (c - Str))) ? 4 : 2;
+        const auto &kind = coded[c - TypeRef];
+        for (auto t : kind.tables)
+            if (t < 64 && counts[t] >= (65536U >> kind.bits))
+                return 4;
+        return 2;
+    };
+    need(!((source_valid | valid) >> columns.size()), "unsupported managed metadata table");
+    std::set<uint32_t> visited;
+    std::map<uint32_t, unsigned> signatures;
+    size_t dest_at = size_t(directory[13]) + 24 + 4 * std::popcount(valid);
+    const uint64_t dest_end = uint64_t(directory[13]) + directory[14];
+    const std::array<uint8_t, 2> zeros{};
+    auto zero = std::search(image.begin(), image.end(), zeros.begin(), zeros.end()) - image.begin();
+    for (size_t t = 0; t < columns.size(); ++t) {
+        size_t stride = 0, dst_stride = 0;
+        bool equal = true;
+        for (auto c : columns[t]) {
+            auto a = width(c, before, old_widths), b = width(c, rows, heap_widths);
+            equal &= a == b;
+            stride += a;
+            dst_stride += b;
+        }
+        need(at <= end && before[t] <= (end - at) / stride, "invalid CLR table extent");
+        need(dest_at <= dest_end && rows[t] <= (dest_end - dest_at) / dst_stride,
+             "invalid target CLR table extent");
+        auto &map = indices[4 + t];
+        auto positions = [&](uint32_t row) {
+            int64_t src = int64_t(start + at) + int64_t(row - 1) * int64_t(stride);
+            int64_t dst = int64_t(dest_at) + (map.map(row) - 1) * int64_t(dst_stride);
+            return std::pair{src, dst};
+        };
+        const bool anchors = mapped && before[t] && rows[t];
+        if (anchors && equal)
+            anchor(start + at, dest_at, stride, 1, map);
+        if (anchors && !equal)
+            for (uint32_t r = 1; r < before[t]; ++r) {
+                auto [src, dst] = positions(r);
+                add(src, dst);
+            }
+        size_t field = 0, dst_field = 0;
+        for (size_t col = 0; col < columns[t].size(); ++col) {
+            unsigned c = columns[t][col], bytes = width(c, before, old_widths),
+                     new_bytes = width(c, rows, heap_widths);
+            bool last = col + 1 == columns[t].size();
+            if (anchors && bytes != new_bytes) {
+                need(size_t(zero) + 2 <= image.size(), "managed widening needs a zero word");
+                for (uint32_t r = 1; r < before[t]; ++r) {
+                    auto [src, dst] = positions(r);
+                    src += field;
+                    dst += dst_field;
+                    if (bytes < new_bytes) {
+                        add(zero, dst + 2);
+                        if (!last)
+                            add(src + 2, dst + 4);
+                    } else if (!last)
+                        add(src + 4, dst + 2);
+                }
+            }
+            if (c != W && c != D)
+                for (size_t row = 0; row < before[t]; ++row) {
+                    auto pos = at + row * stride + field;
+                    auto v = get(pos, bytes);
+                    if (!v)
+                        continue;
+                    int64_t next = v;
+                    if (c == RVA) {
+                        if (t == 6 && mapped && visited.insert(v).second)
+                            map_il(image, v, locate, indices, il_budget);
+                        next = rvas.map(v);
+                    } else if (c < W)
+                        next = indices[4 + c].map(v);
+                    else if (c == Str || c == Guid || c == Blob) {
+                        auto slot = c == Str ? 0 : c == Blob ? 2 : 3;
+                        if (c == Blob && (t == 4 || t == 6 || t == 10 || t == 17 || t == 23 || t == 27))
+                            signatures.try_emplace(v, unsigned(t));
+                        next = indices[slot].map(v);
+                    } else {
+                        const auto &kind = coded[c - TypeRef];
+                        auto tag = v & ((1U << kind.bits) - 1);
+                        need(tag < kind.tables.size() && kind.tables[tag] < 64,
+                             "invalid CLR coded token");
+                        next =
+                            indices[4 + kind.tables[tag]].map(v >> kind.bits) * (1U << kind.bits) + tag;
+                    }
+                    // The transform writes the source field width, even when the target column grows.
+                    for (unsigned j = 0; j < bytes; ++j)
+                        image[start + pos + j] = uint8_t(uint32_t(next) >> (8 * j));
+                }
+            field += bytes;
+            dst_field += new_bytes;
+        }
+        at += stride * before[t];
+        dest_at += dst_stride * rows[t];
+    }
+    need(end - at <= 4 && dest_end - dest_at <= 4, "unrecognized CLR table padding");
+    if (mapped && (!indices[6].entries().empty() || !indices[31].entries().empty())) {
+        auto [off, bytes] = streams.at("#Blob");
+        normalize_signatures(std::span<uint8_t>(image).subspan(start + off, bytes), signatures, indices);
+    }
+}
+} // namespace psfx::detail

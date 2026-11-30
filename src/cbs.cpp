@@ -1,0 +1,276 @@
+#include "cbs.hpp"
+#include "psf.hpp"
+#include "update_metadata.hpp"
+#include <openssl/evp.h>
+#include <array>
+#include <hivex.h>
+#include <bit>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <stdexcept>
+#include <sys/mman.h>
+#include <unistd.h>
+
+namespace {
+using Hive = std::unique_ptr<hive_h, decltype(&hivex_close)>;
+using Key = hive_node_h;
+void need(bool ok, const char *why) {
+    if (!ok)
+        throw std::runtime_error(why);
+}
+Hive hive(const CbsReader &read, const char *name) {
+    auto raw = read(std::string("/Windows/System32/config/") + name);
+    need(raw.size() >= 4096 && !memcmp(raw.data(), "regf", 4) &&
+             !memcmp(raw.data() + 4, raw.data() + 8, 4),
+         "dirty or invalid offline registry hive (log replay is not supported)");
+    struct Temp {
+        int fd;
+        ~Temp() {
+            if (fd >= 0)
+                close(fd);
+        }
+    } tmp{memfd_create("wintool-cbs-hive", MFD_CLOEXEC)};
+    need(tmp.fd >= 0, "cannot create in-memory registry view");
+    for (size_t pos = 0; pos < raw.size();) {
+        auto n = write(tmp.fd, raw.data() + pos, raw.size() - pos);
+        if (n < 0 && errno == EINTR)
+            continue;
+        need(n > 0, "cannot populate in-memory registry view");
+        pos += n;
+    }
+    Hive h(hivex_open(("/proc/self/fd/" + std::to_string(tmp.fd)).c_str(), 0), hivex_close);
+    need(bool(h), "invalid offline registry hive");
+    return h;
+}
+Key path(hive_h *h, std::initializer_list<const char *> names) {
+    auto node = hivex_root(h);
+    for (auto n : names) {
+        node = hivex_node_get_child(h, node, n);
+        need(node, "missing offline registry key");
+    }
+    return node;
+}
+auto value(hive_h *h, Key key, const char *name, hive_type expected) {
+    auto v = hivex_node_get_value(h, key, name);
+    hive_type type;
+    size_t size;
+    need(v && hivex_value_type(h, v, &type, &size) == 0 && type == expected,
+         "invalid offline registry value");
+    return v;
+}
+std::string string_value(hive_h *h, Key k, const char *n) {
+    std::unique_ptr<char, decltype(&free)> s(hivex_value_string(h, value(h, k, n, hive_t_string)), free);
+    need(bool(s), "invalid registry string");
+    return s.get();
+}
+uint32_t dword(hive_h *h, Key k, const char *n) {
+    auto v = value(h, k, n, hive_t_dword);
+    errno = 0;
+    auto d = hivex_value_dword(h, v);
+    need(!errno, "cannot read CBS registry DWORD");
+    return std::bit_cast<uint32_t>(d);
+}
+bool present(hive_h *h, Key key, const char *name) {
+    errno = 0;
+    auto k = hivex_node_get_child(h, key, name);
+    need(k || !errno || errno == ENOENT, "cannot query CBS state");
+    return k != 0;
+}
+std::string folded(std::string s) {
+    for (auto &c : s)
+        if (c >= 'A' && c <= 'Z')
+            c += 32;
+    return s;
+}
+uint32_t le32(const uint8_t *p) {
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+}
+} // namespace
+Json::Value read_cbs_identity(const CbsReader &read, const std::string &language, CbsPackages *packages,
+                              CbsFeatures *features, CbsOwners *owners) {
+    Json::Value out;
+    {
+        auto h = hive(read, "SOFTWARE");
+        auto cv = path(h.get(), {"Microsoft", "Windows NT", "CurrentVersion"});
+        auto build = string_value(h.get(), cv, "CurrentBuildNumber");
+        need(!build.empty() && build.size() <= 10 && build.find_first_not_of("0123456789") == build.npos,
+             "invalid installed build number");
+        out["version"] = "10.0." + build + "." + std::to_string(dword(h.get(), cv, "UBR"));
+        out["edition"] = string_value(h.get(), cv, "EditionID");
+        auto cbs =
+            path(h.get(), {"Microsoft", "Windows", "CurrentVersion", "Component Based Servicing"});
+        if (packages) {
+            auto pk = path(h.get(), {"Microsoft", "Windows", "CurrentVersion",
+                                     "Component Based Servicing", "Packages"});
+            need(hivex_node_nr_children(h.get(), pk) <= 100000, "CBS package inventory too large");
+            std::unique_ptr<hive_node_h, decltype(&free)> names(hivex_node_children(h.get(), pk), free);
+            need(bool(names), "cannot enumerate installed packages");
+            size_t owner_count = 0;
+            for (auto n = names.get(); *n; ++n) {
+                std::unique_ptr<char, decltype(&free)> name(hivex_node_name(h.get(), *n), free);
+                need(bool(name), "invalid CBS package key");
+                (*packages)[name.get()] = dword(h.get(), *n, "CurrentState");
+                if (owners && present(h.get(), *n, "Owners")) {
+                    auto key = hivex_node_get_child(h.get(), *n, "Owners");
+                    auto count = hivex_node_nr_values(h.get(), key);
+                    need(count <= 65536 && count <= 1000000 - owner_count,
+                         "excessive CBS ownership inventory");
+                    owner_count += count;
+                    std::unique_ptr<hive_value_h, decltype(&free)> values(
+                        hivex_node_values(h.get(), key), free);
+                    need(bool(values), "cannot enumerate CBS package owners");
+                    auto &claims = (*owners)[folded(name.get())];
+                    for (auto v = values.get(); *v; ++v) {
+                        std::unique_ptr<char, decltype(&free)> owner(hivex_value_key(h.get(), *v), free);
+                        need(bool(owner), "invalid CBS owner name");
+                        hive_type type;
+                        size_t size;
+                        need(hivex_value_type(h.get(), *v, &type, &size) == 0,
+                             "cannot query CBS owner value");
+                        if (type == hive_t_dword && size == 4)
+                            claims.emplace(folded(owner.get()), dword(h.get(), key, owner.get()));
+                    }
+                }
+                if (features) {
+                    // Optional feature state is scoped to its owning package.
+                    // Never treat absence of a value as an enabled feature.
+                    auto updates = hivex_node_get_child(h.get(), *n, "Updates");
+                    if (!updates)
+                        continue;
+                    need(hivex_node_nr_children(h.get(), updates) <= 65536,
+                         "excessive optional feature inventory");
+                    std::unique_ptr<hive_node_h, decltype(&free)> list(
+                        hivex_node_children(h.get(), updates), free);
+                    need(bool(list), "cannot enumerate optional features");
+                    std::string owner = name.get();
+                    for (char &c : owner)
+                        if (c >= 'A' && c <= 'Z')
+                            c += 32;
+                    // The 0xff named DWORD is a declaration of a selectable
+                    // update, NOT its enabled state. Keep it as provenance
+                    // until a matching CSI/owner receipt supplies the state.
+                    auto &declared = (*features)[owner];
+                    need(hivex_node_nr_values(h.get(), updates) <= 65536,
+                         "excessive feature declarations");
+                    std::unique_ptr<hive_value_h, decltype(&free)> markers(
+                        hivex_node_values(h.get(), updates), free);
+                    need(bool(markers), "cannot enumerate feature declarations");
+                    for (auto v = markers.get(); *v; ++v) {
+                        hive_type type;
+                        size_t size;
+                        need(hivex_value_type(h.get(), *v, &type, &size) == 0,
+                             "invalid optional update marker");
+                        if (type != hive_t_dword || size != 4)
+                            continue;
+                        std::unique_ptr<char, decltype(&free)> n(hivex_value_key(h.get(), *v), free);
+                        need(bool(n), "invalid selectable update name");
+                        if (dword(h.get(), updates, n.get()) == 255)
+                            declared.emplace(folded(n.get()), 255);
+                    }
+                    for (auto item = list.get(); *item; ++item) {
+                        if (!hivex_node_get_value(h.get(), *item, "CurrentState"))
+                            continue;
+                        std::unique_ptr<char, decltype(&free)> uname(hivex_node_name(h.get(), *item),
+                                                                     free);
+                        need(bool(uname), "invalid optional feature name");
+                        std::string feature = uname.get();
+                        for (char &c : feature)
+                            if (c >= 'A' && c <= 'Z')
+                                c += 32;
+                        declared[feature] = dword(h.get(), *item, "CurrentState");
+                    }
+                }
+            }
+        }
+        out["reboot_pending"] = present(h.get(), cbs, "RebootPending");
+        out["packages_pending"] = present(h.get(), cbs, "PackagesPending");
+    }
+    {
+        auto h = hive(read, "SYSTEM");
+        unsigned selected = dword(h.get(), path(h.get(), {"Select"}), "Current");
+        need(selected > 0 && selected <= 999, "invalid selected control set");
+        char set[15];
+        snprintf(set, sizeof(set), "ControlSet%03u", selected);
+        auto k = path(h.get(), {set, "Control", "MUI", "UILanguages"});
+        out["requested_ui_language_installed"] =
+            !language.empty() && present(h.get(), k, language.c_str());
+    }
+    auto loader = read("/Windows/System32/winload.efi");
+    need(loader.size() >= 64 && !memcmp(loader.data(), "MZ", 2), "invalid Windows loader");
+    size_t pe = le32(loader.data() + 60);
+    need(pe <= loader.size() - 6 && !memcmp(loader.data() + pe, "PE\0\0", 4),
+         "invalid Windows PE header");
+    auto machine = loader[pe + 4] | (unsigned(loader[pe + 5]) << 8);
+    need(machine == 0xaa64 || machine == 0x8664, "unsupported installed architecture");
+    out["architecture"] = machine == 0xaa64 ? "arm64" : "amd64";
+    return out;
+}
+Json::Value read_cbs_identity(int fd, const std::string &language, CbsPackages *packages,
+                              CbsFeatures *features, CbsOwners *owners) {
+    return read_cbs_identity([fd](const std::string &p) { return read_disk_basis(fd, p); }, language,
+                             packages, features, owners);
+}
+std::map<std::string, std::string> verify_registered_components(const CbsReader &read,
+                                                                const std::set<std::string> &identities,
+                                                                std::span<const uint8_t> dictionary) {
+    std::map<std::string, std::string> result;
+    if (identities.empty())
+        return result;
+    auto h = hive(read, "COMPONENTS");
+    auto components = path(h.get(), {"DerivedData", "Components"});
+    auto deployments = path(h.get(), {"CanonicalData", "Deployments"});
+    need(hivex_node_nr_children(h.get(), components) <= 200000, "excessive COMPONENTS inventory");
+    std::unique_ptr<hive_node_h, decltype(&free)> keys(hivex_node_children(h.get(), components), free);
+    need(bool(keys), "cannot enumerate COMPONENTS");
+    for (auto entry = keys.get(); *entry; ++entry) {
+        std::unique_ptr<char, decltype(&free)> name(hivex_node_name(h.get(), *entry), free);
+        need(bool(name), "invalid COMPONENTS identity");
+        std::string full = name.get();
+        for (char &c : full)
+            if (c >= 'A' && c <= 'Z')
+                c += 32;
+        if (full.size() < 17 || full[full.size() - 17] != '_' ||
+            full.find_first_not_of("0123456789abcdef", full.size() - 16) != full.npos)
+            continue;
+        const auto &key = full;
+        if (!identities.contains(key))
+            continue;
+        need(result.emplace(key, full).second, "ambiguous installed component identity");
+        need(hivex_node_nr_values(h.get(), *entry) <= 100000, "excessive component owner table");
+        std::unique_ptr<hive_value_h, decltype(&free)> vals(hivex_node_values(h.get(), *entry), free);
+        need(bool(vals), "cannot enumerate component owners");
+        unsigned owners = 0;
+        for (auto it = vals.get(); *it; ++it) {
+            std::unique_ptr<char, decltype(&free)> key(hivex_value_key(h.get(), *it), free);
+            need(bool(key), "invalid component owner value");
+            std::string_view k(key.get());
+            if (!k.starts_with("c!"))
+                continue;
+            auto deployment = hivex_node_get_child(h.get(), deployments, key.get() + 2);
+            need(deployment && hivex_node_get_value(h.get(), deployment, "appid"),
+                 "orphaned component deployment owner");
+            ++owners;
+        }
+        need(owners > 0, "component has no canonical deployment owner");
+        auto hv = hivex_node_get_value(h.get(), *entry, "S256H");
+        need(hv, "missing installed component manifest hash");
+        hive_type type;
+        size_t length = 0;
+        std::unique_ptr<char, decltype(&free)> hash(hivex_value_value(h.get(), hv, &type, &length),
+                                                    free);
+        need(hash && type == hive_t_binary && length == 32, "invalid installed component manifest hash");
+        auto data = read("/Windows/WinSxS/Manifests/" + full + ".manifest");
+        if (data.size() > 4 && !memcmp(data.data(), "DCM\1", 4))
+            data = decode_manifest(dictionary, data);
+        std::array<uint8_t, 32> digest;
+        unsigned n = 0;
+        need(EVP_Digest(data.data(), data.size(), digest.data(), &n, EVP_sha256(), nullptr) && n == 32 &&
+                 !memcmp(digest.data(), hash.get(), 32),
+             "installed component manifest differs from COMPONENTS hive");
+    }
+    need(result.size() == identities.size(), "referenced assembly missing from COMPONENTS hive");
+    return result;
+}

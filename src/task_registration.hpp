@@ -1,0 +1,74 @@
+#pragma once
+#include "hive_edit.hpp"
+#include <array>
+#include <functional>
+#include <memory>
+#include <libxml/tree.h>
+#include <map>
+
+struct RegisteredTask {
+    enum class SystemTrigger { none, boot_states, logon_state, expired_time } system_trigger{};
+    std::string uri, principal, command, module, arguments, sddl;
+    std::string subscription, event_id, callback_dll, callback_export;
+    std::string com_class, com_data;
+    bool monthly_maintenance = false;
+    bool canonical_task = false;
+    bool boot_repair = false;
+    uint32_t schema_version{};
+    uint32_t trigger_crc{};
+    struct FeatureTrigger {
+        std::array<uint8_t, 8> state{};
+        uint32_t delay{};
+        std::vector<uint8_t> data;
+        bool operator==(const FeatureTrigger &) const = default;
+    };
+    enum class FeatureSchedule { none, append_state, bootstrap_time, prototype } feature{};
+    std::vector<FeatureTrigger> feature_states;
+    std::array<uint8_t, 32> without_last_trigger{};
+    uint32_t execution_seconds{}, periodic_seconds{}, random_delay{};
+    uint64_t first_fire{};
+    std::map<std::string, std::string> registration;
+    std::array<uint8_t, 32> digest{};
+    std::array<uint8_t, 8> wnf{};
+    uint32_t flag_mask{}, flags{}, priority{}, interval{}, delay{};
+    uint64_t start{};
+    uint64_t end{};
+    std::vector<std::array<uint8_t, 8>> states;
+    struct BootJobTrigger {
+        enum Kind { boot, state, time } kind;
+        std::string id;
+        std::array<uint8_t, 8> wnf{};
+        std::vector<uint8_t> data;
+        uint32_t delay{}, interval{};
+        uint64_t start{};
+    };
+    std::vector<BootJobTrigger> boot_job;
+};
+bool read_registered_tasks(xmlNode *group, std::vector<RegisteredTask> &out);
+void verify_registered_task(const HiveEdit &software, const RegisteredTask &task);
+
+// Retain a task only when the old and new signed XML agree and the complete
+// persisted registration agrees with the independently authenticated UUP hive.
+class TaskBaseline {
+  public:
+    explicit TaskBaseline(std::function<std::vector<uint8_t>()> source);
+    std::string verify(const HiveEdit &installed, const RegisteredTask &task);
+    void verify_reopened(const HiveEdit &installed);
+    void update_feature_tasks(HiveEdit &installed, const std::vector<RegisteredTask> &previous,
+                              const std::vector<RegisteredTask> &incoming);
+    bool used() const {
+        return !retained.empty() || !modified.empty();
+    }
+
+  private:
+    std::function<std::vector<uint8_t>()> source;
+    std::shared_ptr<const HiveEdit> original;
+    std::map<std::string, RegisteredTask> retained;
+    struct Update {
+        RegisteredTask task;
+        std::string id;
+        std::vector<uint8_t> actions, triggers, sd, tree_security, record_security, index_security;
+    };
+    std::map<std::string, Update> modified;
+    static std::string verify_update(const HiveEdit &installed, const Update &expected);
+};

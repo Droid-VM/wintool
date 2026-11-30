@@ -1,0 +1,409 @@
+#include "reversal.hpp"
+#include "crc32.hpp"
+#include "delta_pe.hpp"
+#include "delta_huffman.hpp"
+#include <openssl/evp.h>
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstring>
+#include <unordered_map>
+#include <wimlib.h>
+#include <memory>
+
+namespace psfx {
+namespace {
+using namespace detail;
+using Digest = std::array<uint8_t, 32>;
+Digest sha(View v) {
+    Digest d;
+    unsigned n = 0;
+    need(EVP_Digest(v.data(), v.size(), d.data(), &n, EVP_sha256(), nullptr) && n == d.size(),
+         "cannot hash reversal");
+    return d;
+}
+uint64_t le(View b) {
+    uint64_t v = 0;
+    for (size_t i = 0; i < b.size(); ++i)
+        v |= uint64_t(b[i]) << (8 * i);
+    return v;
+}
+void append(Bytes &out, uint64_t v, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+        out.push_back(uint8_t(v >> (8 * i)));
+}
+class Writer {
+    Bytes data{0};
+    size_t pos = 3;
+
+  public:
+    void bits(uint64_t x, unsigned n) {
+        need(n <= 64 && pos + size_t(n) <= (max_file + 65536) * 8ULL, "reverse stream too large");
+        data.resize((pos + n + 7) / 8, 0);
+        for (unsigned i = 0; i < n; ++i, ++pos)
+            data[pos / 8] |= uint8_t(((x >> i) & 1) << (pos % 8));
+    }
+    void number(uint64_t x) {
+        unsigned k = std::max<unsigned>(1, (std::bit_width(x) + 3) / 4);
+        bits(1ULL << (k - 1), k);
+        bits(x, k * 4);
+    }
+    void buffer(View b) {
+        number(b.size());
+        bits(0, (8 - pos % 8) % 8);
+        need(b.size() <= max_file + 65536 - data.size(), "reverse buffer too large");
+        data.insert(data.end(), b.begin(), b.end());
+        pos += 8 * b.size();
+    }
+    Bytes finish() {
+        data[0] |= (8 - pos % 8) % 8;
+        return std::move(data);
+    }
+};
+struct Run {
+    uint32_t dest, from, length;
+};
+void write_int(Writer &w, int64_t x) {
+    uint64_t v = x < 0 ? uint64_t(~x) : uint64_t(x);
+    unsigned extra = 0, symbol;
+    if (v < 4)
+        symbol = v;
+    else {
+        extra = std::bit_width(v) - 2;
+        symbol = 2 * (extra + 1) + ((v >> extra) & 1);
+    }
+    if (x < 0)
+        symbol += 126;
+    unsigned width = symbol < 4 ? 7 : 8, code = symbol < 4 ? 124 + symbol : symbol - 4;
+    for (unsigned i = width; i; i--)
+        w.bits((code >> (i - 1)) & 1, 1);
+    w.bits(v, extra);
+}
+void int_format(Writer &w) {
+    // Four 7-bit codes followed by 248 8-bit codes.
+    w.bits(4, 8);
+    w.bits(0, 8);
+    w.bits(248, 8);
+    for (int i = 0; i < 4; ++i)
+        w.bits(6, 4);
+    w.bits(7, 4);
+}
+void table(Writer &w, const std::vector<Run> &runs, bool copies) {
+    w.bits(!runs.empty(), 1);
+    if (runs.empty())
+        return;
+    int_format(w);
+    int_format(w);
+    w.number(runs.size());
+    int64_t last = 0, previous = 0;
+    for (auto &r : runs) {
+        int64_t dest = r.dest, offset = int64_t(copies ? r.from : r.length) - dest;
+        write_int(w, dest - last);
+        write_int(w, offset - previous);
+        last = dest;
+        previous = offset;
+    }
+}
+// Greedy anchors in the new file, plus the aligned run at the current offset.
+// Literal bytes are used whenever a verified equal span cannot be located.
+void split(View installed, View basis, std::vector<Run> &copies, std::vector<Run> &literals,
+           Bytes &deleted) {
+    constexpr size_t smallest_match = 16, max_runs = 1U << 20;
+    size_t minimum = smallest_match;
+    size_t stride = std::max<size_t>(32, (installed.size() + 524287) / 524288);
+    std::unordered_map<uint64_t, uint32_t> anchors;
+    anchors.reserve(installed.size() / stride + 1);
+    auto key = [](const uint8_t *p) {
+        uint64_t v;
+        memcpy(&v, p, 8);
+        return v;
+    };
+    for (size_t i = 0; i + smallest_match <= installed.size(); i += stride)
+        anchors.try_emplace(key(installed.data() + i), i);
+    auto literal = [&](size_t start, size_t end) {
+        if (end == start)
+            return;
+        literals.push_back({uint32_t(start), 0, uint32_t(end - start)});
+        deleted.insert(deleted.end(), basis.begin() + start, basis.begin() + end);
+    };
+    int64_t shift = 0;
+    size_t start = 0;
+    for (size_t pos = 0; pos < basis.size();) {
+        size_t count = 0, where = 0;
+        auto probe = [&](int64_t from) {
+            if (from < 0 || uint64_t(from) >= installed.size())
+                return;
+            size_t bound = std::min(installed.size() - size_t(from), basis.size() - pos);
+            if (bound < minimum || memcmp(installed.data() + from, basis.data() + pos, minimum))
+                return;
+            size_t n = minimum;
+            while (n + 16 <= bound && !memcmp(installed.data() + from + n, basis.data() + pos + n, 16))
+                n += 16;
+            while (n < bound && installed[from + n] == basis[pos + n])
+                ++n;
+            if (n > count) {
+                count = n;
+                where = from;
+            }
+        };
+        probe(int64_t(pos) + shift);
+        if (!count && pos + minimum <= basis.size()) {
+            auto k = anchors.find(key(basis.data() + pos));
+            if (k != anchors.end())
+                probe(k->second);
+        }
+        if (!count) {
+            ++pos;
+            continue;
+        }
+        literal(start, pos);
+        copies.push_back({uint32_t(pos), uint32_t(where), uint32_t(count)});
+        shift = int64_t(where) - int64_t(pos);
+        start = pos += count;
+        // Fragmented large DLLs can contain over a million short matches.
+        // Keep the decoder's hard table bound: reserve one final literal and
+        // spend the remaining records on longer verified matches. Unmatched
+        // bytes are always emitted, including any tail when the budget ends.
+        auto used = copies.size() + literals.size();
+        if (used >= max_runs / 2) {
+            if (used >= max_runs - 2)
+                break;
+            auto slots = (max_runs - used - 1) / 2;
+            minimum = std::max(smallest_match, (basis.size() - pos + slots - 1) / slots);
+        }
+    }
+    literal(start, basis.size());
+}
+Bytes pack_literals(View bytes) {
+    constexpr size_t block = 65536;
+    if (bytes.size() < 512)
+        return {};
+    wimlib_compressor *raw = nullptr;
+    if (wimlib_create_compressor(WIMLIB_COMPRESSION_TYPE_XPRESS, block, 25, &raw))
+        return {};
+    std::unique_ptr<wimlib_compressor, decltype(&wimlib_free_compressor)> hold(raw,
+                                                                               wimlib_free_compressor);
+    Bytes out;
+    append(out, 0xc0e5510a, 4);
+    append(out, 24, 2);
+    append(out, 0, 1);
+    append(out, 4, 1);
+    append(out, bytes.size(), 8);
+    append(out, block, 4);
+    append(out, 0, 4);
+    out[6] = uint8_t(ieee_crc32(out.data() + 7, 17, ieee_crc32(out.data(), 6)));
+    Bytes tmp(block);
+    for (size_t p = 0; p < bytes.size();) {
+        size_t n = std::min(block, bytes.size() - p);
+        auto c = wimlib_compress(bytes.data() + p, n, tmp.data(), n - 1, raw);
+        append(out, c ? c : n, 4);
+        auto part = c ? View(tmp).first(c) : bytes.subspan(p, n);
+        out.insert(out.end(), part.begin(), part.end());
+        p += n;
+        if (out.size() >= bytes.size())
+            return {};
+    }
+    return out;
+}
+Bytes unpack_literals(View b) {
+    need(b.size() >= 24 && le(b.first(4)) == 0xc0e5510a && le(b.subspan(4, 2)) == 24 && b[7] == 4 &&
+             le(b.subspan(20, 4)) == 0 &&
+             uint8_t(ieee_crc32(b.data() + 7, 17, ieee_crc32(b.data(), 6))) == b[6],
+         "invalid reverse XPRESS header");
+    auto n = le(b.subspan(8, 8)), block = le(b.subspan(16, 4));
+    b = b.subspan(24);
+    need(n <= max_file && block && block <= 65536, "unsupported reverse XPRESS block size");
+    wimlib_decompressor *raw = nullptr;
+    need(!wimlib_create_decompressor(WIMLIB_COMPRESSION_TYPE_XPRESS, block, &raw),
+         "cannot create reverse XPRESS decoder");
+    std::unique_ptr<wimlib_decompressor, decltype(&wimlib_free_decompressor)> hold(
+        raw, wimlib_free_decompressor);
+    Bytes out(n);
+    for (size_t p = 0; p < n;) {
+        need(b.size() >= 4, "truncated reverse XPRESS chunk");
+        auto stored = le(b.first(4));
+        b = b.subspan(4);
+        auto count = std::min<uint64_t>(block, n - p);
+        need(stored && stored <= count && stored <= b.size(), "invalid reverse XPRESS chunk");
+        if (stored == count)
+            memcpy(out.data() + p, b.data(), count);
+        else
+            need(!wimlib_decompress(b.data(), stored, out.data() + p, count, raw),
+                 "invalid reverse XPRESS stream");
+        p += count;
+        b = b.subspan(stored);
+    }
+    need(b.empty(), "trailing reverse XPRESS bytes");
+    return out;
+}
+int64_t read_length(Bits &b) {
+    static const Tree tree([] {
+        std::array<uint8_t, 252> lens;
+        lens.fill(8);
+        std::fill_n(lens.begin(), 4, 7);
+        return lens;
+    }());
+    auto sym = tree.read(b), slot = sym % 126;
+    uint64_t value = slot;
+    if (slot >= 4) {
+        unsigned extra = slot / 2 - 1;
+        value = (uint64_t(2 + (slot & 1)) << extra) | b.bits(extra);
+    }
+    return sym >= 126 ? ~int64_t(value) : int64_t(value);
+}
+} // namespace
+std::vector<uint8_t> make_reverse(View installed, View basis, uint64_t types, uint64_t type,
+                                  uint64_t flags) {
+    using namespace detail;
+    need(installed.size() <= max_file && basis.size() <= max_file, "oversized reversal input");
+    std::vector<Run> copies, literals;
+    Bytes deleted;
+    split(installed, basis, copies, literals, deleted);
+    Writer body;
+    body.bits(0x4d535250, 32);
+    body.bits(1, 32);
+    Writer copy;
+    copy.bits(0, 32);
+    copy.bits(1, 32);
+    table(copy, copies, true);
+    for (auto &r : copies)
+        write_int(copy, r.length);
+    body.buffer(copy.finish());
+    auto packed = pack_literals(deleted);
+    Writer insert;
+    insert.bits(1, 32);
+    insert.bits(1, 32);
+    insert.bits(!packed.empty(), 32);
+    table(insert, literals, false);
+    insert.buffer(packed.empty() ? View(deleted) : View(packed));
+    body.buffer(insert.finish());
+    Writer patches;
+    patches.bits(2, 32);
+    patches.bits(1, 32);
+    patches.bits(0, 1);
+    body.buffer(patches.finish());
+    Writer h;
+    h.number(types | 0x100);
+    h.number(type);
+    h.number(flags);
+    h.number(basis.size());
+    h.number(0x800c);
+    h.buffer(sha(basis));
+    h.number(136);
+    h.number(1);
+    h.number(0);
+    h.buffer(sha(installed));
+    Writer outer;
+    outer.buffer(h.finish());
+    outer.buffer(body.finish());
+    auto encoded = outer.finish();
+    Bytes result{0, 0, 0, 0, 'P', 'A', '3', '1', 0, 0, 0, 0, 0, 0, 0, 0};
+    result.insert(result.end(), encoded.begin(), encoded.end());
+    uint32_t crc = ieee_crc32(result.data() + 4, result.size() - 4);
+    for (unsigned i = 0; i < 4; ++i)
+        result[i] = uint8_t(crc >> (8 * i));
+    need(std::ranges::equal(restore_reverse(installed, result), basis),
+         "reverse delta did not recover basis");
+    return result;
+}
+namespace {
+struct Header {
+    uint64_t size;
+    View source_hash, dest_hash, body;
+};
+Header reverse_header(View rev) {
+    need(rev.size() >= 17 && rev.size() <= max_file + 65536, "invalid reversal size");
+    need(le(rev.first(4)) == ieee_crc32(rev.data() + 4, rev.size() - 4) &&
+             !memcmp(rev.data() + 4, "PA31", 4),
+         "invalid PSFX reversal header");
+    Bits outer(rev.subspan(16));
+    Bits h(outer.buffer());
+    auto types = h.number(), type = h.number(), flags = h.number(), size = h.number(), alg = h.number();
+    // MSDelta retains the originating PE/RAW profile flags on PRSM output.
+    // PRSM copies already describe original bytes: do not run PE transforms here.
+    need((types & 0x100) && (type == 1 || type == 16 || type == 32 || type == 128) &&
+             (flags & 0x10000000) && size <= max_file && alg == 0x800c,
+         "unsupported reversal profile");
+    auto dest_hash = h.buffer();
+    need(h.number() == 136 && h.number() == 1 && h.number() <= 1, "unsupported reversal client");
+    auto source_hash = h.buffer();
+    h.finish();
+    need(source_hash.size() == 32 && dest_hash.size() == 32, "missing reversal SHA-256");
+    auto body = outer.buffer();
+    outer.finish();
+    return {size, source_hash, dest_hash, body};
+}
+} // namespace
+bool reverse_matches(View rev, View wanted) {
+    return std::ranges::equal(reverse_header(rev).dest_hash, wanted);
+}
+std::vector<uint8_t> restore_reverse(View installed, View rev) {
+    using namespace detail;
+    need(installed.size() <= max_file, "oversized reversal input");
+    auto [size, source_hash, dest_hash, patch] = reverse_header(rev);
+    need(std::ranges::equal(source_hash, sha(installed)), "reverse input SHA-256 mismatch");
+    Bits body(patch);
+    need(body.bits(32) == 0x4d535250 && body.bits(32) == 1, "unsupported PRSM stream");
+    Bytes out(size);
+    unsigned sections = 0;
+    while (body.remaining()) {
+        need(++sections <= 16, "excessive reversal sections");
+        Bits s(body.buffer());
+        auto kind = s.bits(32);
+        need(s.bits(32) == 1, "unsupported reversal section");
+        bool compressed = false;
+        if (kind == 1)
+            compressed = s.bits(32) != 0;
+        auto pairs = OffsetMap::read(s);
+        Bytes plain;
+        View data;
+        if (kind == 1) {
+            data = s.buffer();
+            if (compressed) {
+                plain = unpack_literals(data);
+                data = plain;
+            }
+        }
+        size_t cursor = 0;
+        auto run = [&](auto entry) {
+            auto [at, shift] = entry;
+            int64_t ref = at + shift;
+            if (kind == 0) {
+                auto n = read_length(s);
+                // PRSM copy hints can extend beyond the old PE (e.g. the
+                // signing overlay). Consume every length but copy only the
+                // span present in both files. The digest covers the result.
+                if (n <= 0 || at < 0 || ref < 0 || uint64_t(at) >= size ||
+                    uint64_t(ref) >= installed.size())
+                    return;
+                auto count = std::min(
+                    {uint64_t(n), size - uint64_t(at), uint64_t(installed.size()) - uint64_t(ref)});
+                memcpy(out.data() + at, installed.data() + ref, count);
+            } else if (kind == 1) {
+                need(at >= 0 && uint64_t(at) <= size && ref >= 0 && uint64_t(ref) <= size - at &&
+                         uint64_t(ref) <= data.size() - cursor,
+                     "invalid reversal literal");
+                if (ref)
+                    memcpy(out.data() + at, data.data() + cursor, ref);
+                cursor += ref;
+            } else {
+                need(kind == 2 && uint64_t(at) < size && ref >= 0 && ref <= 255,
+                     "invalid reversal byte patch");
+                out[at] = ref;
+            }
+        };
+        const auto &list = pairs.entries();
+        if (kind == 2)
+            std::for_each(list.rbegin(), list.rend(), run);
+        else {
+            need(kind == 0 || kind == 1, "unknown reversal section");
+            std::for_each(list.begin(), list.end(), run);
+        }
+        need(cursor == data.size(), "unused reversal literals");
+        s.finish();
+    }
+    body.finish();
+    need(std::ranges::equal(dest_hash, sha(out)), "reverse output SHA-256 mismatch");
+    return out;
+}
+} // namespace psfx

@@ -1,0 +1,240 @@
+#include "sysprep.hpp"
+#include "servicing_disk.hpp"
+#include <libxml/parser.h>
+#include <algorithm>
+#include <memory>
+#include <stdexcept>
+namespace {
+using S = std::string;
+void need(bool ok) {
+    if (!ok)
+        throw std::runtime_error("unrecognized offline Sysprep provider registration");
+}
+bool is(xmlNode *n, const char *key) {
+    return n && !n->ns && xmlStrEqual(n->name, BAD_CAST key);
+}
+S prop(xmlNode *n, const char *k) {
+    if (!n)
+        return {};
+    xmlChar *s = xmlGetProp(n, BAD_CAST k);
+    if (!s)
+        return {};
+    S v(reinterpret_cast<const char *>(s));
+    xmlFree(s);
+    return v;
+}
+xmlNode *only(xmlNode *n, const char *key) {
+    xmlNode *v = nullptr;
+    for (auto x = xmlFirstElementChild(n); x; x = xmlNextElementSibling(x))
+        if (is(x, key)) {
+            need(!v);
+            v = x;
+        }
+    return v;
+}
+using Doc = std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)>;
+Doc action_document(std::span<const uint8_t> before) {
+    const S dtd = "<!DOCTYPE";
+    need(std::search(before.begin(), before.end(), dtd.begin(), dtd.end()) == before.end());
+    Doc doc(xmlReadMemory(reinterpret_cast<const char *>(before.data()), before.size(), nullptr, nullptr,
+                          XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING),
+            xmlFreeDoc);
+    need(doc && !doc->intSubset && !doc->extSubset &&
+         is(xmlDocGetRootElement(doc.get()), "sysprepInformation"));
+    return doc;
+}
+} // namespace
+std::vector<uint8_t> rebind_sysprep_registry(std::span<const uint8_t> before, const CsiIdentity &old,
+                                             const CsiIdentity &updated,
+                                             const SysprepRegistryActions &declaration) {
+    need(old.name == updated.name && old.arch == updated.arch && old.token == updated.token &&
+         old.version != updated.version && !declaration.entries.empty() &&
+         declaration.entries.size() <= 128 &&
+         ((old.name == "Microsoft-Windows-WofUtil" && (old.arch == "arm64" || old.arch == "arm64.x86") &&
+           declaration.stage == "Specialize" && declaration.entries.size() == 2) ||
+          (old.name == "Microsoft-Windows-TPM-Driver-WMI" &&
+           (old.arch == "arm64" || old.arch == "arm64.x86") && declaration.stage == "Generalize")));
+    auto doc = action_document(before);
+    bool found = false;
+    auto fields = [](xmlNode *n, std::initializer_list<std::string_view> allowed) {
+        for (auto a = n->properties; a; a = a->next)
+            if (a->ns || std::find(allowed.begin(), allowed.end(),
+                                   reinterpret_cast<const char *>(a->name)) == allowed.end())
+                return false;
+        return true;
+    };
+    for (auto op = xmlFirstElementChild(xmlDocGetRootElement(doc.get())); op;
+         op = xmlNextElementSibling(op)) {
+        if (!is(op, "imaging"))
+            continue;
+        auto id = only(op, "assemblyIdentity");
+        if (prop(id, "name") != old.name || prop(id, "processorArchitecture") != old.arch)
+            continue;
+        auto order = only(op, "sysprepOrder"), actions = only(op, "registryActions");
+        need(
+            !found && fields(op, {"exclude"}) && prop(op, "exclude").empty() &&
+            xmlChildElementCount(op) == 3 &&
+            fields(id, {"name", "version", "processorArchitecture", "publicKeyToken", "versionScope"}) &&
+            !xmlChildElementCount(id) && prop(id, "publicKeyToken") == old.token &&
+            prop(id, "versionScope") == "NonSxS" && prop(id, "version") == old.version && order &&
+            fields(order, {"order"}) && !xmlChildElementCount(order) &&
+            prop(order, "order") == declaration.order && actions && fields(actions, {}) &&
+            xmlChildElementCount(actions) == declaration.entries.size());
+        size_t i = 0;
+        for (auto row = xmlFirstElementChild(actions); row; row = xmlNextElementSibling(row), ++i) {
+            const auto &[path, name] = declaration.entries.at(i);
+            need((name.empty() ? is(row, "deleteKey") && fields(row, {"path"})
+                               : is(row, "deleteValue") && fields(row, {"path", "name"})) &&
+                 !xmlChildElementCount(row) && prop(row, "path") == path && prop(row, "name") == name);
+        }
+        need(xmlSetProp(id, BAD_CAST "version", BAD_CAST updated.version.c_str()) != nullptr);
+        found = true;
+    }
+    need(found);
+    xmlChar *raw = nullptr;
+    int len = 0;
+    xmlDocDumpMemory(doc.get(), &raw, &len);
+    std::unique_ptr<xmlChar, decltype(xmlFree)> guard(raw, xmlFree);
+    need(raw && len > 0 && len <= 4 << 20);
+    return {raw, raw + len};
+}
+void verify_staged_sysprep(ServicingDisk &disk, const S &assembly,
+                           const std::map<S, std::set<S>> &stages) {
+    auto fold = [](S s) {
+        for (char &c : s)
+            if (c >= 'A' && c <= 'Z')
+                c += 32;
+        return s;
+    };
+    for (const auto &[stage, modules] : stages) {
+        need(stage == "generalize" || stage == "specialize");
+        const S file = stage == "generalize" ? "Generalize.xml" : "Specialize.xml";
+        auto doc = action_document(disk.read("/Windows/System32/Sysprep/ActionFiles/" + file, 4U << 20));
+        auto visit = [&](auto &self, xmlNode *n) -> void {
+            if (is(n, "assemblyIdentity"))
+                need(fold(prop(n, "name")) != fold(assembly));
+            auto module = fold(prop(n, "moduleName"));
+            if (!module.empty()) {
+                auto pos = module.find_last_of("\\/");
+                need(!modules.contains(pos == module.npos ? module : module.substr(pos + 1)));
+            }
+            for (auto x = xmlFirstElementChild(n); x; x = xmlNextElementSibling(x))
+                self(self, x);
+        };
+        visit(visit, xmlDocGetRootElement(doc.get()));
+    }
+}
+void rebind_stack_specialize(ServicingDisk &disk, const std::set<S> &arches, const S &previous,
+                             const S &version) {
+    if (arches.empty())
+        return;
+    auto before = disk.read("/Windows/System32/Sysprep/ActionFiles/Specialize.xml", 4U << 20);
+    auto doc = action_document(before);
+    auto root = xmlDocGetRootElement(doc.get());
+    need(is(root, "sysprepInformation"));
+    std::set<S> found;
+    bool changed = false;
+    for (auto op = xmlFirstElementChild(root); op; op = xmlNextElementSibling(op)) {
+        if (!is(op, "imaging"))
+            continue;
+        auto id = only(op, "assemblyIdentity");
+        if (prop(id, "name") != "Microsoft-Windows-ServicingStack")
+            continue;
+        auto arch = prop(id, "processorArchitecture");
+        if (!arches.contains(arch))
+            continue;
+        auto order = only(op, "sysprepOrder"), actions = only(op, "registryActions"),
+             del = actions ? only(actions, "deleteValue") : nullptr;
+        need(prop(id, "publicKeyToken") == "31bf3856ad364e35" && prop(id, "versionScope") == "NonSxS" &&
+             prop(op, "exclude").empty() && xmlChildElementCount(op) == 3 && order && actions && del &&
+             xmlChildElementCount(actions) == 1 && prop(order, "order") == "0x1c00" &&
+             prop(del, "name") == "DecompressOverride" &&
+             prop(del, "path") ==
+                 "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\SideBySide" &&
+             found.insert(arch).second);
+        auto v = prop(id, "version");
+        need(v == previous || v == version);
+        if (v != version) {
+            need(xmlSetProp(id, BAD_CAST "version", BAD_CAST version.c_str()) != nullptr);
+            changed = true;
+        }
+    }
+    need(found == arches);
+    if (changed) {
+        xmlChar *raw = nullptr;
+        int len = 0;
+        xmlDocDumpMemory(doc.get(), &raw, &len);
+        std::unique_ptr<xmlChar, decltype(xmlFree)> hold(raw, xmlFree);
+        need(raw && len > 0 && len <= 4 << 20);
+        disk.replace_sysprep("Specialize", before, {raw, size_t(len)});
+    }
+}
+
+std::vector<uint8_t> rebind_sysprep_action(std::span<const uint8_t> before, const CsiIdentity &old,
+                                           const CsiIdentity &updated, const SysprepHook &expected) {
+    auto attrs = [](xmlNode *n, std::initializer_list<std::string_view> keys) {
+        for (auto a = n->properties; a; a = a->next)
+            if (a->ns || std::find(keys.begin(), keys.end(), reinterpret_cast<const char *>(a->name)) ==
+                             keys.end())
+                return false;
+        return true;
+    };
+    need(old.name == updated.name && old.token == updated.token && old.arch == updated.arch &&
+         old.family_name() == updated.family_name() && !expected.modules.empty() &&
+         expected.modules.size() <= 2);
+    auto doc = action_document(before);
+    bool found = false, changed = false;
+    for (auto op = xmlFirstElementChild(xmlDocGetRootElement(doc.get())); op;
+         op = xmlNextElementSibling(op)) {
+        if (!is(op, "imaging"))
+            continue;
+        auto id = only(op, "assemblyIdentity");
+        if (prop(id, "name") != old.name || prop(id, "processorArchitecture") != old.arch)
+            continue;
+        auto order = only(op, "sysprepOrder");
+        need(!found && attrs(op, {"exclude"}) && prop(op, "exclude").empty() &&
+             xmlChildElementCount(op) == 2 + expected.modules.size() &&
+             attrs(id, {"name", "processorArchitecture", "publicKeyToken", "version", "versionScope"}) &&
+             prop(id, "publicKeyToken") == old.token && prop(id, "versionScope") == "NonSxS" &&
+             !xmlChildElementCount(id) && order && attrs(order, {"order"}) &&
+             !xmlChildElementCount(order) && prop(order, "order") == expected.order);
+        size_t i = 0;
+        for (auto item = xmlFirstElementChild(op); item; item = xmlNextElementSibling(item)) {
+            if (item == id || item == order)
+                continue;
+            auto &module = expected.modules.at(i++);
+            need(is(item, "sysprepModule") && !xmlChildElementCount(item) &&
+                 attrs(item, {"moduleName", "methodName", "moduleType"}) &&
+                 prop(item, "moduleName") == module.module &&
+                 prop(item, "methodName") == module.method && prop(item, "moduleType") == module.mode &&
+                 (!module.mode.empty() || !xmlHasProp(item, BAD_CAST "moduleType")));
+        }
+        auto version = prop(id, "version");
+        need(version == old.version || version == updated.version);
+        if (version != updated.version) {
+            need(xmlSetProp(id, BAD_CAST "version", BAD_CAST updated.version.c_str()) != nullptr);
+            changed = true;
+        }
+        found = true;
+    }
+    need(found);
+    if (!changed)
+        return {before.begin(), before.end()};
+    xmlChar *raw = nullptr;
+    int size = 0;
+    xmlDocDumpMemory(doc.get(), &raw, &size);
+    std::unique_ptr<xmlChar, decltype(xmlFree)> hold(raw, xmlFree);
+    need(raw && size > 0 && size <= 4 << 20);
+    return {raw, raw + size};
+}
+void rebind_sysprep_hooks(ServicingDisk &disk, const CsiIdentity &old, const CsiIdentity &updated,
+                          const std::map<S, SysprepHook> &hooks) {
+    for (const auto &[stage, expected] : hooks) {
+        need(stage == "generalize" || stage == "cleanup" || stage == "specialize");
+        S name = stage == "generalize" ? "Generalize" : stage == "cleanup" ? "Cleanup" : "Specialize";
+        auto before = disk.read("/Windows/System32/Sysprep/ActionFiles/" + name + ".xml", 4U << 20);
+        auto next = rebind_sysprep_action(before, old, updated, expected);
+        if (next != before)
+            disk.replace_sysprep(name, before, next);
+    }
+}

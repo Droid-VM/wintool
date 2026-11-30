@@ -1,0 +1,48 @@
+diff --git a/lib/write.c b/lib/write.c
+--- a/lib/write.c
++++ b/lib/write.c
+@@ -1227,3 +1227,44 @@
+ 
+   return retval;
+ }
++
++/* Move the index list of a verified single-child container to an empty
++ * sibling. Hivex creates/removes the named NK cells and their LF/LH records;
++ * no descendant cells or their security descriptors are duplicated. */
++int wt_hive_transfer_only_subkey(hive_h *, hive_node_h, hive_node_h, hive_node_h);
++int
++wt_hive_transfer_only_subkey(hive_h *h, hive_node_h from, hive_node_h to,
++                             hive_node_h only)
++{
++  if (!h->writable) { errno = EROFS; return -1; }
++  hive_node_h nodes[3] = { from, to, only };
++  struct ntreg_nk_record *nk[3];
++  for (unsigned i = 0; i < 3; ++i) {
++    if (!IS_VALID_BLOCK(h,nodes[i]) || h->size-nodes[i]<sizeof(struct ntreg_nk_record) || !block_id_eq(h,nodes[i],"nk") ||
++        block_len(h,nodes[i],NULL) < offsetof(struct ntreg_nk_record,name)) {
++      errno = EINVAL; return -1;
++    }
++    nk[i] = (void *)((char *)h->addr+nodes[i]);
++  }
++  if (from==to || only==from || only==to || nk[0]->parent!=nk[1]->parent ||
++      le32toh(nk[2]->parent)!=(from-0x1000) || le32toh(nk[0]->nr_subkeys)!=1 ||
++      nk[1]->nr_subkeys || nk[0]->nr_values || nk[1]->nr_values ||
++      nk[0]->nr_subkeys_volatile || nk[1]->nr_subkeys_volatile ||
++      nk[0]->classname_len || nk[1]->classname_len) {
++    errno=EINVAL; return -1;
++  }
++  hive_node_h *children = hivex_node_children(h,from);
++  if (!children) return -1;
++  int valid = children[0]==only && !children[1];
++  free(children);
++  if (!valid) { errno=EINVAL; return -1; }
++  nk[1]->subkey_lf=nk[0]->subkey_lf;
++  nk[1]->nr_subkeys=nk[0]->nr_subkeys;
++  nk[1]->max_subkey_name_len=nk[0]->max_subkey_name_len;
++  nk[1]->timestamp=nk[0]->timestamp;
++  nk[0]->subkey_lf=htole32(0xffffffffU);
++  nk[0]->nr_subkeys=0;
++  nk[0]->max_subkey_name_len=0;
++  nk[2]->parent=htole32(to-0x1000);
++  return 0;
++}

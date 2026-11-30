@@ -211,6 +211,18 @@ Source::Source(const std::string &path) {
         throw;
     }
 }
+Source::Source(int parent_fd, uint64_t offset, uint64_t length) {
+    struct stat st{};
+    if (fstat(parent_fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0)
+        throw std::runtime_error("invalid MSU backing file");
+    auto view = std::make_unique<Extents>(parent_fd, st.st_size);
+    view->add(offset, length);
+    fd = fcntl(parent_fd, F_DUPFD_CLOEXEC, 3);
+    if (fd < 0)
+        throw std::system_error(errno, std::generic_category(), "duplicate MSU fd");
+    view->fd = fd;
+    image = std::move(view);
+}
 Source::~Source() {
     image.reset();
     if (fd >= 0)

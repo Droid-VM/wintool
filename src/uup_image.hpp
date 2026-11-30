@@ -2,6 +2,7 @@
 #include "uup.hpp"
 #include <wimlib.h>
 #include <memory>
+#include <functional>
 #include <span>
 
 class UupImage {
@@ -16,8 +17,18 @@ class UupImage {
                     const std::string &os_version) const;
     void attach_cabinets(unsigned index, std::span<const int> cabs, UupProgress progress);
     Json::Value inspect(unsigned index) const;
+    std::vector<uint8_t> read(unsigned index, const std::string &path, size_t limit) const;
+    std::vector<uint8_t> read_wbem_source(unsigned index, const std::string &path, size_t limit) const;
     WIMStruct *handle() const;
+};
+class ServicingDisk;
+struct UupServicing {
+    // Work on the WIM-applied NTFS of a private disk, then attest the reopened
+    // disk independently before linking the destination inode.
+    std::function<Json::Value(ServicingDisk &)> apply;
+    std::function<void(const ServicingDisk &)> verify;
 };
 // The disk writer borrows a complete resource set; it never exports install.wim.
 Json::Value write_uup_disk(WIMStruct *image, unsigned index, const std::string &output,
-                           unsigned size_mib, Json::Value origin);
+                           unsigned size_mib, Json::Value origin,
+                           const UupServicing *servicing = nullptr);

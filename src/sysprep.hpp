@@ -1,0 +1,32 @@
+#pragma once
+#include <set>
+#include <map>
+#include <string>
+#include <span>
+#include <vector>
+#include <cstdint>
+#include "csi_identity.hpp"
+class ServicingDisk;
+struct SysprepModule {
+    std::string module, method, mode;
+};
+struct SysprepHook {
+    std::string order;
+    std::vector<SysprepModule> modules;
+};
+std::vector<uint8_t> rebind_sysprep_action(std::span<const uint8_t> before, const CsiIdentity &old,
+                                           const CsiIdentity &updated, const SysprepHook &expected);
+struct SysprepRegistryActions {
+    std::string stage, order;
+    std::vector<std::pair<std::string, std::string>>
+        entries; // In Setup order; an empty name denotes deleteKey.
+};
+std::vector<uint8_t> rebind_sysprep_registry(std::span<const uint8_t> before, const CsiIdentity &old,
+                                             const CsiIdentity &updated,
+                                             const SysprepRegistryActions &declaration);
+void rebind_sysprep_hooks(ServicingDisk &disk, const CsiIdentity &old, const CsiIdentity &updated,
+                          const std::map<std::string, SysprepHook> &hooks);
+void verify_staged_sysprep(ServicingDisk &disk, const std::string &assembly,
+                           const std::map<std::string, std::set<std::string>> &stages);
+void rebind_stack_specialize(ServicingDisk &disk, const std::set<std::string> &architectures,
+                             const std::string &previous, const std::string &version);

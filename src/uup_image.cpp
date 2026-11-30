@@ -229,3 +229,81 @@ Json::Value UupImage::inspect(unsigned index) const {
     result["deployable"] = false;
     return result;
 }
+
+extern "C" int wt_wim_read_blob(WIMStruct *, const uint8_t *, void *, size_t);
+std::vector<uint8_t> UupImage::read_wbem_source(unsigned index, const std::string &path,
+                                                size_t limit) const {
+    constexpr std::string_view root = "/Windows/System32/wbem/";
+    if (!path.starts_with(root) || path.size() > 512 || path.back() == '/')
+        throw std::runtime_error("invalid canonical WBEM resource path");
+    // Deployment paths have Windows case semantics; Unix wimlib can use
+    // case-sensitive lookup. Resolve each component without admitting two
+    // case aliases, or following a reparse point in the canonical image.
+    std::string exact = "/";
+    for (size_t pos = 1; pos < path.size();) {
+        auto end = path.find('/', pos);
+        auto wanted = path.substr(pos, end == path.npos ? end : end - pos);
+        if (wanted.empty() || wanted == "." || wanted == ".." || wanted.size() > 255 ||
+            wanted.find_first_not_of(
+                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") != wanted.npos)
+            throw std::runtime_error("invalid canonical WBEM resource name");
+        struct Match {
+            const std::string &want;
+            char name[256]{};
+            unsigned count = 0;
+            bool directory;
+        };
+        Match m{wanted, {}, 0, end != path.npos};
+        auto find = +[](const wimlib_dir_entry *e, void *ptr) {
+            auto &m = *static_cast<Match *>(ptr);
+            if (!e->filename)
+                return 0;
+            const std::string_view candidate(e->filename);
+            auto fold = [](unsigned char c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; };
+            if (candidate.size() != m.want.size() ||
+                !std::equal(candidate.begin(), candidate.end(), m.want.begin(),
+                            [&](auto x, auto y) { return fold(x) == fold(y); }))
+                return 0;
+            if (++m.count != 1 || (e->attributes & WIMLIB_FILE_ATTRIBUTE_REPARSE_POINT) ||
+                bool(e->attributes & WIMLIB_FILE_ATTRIBUTE_DIRECTORY) != m.directory)
+                return int(WIMLIB_ERR_INVALID_METADATA_RESOURCE);
+            std::copy(candidate.begin(), candidate.end(), m.name);
+            return 0;
+        };
+        checked(wimlib_iterate_dir_tree(handle(), index, exact.c_str(),
+                                        WIMLIB_ITERATE_DIR_TREE_FLAG_CHILDREN, find, &m),
+                "resolve canonical WBEM resource");
+        if (m.count != 1)
+            throw std::runtime_error("canonical WBEM resource missing: " + path);
+        if (exact.size() > 1)
+            exact += '/';
+        exact += m.name;
+        if (end == path.npos)
+            break;
+        pos = end + 1;
+    }
+    return read(index, exact, limit);
+}
+std::vector<uint8_t> UupImage::read(unsigned index, const std::string &path, size_t limit) const {
+    wimlib_resource_entry res{};
+    auto capture = +[](const wimlib_dir_entry *entry, void *ctx) {
+        if (entry->attributes & (WIMLIB_FILE_ATTRIBUTE_DIRECTORY | WIMLIB_FILE_ATTRIBUTE_REPARSE_POINT))
+            return int(WIMLIB_ERR_NOT_A_REGULAR_FILE);
+        *static_cast<wimlib_resource_entry *>(ctx) = entry->streams[0].resource;
+        return 0;
+    };
+    checked(wimlib_iterate_dir_tree(handle(), index, path.c_str(),
+                                    WIMLIB_ITERATE_DIR_TREE_FLAG_RESOURCES_NEEDED, capture, &res),
+            "locate installed UUP member");
+    if (res.is_missing || !res.uncompressed_size || res.uncompressed_size > limit)
+        throw std::runtime_error("missing or oversized installed UUP member: " + path);
+    std::vector<uint8_t> data(res.uncompressed_size);
+    checked(wt_wim_read_blob(handle(), res.sha1_hash, data.data(), data.size()),
+            "read installed UUP member");
+    std::array<uint8_t, 20> digest;
+    unsigned n = 0;
+    if (!EVP_Digest(data.data(), data.size(), digest.data(), &n, EVP_sha1(), nullptr) || n != 20 ||
+        !std::equal(digest.begin(), digest.end(), res.sha1_hash))
+        throw std::runtime_error("installed UUP member hash mismatch: " + path);
+    return data;
+}

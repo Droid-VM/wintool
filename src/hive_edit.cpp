@@ -1,0 +1,436 @@
+#include "hive_edit.hpp"
+#include "windows_guid.hpp"
+#include "file_security.hpp"
+#include <array>
+#include <hivex.h>
+#include <iconv.h>
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <cstdlib>
+#include <map>
+#include <set>
+#include <stdexcept>
+#include <system_error>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+extern "C" int wt_hive_transfer_only_subkey(hive_h *, hive_node_h, hive_node_h, hive_node_h);
+extern "C" int wt_hive_get_security(hive_h *, hive_node_h, void *, size_t);
+extern "C" int wt_hive_set_security(hive_h *, hive_node_h, const void *, size_t);
+extern "C" int wt_hive_virtualization_flags(hive_h *, hive_node_h);
+namespace {
+void need(bool ok, const char *why) {
+    if (!ok)
+        throw std::runtime_error(why);
+}
+void sys(bool ok, const char *why) {
+    if (!ok)
+        throw std::system_error(errno, std::generic_category(), why);
+}
+struct MemoryFile {
+    int fd = memfd_create("wintool-offline-hive", MFD_CLOEXEC);
+    MemoryFile() {
+        sys(fd >= 0, "create registry memory file");
+    }
+    ~MemoryFile() {
+        close(fd);
+    }
+    std::string path() const {
+        return "/proc/self/fd/" + std::to_string(fd);
+    }
+};
+using Hive = std::unique_ptr<hive_h, decltype(&hivex_close)>;
+void header(std::span<const uint8_t> image) {
+    need(image.size() >= 4096 && image.size() <= (256U << 20) && !memcmp(image.data(), "regf", 4) &&
+             !memcmp(image.data() + 4, image.data() + 8, 4),
+         "invalid registry hive or pending log replay");
+    auto dword = [&](size_t p) {
+        return uint32_t(image[p]) | uint32_t(image[p + 1]) << 8 | uint32_t(image[p + 2]) << 16 |
+               uint32_t(image[p + 3]) << 24;
+    };
+    uint32_t sum = 0;
+    for (size_t i = 0; i < 508; i += 4)
+        sum ^= dword(i);
+    // The registry reserves zero and all-ones checksums.
+    need(dword(508) == sum || (sum == 0 && dword(508) == 1) ||
+             (sum == UINT32_MAX && dword(508) == UINT32_MAX - 1),
+         "registry header checksum mismatch");
+}
+hive_node_h find(hive_h *h, const std::string &path, bool create = false) {
+    auto k = hivex_root(h);
+    need(k, "missing registry root");
+    need(!path.empty() && path.size() <= 8192 && !path.ends_with('\\') && path.find('\0') == path.npos,
+         "invalid registry key path");
+    for (size_t off = 0; off < path.size();) {
+        auto end = path.find('\\', off);
+        auto part = path.substr(off, end - off);
+        need(!part.empty() && part.size() <= 1024, "invalid registry key segment");
+        errno = 0;
+        auto child = hivex_node_get_child(h, k, part.c_str());
+        if (!child) {
+            sys(!errno || errno == ENOENT, "read registry key");
+            if (!create)
+                return 0;
+            child = hivex_node_add_child(h, k, part.c_str());
+            sys(child != 0, "create registry key");
+        }
+        k = child;
+        if (end == path.npos)
+            break;
+        off = end + 1;
+    }
+    return k;
+}
+std::optional<HiveValue> get(hive_h *h, hive_node_h k, const std::string &name) {
+    if (!k)
+        return {};
+    errno = 0;
+    auto v = hivex_node_get_value(h, k, name.c_str());
+    if (!v) {
+        sys(!errno || errno == ENOENT, "look up registry value");
+        return {};
+    }
+    hive_type type;
+    size_t n = 0;
+    sys(hivex_value_type(h, v, &type, &n) == 0, "read registry type");
+    need(n <= 32U << 20, "registry value exceeds limit");
+    HiveValue out{static_cast<uint32_t>(type), {}};
+    if (n) {
+        std::unique_ptr<char, decltype(&free)> raw(hivex_value_value(h, v, &type, &n), free);
+        sys(bool(raw), "read registry data");
+        out.bytes.assign(raw.get(), raw.get() + n);
+    }
+    return out;
+}
+std::vector<uint8_t> key_security(hive_h *h, const std::string &path) {
+    auto key = find(h, path);
+    need(key, "missing secured registry key");
+    std::vector<uint8_t> buf(65536);
+    int n = wt_hive_get_security(h, key, buf.data(), buf.size());
+    sys(n >= 20, "read registry security cell");
+    buf.resize(n);
+    return buf;
+}
+} // namespace
+struct HiveEdit::Impl {
+    Hive h{nullptr, hivex_close};
+    size_t changes = 0;
+    std::map<std::string, hive_node_h> moved;
+    std::set<std::string> removed;
+    std::set<std::string> disable_recurse;
+    std::set<std::string> keys;
+    std::map<std::string, std::vector<uint8_t>> descriptors;
+    std::map<std::pair<std::string, std::string>, HiveValue> wanted;
+    explicit Impl(std::span<const uint8_t> bytes) {
+        header(bytes);
+        MemoryFile f;
+        for (size_t i = 0; i < bytes.size();) {
+            auto n = write(f.fd, bytes.data() + i, bytes.size() - i);
+            if (n < 0 && errno == EINTR)
+                continue;
+            sys(n > 0, "buffer registry hive");
+            i += n;
+        }
+        h.reset(hivex_open(f.path().c_str(), HIVEX_OPEN_WRITE));
+        sys(bool(h), "open writable hive copy");
+    }
+};
+HiveEdit::HiveEdit(std::span<const uint8_t> image) : impl(std::make_unique<Impl>(image)) {}
+HiveEdit::~HiveEdit() = default;
+bool HiveEdit::has_key(const std::string &key) const {
+    return find(impl->h.get(), key) != 0;
+}
+std::vector<std::string> HiveEdit::children(const std::string &path,
+                                            const std::string &with_value) const {
+    auto h = impl->h.get();
+    auto k = path.empty() ? hivex_root(h) : find(h, path);
+    if (!k)
+        return {};
+    need(hivex_node_nr_children(h, k) <= 250000, "excessive registry child count");
+    std::unique_ptr<hive_node_h, decltype(&free)> nodes(hivex_node_children(h, k), free);
+    sys(bool(nodes), "enumerate registry keys");
+    std::vector<std::string> names;
+    for (auto p = nodes.get(); *p; ++p) {
+        if (!with_value.empty() && !hivex_node_get_value(h, *p, with_value.c_str()))
+            continue;
+        std::unique_ptr<char, decltype(&free)> s(hivex_node_name(h, *p), free);
+        sys(bool(s), "read registry key name");
+        names.emplace_back(s.get());
+    }
+    return names;
+}
+std::vector<std::string> HiveEdit::values(const std::string &path) const {
+    auto h = impl->h.get();
+    auto k = find(h, path);
+    if (!k)
+        return {};
+    need(hivex_node_nr_values(h, k) <= 250000, "excessive registry value count");
+    std::unique_ptr<hive_value_h, decltype(&free)> vals(hivex_node_values(h, k), free);
+    sys(bool(vals), "enumerate registry values");
+    std::vector<std::string> names;
+    for (auto p = vals.get(); *p; ++p) {
+        std::unique_ptr<char, decltype(&free)> s(hivex_value_key(h, *p), free);
+        sys(bool(s), "read registry value name");
+        names.emplace_back(s.get());
+    }
+    return names;
+}
+std::optional<HiveValue> HiveEdit::read(const std::string &k, const std::string &n) const {
+    return get(impl->h.get(), find(impl->h.get(), k), n);
+}
+std::vector<uint8_t> HiveEdit::security(const std::string &path) const {
+    return key_security(impl->h.get(), path);
+}
+void HiveEdit::set_security(const std::string &path, std::span<const uint8_t> sd) {
+    ensure(path);
+    auto [it, inserted] = impl->descriptors.try_emplace(path, sd.begin(), sd.end());
+    need(inserted || same_file_security(it->second, sd), "conflicting registry security in transaction");
+    if (same_file_security(security(path), sd))
+        return;
+    sys(wt_hive_set_security(impl->h.get(), find(impl->h.get(), path), sd.data(), sd.size()) == 0,
+        "write registry security cell");
+    ++impl->changes;
+}
+void HiveEdit::require_disable_recurse(const std::string &path) {
+    auto h = impl->h.get();
+    auto node = find(h, path);
+    need(node && wt_hive_virtualization_flags(h, node) == 0xa,
+         "existing registry key lacks the recursive no-virtualization policy");
+    impl->disable_recurse.insert(path);
+}
+void HiveEdit::ensure(const std::string &path) {
+    auto h = impl->h.get();
+    if (!find(h, path)) {
+        find(h, path, true);
+        ++impl->changes;
+    }
+    impl->keys.insert(path);
+}
+void HiveEdit::set(const std::string &path, const std::string &name, const HiveValue &value) {
+    need(name.size() <= 16383 && name.find('\0') == name.npos && value.bytes.size() <= 32U << 20,
+         "invalid registry value");
+    ensure(path);
+    auto h = impl->h.get();
+    auto k = find(h, path);
+    auto old = get(h, k, name);
+    auto [it, inserted] = impl->wanted.emplace(std::pair{path, name}, value);
+    if (!inserted && it->second != value)
+        throw std::runtime_error("inconsistent writes to registry value: " + path + " / " + name);
+    if (old && *old == value)
+        return;
+    char empty = 0;
+    hive_set_value set{
+        const_cast<char *>(name.c_str()), static_cast<hive_type>(value.type), value.bytes.size(),
+        value.bytes.empty() ? &empty
+                            : reinterpret_cast<char *>(const_cast<uint8_t *>(value.bytes.data()))};
+    sys(hivex_node_set_value(h, k, &set, 0) == 0, "write offline registry value");
+    ++impl->changes;
+}
+void HiveEdit::retire_publisher_leaf(const std::string &guid,
+                                     const std::map<std::string, HiveValue> &expected) {
+    std::array<uint8_t, 16> parsed;
+    const std::string path = "Microsoft\\Windows\\CurrentVersion\\WINEVT\\Publishers\\" + guid;
+    need(parse_windows_guid(guid, parsed) && expected.size() == 3 && expected.contains("") &&
+             expected.contains("MessageFileName") && expected.contains("ResourceFileName") &&
+             has_key(path) && children(path).empty() && values(path).size() == expected.size(),
+         "refusing to retire a nonstandard WINEVT publisher");
+    for (const auto &[name, value] : expected)
+        need(read(path, name) == value, "existing publisher differs from its signed registration");
+    auto h = impl->h.get();
+    sys(hivex_node_delete_child(h, find(h, path)) == 0, "retire previous generated event publisher");
+    impl->removed.insert(path);
+    ++impl->changes;
+}
+void HiveEdit::carry_driver_config(const std::string &old_repo, const std::string &new_repo,
+                                   const std::string &cfg) {
+    auto family = [](const std::string &repo) {
+        auto pos = repo.find(".inf_arm64_");
+        need(pos != std::string::npos && pos > 0 && repo.size() == pos + 11 + 16 && repo.size() <= 255 &&
+                 repo.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789._-") ==
+                     std::string::npos &&
+                 repo.find_first_not_of("0123456789abcdef", pos + 11) == std::string::npos,
+             "invalid driver repository in configuration transfer");
+        return repo.substr(0, pos + 11);
+    };
+    need(family(old_repo) == family(new_repo) && !cfg.empty() && cfg.size() <= 255 &&
+             cfg.find_first_not_of(
+                 "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") == cfg.npos &&
+             cfg != "." && cfg != "..",
+         "invalid configuration transfer");
+    const std::string root = "DriverDatabase\\DriverPackages\\", sub = "\\Configurations\\" + cfg;
+    const auto source = root + old_repo + sub, dest = root + new_repo + sub;
+    need(has_key(source), "missing selected source driver configuration");
+    auto old_group = root + old_repo + "\\Configurations",
+         new_group = root + new_repo + "\\Configurations";
+    need(values(old_group).empty(), "unrecognized values in driver configuration parent");
+    auto group_sd = security(old_group);
+    if (has_key(new_group))
+        need(values(new_group).empty() && same_file_security(security(new_group), group_sd),
+             "conflicting driver configuration parent");
+    else {
+        ensure(new_group);
+        set_security(new_group, group_sd);
+    }
+    const bool exists = has_key(dest);
+    std::vector<std::pair<std::string, size_t>> todo{{"", 0}};
+    size_t values_seen = 0, bytes = 0;
+    for (size_t i = 0; i < todo.size(); ++i) {
+        const auto [relative, depth] = todo[i];
+        auto before = source + relative, after = dest + relative;
+        auto names = values(before), subs = children(before);
+        need(depth <= 32 && todo.size() + subs.size() <= 4096 && values_seen + names.size() <= 32768,
+             "excessive driver configuration");
+        values_seen += names.size();
+        auto sd = security(before);
+        bytes += sd.size();
+        need(bytes <= 32U << 20, "driver configuration is too large");
+        if (exists) {
+            need(has_key(after) && values(after).size() == names.size() &&
+                     children(after).size() == subs.size() && same_file_security(security(after), sd),
+                 "conflicting existing compiled driver configuration");
+        } else {
+            ensure(after);
+            set_security(after, sd);
+        }
+        for (const auto &name : names) {
+            auto v = read(before, name);
+            need(v.has_value(), "missing source configuration value");
+            bytes += v->bytes.size();
+            need(bytes <= 32U << 20, "driver configuration is too large");
+            if (exists)
+                need(read(after, name) == v, "existing driver configuration has a different value");
+            else
+                set(after, name, *v);
+        }
+        for (const auto &child : subs) {
+            need(!child.empty() && child.size() <= 255 && child.find('\\') == child.npos,
+                 "invalid driver configuration subkey");
+            todo.emplace_back(relative + "\\" + child, depth + 1);
+        }
+    }
+}
+void HiveEdit::move_version_index(const std::string &old_name, const std::string &new_name) {
+    const std::string root = "DerivedData\\VersionedIndex";
+    auto valid = [](const std::string &s) {
+        return !s.empty() && s.size() < 128 &&
+               s.find_first_not_of(
+                   "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ. ()-_") == s.npos;
+    };
+    need(valid(old_name) && valid(new_name) && old_name != new_name, "invalid CSI version index name");
+    auto before = root + "\\" + old_name, after = root + "\\" + new_name;
+    auto handle = impl->h.get();
+    auto source = find(handle, before), families = find(handle, before + "\\ComponentFamilies");
+    need(source && families && !find(handle, after) &&
+             children(before) == std::vector<std::string>{"ComponentFamilies"} && values(before).empty(),
+         "unexpected CSI version index layout");
+    auto sd = security(before);
+    ensure(after);
+    set_security(after, sd);
+    auto dest = find(handle, after);
+    sys(wt_hive_transfer_only_subkey(handle, source, dest, families) == 0,
+        "move component families to the new servicing stack");
+    sys(hivex_node_delete_child(handle, source) == 0, "retire previous CSI index name");
+    impl->moved.emplace(after + "\\ComponentFamilies", families);
+    impl->removed.insert(before);
+    ++impl->changes;
+}
+void HiveEdit::move_wcm_schema(const std::string &before, const std::string &after) {
+    auto check = [](const auto &s) {
+        return s.starts_with("wcm://") && s.ends_with("&scope=allUsers") && s.size() <= 1024 &&
+               s.find('\\') == s.npos && s.find('?') != s.npos;
+    };
+    need(check(before) && check(after) && before != after, "invalid WCM schema relocation");
+    auto h = impl->h.get();
+    auto src = find(h, before), data = find(h, before + "\\metadata");
+    need(src && data && !find(h, after) && children(before) == std::vector<std::string>{"metadata"} &&
+             values(before).empty(),
+         "unexpected compiled WCM schema layout");
+    auto sd = security(before);
+    ensure(after);
+    set_security(after, sd);
+    sys(wt_hive_transfer_only_subkey(h, src, find(h, after), data) == 0, "relocate WCM metadata");
+    sys(hivex_node_delete_child(h, src) == 0, "retire previous WCM schema registration");
+    impl->moved.emplace(after + "\\metadata", data);
+    impl->removed.insert(before);
+    ++impl->changes;
+}
+size_t HiveEdit::changed() const {
+    return impl->changes;
+}
+std::vector<uint8_t> HiveEdit::finish() const {
+    MemoryFile f;
+    sys(hivex_commit(impl->h.get(), f.path().c_str(), 0) == 0, "serialize registry transaction");
+    struct stat st{};
+    sys(!fstat(f.fd, &st), "stat serialized hive");
+    need(st.st_size >= 4096 && st.st_size <= 256LL << 20, "invalid serialized registry size");
+    std::vector<uint8_t> out(st.st_size);
+    for (size_t p = 0; p < out.size();) {
+        auto n = pread(f.fd, out.data() + p, out.size() - p, p);
+        if (n < 0 && errno == EINTR)
+            continue;
+        sys(n > 0, "read serialized registry");
+        p += n;
+    }
+    header(out);
+    Hive verify(hivex_open(f.path().c_str(), 0), hivex_close);
+    sys(bool(verify), "reopen registry transaction");
+    for (const auto &[key, id] : impl->moved)
+        need(find(verify.get(), key) == id, "component index subtree changed during relocation");
+    for (const auto &key : impl->removed)
+        need(!find(verify.get(), key), "old versioned index still present");
+    for (const auto &path : impl->keys)
+        need(find(verify.get(), path), "registry key lost during commit");
+    for (const auto &path : impl->disable_recurse) {
+        auto node = find(verify.get(), path);
+        need(node && wt_hive_virtualization_flags(verify.get(), node) == 0xa,
+             "registry key virtualization policy lost during commit");
+    }
+    for (const auto &[loc, value] : impl->wanted)
+        need(get(verify.get(), find(verify.get(), loc.first), loc.second) == value,
+             "registry value readback mismatch");
+    for (const auto &[path, sd] : impl->descriptors)
+        need(same_file_security(key_security(verify.get(), path), sd),
+             "registry security readback mismatch");
+    return out;
+}
+std::vector<uint8_t> reg_utf16(const std::string &s) {
+    need(s.size() <= 16U << 20 && s.find('\0') == s.npos, "invalid registry string");
+    auto cd = iconv_open("UTF-16LE", "UTF-8");
+    sys(cd != (iconv_t)-1, "initialize UTF-16 conversion");
+    std::vector<uint8_t> b(2 * s.size() + 2);
+    size_t left = b.size() - 2, in = s.size();
+    char *dst = reinterpret_cast<char *>(b.data()), *src = const_cast<char *>(s.data());
+    auto r = iconv(cd, &src, &in, &dst, &left);
+    iconv_close(cd);
+    need(r != (size_t)-1 && !in, "invalid UTF-8 registry data");
+    b.resize(b.size() - left);
+    return b;
+}
+HiveValue reg_dword(uint32_t n) {
+    return {4, {uint8_t(n), uint8_t(n >> 8), uint8_t(n >> 16), uint8_t(n >> 24)}};
+}
+HiveValue reg_string(const std::string &s) {
+    return {1, reg_utf16(s)};
+}
+
+std::string reg_text(const HiveValue &value) {
+    const auto &b = value.bytes;
+    need((value.type == 1 || value.type == 2) && b.size() >= 2 && b.size() <= 65536 &&
+             b.size() % 2 == 0 && !b[b.size() - 1] && !b[b.size() - 2],
+         "invalid registry path string");
+    for (size_t i = 0; i + 2 < b.size(); i += 2)
+        need(b[i] || b[i + 1], "embedded NUL in registry path");
+    auto cd = iconv_open("UTF-8", "UTF-16LE");
+    sys(cd != (iconv_t)-1, "initialize guest path conversion");
+    size_t in = b.size() - 2;
+    std::string result(b.size() * 2, 0);
+    size_t room = result.size();
+    char *src = (char *)b.data(), *dst = result.data();
+    auto ret = iconv(cd, &src, &in, &dst, &room);
+    iconv_close(cd);
+    need(ret != (size_t)-1 && !in, "invalid Unicode registry path");
+    result.resize(result.size() - room);
+    return result;
+}

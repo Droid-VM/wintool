@@ -1,0 +1,688 @@
+#include "delta_pe.hpp"
+#include "delta_cli.hpp"
+#include "delta_huffman.hpp"
+#include <algorithm>
+#include <optional>
+#include <bit>
+#include <array>
+#include <limits>
+#include <string>
+#include <cstring>
+#include <set>
+
+namespace psfx::detail {
+namespace {
+int64_t plus(int64_t a, int64_t b) {
+    int64_t r;
+    need(!__builtin_add_overflow(a, b, &r), "rift address overflow");
+    return r;
+}
+Tree int_tree(Bits &b) {
+    size_t p = b.bits(8), m = b.bits(8), run = b.bits(8);
+    need(p <= 126 && m <= 126 && run <= 252 - p - m, "invalid rift integer table");
+    std::array<uint8_t, 252> lens{};
+    for (size_t i = 0; i < p; ++i)
+        lens[i] = b.bits(4) + 1;
+    for (size_t i = 0; i < m; ++i)
+        lens[126 + i] = b.bits(4) + 1;
+    unsigned fallback = b.bits(4) + 1;
+    for (size_t i = 0; i < lens.size(); ++i)
+        if (!lens[i]) {
+            if (!run) {
+                need(fallback > 1, "invalid rift code length");
+                --fallback;
+                run = 252;
+            }
+            lens[i] = fallback;
+            --run;
+        }
+    return Tree(lens);
+}
+int64_t integer(const Tree &tree, Bits &b) {
+    unsigned symbol = tree.read(b), slot = symbol % 126;
+    uint64_t value = slot;
+    if (slot >= 4) {
+        unsigned n = slot / 2 - 1;
+        value = (uint64_t(2 + (slot & 1)) << n) | b.bits(n);
+    }
+    return symbol >= 126 ? ~int64_t(value) : int64_t(value);
+}
+} // namespace
+void OffsetMap::add(int64_t pos, int64_t delta) {
+    need(runs.size() <= (1U << 20), "excessive rift table");
+    runs.emplace_back(pos, delta);
+}
+void OffsetMap::order() {
+    std::stable_sort(runs.begin(), runs.end(), [](auto a, auto b) { return a.first < b.first; });
+}
+int64_t OffsetMap::delta(int64_t p) const {
+    if (runs.empty())
+        return 0;
+    auto it = std::upper_bound(runs.begin(), runs.end(), p,
+                               [](auto x, auto entry) { return x < entry.first; });
+    return (it == runs.begin() ? runs.back() : *std::prev(it)).second;
+}
+int64_t OffsetMap::next(int64_t p) const {
+    auto it = std::upper_bound(runs.begin(), runs.end(), p,
+                               [](auto x, auto entry) { return x < entry.first; });
+    return it == runs.end() ? INT64_MAX : it->first;
+}
+int64_t OffsetMap::map(int64_t p) const {
+    return plus(p, delta(p));
+}
+OffsetMap OffsetMap::read(Bits &b) {
+    OffsetMap out;
+    if (b.bits(1)) {
+        auto lt = int_tree(b), dt = int_tree(b);
+        auto count = b.number();
+        need(count <= (1U << 20), "excessive rift entry count");
+        int64_t left = 0, d = 0;
+        for (size_t i = 0; i < count; ++i) {
+            left = plus(left, integer(lt, b));
+            d = plus(d, integer(dt, b));
+            need(left >= INT32_MIN && left <= UINT32_MAX && d >= -int64_t(UINT32_MAX) && d <= UINT32_MAX,
+                 "unsupported PE rift address");
+            out.add(left, d);
+        }
+        out.order();
+    }
+    return out;
+}
+OffsetMap OffsetMap::window(const OffsetMap &from, const OffsetMap &changes, const OffsetMap &to) {
+    // Source offset -> RVA -> target RVA -> target offset. Invert in MSDelta
+    // order: spans starting at zero first, then the negative half-axis. A
+    // negative source span can fill a positive gap for unrelated PE images.
+    // All table keys/offsets are at most 32 bits; beyond this bound even
+    // three successive shifts cannot reach the decoder's 32-bit window.
+    constexpr int64_t bound = 1LL << 36;
+    std::vector<int64_t> shifts(1);
+    std::vector<std::pair<int64_t, int>> events;
+    OffsetMap result;
+    unsigned count = 0;
+    for (auto [start, stop] : {std::pair<int64_t, int64_t>{0, bound}, {-bound, 0}}) {
+        for (auto pos = start; pos < stop;) {
+            auto a = from.map(pos), b = changes.map(a), low = to.map(b);
+            auto boundary = [&](int64_t next, int64_t cur) {
+                return next == INT64_MAX ? stop : pos + (next - cur);
+            };
+            auto end =
+                std::min({stop, from.next(pos), boundary(changes.next(a), a), boundary(to.next(b), b)});
+            need(end > pos && ++count <= (1U << 20), "invalid composed rift");
+            auto high = plus(low, end - pos), shift = pos - low;
+            int id = static_cast<int>(shifts.size());
+            shifts.push_back(shift);
+            events.emplace_back(low, id);
+            events.emplace_back(high, -id);
+            pos = end;
+        }
+    }
+    // Invert the piecewise mapping point by point. A later span can fill
+    // internal holes between earlier spans, even when their union overlaps
+    // both ends. Keep the first source span covering each target interval.
+    std::sort(events.begin(), events.end());
+    std::set<int> active;
+    for (size_t i = 0; i < events.size();) {
+        auto at = events[i].first;
+        do {
+            int id = events[i++].second;
+            if (id < 0)
+                active.erase(-id);
+            else
+                active.insert(id);
+        } while (i < events.size() && events[i].first == at);
+        if (!active.empty())
+            result.add(at, shifts[*active.begin()]);
+    }
+    result.order();
+    return result;
+}
+namespace {
+struct PE {
+    Bytes b, hint;
+    size_t nt, opt, dirs;
+    bool wide;
+    struct Section {
+        uint32_t rva, off, size, flags;
+        size_t header{};
+        std::string tag;
+    };
+    std::vector<Section> sections;
+    uint64_t get(size_t off, unsigned n) const {
+        need(off <= b.size() && n <= b.size() - off, "truncated PE field");
+        uint64_t v = 0;
+        for (unsigned i = 0; i < n; ++i)
+            v |= uint64_t(b[off + i]) << (8 * i);
+        return v;
+    }
+    void put(size_t off, unsigned n, uint64_t v) {
+        need(off <= b.size() && n <= b.size() - off, "PE write outside image");
+        for (unsigned i = 0; i < n; ++i)
+            b[off + i] = v >> (8 * i);
+    }
+    explicit PE(View src) : b(src.begin(), src.end()), hint(src.size()) {
+        need(get(0, 2) == 0x5a4d, "invalid PE DOS image");
+        nt = get(60, 4);
+        need(get(nt, 4) == 0x4550, "invalid PE signature");
+        opt = nt + 24;
+        auto magic = get(opt, 2);
+        need(magic == 0x10b || magic == 0x20b, "unknown PE optional header");
+        wide = magic == 0x20b;
+        dirs = opt + (wide ? 112 : 96);
+        auto len = get(nt + 20, 2);
+        need(get(dirs - 4, 4) == 16 && dirs - opt + 128 <= len, "unsupported PE directory layout");
+        auto count = get(nt + 6, 2);
+        need(count && count <= 96, "invalid PE section count");
+        for (size_t i = 0; i < count; ++i) {
+            auto p = opt + len + i * 40;
+            Section s{uint32_t(get(p + 12, 4)), uint32_t(get(p + 20, 4)), uint32_t(get(p + 16, 4)),
+                      uint32_t(get(p + 36, 4))};
+            need(!s.size || uint64_t(s.off) + s.size <= b.size(), "PE section outside image");
+            s.header = p;
+            for (size_t j = 0; j < 8 && b[p + j]; ++j) {
+                auto c = b[p + j];
+                s.tag += char(c >= 'A' && c <= 'Z' ? c + 32 : c);
+            }
+            sections.push_back(std::move(s));
+        }
+    }
+    size_t offset(uint32_t rva, size_t bytes) const {
+        for (auto &s : sections)
+            if (rva >= s.rva && rva - s.rva < s.size && bytes <= s.size - (rva - s.rva))
+                return size_t(s.off) + (rva - s.rva);
+        throw std::runtime_error("unmapped PE RVA");
+    }
+    std::pair<size_t, size_t> extent(uint32_t rva) const {
+        for (auto &s : sections)
+            if (rva >= s.rva && rva - s.rva < s.size)
+                return {size_t(s.off) + (rva - s.rva), s.size - (rva - s.rva)};
+        return {0, 0};
+    }
+    void imports(const OffsetMap &m) {
+        auto bound = get(dirs + 8 * 11, 4), size = get(dirs + 8 * 11 + 4, 4);
+        if (bound && size) {
+            auto off = offset(bound, size);
+            std::fill_n(b.begin() + off, size, 0);
+            put(dirs + 8 * 11, 8, 0);
+        }
+        for (auto &s : sections)
+            if (s.tag == ".idata")
+                put(s.header + 36, 4, s.flags | 0xc0000000U);
+        uint32_t rva = get(dirs + 8, 4);
+        if (!rva)
+            return;
+        auto [h, room] = extent(rva);
+        unsigned width = wide ? 8 : 4;
+        // A terminating all-zero descriptor is outside the directory's logical
+        // size in some PEs, but must still fit in its physical section.
+        for (size_t j = 0; j < 65536 && j * 20 + 20 <= room; ++j) {
+            auto d = h + j * 20;
+            uint32_t lookup = get(d, 4), before = get(d + 4, 4), name = get(d + 12, 4),
+                     iat = get(d + 16, 4);
+            if (!name && !iat)
+                return;
+            need(name && iat, "invalid PE import descriptor");
+            auto [lo, lmax] = extent(lookup);
+            auto [addr, amax] = extent(iat);
+            if (before) {
+                need(lmax && amax, "unsupported bound import without lookup table");
+                for (size_t i = 0; i + width <= std::min(lmax, amax); i += width) {
+                    auto v = get(lo + i, width);
+                    put(addr + i, width, v);
+                    if (!v)
+                        break;
+                }
+                put(d + 4, 4, 0);
+                put(d + 8, 4, 0);
+            }
+            const uint64_t ordinal = uint64_t(1) << (8 * width - 1);
+            for (bool lookup_table : {true, false}) {
+                auto [p, len] = lookup_table ? std::pair{lo, lmax} : std::pair{addr, amax};
+                // The MSDelta transform tests the lookup table's first thunk
+                // for an ordinal on every iteration. The address table, in
+                // contrast, tests each thunk. Mixed imports can differ here.
+                if (len < width || (lookup_table && (get(p, width) & ordinal)))
+                    continue;
+                for (size_t i = 0; i + width <= len; i += width) {
+                    uint64_t v = get(p + i, width);
+                    if (!v)
+                        break;
+                    if (v & ordinal)
+                        continue;
+                    auto [str, n] = extent(uint32_t(v));
+                    if (n >= 4 && memchr(b.data() + str + 2, 0, n - 2))
+                        put(p + i, 4, m.map(uint32_t(v)));
+                }
+            }
+            for (auto field : {0, 12, 16})
+                put(d + field, 4, m.map(get(d + field, 4)));
+        }
+        throw std::runtime_error("unterminated PE import table");
+    }
+    void mark(size_t pos, size_t len, uint8_t value) {
+        need(pos <= hint.size() && len <= hint.size() - pos, "PE hint range outside file");
+        std::fill_n(hint.begin() + pos, len, value);
+    }
+    void mark_data() {
+        for (auto &s : sections)
+            if (s.size && !(s.flags & 0x20000000U))
+                mark(s.off, s.size, 1);
+        mark(0, std::min<uint64_t>(b.size(), get(opt + 60, 4)), 3);
+        for (unsigned i = 0; i < 16; ++i) {
+            auto va = get(dirs + 8 * i, 4), n = get(dirs + 8 * i + 4, 4);
+            if (!va || !n)
+                continue;
+            // These are MSDelta disassembly hints, not PE loader mappings.
+            // It tries an RVA translation for every directory, including the
+            // certificate table, then falls back to a physical file offset.
+            // The span is clipped to the file, not to the starting section.
+            auto [p, z] = extent(va);
+            auto start = z ? p : size_t(va);
+            if (start < b.size())
+                mark(start, std::min<uint64_t>(n, b.size() - start), 3);
+        }
+    }
+    void x86_code(const OffsetMap &m) {
+        uint32_t base = get(opt + 28, 4), image_size = get(opt + 56, 4);
+        auto [cfg, z] = extent(get(dirs + 80, 4));
+        if (z >= 36 && get(cfg + 32, 4)) {
+            auto [pos, n] = extent(uint32_t(get(cfg + 32, 4)) - base);
+            for (size_t i = 0; i + 4 <= n; i += 4) {
+                auto a = get(pos + i, 4);
+                if (!a)
+                    break;
+                auto [f, k] = extent(uint32_t(a) - base);
+                if (k)
+                    b[f] = 0xf0;
+            }
+        }
+        for (bool calls : {false, true})
+            for (auto &s : sections) {
+                if (!(s.flags & 0x20000000U))
+                    continue;
+                auto len = std::min<uint64_t>(s.size, get(s.header + 8, 4));
+                if (len <= 5)
+                    continue;
+                auto end = s.off + len - 5;
+                for (size_t p = s.off; p < end;) {
+                    bool jcc = !calls && b[p] == 15 && p + 1 < end && (b[p + 1] & 0xf0) == 0x80;
+                    if (!jcc && b[p] != (calls ? 0xe8 : 0xe9)) {
+                        ++p;
+                        continue;
+                    }
+                    if (jcc && hint[p++] & 1)
+                        continue;
+                    if (std::any_of(hint.begin() + p, hint.begin() + p + 5,
+                                    [](uint8_t x) { return x & 1; })) {
+                        ++p;
+                        continue;
+                    }
+                    int32_t old = std::bit_cast<int32_t>(uint32_t(get(p + 1, 4)));
+                    if (!calls && old >= -128 && old <= 127) {
+                        ++p;
+                        continue;
+                    }
+                    uint32_t next = s.rva + uint32_t(p - s.off) + 5, target = next + uint32_t(old);
+                    auto [pos, remain] = extent(target);
+                    if (target >= image_size || !remain || hint[pos] & 1) {
+                        ++p;
+                        continue;
+                    }
+                    auto relative = std::bit_cast<int32_t>(uint32_t(m.map(target) - m.map(next)));
+                    if (!calls && relative >= -128 && relative <= 127) {
+                        if (jcc) {
+                            b[p - 1] = 0x70 | (b[p] & 15);
+                            b[p] = uint8_t(relative);
+                        } else {
+                            b[p] = 0xeb;
+                            b[p + 1] = uint8_t(relative);
+                        }
+                    } else
+                        put(p + 1, 4, uint32_t(relative));
+                    p += 5;
+                }
+            }
+    }
+    void exports(const OffsetMap &m) {
+        uint32_t va = get(dirs, 4), size = get(dirs + 4, 4);
+        if (!size)
+            return;
+        auto h = offset(va, 40);
+        for (auto [field, counter] : {std::pair{28, 20}, {32, 24}}) {
+            auto n = get(h + counter, 4);
+            if (!n)
+                continue;
+            need(n <= b.size() / 4, "invalid PE export table");
+            auto p = offset(get(h + field, 4), 4 * n);
+            mark(p, 4 * n, 3);
+            for (uint64_t i = 0; i < n; ++i)
+                put(p + 4 * i, 4, m.map(get(p + 4 * i, 4)));
+        }
+        for (auto dx : {12, 28, 32, 36})
+            put(h + dx, 4, m.map(get(h + dx, 4)));
+    }
+    void relocations(const OffsetMap &m, uint64_t oldbase, uint64_t newbase) {
+        uint32_t va = get(dirs + 40, 4), size = get(dirs + 44, 4);
+        if (!size)
+            return;
+        auto h = offset(va, size);
+        std::vector<std::pair<uint32_t, unsigned>> entries;
+        for (size_t pos = 0; pos < size;) {
+            need(size - pos >= 8, "truncated PE relocation block");
+            auto page = get(h + pos, 4), length = get(h + pos + 4, 4);
+            need(length >= 8 && length <= size - pos && !(length & 1), "invalid PE relocation block");
+            for (size_t i = 8; i < length; i += 2) {
+                auto w = get(h + pos + i, 2);
+                unsigned type = w >> 12;
+                if (!type)
+                    break;
+                need(type == 3 || type == 10, "unsupported PE relocation type");
+                auto rva = uint32_t(page + (w & 4095));
+                unsigned n = type == 10 ? 8 : 4;
+                auto dest = offset(rva, n);
+                mark(dest, n, 3);
+                auto value = get(dest, n) - oldbase;
+                if (n == 4)
+                    value = uint32_t(value);
+                auto mapped = m.map(std::bit_cast<int64_t>(value));
+                put(dest, n, newbase + uint64_t(mapped));
+                entries.emplace_back(uint32_t(m.map(rva)), type);
+            }
+            pos += length;
+        }
+        std::stable_sort(entries.begin(), entries.end(),
+                         [](auto a, auto b) { return a.first < b.first; });
+        size_t end = h + size; // A relocation table can grow into its section's zero padding.
+        for (auto &s : sections)
+            if (s.tag == ".reloc" && h >= s.off && h < uint64_t(s.off) + s.size) {
+                end = s.off + s.size;
+                break;
+            }
+        size_t p = h;
+        for (size_t i = 0; i < entries.size() && p + 8 <= end;) {
+            auto base = entries[i].first & ~4095U;
+            auto start = p;
+            put(p, 4, base);
+            p += 8;
+            while (i < entries.size() && (entries[i].first & ~4095U) == base && p + 2 <= end) {
+                put(p, 2, (entries[i].second << 12) | (entries[i].first & 4095));
+                ++i;
+                p += 2;
+            }
+            if ((p - start) % 4 && p + 2 <= end) {
+                put(p, 2, 0);
+                p += 2;
+            }
+            put(start + 4, 4, p - start);
+        }
+    }
+    static int64_t signed_bits(uint32_t n, unsigned width) {
+        uint32_t half = uint32_t(1) << (width - 1);
+        return int64_t(n ^ half) - half;
+    }
+    static uint32_t address_word(uint32_t w, int64_t pc, int64_t target) {
+        auto v = (w >> 31) ? ((target >> 12) - (pc >> 12)) : target - pc;
+        return (w & ~((3U << 29) | (0x7ffffU << 5))) | ((uint32_t(v) & 3) << 29) |
+               (((uint32_t(v) >> 2) & 0x7ffffU) << 5);
+    }
+    void arm_function(uint32_t start, size_t p, size_t length, const OffsetMap &m) {
+        if (length < 4)
+            return;
+        need(p <= b.size() && length <= b.size() - p, "ARM64 normalization span exceeds file");
+        struct Page {
+            size_t pos;
+            uint32_t pc, word;
+            int64_t va;
+        };
+        std::array<std::optional<Page>, 32> pending{};
+        std::array<bool, 32> paired{};
+        for (size_t i = 0; i + 4 <= length;) {
+            auto at = p + i;
+            if (hint[at] & 3) {
+                i += 2;
+                continue;
+            }
+            uint32_t pc = start + i;
+            i += 4;
+            if ((hint[at + 1] | hint[at + 2] | hint[at + 3]) & 2)
+                continue;
+            uint32_t w = get(at, 4), rd = w & 31, rn = (w >> 5) & 31;
+            unsigned width = 0, shift = 5;
+            if ((w & 0x7c000000) == 0x14000000) {
+                width = 26;
+                shift = 0;
+            } else if ((w & 0xff000010) == 0x54000000 || (w & 0x7e000000) == 0x34000000)
+                width = 19;
+            else if ((w & 0x7e000000) == 0x36000000)
+                width = 14;
+            if (width) {
+                uint32_t mask = (1U << width) - 1;
+                int64_t target = pc + 4 + 4 * signed_bits((w >> shift) & mask, width);
+                auto value = (m.map(target) - m.map(pc) - 4) >> 2;
+                put(at, 4, (w & ~(mask << shift)) | ((uint32_t(value) & mask) << shift));
+                continue;
+            }
+            if ((w & 0x1f000000) == 0x10000000) {
+                paired[rd] = false;
+                auto imm = signed_bits(((w >> 29) & 3) | (((w >> 5) & 0x7ffff) << 2), 21);
+                if (w >> 31)
+                    pending[rd] = Page{at, pc, w, int64_t(pc & ~4095U) + imm * 4096};
+                else {
+                    put(at, 4, address_word(w, m.map(pc), m.map(int64_t(pc) + imm)));
+                    pending[rd].reset();
+                }
+                continue;
+            }
+            auto mode = (w >> 22) & 3, kind = (w >> 24) & 63;
+            bool add = (w & 0x1f000000) == 0x11000000 && mode < 2;
+            bool scaled = (w >> 30) >= 2 && kind == 57 && mode < 2;
+            bool indexed =
+                (w >> 30) >= 2 && kind == 56 && mode < 2 && !(w & (1U << 21)) && (w & (1U << 10));
+            if (!add && !scaled && !indexed)
+                continue;
+            if (rn != 31 && pending[rn]) {
+                auto page = *pending[rn];
+                int64_t disp = indexed
+                                   ? signed_bits((w >> 12) & 511, 9)
+                                   : int64_t((w >> 10) & 4095) << (add ? (mode ? 12 : 0) : (w >> 30));
+                // Overlapping ARM64 unwind ranges can revisit an already adjusted
+                // ADRP. Keep intermediate addresses signed when applying the rift.
+                // The pair transform passes mapped RVAs back to the encoder
+                // as DWORDs. A negative map result wraps before page subtraction.
+                uint32_t target = uint32_t(m.map(page.va + disp));
+                put(page.pos, 4, address_word(page.word, uint32_t(m.map(page.pc)), target));
+                uint32_t low = target & 4095;
+                if (add)
+                    put(at, 4, (w & ~((4095U << 10) | (3U << 22))) | (low << 10));
+                else if (scaled)
+                    put(at, 4, (w & ~(4095U << 10)) | ((low >> (w >> 30)) << 10));
+                else
+                    put(at, 4, (w & ~(511U << 12)) | ((low & 511) << 12));
+                pending[rn].reset();
+                paired[rn] = true;
+            } else if (rn != 31 && paired[rn] && add && mode == 1 && !((w >> 10) & 4095)) {
+                // Reusing an already adjusted base retains the displacement.
+                // ADD #0 has two encodings; MSDelta emits the unshifted one.
+                put(at, 4, w & ~(1U << 22));
+            }
+            const auto clobbered = (add || mode == 1) ? rd : rn;
+            pending[clobbered].reset();
+            paired[clobbered] = false;
+        }
+    }
+    void arm_unwind(const OffsetMap &m) {
+        uint32_t va = get(dirs + 24, 4), len = get(dirs + 28, 4);
+        if (!len)
+            return;
+        need(!(len % 8), "invalid ARM64 exception table");
+        size_t pos = offset(va, len);
+        uint64_t visited = 0;
+        for (uint32_t i = 0; i < len; i += 8) {
+            uint32_t start = get(pos + i, 4), unwind = get(pos + i + 4, 4);
+            uint32_t units = (unwind & 3) ? (unwind >> 2) & 0x7ff : get(offset(unwind, 4), 4) & 0x3ffff;
+            // MSDelta's disassembly span uses halfwords (not the OS's full function size).
+            visited += 2 * units;
+            need(visited <= uint64_t(b.size()) * 4, "excessive ARM64 unwind spans");
+            const auto span = 2 * units;
+            auto referred = unwind & ~3U;
+            bool chained = (unwind & 3) == 3 && referred >= va && referred - va < len &&
+                           !((referred - va) % 8);
+            auto room = extent(start).second;
+            // For a chained range crossing a raw section boundary, MSDelta's
+            // point and range translations differ. Its normalizer then uses
+            // file offset 1 with the original RVA as the virtual PC. These
+            // bytes are predicted source data, not executable instructions.
+            if (span >= 4)
+                arm_function(start, chained && room && span > room ? 1 : offset(start, span), span, m);
+            put(pos + i, 4, m.map(start));
+        }
+    }
+    void resources(const OffsetMap &map) {
+        uint32_t base = get(dirs + 16, 4), size = get(dirs + 20, 4);
+        if (!size)
+            return;
+        size_t off = offset(base, size);
+        auto rel = [&](uint32_t x) { return uint32_t(map.map(uint32_t(base + x)) - map.map(base)); };
+        std::vector<size_t> todo{0};
+        std::set<size_t> visited;
+        while (!todo.empty()) {
+            auto d = todo.back();
+            todo.pop_back();
+            need(visited.size() < 65536 && visited.insert(d).second && d <= size && size - d >= 16,
+                 "invalid PE resource directory");
+            auto count = get(off + d + 12, 2) + get(off + d + 14, 2);
+            need(count <= (size - d - 16) / 8, "invalid PE resource count");
+            for (size_t j = 0; j < count; ++j) {
+                size_t p = off + d + 16 + 8 * j;
+                uint32_t name = get(p, 4), link = get(p + 4, 4);
+                if (name >> 31)
+                    put(p, 4, 0x80000000U | (rel(name & 0x7fffffffU) & 0x7fffffff));
+                if (link >> 31) {
+                    todo.push_back(link & 0x7fffffffU);
+                    put(p + 4, 4, 0x80000000U | (rel(link & 0x7fffffffU) & 0x7fffffff));
+                } else {
+                    need(link <= size && size - link >= 16, "invalid PE resource data entry");
+                    put(off + link, 4, rel(get(off + link, 4)));
+                }
+            }
+        }
+    }
+};
+} // namespace
+PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size_t target_size) {
+    PE pe(source);
+    Bits b(pre);
+    auto base = b.bits(64), gp = b.bits(32), timestamp = b.bits(32);
+    auto to = OffsetMap::read(b);
+    auto cli = CliLayout::read(b);
+    auto changes = OffsetMap::read(b);
+    if (b.bits(1)) {
+        need(cli.has_value(), "CLI map without managed metadata");
+        auto hl = int_tree(b), hd = int_tree(b), tl = int_tree(b), td = int_tree(b);
+        cli->mapped = true;
+        size_t total_entries = 0;
+        // Strings, user strings, blobs, GUIDs, then the 64 metadata tables.
+        // The first three use the heap Huffman pair; the remainder use the
+        // table pair. The counts themselves are ordinary PA31 integers.
+        for (unsigned i = 0; i < 68; ++i) {
+            auto n = b.number();
+            need(n <= (1U << 20) - total_entries, "excessive CLR map");
+            total_entries += n;
+            int64_t pos = 0, d = 0;
+            for (size_t j = 0; j < n; ++j) {
+                pos = plus(pos, integer(i < 3 ? hl : tl, b));
+                d = plus(d, integer(i < 3 ? hd : td, b));
+                need(pos >= 0 && pos <= UINT32_MAX && d >= -int64_t(UINT32_MAX) && d <= UINT32_MAX,
+                     "invalid CLR heap mapping");
+                cli->indices[i].add(pos, d);
+            }
+        }
+        for (auto &map : cli->indices)
+            map.order();
+    }
+    b.finish();
+    need(type == 16 || type == 32 || type == 128, "unsupported PE image type");
+    // Native code profiles are selected by source machine; unhandled code
+    // must not fall back to a raw diff.
+    const bool arm = type == 128 && pe.wide && pe.get(pe.nt + 4, 2) == 0xaa64;
+    bool has_code = std::any_of(pe.sections.begin(), pe.sections.end(),
+                                [](const auto &s) { return s.size && (s.flags & 0x20000000U); });
+    // Metadata-only WinMDs are i386 PEs too: their .text can have CNT_CODE
+    // without MEM_EXECUTE and their entry point is zero. Apply the PE/CLR
+    // transforms; x86_code itself only visits executable sections.
+    const bool x86 =
+        type == 16 && !pe.wide && pe.get(pe.nt + 4, 2) == 0x14c && (has_code || !pe.get(pe.opt + 16, 4));
+    // AMD64 RIP-relative operands and .pdata RVAs need no rewriting when
+    // every RVA maps to itself. Still apply the regular PE transforms and
+    // verify both the PA31 target digest and the owning CBS manifest.
+    const bool identity_x64 = type == 32 && pe.wide && pe.get(pe.nt + 4, 2) == 0x8664 &&
+                              std::all_of(changes.entries().begin(), changes.entries().end(),
+                                          [](const auto &r) { return r.second == 0; });
+    const bool native_tables = arm || x86 || identity_x64;
+    OffsetMap from;
+    from.add(0, 0);
+    for (auto &s : pe.sections) {
+        need(native_tables || !s.size || !(s.flags & (0x20U | 0x20000000U)),
+             "executable PE section requires architecture transforms");
+        if (s.size)
+            from.add(s.off, int64_t(s.rva) - s.off);
+    }
+    from.order();
+    bool il_only = false;
+    OffsetMap cli_window;
+    if (cli) {
+        auto header = pe.offset(pe.get(pe.dirs + 14 * 8, 4), 72);
+        need(pe.get(pe.dirs + 14 * 8 + 4, 4) >= 72 && pe.get(header, 4) == 72,
+             "invalid CLR runtime header");
+        auto md = uint32_t(pe.get(header + 8, 4)), size = uint32_t(pe.get(header + 12, 4));
+        // Nonlinear table/heap moves have their own signed target file offsets;
+        // the native section rift alone need not map the old metadata root.
+        need(size && uint64_t(cli->directory[0]) + cli->directory[1] <= target_size &&
+                 (cli->mapped || to.map(changes.map(md)) == cli->directory[0]),
+             "incompatible managed PE mapping");
+        const auto cli_flags = pe.get(header + 16, 4);
+        bool metadata_only = !has_code && !pe.get(pe.opt + 16, 4) && !(cli_flags & 0x10) &&
+                             !pe.get(header + 20, 4) && !pe.get(header + 64, 8);
+        il_only = (x86 || arm) && ((cli_flags & 0x11) == 1 || metadata_only);
+        if (il_only) {
+            // An IL-only image may carry the native mscoree import thunk.
+            // The PE import/relocation passes handle it. IL is never x86 code.
+            auto entry = pe.get(pe.opt + 16, 4);
+            need(!entry || (x86 && pe.get(pe.offset(entry, 6), 2) == 0x25ff),
+                 "unrecognized managed entry stub");
+        } else
+            need(arm && changes.entries().empty(), "mixed native/managed RVA transforms not supported");
+        cli->normalize_tables(
+            pe.b, pe.offset(md, size), size, changes,
+            [&](uint32_t va, size_t len) { return pe.offset(va, len); }, cli_window);
+    }
+    for (unsigned n = 0; n < 16; ++n)
+        if (!(cli && n == 14) && n != 2 && n != 4 && n != 6 && n != 8 &&
+            !(native_tables && (n == 0 || n == 1 || n == 3 || n == 5 || n == 9 || n == 10 || n == 11 ||
+                               n == 12 || n == 13)))
+            need(!pe.get(pe.dirs + n * 8, 4) && !pe.get(pe.dirs + n * 8 + 4, 4),
+                 "PE directory requires additional transforms");
+    if (native_tables) {
+        pe.mark_data();
+        pe.imports(changes);
+        pe.exports(changes);
+    }
+    if (flags & 16)
+        pe.resources(changes);
+    if (native_tables)
+        pe.relocations(changes, pe.get(pe.opt + (pe.wide ? 24 : 28), pe.wide ? 8 : 4), base);
+    if (arm && !il_only)
+        pe.arm_unwind(changes);
+    if (x86 && !il_only)
+        pe.x86_code(changes);
+    pe.put(pe.opt + (pe.wide ? 24 : 28), pe.wide ? 8 : 4, base);
+    pe.put(pe.nt + 8, 4, timestamp);
+    pe.put(pe.dirs + 8 * 8, 4, gp);
+    pe.put(pe.opt + 64, 4, 0);
+    auto window = OffsetMap::window(from, changes, to);
+    for (auto [pos, d] : cli_window.entries())
+        window.add(pos, d);
+    if (!cli_window.entries().empty())
+        window.order();
+    return {std::move(pe.b), std::move(window)};
+}
+} // namespace psfx::detail

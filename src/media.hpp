@@ -13,6 +13,7 @@ struct Source {
     std::string kind, member;
     std::unique_ptr<Reader> image;
     explicit Source(const std::string &path);
+    Source(int parent_fd, uint64_t offset, uint64_t length);
     ~Source();
     Source(const Source &) = delete;
 };

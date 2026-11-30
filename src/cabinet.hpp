@@ -14,6 +14,7 @@ class Cabinet {
   public:
     using Sink = std::function<void(std::span<const uint8_t>)>;
     explicit Cabinet(int fd);
+    Cabinet(int fd, uint64_t offset, uint64_t length);
     explicit Cabinet(std::span<const uint8_t> data);
     ~Cabinet();
     size_t count() const;

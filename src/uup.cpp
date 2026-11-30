@@ -1,11 +1,26 @@
 #include "uup.hpp"
 #include "cabinet.hpp"
+#include "psf.hpp"
+#include "cbs.hpp"
+#include "cbs_install.hpp"
+#include "component.hpp"
+#include "pe_version.hpp"
+#include "catalog.hpp"
+#include "file_security.hpp"
+#include "servicing_disk.hpp"
+#include "wmi_baseline.hpp"
+#include "task_registration.hpp"
+#include "registry_txn.hpp"
+#include "stack_install.hpp"
+#include "update_metadata.hpp"
+#include "delta.hpp"
 #include "uup_api.hpp"
 #include "uup_http.hpp"
 #include "uup_image.hpp"
 #include "wu_ca.hpp"
 #include <curl/curl.h>
 #include <libxml/parser.h>
+#include <libxml/xmlreader.h>
 #include <openssl/evp.h>
 #include <algorithm>
 #include <array>
@@ -110,6 +125,11 @@ struct Sha {
         return hex(b, n);
     }
 };
+S bytes_sha256(std::span<const uint8_t> bytes) {
+    Sha hash;
+    hash.add(bytes.data(), bytes.size());
+    return hash.finish();
+}
 S fingerprint(const J &j) {
     auto bytes = compact(j);
     Sha h;
@@ -138,7 +158,7 @@ void write_all(int fd, const void *p, size_t n) {
         n -= k;
     }
 }
-void publish(int dir, const S &name, const S &bytes) {
+void publish(int dir, const S &name, std::string_view bytes) {
     Fd fd(openat(dir, ".", O_TMPFILE | O_WRONLY | O_CLOEXEC, 0600));
     write_all(fd.n, bytes.data(), bytes.size());
     require(fsync(fd.n) == 0, "cannot sync UUP file");
@@ -1012,13 +1032,847 @@ S lowercase(S s) {
             ch += 32;
     return s;
 }
+std::vector<uint8_t> read_range(int fd, uint64_t offset, size_t n) {
+    require(n <= psfx::max_file, "component exceeds size limit");
+    std::vector<uint8_t> bytes(n);
+    for (size_t pos = 0; pos < n;) {
+        auto got = pread(fd, bytes.data() + pos, n - pos, offset + pos);
+        if (got < 0 && errno == EINTR)
+            continue;
+        require(got > 0, "short component read");
+        pos += got;
+    }
+    return bytes;
+}
+// Keep only the chosen File subtree. Later monthly CIX indexes can be much
+// larger than CompDB XML, and the remaining entries need no DOM nodes.
+struct PatchRange {
+    uint64_t offset{}, stored{}, expanded{};
+    S type, source_hash, file_hash;
+};
+std::map<S, PatchRange> find_patch_ranges(const ExpressPayload &pkg, const std::set<S> &labels,
+                                          bool full = false) {
+    constexpr auto ns = "urn:ContainerIndex";
+    const S &xml = pkg.index;
+    require(xml.find("<!DOCTYPE") == S::npos, "DTD in express index");
+    using Reader = std::unique_ptr<xmlTextReader, decltype(&xmlFreeTextReader)>;
+    Reader r(xmlReaderForMemory(xml.data(), int(xml.size()), nullptr, "UTF-8",
+                                XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING),
+             xmlFreeTextReader);
+    require(bool(r), "cannot open express index");
+    auto tag = [&](const char *n) {
+        return xmlStrEqual(xmlTextReaderConstLocalName(r.get()), BAD_CAST n) &&
+               xmlStrEqual(xmlTextReaderConstNamespaceUri(r.get()), BAD_CAST ns);
+    };
+    auto property = [&](const char *n) { return take(xmlTextReaderGetAttribute(r.get(), BAD_CAST n)); };
+    bool root = false, files = false, in_files = false;
+    uint64_t limit = 0;
+    std::map<S, PatchRange> selected;
+    size_t name_bytes = 0;
+    int rc = 0;
+    while ((rc = xmlTextReaderRead(r.get())) == 1) {
+        auto depth = xmlTextReaderDepth(r.get()), type = xmlTextReaderNodeType(r.get());
+        if (depth == 1 && type == XML_READER_TYPE_END_ELEMENT && tag("Files"))
+            in_files = false;
+        if (type != XML_READER_TYPE_ELEMENT)
+            continue;
+        if (depth == 0) {
+            require(!root && tag("Container") && property("type") == "PSF" && property("version") == "1",
+                    "unsupported express index");
+            root = true;
+            limit = number(property("length"));
+            require(limit <= pkg.length, "express index exceeds PSF extent");
+        } else if (depth == 1 && tag("Files")) {
+            require(!files, "ambiguous express file table");
+            files = true;
+            in_files = !xmlTextReaderIsEmptyElement(r.get());
+        } else if (depth == 2 && in_files && tag("File")) {
+            auto name = lowercase(property("name"));
+            std::replace(name.begin(), name.end(), '\\', '/');
+            if (!full && !labels.contains(name))
+                continue;
+            name_bytes += name.size();
+            require(!name.empty() && name.size() <= 2048 && selected.size() < 350000 &&
+                        name_bytes <= 64U << 20,
+                    "excessive express payload index");
+            auto [it, fresh] = selected.try_emplace(name);
+            require(fresh, "ambiguous forward component");
+            auto &out = it->second;
+            auto file = xmlTextReaderExpand(r.get());
+            require(file, "invalid express file");
+            auto only = [&](xmlNode *parent, const char *n) {
+                xmlNode *match = nullptr;
+                for (auto node = parent ? parent->children : nullptr; node; node = node->next)
+                    if (named(node, n) && node->ns && xmlStrEqual(node->ns->href, BAD_CAST ns)) {
+                        require(!match, "ambiguous express file metadata");
+                        match = node;
+                    }
+                require(match, "incomplete express file metadata");
+                return match;
+            };
+            auto hash = [&](xmlNode *n) {
+                auto h = only(n, "Hash");
+                auto d = lowercase(attr(h, "value"));
+                require(attr(h, "alg") == "SHA256" && digest_id(d), "invalid express SHA-256");
+                return d;
+            };
+            auto src = only(only(file, "Delta"), "Source");
+            out.type = attr(src, "type");
+            require(out.type == "RAW" || out.type == "PA30", "unknown express container transform");
+            out.source_hash = hash(src);
+            out.file_hash = hash(file);
+            out.offset = number(attr(src, "offset"));
+            out.stored = number(attr(src, "length"));
+            out.expanded = number(attr(file, "length"));
+            require(out.offset <= limit && out.stored <= limit - out.offset &&
+                        out.expanded <= psfx::max_file && out.stored <= psfx::max_file,
+                    "invalid component byte range");
+        }
+    }
+    require(rc == 0 && root && files, "invalid express index XML");
+    return selected;
+}
+std::vector<uint8_t> express_bytes(int msu, const ExpressPayload &package, const PatchRange &entry) {
+    auto delta = read_range(msu, package.offset + entry.offset, entry.stored);
+    Sha h;
+    h.add(delta.data(), delta.size());
+    auto expected = h.finish();
+    require(expected == entry.source_hash, "express source SHA-256 mismatch");
+    if (entry.type == "PA30") {
+        delta = psfx::unpack_cix(delta);
+        Sha member;
+        member.add(delta.data(), delta.size());
+        expected = member.finish();
+    }
+    require(expected == entry.file_hash && delta.size() == entry.expanded,
+            "express component SHA-256 or length mismatch");
+    return delta;
+}
+J apply_component(const std::vector<S> &a, UupProgress progress) {
+    const bool store_basis = a.size() == 6 && a[3] == "--from-disk";
+    const bool disk_basis = a.size() == 7 && a[3] == "--from-disk";
+    bool baseless = a.size() == 4;
+    require(baseless || a.size() == 5 || disk_basis || store_basis,
+            "expected MSU FORWARD_MEMBER [--from-disk DISK] BASIS NEW_FILE");
+    auto normalize = [](S name) {
+        name = lowercase(std::move(name));
+        std::replace(name.begin(), name.end(), '\\', '/');
+        return name;
+    };
+    auto label = normalize(a[2]);
+    auto sep = label.find('/');
+    require(sep != 0 && sep != S::npos && sep + 1 < label.size(), "expected COMPONENT/path member");
+    auto part = label.substr(sep, 3);
+    const bool automatic = store_basis && part != "/f/" && part != "/n/" && part != "/r/";
+    require((automatic || (part == "/f/") == !baseless) && part != "/r/",
+            "only forward files take a basis; reverse files are not installable");
+    bool direct = baseless && part != "/n/";
+    Fd msu(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    fs::path output(a.back());
+    Fd dir(open(output.has_parent_path() ? output.parent_path().c_str() : ".",
+                O_DIRECTORY | O_RDONLY | O_CLOEXEC));
+    progress("read_express_index", 0, 0);
+    auto package = open_express_payload(msu.n);
+    std::optional<ComponentFile> declared;
+    S manifest_hash;
+    std::vector<S> alternatives{label};
+    if (automatic) {
+        auto parts = locate_msu(msu.n);
+        UpdateMetadata meta(msu.n, parts.metadata);
+        auto dict = manifest_dictionary(msu.n, parts.deployment);
+        auto family = label.substr(0, sep), name = label.substr(sep + 1);
+        auto component = read_component(meta, dict, family);
+        require(component.files.contains(name), "file not declared in component manifest");
+        declared = component.files.at(name);
+        manifest_hash = component.manifest_sha256;
+        alternatives.push_back(family + "/n/" + name);
+        alternatives.push_back(family + "/f/" + name);
+    }
+    auto ranges = find_patch_ranges(package, {alternatives.begin(), alternatives.end()});
+    auto hit = std::find_if(alternatives.begin(), alternatives.end(),
+                            [&](auto &n) { return ranges.contains(n); });
+    require(hit != alternatives.end(), "component not present in express index");
+    if (automatic) {
+        direct = hit == alternatives.begin();
+        baseless = direct || *hit == alternatives[1];
+        label = *hit;
+    }
+    auto entry = ranges.at(label);
+    auto delta = express_bytes(msu.n, package, entry);
+    progress("reconstruct_component", 0, 0);
+    std::vector<uint8_t> basis;
+    if (!baseless && !store_basis) {
+        Fd base(open(a[disk_basis ? 4 : 3].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+        if (disk_basis)
+            basis = read_disk_basis(base.n, a[5]);
+        else {
+            struct stat st{};
+            require(!fstat(base.n, &st) && S_ISREG(st.st_mode) && st.st_size >= 0 &&
+                        uint64_t(st.st_size) <= psfx::max_file,
+                    "invalid basis file");
+            basis = read_range(base.n, 0, st.st_size);
+        }
+    }
+    std::vector<uint8_t> bytes;
+    if (store_basis && !baseless) {
+        Fd disk(open(a[4].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+        bytes = psfx::apply_from_store(delta,
+                                       [&](auto hash) { return find_store_basis(disk.n, label, hash); });
+    } else
+        bytes = direct ? std::move(delta) : psfx::apply_delta(basis, delta, baseless);
+    Sha t;
+    t.add(bytes.data(), bytes.size());
+    J result;
+    result["target_sha256"] = t.finish();
+    if (declared) {
+        require(hex(declared->digest.data(), declared->digest.size()) ==
+                    result["target_sha256"].asString(),
+                "reconstructed content differs from CBS manifest");
+        result["manifest_sha256"] = manifest_hash;
+        result["destination_path"] = declared->destination;
+        result["express_member"] = label;
+    }
+    result["target_bytes"] = Json::UInt64(bytes.size());
+    result["member"] = a[2];
+    publish(dir.n, output.filename().string(),
+            std::string_view(reinterpret_cast<const char *>(bytes.data()), bytes.size()));
+    return result;
+}
+struct LcuSource {
+    int fd;
+    MsuParts parts;
+    std::vector<uint8_t> dictionary;
+    ExpressPayload express;
+    UpdateMetadata metadata;
+    std::optional<std::map<S, PatchRange>> index;
+    void index_payloads() {
+        if (!index) {
+            index = find_patch_ranges(express, {}, true);
+            S{}.swap(express.index);
+        }
+    }
+    explicit LcuSource(int f)
+        : fd(f), parts(locate_msu(f)), dictionary(manifest_dictionary(f, parts.deployment)),
+          express(open_express_payload(f)), metadata(f, parts.metadata) {}
+};
+struct RestoredLcuFile {
+    unsigned kind;
+    std::vector<uint8_t> data, sidecar;
+};
+RestoredLcuFile restore_lcu_file(LcuSource &source, ServicingDisk &trial,
+                                 const std::map<S, PatchRange> &ranges, const S &component,
+                                 const S &name, const ComponentFile &file) {
+    S label;
+    unsigned kind = 0;
+    for (auto variant : {"/", "/n/", "/f/"}) {
+        label = component + variant + name;
+        if (ranges.contains(label))
+            break;
+        ++kind;
+    }
+    std::vector<uint8_t> data, sidecar;
+    try {
+        if (kind == 3)
+            data = trial.basis(component + "/f/" + name, file.digest);
+        else {
+            auto delta = express_bytes(source.fd, source.express, ranges.at(label));
+            if (!kind)
+                data = std::move(delta);
+            else if (kind == 1) {
+                data = psfx::apply_delta({}, delta, true);
+                sidecar = std::move(delta);
+            } else
+                data = psfx::apply_from_store(
+                    delta, [&](auto hash) { return trial.basis(label, hash); }, &sidecar);
+        }
+    } catch (const std::exception &e) {
+        throw std::runtime_error("restore " + component + "/" + name + ": " + e.what());
+    }
+    Sha sha;
+    sha.add(data.data(), data.size());
+    require(sha.finish() == hex(file.digest.data(), file.digest.size()),
+            "file does not match owning CBS manifest: " + name);
+    return {kind, std::move(data), std::move(sidecar)};
+}
+J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S, S> &prior,
+             UupProgress progress, CbsIntent intent, const S &native,
+             const CbsPackageAction *action = nullptr) {
+    const auto &dict = source.dictionary;
+    auto payload = resolve_payload(source.metadata, dict, owner, false,
+                                   action ? &action->component_updates : nullptr);
+    // Recheck every dependency against this NTFS transaction, including those
+    // produced by preceding packages. A remembered name is not proof of content.
+    auto external = verify_registered_components([&](const S &p) { return trial.read(p, 256U << 20); },
+                                                 payload.external_dependencies, dict);
+    J previous(Json::arrayValue);
+    for (const auto &[prefix, identity] : external) {
+        if (auto known = prior.find(prefix); known != prior.end()) {
+            require(known->second == identity, "dependency changed across package transactions");
+            previous.append(identity);
+        }
+    }
+    const auto &package = source.express;
+    RegistryTransaction registry(trial);
+    std::set<S> active;
+    std::map<S, std::map<S, bool>> nested_driver_files;
+    std::set<S> labels;
+    size_t total = 0;
+    for (auto &c : payload.components) {
+        if (!c.other_actions.empty() || c.specialize_policy) {
+            S missing;
+            for (const auto &kind : c.other_actions)
+                missing += (missing.empty() ? "" : ", ") + kind;
+            if (c.specialize_policy)
+                missing += missing.empty() ? "specialize" : ", specialize";
+            throw std::runtime_error("unsupported CBS actions in " + owner + " / " + c.identity + ": " +
+                                     missing);
+        }
+        const bool requested =
+            intent == CbsIntent::install && payload.live_components.contains(c.identity);
+        if (requested && !c.driver_inf.empty())
+            registry.require_driver_upgrade(c);
+        auto winning = requested && registry.select_winner(c.assembly, native);
+        if (winning)
+            active.insert(c.identity);
+        if (winning)
+            for (auto &[dir, descriptor] : c.directories) {
+                auto dest = trial.destination(dir, c.assembly.arch);
+                std::vector<uint8_t> sd;
+                if (!descriptor.empty()) {
+                    auto def = c.file_sddl.find(descriptor);
+                    require(def != c.file_sddl.end(), "missing CSI directory security");
+                    if (def->second != "(inherit)") {
+                        if(c.borrowed_directories.contains(dir) || (def->second.starts_with("D:") && def->second.find(':',2)==S::npos))
+                            sd=existing_directory_security_descriptor(def->second,trial.directory_security(dest));
+                        else sd=file_security_descriptor(def->second);
+                    }
+                }
+                trial.directory(dest, sd, !c.borrowed_directories.contains(dir),
+                                c.uncompressed_directories.contains(dir),
+                                c.directory_attributes.contains(dir) ? c.directory_attributes.at(dir)
+                                                                     : 0);
+            }
+        try {
+            if (std::any_of(c.files.begin(), c.files.end(), [](const auto &entry) {
+                    return entry.first.find('/') != S::npos;
+                })) {
+                require(winning, "nested driver has no live predecessor");
+                nested_driver_files.emplace(c.identity, registry.prepare_nested_driver(c, dict));
+            }
+            if (winning)
+                registry.apply(c, dict);
+            else
+                registry.verify_bindings(c, false, dict);
+        } catch (const std::system_error &e) {
+            throw std::system_error(e.code(), "CSI registry " + owner + " / " + c.identity + ": " + e.what());
+        } catch (const std::runtime_error &e) {
+            throw std::runtime_error("CSI registry " + owner + " / " + c.identity + ": " + e.what());
+        }
+        for (auto &[name, file] : c.files) {
+            for (auto variant : {"/", "/n/", "/f/"})
+                labels.insert(c.identity + variant + name);
+            ++total;
+        }
+    }
+    require(!payload.deployment_roots.empty() && total <= 16384,
+            "unsupported number of files for a package projection");
+    // Catalog membership of both the MUM and decoded manifests has already
+    // been checked. Keep the originals for the same NTFS/registry transaction.
+    trial.metadata("/Windows/servicing/Packages", payload.package_identity + ".mum", payload.mum);
+    trial.package_catalog(payload.package_identity, payload.catalog);
+    for (const auto &c : payload.components) {
+        trial.metadata("/Windows/WinSxS/Manifests", c.identity + ".manifest", c.stored_manifest);
+    }
+    std::map<S, PatchRange> local;
+    if (!source.index && !labels.empty())
+        local = find_patch_ranges(package, labels);
+    const auto &ranges = source.index ? *source.index : local;
+    J out;
+    size_t files = 0, reverse_files = 0, null_files = 0;
+    uint64_t sidecar_bytes = 0;
+    uint64_t bytes = 0;
+    std::set<S> projected;
+    for (auto &c : payload.components) {
+        std::map<S, uint32_t> file_flags;
+        for (auto &[name, file] : c.files) {
+            const bool new_attributed =
+                file.dos_attributes &&
+                !trial.file_attributes(c.identity, file.name, file.dos_attributes, false);
+            auto [kind, data, sidecar] = restore_lcu_file(source, trial, ranges, c.identity, name, file);
+            if (c.inherited_xml.contains("mvid"))
+                verify_native_arm64_dll(data);
+            if (std::ranges::any_of(c.tasks, [&](const auto &t) {
+                    return t.canonical_task && t.com_class.empty() && t.module == name;
+                }))
+                verify_native_arm64_executable(data);
+            try {
+                registry.verify_event_module(c.identity, file.name, data);
+            } catch (const std::runtime_error &e) {
+                throw std::runtime_error("compiled registration " + c.identity + "/" + file.name + ": " +
+                                         e.what());
+            }
+            if (file.pe_trust != PeCatalogTrust::none) {
+                (void)verify_pe_catalog_pages(payload.catalog, data,
+                                              file.pe_trust == PeCatalogTrust::image_and_pages,file.drm_level);
+                trial.verify_package_catalog(payload.package_identity, payload.catalog);
+            }
+            auto dest = file.destination.empty() || !active.contains(c.identity)
+                            ? S{}
+                            : trial.destination(file.destination, c.assembly.arch);
+            const bool nested = name.find('/') != S::npos;
+            const S leaf = nested ? file.name.substr(file.name.find('\\') + 1) : file.name;
+            if (nested && !nested_driver_files.at(c.identity).at(name))
+                dest.clear(); // The driver is staged in FileRepository, not in a live spooler.
+            if (!dest.empty() && active.contains(c.identity))
+                require(projected.insert(lowercase(dest + "/" + leaf)).second,
+                        "conflicting package projections");
+            std::vector<uint8_t> sd;
+            if (file.mutable_system_data) {
+                require(kind == 3 && sidecar.empty() && file.links.empty() && c.driver_inf.empty(),
+                        "changed mutable system template requires an explicit update policy");
+                sd = registry.mutable_template_security(c, file, data, dict);
+            } else if (!file.descriptor.empty()) {
+                auto def = c.file_sddl.find(file.descriptor);
+                require(def != c.file_sddl.end() && !def->second.empty(),
+                        "unresolved component file security descriptor");
+                if (def->second != "(inherit)")
+                    sd = file_security_descriptor(def->second);
+            }
+            if (file.mutable_system_data) {
+                trial.versioned_file(c.identity, file.name, data, sd);
+                trial.check_mutable_template(c.identity, lowercase(file.name), sd);
+            } else if (nested) {
+                if (!dest.empty())
+                    trial.put(c.identity, file.name, dest, data, sd);
+            } else if (dest.empty() || !active.contains(c.identity)) {
+                trial.versioned_file(c.identity, file.name, data, sd);
+            } else
+                trial.put(c.identity, file.name, dest, data, sd);
+            if (active.contains(c.identity)) {
+                for (const auto &path : file.links) {
+                    auto target = trial.destination(path, c.assembly.arch);
+                    auto slash = target.rfind('/');
+                    require(slash != S::npos && slash > 0 && slash + 1 < target.size(),
+                            "invalid component link target");
+                    if (!dest.empty() && lowercase(target) == lowercase(dest + "/" + file.name))
+                        continue;
+                    require(projected.insert(lowercase(target)).second,
+                            "conflicting component hardlink");
+                    trial.put(c.identity, file.name, target.substr(0, slash), data, sd,
+                              target.substr(slash + 1));
+                }
+            }
+            if (!c.driver_inf.empty() && active.contains(c.identity)) {
+                auto repository = "/Windows/System32/DriverStore/FileRepository/" + c.driver_repository;
+                auto alias = file.inf_file ? S("/Windows/INF") : repository;
+                if (nested)
+                    alias += "/arm64";
+                if (lowercase(alias) != lowercase(dest)) {
+                    require(projected.insert(lowercase(alias + "/" + leaf)).second,
+                            "conflicting inbox driver projection");
+                    trial.put(c.identity, file.name, alias, data, sd);
+                }
+            }
+            if (file.dos_attributes)
+                (void)trial.file_attributes(c.identity, file.name, file.dos_attributes, new_attributed);
+            if(active.contains(c.identity) && c.efi_transports.contains(name))
+                registry.project_efi_transport(c.identity,name,data);
+            uint32_t flags = 1;
+            if (kind == 1 || kind == 2) {
+                require(!sidecar.empty(), "missing PSFX recovery data");
+                // On an uncompacted BootRecovery installation the null delta
+                // is represented by the full, verified unnamed DATA stream.
+                // The factory index still records 0x201, without an n/ copy.
+                if (!(c.boot_recovery && kind == 1)) {
+                    trial.delta_resource(c.identity, file.name, kind == 1 ? 'n' : 'r', sidecar);
+                    sidecar_bytes += sidecar.size();
+                }
+                if (kind == 1) {
+                    flags |= 0x200;
+                    ++null_files;
+                } else {
+                    flags |= 0x100;
+                    ++reverse_files;
+                }
+            }
+            if (c.boot_recovery) {
+                if (kind == 3 && sidecar.empty()) {
+                    // No PSF record exists for an unchanged versioned file.
+                    // A complete verified plain predecessor supplies recovery;
+                    // the CSI record stays 1 and no n/ or r/ file is created.
+                    registry.verify_carried_recovery_file(c, file, data, dict);
+                } else {
+                    require((kind == 1 || kind == 2) && !sidecar.empty(),
+                            "unsupported BootRecovery payload without a verified delta: " + name);
+                }
+                trial.check_recovery_stream(c.identity, file.name, data.size());
+            }
+            file_flags.emplace(name, flags);
+            bytes += data.size();
+            progress("verify_ntfs_projection", ++files, total);
+        }
+        if (!c.driver_inf.empty() && active.contains(c.identity))
+            registry.verify_driver(c);
+        registry.stage_content(c, file_flags);
+    }
+    for (const auto &c : payload.components) {
+        auto [it, fresh] = prior.emplace(c.identity, c.identity);
+        require(fresh || it->second == c.identity, "conflicting assembly identity across packages");
+    }
+    out["reverse_files"] = Json::UInt64(reverse_files);
+    out["null_delta_files"] = Json::UInt64(null_files);
+    out["recovery_bytes"] = Json::UInt64(sidecar_bytes);
+    out["package"] = owner;
+    out["previous_projection_dependencies"] = std::move(previous);
+    const bool activate =
+        intent == CbsIntent::install && active.size() == payload.live_components.size();
+    registry.stage_deployments(payload, external, activate);
+    require(intent != CbsIntent::install || activate, "required component is not the winning version");
+    if (action) {
+        registry.register_selected_package(payload.package_identity, payload.self_update, *action,
+                                           &payload);
+    } else {
+        if (activate)
+            registry.register_installed_leaf(payload);
+        else
+            registry.register_staged_package(payload);
+    }
+    out["registry"] = registry.commit();
+    out["scope"] = activate ? "cbs_leaf_install" : "cbs_content_staging";
+    out["package_state_committed"] = true;
+    out["files"] = Json::UInt64(files);
+    out["bytes"] = Json::UInt64(bytes);
+    out["components"] = Json::UInt64(payload.components.size());
+    out["external_dependencies"] = J(Json::arrayValue);
+    for (const auto &[_, dep] : external)
+        out["external_dependencies"].append(dep);
+    out["servicing_applied"] = false;
+    return out;
+}
+J apply_package(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S, S> &prior,
+                UupProgress progress, CbsIntent intent) {
+    CbsPackages inventory;
+    CbsOwners owners;
+    auto id = read_cbs_identity([&](const S &p) { return trial.read(p, 256U << 20); }, "", &inventory,
+                                nullptr, intent == CbsIntent::install ? &owners : nullptr);
+    require(!id["reboot_pending"].asBool() && !id["packages_pending"].asBool(),
+            "unfinished CBS transaction");
+    const S native = id["architecture"].asString();
+    auto check_target = [&](const S &name) {
+        require(std::count(name.begin(), name.end(), '~') == 4, "invalid CBS package identity");
+        auto start = name.find('~', name.find('~') + 1) + 1;
+        auto arch = lowercase(name.substr(start, name.find('~', start) - start));
+        require(arch == native || arch == native + ".x86", "CBS package architecture mismatch");
+    };
+    check_target(owner);
+    const bool install = intent == CbsIntent::install;
+    auto plan = select_package_content(source.metadata, inventory, owner, install, owners);
+    for (const auto &item : plan["existing_identities"]) {
+        auto name = item.asString();
+        check_target(name);
+        auto mum = trial.package_mum(name);
+        auto cat = trial.read("/Windows/servicing/Packages/" + name + ".cat", 64U << 20);
+        (void)verify_cbs_package_metadata(name, mum, cat);
+    }
+    J results(Json::arrayValue);
+    for (const auto &step : plan["packages"]) {
+        auto name = step["package"].asString();
+        check_target(name);
+        if (step["kind"] == "payload") {
+            auto leaf = apply_leaf(source, name, trial, prior, progress, intent, native);
+            auto state = leaf["registry"]["package_state"].asUInt();
+            require(!install || state == 112 || state == 128,
+                    "CBS required payload did not reach Installed: " + name);
+            results.append(std::move(leaf));
+        } else {
+            auto mum = source.metadata.read(name + ".mum", 32U << 20);
+            auto cat = source.metadata.read(name + ".cat", 64U << 20);
+            auto self = verify_cbs_package_metadata(name, mum, cat);
+            trial.metadata("/Windows/servicing/Packages", name + ".mum", mum);
+            trial.package_catalog(name, cat);
+            std::vector<S> children;
+            for (const auto &child : step["children"])
+                children.push_back(child.asString());
+            RegistryTransaction registry(trial);
+            if (install)
+                registry.register_installed_container(name, self, children);
+            else
+                registry.register_staged_container(name, self, children, false);
+            J result;
+            result["package"] = name;
+            result["registry"] = registry.commit();
+            result["scope"] = install ? "cbs_container_install" : "cbs_container_staging";
+            result["package_state_committed"] = true;
+            result["servicing_applied"] = false;
+            results.append(std::move(result));
+        }
+        progress(install ? "install_package_content" : "stage_package_content", results.size(),
+                 plan["packages"].size());
+    }
+    if (results.size() == 1)
+        return results[0];
+    J result;
+    result["scope"] = install ? "cbs_installed_package_closure" : "cbs_staged_package_closure";
+    result["package_state_committed"] = true;
+    result["existing_dependencies"] = plan["existing_packages"];
+    result["packages"] = std::move(results);
+    result["servicing_applied"] = false;
+    return result;
+}
+J execute_selected(LcuSource &source, const S &name, const CbsPackageAction &action, ServicingDisk &disk,
+                   std::map<S, S> &prior, UupProgress progress, const S &arch) {
+    source.metadata.prefetch_members({name + ".mum", name + ".cat"});
+    auto mum = source.metadata.read(name + ".mum", 32U << 20);
+    Sha hash;
+    hash.add(mum.data(), mum.size());
+    require(hash.finish() == action.mum_sha256, "CBS execution manifest differs from plan: " + name);
+    if (action.component_updates.empty()) {
+        auto cat = source.metadata.read(name + ".cat", 64U << 20);
+        auto self = verify_cbs_package_metadata(name, mum, cat);
+        disk.metadata("/Windows/servicing/Packages", name + ".mum", mum);
+        disk.package_catalog(name, cat);
+        RegistryTransaction reg(disk);
+        reg.register_selected_package(name, self, action, nullptr);
+        return reg.commit();
+    } else {
+        return apply_leaf(source, name, disk, prior, progress,
+                          action.state == 112 ? CbsIntent::install : CbsIntent::stage, arch, &action);
+    }
+}
+} // namespace
+Json::Value apply_cbs_package(int msu, const std::string &owner, ServicingDisk &disk,
+                              std::map<std::string, std::string> &prior, UupProgress progress,
+                              CbsIntent intent) {
+    LcuSource source(msu);
+    auto result = apply_package(source, owner, disk, prior, progress, intent);
+    disk.flush_catalogs();
+    return result;
+}
+Json::Value apply_selected_cbs_package(int msu, const std::string &name, const CbsPackageAction &action,
+                                       ServicingDisk &disk, std::map<std::string, std::string> &prior,
+                                       UupProgress progress) {
+    auto id = read_cbs_identity([&](const S &p) { return disk.read(p, 256U << 20); }, "");
+    require(!id["reboot_pending"].asBool() && !id["packages_pending"].asBool(),
+            "unfinished CBS transaction");
+    auto native = id["architecture"].asString();
+    require(name.find("~" + native + "~") != S::npos || name.find("~" + native + ".x86~") != S::npos,
+            "selected package architecture mismatch");
+    LcuSource src(msu);
+    auto result = execute_selected(src, name, action, disk, prior, progress, native);
+    disk.flush_catalogs();
+    return result;
+}
+namespace {
+J verify_package_projection(const std::vector<S> &a, UupProgress progress) {
+    const bool staging = a.size() > 1 && a[1] == "--stage-only";
+    const size_t start = staging ? 2 : 1;
+    require(a.size() >= start + 4 && a.size() <= start + 66 && (a.size() - start) % 2 == 0 &&
+                a[a.size() - 2] == "--from-disk",
+            "expected [--stage-only] MSU CBS_PACKAGE [MSU CBS_PACKAGE ...] --from-disk DISK");
+    Fd disk(open(a.back().c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    ServicingDisk trial(disk.n);
+    std::map<S, S> prior;
+    J steps(Json::arrayValue);
+    S cached_path;
+    std::unique_ptr<Fd> msu;
+    std::unique_ptr<LcuSource> source;
+    for (size_t i = start; i < a.size() - 2; i += 2) {
+        if (cached_path != a[i] || !source) {
+            source.reset();
+            msu = std::make_unique<Fd>(open(a[i].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+            source = std::make_unique<LcuSource>(msu->n);
+            cached_path = a[i];
+            if (i + 2 < a.size() - 2 && a[i + 2] == a[i])
+                source->index_payloads();
+        }
+        auto step = apply_package(*source, a[i + 1], trial, prior, progress,
+                                  staging ? CbsIntent::stage : CbsIntent::install);
+        trial.flush_catalogs();
+        step["private_changed_bytes"] = Json::UInt64(trial.changed_bytes());
+        steps.append(std::move(step));
+    }
+    if (steps.size() == 1)
+        return steps[0];
+    J out;
+    out["scope"] = "cbs_package_transaction";
+    out["package_state_committed"] = true;
+    out["steps"] = std::move(steps);
+    out["servicing_applied"] = false;
+    out["private_changed_bytes"] = Json::UInt64(trial.changed_bytes());
+    return out;
+}
+J verify_stack_projection(const std::vector<S> &a, UupProgress progress) {
+    require(a.size() >= 6 && a.size() <= 30 && (a.size() - 3) % 3 == 0 &&
+                a[a.size() - 2] == "--from-disk",
+            "expected MSU STACK_SHA256 STACK_VERSION [MSU SHA256 VERSION ...] --from-disk DISK");
+    Fd fd(open(a.back().c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    ServicingDisk disk(fd.n);
+    J steps(Json::arrayValue);
+    for (size_t i = 1; i < a.size() - 2; i += 3) {
+        require(digest_id(a[i + 1]), "expected SSU SHA-256");
+        Fd msu(open(a[i].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+        StackContents archive(msu.n, locate_msu(msu.n).stack, a[i + 1]);
+        CbsPackages packages;
+        auto identity =
+            read_cbs_identity([&](const S &p) { return disk.read(p, 256U << 20); }, "", &packages);
+        require(!identity["reboot_pending"].asBool() && !identity["packages_pending"].asBool(),
+                "unfinished CBS transaction");
+        auto plan =
+            select_stack_packages(archive, packages, identity["architecture"].asString(), a[i + 2]);
+        steps.append(stage_stack(disk, archive, plan, progress));
+    }
+    if (steps.size() == 1)
+        return steps[0];
+    J result;
+    result["steps"] = std::move(steps);
+    result["private_changed_bytes"] = Json::UInt64(disk.changed_bytes());
+    result["servicing_applied"] = false;
+    result["scope"] = "servicing_stack_staging";
+    return result;
+}
+J desktop_servicing_plan(Cabinet &aggregate, const S &arch, const S &base, const S &target,
+                         const J &files, const std::map<S, S> &keys) {
+    J plan;
+    plan["scope"] = "desktop_cumulative_updates";
+    plan["base_version"] = base;
+    plan["target_version"] = target;
+    plan["architecture"] = arch;
+    plan["steps"] = J(Json::arrayValue);
+    std::map<S, J> by_target;
+    uint64_t inspected = 0;
+    auto nested_xml = [&](Cabinet &c, const S &name) {
+        auto data = c.member(name, 1U << 20);
+        inspected += data.size();
+        require(inspected <= 32U << 20, "servicing metadata exceeds budget");
+        return parse(S(data.begin(), data.end()));
+    };
+    for (size_t i = 0; base != target && i < aggregate.count(); ++i) {
+        S filename = aggregate.name(i), key = lowercase(filename);
+        constexpr std::string_view prefix = "outer.aggregatedmetadata_kb", suffix = ".cab";
+        if (!key.starts_with(prefix) || !key.ends_with(suffix))
+            continue;
+        auto digits = key.substr(prefix.size(), key.size() - prefix.size() - suffix.size());
+        require(!digits.empty() && digits.size() <= 10 &&
+                    digits.find_first_not_of("0123456789") == S::npos,
+                "invalid servicing bundle identifier");
+        S kb = "KB" + digits;
+        auto nested = aggregate.member(filename, 8U << 20);
+        inspected += nested.size();
+        require(inspected <= 32U << 20, "servicing metadata exceeds budget");
+        Cabinet cab(nested);
+        S lcu = "LCUCompDB_" + kb + ".xml", ssu;
+        bool has_lcu = false;
+        for (size_t j = 0; j < cab.count(); ++j) {
+            auto name = lowercase(cab.name(j));
+            has_lcu |= name == lowercase(lcu);
+            if (name.starts_with("ssucompdb_kb") && name.ends_with(".xml")) {
+                require(ssu.empty(), "ambiguous servicing stack in bundle");
+                ssu = cab.name(j);
+            }
+        }
+        if (!has_lcu)
+            continue;
+        auto db = nested_xml(cab, lcu);
+        auto root = xmlDocGetRootElement(db.get());
+        auto compatible = [&](xmlNode *r) {
+            auto a = lowercase(attr(r, "BuildArch"));
+            return named(r, "CompDB") && attr(r, "Product") == "Desktop" &&
+                   (a == arch || (arch == "amd64" && a == "x64"));
+        };
+        if (!compatible(root))
+            continue;
+        auto feature = child(child(root, "Features"), "Feature");
+        require(attr(root, "Type") == "BuildUpdate" && feature &&
+                    attr(feature, "Type") == "CumulativeUpdate" &&
+                    attr(feature, "FeatureID") == "CumulativeUpdate_" + kb,
+                "invalid cumulative update metadata");
+        auto input = attr(root, "OSVersion"), output = attr(root, "TargetOSVersion");
+        require(!input.empty() && !output.empty() && input != output, "invalid LCU version edge");
+        auto bundle = nested_xml(cab, "CompDB_" + kb + "_bundle.xml");
+        auto br = xmlDocGetRootElement(bundle.get());
+        require(compatible(br) && attr(br, "Type") == "Supplemental" && attr(br, "OSVersion") == input,
+                "LCU bundle does not match update");
+        S name, sha;
+        uint64_t size = 0;
+        visit(child(br, "Packages"), "PayloadItem", [&](xmlNode *n) {
+            if (attr(n, "PayloadType") != "Bundle")
+                return;
+            require(sha.empty(), "ambiguous LCU package");
+            name = attr(n, "Path");
+            sha = sha256_b64(attr(n, "PayloadHash"));
+            size = number(attr(n, "PayloadSize"));
+            require(digest_id(sha) && keys.count(sha), "MSU missing from locked UUP catalog");
+            auto &f = files[keys.at(sha)];
+            require(lowercase(name).ends_with(".msu") &&
+                        lowercase(f["name"].asString()) == lowercase(name) && size &&
+                        size == f["size"].asUInt64(),
+                    "CompDB/FE3 bundle mismatch");
+        });
+        require(!sha.empty(), "missing LCU bundle");
+        J step;
+        step["kb"] = kb;
+        step["from"] = input;
+        step["to"] = output;
+        step["msu"] = name;
+        step["sha256"] = sha;
+        step["bytes"] = Json::UInt64(size);
+        auto payloads = [&](xmlNode *r, const char *role) {
+            visit(child(r, "Packages"), "PayloadItem", [&](xmlNode *n) {
+                require(sha256_b64(attr(n, "AltSourceHash")) == sha &&
+                            lowercase(attr(n, "AltSourceName")) == lowercase(name),
+                        "component belongs to another MSU");
+                J member;
+                member["name"] = attr(n, "Path");
+                member["type"] = attr(n, "PayloadType");
+                member["sha256"] = sha256_b64(attr(n, "PayloadHash"));
+                member["bytes"] = Json::UInt64(number(attr(n, "PayloadSize")));
+                require(digest_id(member["sha256"].asString()) && member["bytes"].asUInt64() <= size,
+                        "invalid MSU member");
+                step[role].append(std::move(member));
+            });
+            require(!step[role].empty(), "missing servicing payload");
+        };
+        payloads(root, "cumulative_update");
+        if (!ssu.empty()) {
+            auto stack = nested_xml(cab, ssu);
+            auto sr = xmlDocGetRootElement(stack.get());
+            auto sf = child(child(sr, "Features"), "Feature");
+            require(compatible(sr) && attr(sr, "Type") == "BuildUpdate" && sf &&
+                        attr(sf, "Type") == "ServicingStackUpdate",
+                    "invalid servicing stack metadata");
+            step["stack_version"] = attr(sr, "TargetOSVersion");
+            payloads(sr, "servicing_stack");
+        }
+        require(by_target.size() < 64 && by_target.emplace(output, std::move(step)).second,
+                "ambiguous LCU target");
+    }
+    std::vector<J> reverse;
+    std::set<S> visited;
+    auto cursor = target;
+    while (cursor != base) {
+        require(visited.insert(cursor).second, "cyclic cumulative update chain");
+        auto it = by_target.find(cursor);
+        if (it == by_target.end())
+            break;
+        reverse.push_back(it->second);
+        cursor = it->second["from"].asString();
+    }
+    plan["chain_complete"] = cursor == base;
+    if (cursor == base)
+        for (auto it = reverse.rbegin(); it != reverse.rend(); ++it)
+            plan["steps"].append(*it);
+    else
+        plan["missing_version"] = cursor;
+    return plan;
+}
 struct ComposeOptions {
-    S cache, output, language, edition, architecture = "arm64", catalog_build;
+    S cache, output, language, edition, architecture = "arm64", catalog_build, disk;
     bool automatic = false;
     unsigned size_mib = 40960;
     bool offline = false, allow_http = false, base_only = false;
     explicit ComposeOptions(const std::vector<S> &a) {
         const bool listing = a[0] == "variants";
+        const bool planning = a[0] == "servicing-plan";
         automatic = !listing && (a.size() == 1 || a[1].starts_with("--"));
         if (!automatic) {
             require(a.size() >= 3, listing ? "expected update revision or catalog lock"
@@ -1031,6 +1885,8 @@ struct ComposeOptions {
             auto k = a[i];
             require(!listing || k == "--offline" || k == "--allow-http" || k == "--cache-dir",
                     "invalid cached variants option");
+            require(!planning || (k != "--output" && k != "--base-only" && k != "--size-mib"),
+                    "invalid servicing plan option");
             require(seen.insert(k).second, "repeated UUP build option: " + k);
             if (k == "--offline")
                 offline = true;
@@ -1053,7 +1909,9 @@ struct ComposeOptions {
                                 number(v.substr(dot + 1)) <= UINT32_MAX,
                             "expected --catalog-build BUILD.REVISION");
                     catalog_build = v;
-                } else if (k == "--cache-dir")
+                } else if (k == "--disk" && planning)
+                    disk = v;
+                else if (k == "--cache-dir")
                     cache = v;
                 else if (k == "--output")
                     output = v;
@@ -1072,11 +1930,14 @@ struct ComposeOptions {
         require(!cache.empty(), "--cache-dir required");
         if (listing)
             return;
-        require(!output.empty(), "--output required");
+
         for (auto v : {language, edition})
             require(!v.empty() && v.size() <= 96 &&
                         v.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-_") == S::npos,
                     "expected --language and --edition identifiers");
+        if (planning)
+            return;
+        require(!output.empty(), "--output required");
         auto filename = fs::path(output).filename().string();
         require(!filename.empty() && filename != "." && filename != "..", "invalid output filename");
         struct stat st{};
@@ -1131,6 +1992,142 @@ J offline_build(int dir, const S &prefix, const ComposeOptions &o, S &lock) {
     if (found.isNull())
         throw UupBuildError("cache_miss", "no matching revision in offline cache");
     return found;
+}
+J checkpoint_state(const ServicingDisk &disk, const S &arch, const S &edition, const S &language,
+                   const S &version, CbsPackages *packages = nullptr, CbsFeatures *features = nullptr,
+                   CbsOwners *owners = nullptr) {
+    CbsPackages local;
+    auto &inventory = packages ? *packages : local;
+    auto identity = read_cbs_identity([&](const S &p) { return disk.read(p, 256U << 20); }, language,
+                                      &inventory, features, owners);
+    identity["pending_xml"] = disk.has_pending_servicing_xml();
+    require(!identity["pending_xml"].asBool(), "offline Windows has a pending WinSxS transaction");
+    for (const auto &[name, state] : inventory)
+        require(state != 5 && state != 96, "CBS package has a pending uninstall or install: " + name);
+    require(identity["architecture"] == arch && lowercase(identity["edition"].asString()) == edition &&
+                identity["requested_ui_language_installed"].asBool() && identity["version"] == version &&
+                !identity["packages_pending"].asBool() && !identity["reboot_pending"].asBool(),
+            "offline Windows does not match the requested checkpoint " + version);
+    return identity;
+}
+void check_required_states(const CbsPackages &inventory, const CbsPackages &required) {
+    CbsPackages folded;
+    for (auto &[name, state] : inventory)
+        require(folded.emplace(lowercase(name), state).second, "ambiguous offline CBS identity: " + name);
+    for (auto &[name, wanted] : required) {
+        auto i = folded.find(name);
+        require(i != folded.end() && (i->second == wanted || (wanted == 112 && i->second == 128)),
+                "offline CBS state does not match the transaction: " + name);
+    }
+}
+void verify_rollup_readback(const J &proof, uint32_t state, bool earlier,
+                            const std::vector<uint8_t> &mum, const std::vector<uint8_t> &cat) {
+    const auto root = proof["rollup"].asString();
+    require(state == 112 || state == 128 || (earlier && state == 80),
+            "reopened disk lacks installed checkpoint: " + root);
+    require(bytes_sha256(mum) == proof["rollup_mum_sha256"].asString() &&
+                bytes_sha256(cat) == proof["rollup_catalog_sha256"].asString(),
+            "checkpoint metadata differs from the signed input: " + root);
+    (void)verify_cbs_package_metadata(root, mum, cat);
+}
+J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, const S &edition,
+                     const S &language, UupProgress progress, CbsPackages &required) {
+    auto kb = step["kb"].asString(), target = step["to"].asString();
+    CbsPackages installed;
+    CbsFeatures features;
+    CbsOwners owners;
+    checkpoint_state(disk, arch, edition, language, step["from"].asString(), &installed, &features,
+                     &owners);
+    J receipt;
+    if (!step["servicing_stack"].empty()) {
+        auto range = locate_msu(fd).stack;
+        require(step["servicing_stack"].size() == 1 &&
+                    range.length == step["servicing_stack"][0]["bytes"].asUInt64(),
+                "unexpected servicing stack extent");
+        StackContents stack(fd, range, step["servicing_stack"][0]["sha256"].asString());
+        auto plan = select_stack_packages(stack, installed, arch, step["stack_version"].asString());
+        receipt["stack"] = stage_stack(disk, stack, plan, progress, true);
+        installed.clear();
+        features.clear();
+        owners.clear();
+        checkpoint_state(disk, arch, edition, language, step["from"].asString(), &installed, &features,
+                         &owners);
+    }
+    progress("resolve_cbs_transaction", 0, 0);
+    LcuSource source(fd);
+    CbsExecution execution;
+    auto selection = select_cbs_roots(
+        source.metadata, installed, kb, target, arch, features, owners,
+        [&](const S &p) { return disk.read(p, 256U << 20); }, edition, &required, &execution);
+    auto &graph = selection["payload_graph"];
+    require(graph["unresolved_rules"].empty() && !selection["other_parent_states"].asUInt() &&
+                selection["staged_parent_children"].empty(),
+            "unresolved rollup conditions on the applied disk");
+    source.index_payloads();
+    const auto root = selection["rollup"].asString();
+    verify_rollup_container(source.metadata, root, true, arch);
+    std::vector<S> wrappers;
+    std::map<S, S> prior;
+    std::set<S> done;
+    auto store_container = [&](const S &name, const S &physical, const std::vector<S> &children,
+                               unsigned relation, bool visible) {
+        auto mum = source.metadata.read(physical + ".mum", 32U << 20),
+             cat = source.metadata.read(physical + ".cat", 64U << 20);
+        bool self = verify_cbs_package_metadata(name, mum, cat);
+        if (name == root) {
+            receipt["rollup_mum_sha256"] = bytes_sha256(mum);
+            receipt["rollup_catalog_sha256"] = bytes_sha256(cat);
+        }
+        disk.metadata("/Windows/servicing/Packages", name + ".mum", mum);
+        disk.package_catalog(name, cat);
+        RegistryTransaction reg(disk);
+        reg.register_installed_container(name, self, children, relation, visible);
+        auto r = reg.commit();
+        require(r["package_state"].asUInt() == 112 || r["package_state"].asUInt() == 128,
+                "rollup container not installed");
+    };
+    // Already-present dependencies can satisfy either staged or installed
+    // edges. Validate their own catalog before trusting the inventory state.
+    CbsPackages unchanged;
+    for (const auto &[name, wanted] : required) {
+        if (execution.packages.contains(name))
+            continue;
+        unchanged.emplace(name, wanted);
+        auto mum = disk.package_mum(name);
+        auto cat = disk.read("/Windows/servicing/Packages/" + name + ".cat", 64U << 20);
+        (void)verify_cbs_package_metadata(name, mum, cat);
+    }
+    check_required_states(installed, unchanged);
+    progress("install_rollup_payloads", 0, execution.order.size());
+    for (const auto &name : execution.order) {
+        (void)execute_selected(source, name, execution.packages.at(name), disk, prior, progress, arch);
+        done.insert(name);
+        progress("install_rollup_payloads", done.size(), execution.order.size());
+    }
+    for (const auto &wrap : selection["applicable_wrappers"]) {
+        auto name = wrap["package"].asString(), payload = wrap["payload"].asString();
+        verify_rollup_container(source.metadata, name, false, arch);
+        store_container(name, name, {payload}, 4, false);
+        wrappers.push_back(name);
+    }
+    require(!wrappers.empty(), "rollup contains no applicable packages");
+    store_container(root, "update", wrappers, 3, true);
+    disk.flush_catalogs();
+    // Never write UBR as a shortcut. The versioned payload, component
+    // actions and package state must agree before the next checkpoint starts.
+    installed.clear();
+    receipt["installed"] = checkpoint_state(disk, arch, edition, language, target, &installed);
+    required[root] = 112;
+    for (auto &w : wrappers)
+        required[w] = 112;
+    check_required_states(installed, required);
+    receipt["verified_package_states"] = Json::UInt64(required.size());
+    receipt["kb"] = kb;
+    receipt["rollup"] = root;
+    receipt["to"] = target;
+    receipt["payloads"] = Json::UInt64(done.size());
+    receipt["wrappers"] = Json::UInt64(wrappers.size());
+    return receipt;
 }
 J build_uup(const std::vector<S> &args, UupProgress progress) {
     ComposeOptions o(args);
@@ -1233,9 +2230,10 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
     };
     progress("select_edition", 0, 0);
     Components db;
+    std::unique_ptr<Fd> metadata_fd;
     if (!aggregate.empty()) {
-        auto ag = acquire(std::span<const S>(&aggregate, 1));
-        Cabinet container(ag->n);
+        metadata_fd = acquire(std::span<const S>(&aggregate, 1));
+        Cabinet container(metadata_fd->n);
         if (args[0] == "variants")
             return cached_variants(container);
         S stem = "DesktopTargetCompDB_" + o.edition + "_" + o.language + ".xml";
@@ -1272,10 +2270,103 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
     require(dbarch == arch || (dbarch == "x64" && arch == "amd64"), "CompDB architecture mismatch");
     auto version = info["OSVersion"].asString(), build = u["build"].asString();
     require(version.starts_with("10.0.") && !build.empty(), "missing catalog or base OS version");
-    if (version != "10.0." + build && !o.base_only)
-        throw UupBuildError("needs_servicing", "catalog build " + build +
-                                                   " requires servicing; canonical base is " + version +
-                                                   ". Use --base-only to build that exact OS version.");
+    auto pin_revision = [&] {
+        if (!pin.empty() && (linkat(dir.n, key.c_str(), dir.n, pin.c_str(), 0) < 0 || fsync(dir.n) < 0))
+            throw std::system_error(errno, std::generic_category(), "pin automatic UUP selection");
+    };
+    J required_servicing;
+    std::vector<std::unique_ptr<Fd>> update_bundles;
+    std::unique_ptr<StackContents> checkpoint_stack;
+    if (args[0] == "servicing-plan" || (version != "10.0." + build && !o.base_only)) {
+        J plan;
+        if (metadata_fd) {
+            Cabinet container(metadata_fd->n);
+            J installed;
+            CbsPackages package_states;
+            CbsFeatures features;
+            CbsOwners owners;
+            auto origin = version;
+            std::unique_ptr<Fd> disk;
+            if (!o.disk.empty()) {
+                disk = std::make_unique<Fd>(open(o.disk.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+                installed = read_cbs_identity(disk->n, o.language, &package_states, &features, &owners);
+                require(installed["architecture"] == arch &&
+                            lowercase(installed["edition"].asString()) == o.edition &&
+                            installed["requested_ui_language_installed"].asBool(),
+                        "disk does not match requested Windows variant");
+                require(!installed["reboot_pending"].asBool() && !installed["packages_pending"].asBool(),
+                        "offline Windows has a pending CBS transaction");
+                origin = installed["version"].asString();
+            }
+            plan = desktop_servicing_plan(container, arch, origin, "10.0." + build, files, keys);
+            if (!installed.isNull()) {
+                plan["installed"] = std::move(installed);
+                // Later edges require the post-checkpoint inventory, not this snapshot.
+                if (!plan["steps"].empty()) {
+                    auto &first = plan["steps"][0];
+                    auto hash = first["sha256"].asString();
+                    if (cached_file(dir.n, hash)) {
+                        auto id = keys.at(hash);
+                        auto package = acquire(std::span<const S>(&id, 1));
+                        progress("resolve_cbs_parents", 0, 0);
+                        UpdateMetadata metadata(package->n, locate_msu(package->n).metadata);
+                        first["parent_selection"] = select_cbs_roots(
+                            metadata, package_states, first["kb"].asString(), first["to"].asString(),
+                            arch, features, owners,
+                            [&](const S &p) { return read_disk_basis(disk->n, p); }, o.edition);
+                    }
+                }
+            }
+        }
+        if (args[0] == "servicing-plan") {
+            require(metadata_fd != nullptr, "servicing plan requires the full revision catalog");
+            plan["catalog_lock"] = lock;
+            pin_revision();
+            return plan;
+        }
+        if (!plan["chain_complete"].asBool() || plan["steps"].empty())
+            throw UupBuildError("needs_servicing", "catalog build " + build +
+                                                       " requires servicing; canonical base is " +
+                                                       version +
+                                                       ". No complete native checkpoint chain in this "
+                                                       "lock. Use the full catalog or --base-only.");
+        auto requirements = db.payload;
+        std::vector<S> pending;
+        for (const auto &step : plan["steps"]) {
+            auto hash = step["sha256"].asString();
+            auto it = keys.find(hash);
+            require(it != keys.end(), "missing locked checkpoint MSU");
+            requirements.emplace(hash, files[it->second]["size"].asUInt64());
+            pending.push_back(it->second);
+        }
+        check_capacity(dir.n, requirements);
+        for (size_t i = 0; i < pending.size(); ++i) {
+            auto &step = plan["steps"][Json::ArrayIndex(i)];
+            auto msu = acquire(std::span<const S>(pending).subspan(i));
+            try {
+                if (!step["servicing_stack"].empty()) {
+                    progress("preflight_servicing_stack", 0, 0);
+                    auto r = locate_msu(msu->n).stack;
+                    require(step["servicing_stack"].size() == 1 &&
+                                r.length == step["servicing_stack"][0]["bytes"].asUInt64(),
+                            "servicing stack layout mismatch");
+                    auto hash = step["servicing_stack"][0]["sha256"].asString();
+                    size_t n;
+                    if (i == 0) {
+                        checkpoint_stack = std::make_unique<StackContents>(msu->n, r, hash);
+                        n = checkpoint_stack->count();
+                    } else
+                        n = verify_stack(msu->n, r, hash);
+                    progress("preflight_servicing_stack", n, n);
+                }
+            } catch (const std::exception &e) {
+                throw UupBuildError("needs_servicing",
+                                    step["kb"].asString() + " servicing stack preflight: " + e.what());
+            }
+            update_bundles.push_back(std::move(msu));
+        }
+        required_servicing = std::move(plan);
+    }
     const auto metadata = info["metadata_sha256"].asString();
     require(digest_id(metadata) && db.payload.count(metadata),
             "canonical edition does not specify a metadata ESD");
@@ -1298,10 +2389,7 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
     std::sort(objects.begin(), objects.end());
     progress("plan_download", 0, bytes);
     check_capacity(dir.n, db.payload);
-    if (!pin.empty()) {
-        if (linkat(dir.n, key.c_str(), dir.n, pin.c_str(), 0) < 0 || fsync(dir.n) < 0)
-            throw std::system_error(errno, std::generic_category(), "pin automatic UUP selection");
-    }
+    pin_revision();
     std::vector<std::unique_ptr<Fd>> hold;
     std::vector<int> wims, cabs;
     int primary = -1;
@@ -1336,6 +2424,50 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
                             "missing Windows WIM resource: " +
                                 report["first_missing_wim_blob_sha1"].asString());
     require(report["missing_boot_paths"].empty(), "incomplete Windows UEFI boot resources");
+    if (!required_servicing.isNull()) {
+        progress("read_canonical_cbs_state", 0, 0);
+        CbsPackages packages;
+        CbsFeatures features;
+        CbsOwners owners;
+        auto identity =
+            read_cbs_identity([&](const S &member) { return image.read(index, member, 256U << 20); },
+                              o.language, &packages, &features, &owners);
+        require(
+            identity["architecture"] == arch && lowercase(identity["edition"].asString()) == o.edition &&
+                identity["requested_ui_language_installed"].asBool() && identity["version"] == version,
+            "canonical UUP resources disagree with installed Windows identity");
+        require(!identity["packages_pending"].asBool() && !identity["reboot_pending"].asBool(),
+                "canonical image has a pending CBS transaction");
+        auto &first = required_servicing["steps"][0];
+        if (checkpoint_stack) {
+            progress("select_servicing_stack", 0, 0);
+            auto stack = select_stack_packages(*checkpoint_stack, packages, arch,
+                                               first["stack_version"].asString());
+            for (const auto &leaf : stack.payloads)
+                (void)resolve_payload(*checkpoint_stack, {}, leaf, true);
+            progress("select_servicing_stack", stack.payloads.size(), stack.payloads.size());
+        }
+        UpdateMetadata metadata(update_bundles.front()->n,
+                                locate_msu(update_bundles.front()->n).metadata);
+        progress("resolve_cbs_transaction", 0, 0);
+        auto selection = select_cbs_roots(
+            metadata, packages, first["kb"].asString(), first["to"].asString(), arch, features, owners,
+            [&](const S &p) { return image.read(index, p, 64U << 20); }, o.edition);
+        auto &graph = selection["payload_graph"];
+        auto rules = graph["unresolved_rules"].getMemberNames();
+        if (!rules.empty()) {
+            auto &blocked = graph["unresolved_rules"][rules.front()];
+            throw UupBuildError("needs_servicing", first["kb"].asString() + " on " + version +
+                                                       ": CBS rule " + rules.front() +
+                                                       " still needs an installer decision for " +
+                                                       blocked["example"].asString() + " (" +
+                                                       std::to_string(blocked["count"].asUInt64()) +
+                                                       " affected packages); no disk published");
+        }
+        if (selection["other_parent_states"].asUInt() || !selection["staged_parent_children"].empty())
+            throw UupBuildError("needs_servicing", "unresolved outer rollup wrapper state");
+        verify_rollup_container(metadata, selection["rollup"].asString(), true, arch);
+    }
     report.removeMember("deployable");
     report.removeMember("deployment_status");
     report["catalog_lock"] = lock;
@@ -1352,13 +2484,66 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
     report["downloaded_objects"] = fetched;
     report["reused_objects"] = reused;
     report["intermediate_images"] = 0;
+    if (!required_servicing.isNull()) {
+        UupServicing servicing;
+        CbsPackages required;
+        J installed_steps(Json::arrayValue);
+        const auto &steps = required_servicing["steps"];
+        WmiBaseline baseline(
+            [&](const S &path, size_t limit) { return image.read_wbem_source(index, path, limit); });
+        TaskBaseline tasks([&]{return image.read(index,"/Windows/System32/config/SOFTWARE",256U<<20);});
+        servicing.apply = [&](ServicingDisk &disk) {
+            disk.use_wmi_baseline(baseline);
+            disk.use_task_baseline(tasks);
+            for (Json::ArrayIndex i = 0; i < steps.size(); ++i) {
+                try {
+                    required.clear();
+                    installed_steps.append(install_checkpoint(update_bundles.at(i)->n, steps[i], disk,
+                                                              arch, o.edition, o.language, progress,
+                                                              required));
+                } catch (const std::exception &e) {
+                    throw UupBuildError("needs_servicing", steps[i]["kb"].asString() + ": " + e.what());
+                }
+            }
+            return installed_steps;
+        };
+        servicing.verify = [&](const ServicingDisk &disk) {
+            if(tasks.used())tasks.verify_reopened(HiveEdit(disk.hive("SOFTWARE")));
+            baseline.verify_reopened([&](const S &path,size_t limit){return disk.read(path,limit);});
+            CbsPackages inv;
+            checkpoint_state(disk, arch, o.edition, o.language, "10.0." + build, &inv);
+            check_required_states(inv, required);
+            require(installed_steps.size() == steps.size() && !installed_steps.empty(),
+                    "incomplete checkpoint chain");
+            for (Json::ArrayIndex i = 0; i < installed_steps.size(); ++i) {
+                const auto &proof = installed_steps[i];
+                auto root = proof["rollup"].asString();
+                auto found = std::find_if(inv.begin(), inv.end(),
+                                          [&](const auto &entry) { return lowercase(entry.first) == root; });
+                require(found != inv.end(), "reopened disk lacks checkpoint: " + root);
+                auto mum = disk.package_mum(root);
+                auto cat = disk.read("/Windows/servicing/Packages/" + root + ".cat", 64U << 20);
+                verify_rollup_readback(proof, found->second, i + 1 < installed_steps.size(), mum, cat);
+            }
+        };
+        report["image_version"] = "10.0." + build;
+        report["scope"] = "native_offline_servicing";
+        return write_uup_disk(image.handle(), index, o.output, o.size_mib, std::move(report),
+                              &servicing);
+    }
     return write_uup_disk(image.handle(), index, o.output, o.size_mib, std::move(report));
 }
 } // namespace
 Json::Value run_uup(const std::vector<std::string> &args, UupProgress progress) {
     auto a = args;
     require(!a.empty(), "missing UUP command");
-    if (a[0] == "build" || (a[0] == "variants" && a.size() > 3))
+    if (a[0] == "verify-stack")
+        return verify_stack_projection(a, progress);
+    if (a[0] == "verify-package")
+        return verify_package_projection(a, progress);
+    if (a[0] == "apply-file")
+        return apply_component(a, progress);
+    if (a[0] == "build" || a[0] == "servicing-plan" || (a[0] == "variants" && a.size() > 3))
         return build_uup(a, progress);
     if (a[0] == "updates" || a[0] == "variants" || a[0] == "packages")
         return uup_api::browse(a);

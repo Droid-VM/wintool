@@ -1,0 +1,86 @@
+#pragma once
+#include "wmi_repository.hpp"
+#include <cstdint>
+#include <memory>
+#include <map>
+#include <span>
+#include <set>
+#include <string>
+#include <vector>
+
+struct Layout;
+struct CatalogBinding {
+    std::string digest;
+    bool component_store = false;
+};
+using CatalogBindings = std::map<std::string, CatalogBinding>;
+class WmiBaseline;
+class TaskBaseline;
+class HiveEdit;
+struct RegisteredTask;
+class ServicingDisk {
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+
+  public:
+    // NTFS changes exist only in private changed sectors over a read-only disk.
+    explicit ServicingDisk(int disk_fd);
+    // Borrow the layout of a new unpublished disk. Its writer owns the only
+    // block cache and the enclosing job controls publication or rollback.
+    explicit ServicingDisk(const Layout &unpublished, bool provision_new_esp = false);
+    ~ServicingDisk();
+    std::string destination(const std::string &path, const std::string &arch) const;
+    void put(const std::string &component, const std::string &name, const std::string &destination,
+             std::span<const uint8_t> bytes, std::span<const uint8_t> security = {},
+             const std::string &target_name = {});
+    bool driver_projection(const std::string &component, const std::string &member,
+                           const std::string &repository, const std::string &live) const;
+    std::vector<uint8_t> basis(const std::string &label, std::span<const uint8_t> hash) const;
+    void delta_resource(const std::string &component, const std::string &file, char kind,
+                        std::span<const uint8_t> data);
+    void versioned_file(const std::string &component, const std::string &file,
+                        std::span<const uint8_t> data, std::span<const uint8_t> security = {});
+    void check_recovery_stream(const std::string &component, const std::string &file, size_t size) const;
+    void directory(const std::string &dir, std::span<const uint8_t> security, bool owned = true,
+                   bool uncompressed = false, uint32_t attributes = 0);
+    std::vector<uint8_t> directory_security(const std::string &dir) const;
+    bool empty_system_mui_cache() const;
+    bool has_pending_servicing_xml() const;
+    // Returns false only for an absent member during preflight. Existing
+    // versioned files must already have the declared DOS attributes.
+    bool file_attributes(const std::string &component, const std::string &member,
+                         uint32_t flags, bool newly_created);
+    void project_efi_transport(const std::string &component, const std::string &file,
+                               std::span<const uint8_t> previous, std::span<const uint8_t> image);
+    const std::set<std::string> &efi_transports() const;
+    void verify_efi_transports(const std::set<std::string> &files) const;
+    void metadata(const std::string &dir, const std::string &name, std::span<const uint8_t> data);
+    void catalog_link(const std::string &package, const std::string &store_digest = {});
+    void package_catalog(const std::string &package, std::span<const uint8_t> bytes);
+    void verify_package_catalog(const std::string &package, std::span<const uint8_t> bytes) const;
+    void flush_catalogs();
+    const CatalogBindings &catalog_bindings() const;
+    void verify_catalog_bindings(const CatalogBindings &bindings) const;
+    std::vector<uint8_t> package_mum(const std::string &identity) const;
+    std::vector<uint8_t> catalog(const std::string &thumbprint) const;
+    std::vector<uint8_t> read(const std::string &guest_path, size_t limit) const;
+    bool member_projects_to(const std::string &component, const std::string &file,
+                            const std::string &destination) const;
+    void check_mutable_template(const std::string &component, const std::string &file,
+                                std::span<const uint8_t> expected_security) const;
+    std::vector<uint8_t> hive(const std::string &name) const;
+    std::vector<uint8_t> default_user_hive() const;
+    std::vector<std::vector<uint8_t>> wmi_mappings() const;
+    void use_task_baseline(TaskBaseline &baseline);
+    void update_feature_tasks(HiveEdit &software, const std::vector<RegisteredTask> &previous,
+                              const std::vector<RegisteredTask> &incoming);
+    std::string prove_task_retention(const HiveEdit &software, const RegisteredTask &task) const;
+    void use_wmi_baseline(WmiBaseline &baseline);
+    void prove_wmi_retention(const std::string &mof, std::span<const uint8_t> signed_source) const;
+    WmiPage wmi_page(WmiFile file,uint32_t physical,uint32_t minimum_pages) const;
+    void replace_hive(const std::string &name, std::span<const uint8_t> before,
+                      std::span<const uint8_t> after);
+    void replace_sysprep(const std::string &stage, std::span<const uint8_t> before,
+                         std::span<const uint8_t> after);
+    size_t changed_bytes() const;
+};

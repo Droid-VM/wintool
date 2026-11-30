@@ -1,4 +1,5 @@
 #include "disk.hpp"
+#include "crc32.hpp"
 #include <algorithm>
 #include <bit>
 #include <cerrno>
@@ -11,17 +12,6 @@
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <unistd.h>
-
-// UEFI GPT uses reflected IEEE CRC-32 for its headers and partition entries.
-static uint32_t gpt_crc32(const uint8_t *data, size_t size) {
-    uint32_t crc = 0xffffffffU;
-    for (size_t i = 0; i < size; ++i) {
-        crc ^= data[i];
-        for (int bit = 0; bit < 8; ++bit)
-            crc = (crc >> 1) ^ ((crc & 1U) ? 0xedb88320U : 0U);
-    }
-    return ~crc;
-}
 
 using u64 = uint64_t;
 static void sysfail(const char *msg) {
@@ -297,8 +287,8 @@ Layout partition_disk(Disk &d) {
         le64(h + 72, ent);
         le32(h + 80, 128);
         le32(h + 84, 128);
-        le32(h + 88, gpt_crc32(e.data(), e.size()));
-        le32(h + 16, gpt_crc32(h, 92));
+        le32(h + 88, ieee_crc32(e.data(), e.size()));
+        le32(h + 16, ieee_crc32(h, 92));
         d.write(ent * 512, e.data(), e.size());
         d.write(cur * 512, h, 512);
     };
@@ -418,14 +408,14 @@ Layout read_layout(Disk &d) {
         auto sum = rd32(h + 16);
         le32(h + 16, 0);
         if (memcmp(h, "EFI PART", 8) || rd32(h + 8) != 65536 || rd32(h + 12) != 92 ||
-            gpt_crc32(h, 92) != sum || rd64(h + 24) != cur || rd64(h + 32) != alt || rd64(h + 40) != 34 ||
+            ieee_crc32(h, 92) != sum || rd64(h + 24) != cur || rd64(h + 32) != alt || rd64(h + 40) != 34 ||
             rd64(h + 48) != last - 33 || rd64(h + 72) != table || rd32(h + 80) != 128 ||
             rd32(h + 84) != 128)
             throw std::runtime_error("invalid primary or backup GPT header");
         Table t;
         memcpy(t.id.data(), h + 56, 16);
         d.read(table * 512, t.entries.data(), t.entries.size());
-        if (gpt_crc32(t.entries.data(), t.entries.size()) != rd32(h + 88))
+        if (ieee_crc32(t.entries.data(), t.entries.size()) != rd32(h + 88))
             throw std::runtime_error("GPT entry checksum mismatch");
         return t;
     };

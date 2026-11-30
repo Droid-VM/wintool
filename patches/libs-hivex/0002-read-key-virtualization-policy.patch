@@ -1,0 +1,28 @@
+diff --git a/lib/node.c b/lib/node.c
+--- a/lib/node.c
++++ b/lib/node.c
+@@ -563,6 +563,24 @@
+   return nr_subkeys_in_nk;
+ }
+ 
++/* Keep the virtualization policy of an existing CSI-controlled key. This
++ * nibble is independent of the 16-bit maximum child name length and flags
++ * such as VirtMirrored in the NK flags word. Do not rewrite any of them. */
++int wt_hive_virtualization_flags (hive_h *, hive_node_h);
++int
++wt_hive_virtualization_flags (hive_h *h, hive_node_h node)
++{
++  if (!IS_VALID_BLOCK (h, node) ||
++      h->size - node < offsetof (struct ntreg_nk_record, name) ||
++      !block_id_eq (h, node, "nk") ||
++      block_len (h, node, NULL) < offsetof (struct ntreg_nk_record, name)) {
++    SET_ERRNO (EINVAL, "invalid key control flags");
++    return -1;
++  }
++  struct ntreg_nk_record *nk = (void *) ((char *) h->addr + node);
++  return (le16toh (nk->unknown2) >> 4) & 15;
++}
++
+ /* Very inefficient, but at least having a separate API call
+  * allows us to make it more efficient in future.
+  */

@@ -20,7 +20,7 @@ struct Cabinet::Impl : mspack_system {
     };
     int fd = -1;
     const uint8_t *bytes = nullptr;
-    off_t size = 0;
+    off_t size = 0, start = 0;
     const Sink *sink = nullptr;
     size_t written = 0, expected = 0;
     std::exception_ptr error;
@@ -44,7 +44,7 @@ struct Cabinet::Impl : mspack_system {
             if (s.fd >= 0) {
                 ssize_t k;
                 do {
-                    k = pread(s.fd, b, n, v.pos);
+                    k = pread(s.fd, b, n, s.start + v.pos);
                 } while (k < 0 && errno == EINTR);
                 if (k < 0)
                     return -1;
@@ -127,6 +127,16 @@ Cabinet::Cabinet(int fd) : impl(std::make_unique<Impl>()) {
         throw std::runtime_error("invalid cached cabinet");
     impl->fd = fd;
     impl->size = st.st_size;
+    impl->load();
+}
+Cabinet::Cabinet(int fd, uint64_t start, uint64_t length) : impl(std::make_unique<Impl>()) {
+    struct stat st{};
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 || !length ||
+        start > uint64_t(st.st_size) || length > uint64_t(st.st_size) - start)
+        throw std::runtime_error("invalid embedded cabinet range");
+    impl->fd = fd;
+    impl->start = start;
+    impl->size = length;
     impl->load();
 }
 Cabinet::Cabinet(std::span<const uint8_t> b) : impl(std::make_unique<Impl>()) {

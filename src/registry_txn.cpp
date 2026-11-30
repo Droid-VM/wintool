@@ -1,0 +1,3760 @@
+#include "registry_txn.hpp"
+#include "cbs.hpp"
+#include "catalog.hpp"
+#include "pe_version.hpp"
+#include "csi_paths.hpp"
+#include "csi_mark.hpp"
+#include "file_security.hpp"
+#include "inf_media.hpp"
+#include "windows_guid.hpp"
+#include "mof_schema.hpp"
+#include "mof_tpm.hpp"
+#include "perf_ini.hpp"
+#include "sysprep.hpp"
+#include <map>
+#include <algorithm>
+#include <chrono>
+#include <charconv>
+#include <set>
+#include <tuple>
+#include <array>
+#include <openssl/evp.h>
+#include <stdexcept>
+
+namespace {
+using S = std::string;
+using Bytes = std::vector<uint8_t>;
+void need(bool v, const char *m) {
+    if (!v)
+        throw std::runtime_error(m);
+}
+struct State {
+    Bytes original;
+    HiveEdit edit;
+    explicit State(Bytes raw) : original(std::move(raw)), edit(original) {}
+};
+uint32_t number(const std::optional<HiveValue> &v) {
+    need(v && v->type == 4 && v->bytes.size() == 4, "invalid offline control-set number");
+    uint32_t n = 0;
+    for (unsigned i = 0; i < 4; ++i)
+        n |= uint32_t(v->bytes[i]) << (8 * i);
+    return n;
+}
+S ascii_sz(const std::optional<HiveValue> &v) {
+    need(v && (v->type == 1 || v->type == 2) && v->bytes.size() >= 2 && !(v->bytes.size() % 2),
+         "invalid offline registry path");
+    const auto &b = v->bytes;
+    S out;
+    for (size_t i = 0; i + 2 < b.size(); i += 2) {
+        need(b[i] >= 32 && b[i] < 127 && b[i + 1] == 0, "unsupported registry path encoding");
+        out += char(b[i]);
+    }
+    need(!b.back() && !b[b.size() - 2], "unterminated offline registry path");
+    return out;
+}
+std::array<unsigned, 4> parse_version(const S &s, size_t parts) {
+    std::array<unsigned, 4> parsed{};
+    size_t pos = 0;
+    for (size_t i = 0; i < parts; ++i) {
+        auto end = i + 1 == parts ? s.size() : s.find('.', pos);
+        need(end != s.npos && end > pos, "invalid Windows component winner version");
+        auto [p, e] = std::from_chars(s.data() + pos, s.data() + end, parsed[i]);
+        need(e == std::errc{} && p == s.data() + end && parsed[i] <= 65535,
+             "invalid Windows winner version");
+        pos = end + 1;
+    }
+    return parsed;
+}
+S active_component_families(const HiveEdit &edit) {
+    auto current = ascii_sz(edit.read("ServicingStackVersions", "LastWCPVersionToAccessStore"));
+    need(!current.empty() && current.size() < 128 &&
+             current.find_first_not_of(
+                 "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz. ()-_") == current.npos,
+         "invalid active CSI index version");
+    auto parent = "DerivedData\\VersionedIndex\\" + current + "\\ComponentFamilies";
+    need(edit.has_key(parent), "active component family index not present");
+    return parent;
+}
+S staged_family_version(const HiveEdit &inventory, const S &family,
+                        const std::array<unsigned, 4> &wanted, bool before = false) {
+    std::array<unsigned, 4> best{};
+    S result;
+    for (const auto &key : inventory.children(family)) {
+        if (!key.starts_with("v!"))
+            continue;
+        auto v = parse_version(key.substr(2), 4);
+        if (std::equal(v.begin(), v.begin() + 3, wanted.begin()) &&
+            (before ? v < wanted : v <= wanted) && (result.empty() || v > best) &&
+            (number(inventory.read(family + "\\" + key, "")) & 0xc0) == 0x40) {
+            best = v;
+            result = key.substr(2);
+        }
+    }
+    return result;
+}
+} // namespace
+struct RegistryTransaction::Impl {
+    ServicingDisk &disk;
+    std::map<S, std::unique_ptr<State>> states;
+    std::map<S, S> runtime;
+    using Channels = std::map<S, CompiledChannel>;
+    std::map<std::pair<S, S>, std::map<S, Channels>> pending_templates;
+    std::set<std::pair<S, S>> pending_messages;
+    std::map<std::pair<S,S>,EventTemplateIndex> retained_shared_imports;
+    struct PriorEventMessages {
+        std::set<S> sites;
+        EventMessageBindings bindings;
+    };
+    std::map<std::pair<S, S>, PriorEventMessages> prior_event_messages;
+    std::map<std::pair<S, S>, std::set<S>> setup_exports;
+    std::map<std::pair<S, S>, std::map<uint32_t, S>> pending_perf_texts;
+    std::vector<PerfExpansion> perf_expansions;
+    std::map<std::pair<S, S>, Bytes> previous_transports;
+    std::optional<CsiPaths> layout;
+    std::map<S, S> previous_winners;
+    std::map<S, std::vector<S>> pnp_resource_claims;
+    std::map<S, MediaInfContract> included_media_predecessors;
+    std::map<S, std::map<S,HiveValue>> included_media_claims;
+    std::map<S, std::set<S>> included_media_live_keys;
+    struct SelectedDriverModel {
+        std::set<S> hardware, strings;
+    };
+    std::map<S, SelectedDriverModel> selected_driver_models;
+    unsigned control = 0;
+    size_t entries = 0, keys = 0, assemblies = 0, file_refs = 0;
+    size_t winners = 0, newer_winners = 0;
+    size_t deployments = 0, ownership_edges = 0, source_marks = 0, installed_marks = 0;
+    std::optional<uint32_t> package_state;
+    S staged_identity;
+    explicit Impl(ServicingDisk &d) : disk(d) {}
+    State &state(const S &name) {
+        auto &p = states[name];
+        if (!p)
+            p = std::make_unique<State>(disk.hive(name));
+        return *p;
+    }
+    void select_control() {
+        if (control)
+            return;
+        control = number(state("SYSTEM").edit.read("Select", "Current"));
+        need(control && control <= 999, "invalid active control set");
+    }
+    void read_runtime(const S &arch) {
+        if (!layout)
+            layout = CsiPaths::installed(state("SOFTWARE").edit);
+        runtime = layout->registry_macros(arch);
+    }
+};
+RegistryTransaction::RegistryTransaction(ServicingDisk &d) : impl(std::make_unique<Impl>(d)) {}
+RegistryTransaction::~RegistryTransaction() = default;
+namespace {
+HiveValue merge_multi(HiveValue next, const std::optional<HiveValue> &old) {
+    if (!old)
+        return next;
+    auto items = registry_multi_items(next);
+    auto extra = registry_multi_items(*old);
+    for (auto &item : extra)
+        if (std::find(items.begin(), items.end(), item) == items.end())
+            items.push_back(std::move(item));
+    HiveValue result{7, {}};
+    for (auto &item : items)
+        result.bytes.insert(result.bytes.end(), item.begin(), item.end());
+    if (result.bytes.empty())
+        result.bytes.resize(2);
+    result.bytes.resize(result.bytes.size() + 2);
+    return result;
+}
+std::pair<uint64_t, uint64_t> driver_version(const HiveValue &v) {
+    need(v.type == 3 && v.bytes.size() == 48 && v.bytes[0] == 255 && v.bytes[1] == 255,
+         "unsupported driver version record");
+    auto u64 = [&](unsigned pos) {
+        uint64_t n = 0;
+        for (unsigned i = 0; i < 8; ++i)
+            n |= uint64_t(v.bytes[pos + i]) << (8 * i);
+        return n;
+    };
+    return {u64(24), u64(32)};
+}
+S folded(S s) {
+    for (auto &x : s)
+        if (x >= 'A' && x <= 'Z')
+            x += 32;
+    return s;
+}
+void append_service_names(HiveEdit &sw, const S &key, const S &group, const std::vector<S> &services) {
+    auto prior = sw.read(key, group);
+    auto items = prior ? registry_multi_items(*prior) : std::vector<Bytes>{};
+    auto size = items.size();
+    for (const auto &entry : services) {
+        unsigned matches = 0;
+        for (const auto &item : items)
+            if (folded(reg_text({1, item})) == folded(entry))
+                ++matches;
+        need(matches <= 1, "duplicate service list registration");
+        if (!matches)
+            items.push_back(reg_utf16(entry));
+    }
+    if (size == items.size())
+        return;
+    Bytes encoded;
+    for (const auto &item : items)
+        encoded.insert(encoded.end(), item.begin(), item.end());
+    encoded.resize(encoded.size() + 2);
+    sw.set(key, group, {7, std::move(encoded)});
+}
+void append_svchost_members(HiveEdit &sw, const S &group, const std::vector<S> &services) {
+    append_service_names(sw, "Microsoft\\Windows NT\\CurrentVersion\\Svchost", group, services);
+}
+
+// A Chinese image can install a Chinese printer resource for one INF and
+// only its configured fallback for another. Resolve each signed family
+// separately; never infer a fallback merely from an en-US directory.
+S staged_localized_resource(const HiveEdit &inventory, const S &index, const HiveEdit &system,
+                            const S &mui, const HiveEdit &software, const CsiIdentity &request,
+                            S culture, const std::array<unsigned, 4> &wanted, bool live_driver) {
+    std::set<S> visited;
+    for (;;) {
+        culture = folded(culture);
+        need(!culture.empty() && culture.size() <= 85 &&
+                 culture.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") == culture.npos &&
+                 visited.size() < 8 && visited.insert(culture).second,
+             "invalid staged UI language fallback chain");
+        std::vector<S> scopes{request.scope};
+        if (request.scope.empty())
+            scopes.push_back("nonSxS");
+        std::optional<CsiIdentity> found;
+        bool registered = false;
+        for (const auto &scope : scopes) {
+            auto id = request;
+            id.language = culture;
+            id.scope = scope;
+            auto family = index + "\\" + id.family_name();
+            if (!inventory.has_key(family))
+                continue;
+            registered = true;
+            id.version = staged_family_version(inventory, family, wanted);
+            if (id.version.empty())
+                continue;
+            need(!found, "ambiguous staged localization scope");
+            found = std::move(id);
+        }
+        if (found) {
+            if (visited.size() > 1 && live_driver) {
+                auto key = "Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners\\" +
+                           found->family_name() + "\\" + std::to_string(wanted[0]) + "." +
+                           std::to_string(wanted[1]);
+                need(software.read(key, "") == reg_string(found->version) &&
+                         software.read(key, found->version) == HiveValue{3, {1}},
+                     "driver localization fallback is not the registered winner");
+            }
+            return found->store_name();
+        }
+        need(!registered, "registered localization family has no compatible staged version");
+        auto fallback = system.read(mui + "\\" + culture, "DefaultFallback");
+        if (!fallback || fallback->type != 1)
+            throw std::runtime_error("staged localization dependency missing for " + request.name +
+                                     " / " + culture);
+        culture = reg_text(*fallback);
+    }
+}
+} // namespace
+void RegistryTransaction::require_driver_upgrade(const CbsComponent &d) {
+    need(!d.driver_inf.empty() && !d.driver_repository.empty(), "incomplete driver metadata");
+    if (d.device_install) {
+        // A factory image can require publishing the INF without having a
+        // device instance to reconfigure. Never report completion if an
+        // installed or matching device would require an offline reinstall.
+        const S prefix = "hkey_local_machine\\system\\driverdatabase\\deviceids\\";
+        std::set<S> ids;
+        for (const auto &key : d.registry) {
+            auto path = folded(key.name);
+            if (path.starts_with(prefix))
+                ids.insert(path.substr(prefix.size()));
+        }
+        need(!ids.empty(), "extended driver has no verified device IDs");
+        auto &sys = impl->state("SYSTEM").edit;
+        impl->select_control();
+        size_t count = 0;
+        for (const auto &cs : sys.children("")) {
+            auto k = folded(cs);
+            if (k.size() != 13 || !k.starts_with("controlset") ||
+                k.find_first_not_of("0123456789", 10) != S::npos)
+                continue;
+            S tree = cs + "\\Enum";
+            if (!sys.has_key(tree))
+                continue;
+            for (const auto &bus : sys.children(tree))
+                for (const auto &model : sys.children(tree + "\\" + bus)) {
+                    auto device = tree + "\\" + bus + "\\" + model;
+                    for (const auto &instance : sys.children(device)) {
+                        need(++count <= 65536, "excessive offline device inventory");
+                        auto node = device + "\\" + instance;
+                        bool match = ids.contains(folded(bus + "\\" + model));
+                        for (auto field : {"HardwareID", "CompatibleIDs"})
+                            if (auto val = sys.read(node, field)) {
+                                for (const auto &one : registry_multi_items(*val))
+                                    if (ids.contains(folded(ascii_sz(HiveValue{1, one}))))
+                                        match = true;
+                            }
+                        if (auto drv = sys.read(node, "Driver")) {
+                            auto key = ascii_sz(drv);
+                            need(key.find('/') == key.npos && key.find(':') == key.npos,
+                                 "invalid offline device class binding");
+                            if (auto inf = sys.read(cs + "\\Control\\Class\\" + key, "InfPath"))
+                                match |= folded(ascii_sz(inf)) == d.driver_inf;
+                        }
+                        if (match)
+                            throw std::runtime_error("device instance requires explicit reinstall: " +
+                                                     node);
+                    }
+                }
+        }
+    }
+    auto &edit = impl->state("DRIVERS").edit;
+    need(edit.has_key("DriverDatabase"), "missing offline driver database");
+    const S packages = "DriverDatabase\\DriverPackages\\", target = packages + d.driver_repository;
+    std::optional<HiveValue> version, signer, provider;
+    for (const auto &k : d.registry) {
+        auto path = machine_key(k.name, 1);
+        if (path.hive != "DRIVERS" || folded(path.key) != folded(target))
+            continue;
+        for (const auto &v : k.entries) {
+            auto n = folded(v.name);
+            if (n == "version")
+                version = driver_registry_data(v, {});
+            else if (n == "signerscore")
+                signer = driver_registry_data(v, {});
+            else if (n == "provider")
+                provider = driver_registry_data(v, {});
+        }
+    }
+    need(version && signer && provider, "missing driver version, signer rank or provider");
+    auto next = driver_version(*version);
+    auto score = number(signer);
+    auto active = edit.read("DriverDatabase\\DriverInfFiles\\" + d.driver_inf, "Active");
+    if (!active)
+        return;
+    auto repo = folded(ascii_sz(active));
+    need(repo.starts_with(d.driver_inf + "_" + d.assembly.arch + "_") &&
+             repo.find_first_of("/\\:") == repo.npos,
+         "active driver is not the same INF family");
+    auto prior = edit.read(packages + repo, "Version"),
+         old_score = edit.read(packages + repo, "SignerScore");
+    need(prior && old_score && edit.read(packages + repo, "Provider") == provider,
+         "cannot compare active driver publisher/rank");
+    auto old = driver_version(*prior);
+    need(std::equal(version->bytes.begin() + 8, version->bytes.begin() + 24, prior->bytes.begin() + 8),
+         "driver class changed");
+    if (repo == d.driver_repository)
+        need(old == next && score == number(old_score), "conflicting driver repository version");
+    else
+        need(score < number(old_score) || (score == number(old_score) && next > old),
+             "ambiguous or lower priority inbox driver replacement");
+}
+std::map<S, bool> RegistryTransaction::prepare_nested_driver(const CbsComponent &c,
+                                                             std::span<const uint8_t> dictionary) {
+    need(!c.driver_inf.empty() && !c.driver_repository.empty() && !c.boot_recovery &&
+             c.assembly.arch == "arm64" && c.assembly.type == "dualModeDriver",
+         "unrecognized nested driver deployment");
+    auto old = c.assembly;
+    auto choice = impl->previous_winners.find(c.identity);
+    need(choice != impl->previous_winners.end(), "nested driver has no installed predecessor");
+    old.version = choice->second;
+    auto ver = parse_version(old.version, 4), wanted = parse_version(c.assembly.version, 4);
+    need(std::equal(ver.begin(), ver.begin() + 3, wanted.begin()) && ver <= wanted,
+         "nested driver has no predecessor in the current build");
+    auto &disk = impl->disk;
+    auto &drivers = impl->state("DRIVERS").edit;
+    auto old_repo =
+        folded(ascii_sz(drivers.read("DriverDatabase\\DriverInfFiles\\" + c.driver_inf, "Active")));
+    auto prefix = c.driver_inf + "_arm64_";
+    need(old_repo.starts_with(prefix) && old_repo.size() == prefix.size() + 16 &&
+             old_repo.find_first_not_of("0123456789abcdef", prefix.size()) == S::npos,
+         "invalid predecessor driver repository");
+    const auto stem = old.store_name();
+    verify_registered_components([&](const S &path) { return disk.read(path, 256U << 20); }, {stem},
+                                 dictionary);
+    auto xml = disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
+    if (xml.size() >= 4 && !memcmp(xml.data(), "DCM\1", 4))
+        xml = decode_manifest(dictionary, xml);
+    const auto &cs = impl->state("COMPONENTS").edit;
+    std::map<S, bool> projections;
+    for (const auto &[relative, f] : c.files) {
+        if (relative.find('/') == S::npos)
+            continue;
+        if (!f.nested_print_file)
+            throw std::runtime_error("unsupported nested member: " + relative);
+        auto flags = number(cs.read("DerivedData\\Components\\" + stem, csi_file_reference(f.name)));
+        auto bytes = disk.read("/Windows/WinSxS/" + stem + "/" + relative, 128U << 20);
+        if (!(flags == 1 || flags == 0x101 || flags == 0x201) ||
+            !manifest_projects_file(xml, stem, folded(f.name), folded(f.destination), bytes))
+            throw std::runtime_error("nested printer member differs from its registered predecessor: " + relative);
+        projections.emplace(relative,
+                            disk.driver_projection(stem, f.name, old_repo,
+                                                   disk.destination(f.destination, c.assembly.arch)));
+    }
+    // These implicit directories are part of the package, not spooler setup.
+    // Use the existing same-family subdirectory as the security template.
+    const S store = "/Windows/WinSxS/", repo = "/Windows/System32/DriverStore/FileRepository/";
+    disk.directory(store + c.identity + "/arm64", disk.directory_security(store + stem + "/arm64"));
+    disk.directory(repo + c.driver_repository + "/arm64",
+                   disk.directory_security(repo + old_repo + "/arm64"));
+    return projections;
+}
+void RegistryTransaction::verify_driver(const CbsComponent &d) const {
+    auto &edit = impl->state("DRIVERS").edit;
+    need(folded(ascii_sz(edit.read("DriverDatabase\\DriverInfFiles\\" + d.driver_inf, "Active"))) ==
+             d.driver_repository,
+         "driver INF registration mismatch");
+    need(folded(ascii_sz(edit.read("DriverDatabase\\DriverPackages\\" + d.driver_repository, ""))) ==
+             d.driver_inf,
+         "driver repository registration mismatch");
+    if (d.assembly.arch == "arm64" && d.driver_inf == "ks.inf") {
+        MediaInfValues declared;
+        constexpr std::string_view hklm = "hkey_local_machine\\",
+                                   control = "system\\currentcontrolset\\control\\";
+        for (const auto &key : d.registry) {
+            auto path = folded(key.name);
+            if (!path.starts_with(hklm))
+                continue;
+            path.erase(0, hklm.size());
+            if (!path.starts_with(control))
+                continue;
+            auto kind = path.substr(control.size());
+            if (!kind.starts_with("mediacategories\\") && !kind.starts_with("mediainterfaces\\"))
+                continue;
+            for (const auto &v : key.entries)
+                need(declared.emplace(std::pair{path, folded(v.name)}, driver_registry_data(v, {}))
+                         .second,
+                     "duplicate KS resource in signed manifest");
+        }
+        const auto inf = impl->disk.read("/Windows/System32/DriverStore/FileRepository/" +
+                                             d.driver_repository + "/" + d.driver_inf,
+                                         1U << 20);
+        std::array<uint8_t, 32> hash{};
+        unsigned len = 0;
+        need(EVP_Digest(inf.data(), inf.size(), hash.data(), &len, EVP_sha256(), nullptr) &&
+                 len == hash.size() && hash == d.files.at(d.driver_inf).digest,
+             "installed media INF does not match its signed file digest");
+        auto contract = media_inf_declarations(inf);
+        need(contract.values == declared,
+             "installed KS media INF disagrees with its signed component manifest");
+        auto previous = impl->included_media_predecessors.find(d.identity);
+        need(previous != impl->included_media_predecessors.end() &&
+                 previous->second.device_notifications == contract.device_notifications,
+             "included device callback has been added or changed; native rebinding required");
+        need(!edit.has_key("DriverDatabase\\DriverPackages\\" + d.driver_repository +
+                           "\\Configurations") &&
+                 !edit.read("DriverDatabase\\DriverInfFiles\\" + d.driver_inf, "Configurations"),
+             "unexpected stand-alone media INF activation");
+        const auto &software = impl->state("SOFTWARE").edit;
+        if (auto plan = impl->included_media_claims.find(d.identity);
+            plan != impl->included_media_claims.end())
+            for (const auto &[key, owners] : plan->second)
+                need(software.read(key, "Owners") == owners, "included PnP owners readback mismatch");
+
+        for (const auto &[callback, command] : contract.device_notifications)
+            need(!software.read("Microsoft\\Windows\\CurrentVersion\\RunOnce", callback),
+                 "media driver update has pending device setup");
+    }
+}
+void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
+                                          std::span<const uint8_t> dictionary,
+                                          std::vector<RegisteredTask> *feature_predecessor) {
+    if (c.requires_software_hive)
+        need(impl->state("SOFTWARE").edit.has_key("Microsoft\\Windows NT\\CurrentVersion"),
+             "declared offline SOFTWARE hive is absent");
+    if (c.requires_control_set) {
+        impl->select_control();
+        char cs[20];
+        snprintf(cs, sizeof cs, "ControlSet%03u", impl->control);
+        need(impl->state("SYSTEM").edit.has_key(cs),
+             "declared CurrentControlSet has no offline control set");
+    }
+    if (install) {
+        for (const auto &[kind, _] : c.staged_declarations) {
+            if ((kind == "registryKeys" && c.inherited_xml.contains(kind)) ||
+                (kind == "networkComponents" && c.inherited_xml.contains(kind) &&
+                 (!c.network_protocols.empty() || !c.network_filters.empty())))
+                continue;
+            throw std::runtime_error("no live installer for CSI declaration: " + kind);
+        }
+        if (!c.staged_clr_files.empty())
+            throw std::runtime_error("no live installer for CLR member: " + c.staged_clr_files.begin()->first);
+    }
+    const bool deferred = !install && (!c.staged_declarations.empty() || !c.staged_clr_files.empty());
+    auto localized_modules = [&](const S &leaf, auto check, bool driver = false) {
+        const CsiIdentity *request = nullptr;
+        for (const auto &edge : c.dependencies) {
+            if (!edge.localized_family ||
+                folded(edge.localized_family->name) != folded(c.assembly.name) + ".resources")
+                continue;
+            need(!request, "ambiguous localized resource family");
+            request = &*edge.localized_family;
+        }
+        need(request && request->arch == "arm64", "missing declared native localized resource family");
+        impl->select_control();
+        char cs[24];
+        std::snprintf(cs, sizeof cs, "ControlSet%03u", impl->control);
+        auto &sys = impl->state("SYSTEM").edit;
+        auto &sw = impl->state("SOFTWARE").edit;
+        auto langs_key = S(cs) + "\\Control\\MUI\\UILanguages";
+        auto langs = sys.children(langs_key);
+        need(!langs.empty() && langs.size() <= 128,
+             "invalid installed localized resource language list");
+        auto version = parse_version(request->version, 4);
+        const S branch = std::to_string(version[0]) + "." + std::to_string(version[1]),
+                mui = leaf + ".mui";
+        for (auto &language : langs) {
+            auto lang = folded(language);
+            need(!lang.empty() && lang.size() <= 85 &&
+                     lang.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyz-") == S::npos,
+                 "invalid localized resource culture");
+            S stem;
+            std::vector<S> scopes{request->scope};
+            if (request->scope.empty())
+                scopes.push_back("nonSxS");
+            for (const auto &scope : scopes) {
+                auto id = *request;
+                id.language = lang;
+                id.scope = scope;
+                auto key = "Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners\\" +
+                           id.family_name() + "\\" + branch;
+                auto selected = sw.read(key, "");
+                if (!selected)
+                    continue;
+                id.version = ascii_sz(selected);
+                auto rev = parse_version(id.version, 4);
+                need(stem.empty() && std::equal(rev.begin(), rev.begin() + 3, version.begin()) &&
+                         sw.read(key, id.version) == HiveValue{3, {1}},
+                     "invalid localized resource winner");
+                stem = id.store_name();
+            }
+            auto dir = (driver ? "/Windows/System32/drivers/" : "/Windows/System32/") + lang;
+            need(!stem.empty() && impl->disk.member_projects_to(stem, mui, dir),
+                 "missing registered localized module projection");
+            verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); },
+                                         {stem}, dictionary);
+            auto raw = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
+            if (raw.size() >= 4 && !memcmp(raw.data(), "DCM\1", 4))
+                raw = decode_manifest(dictionary, raw);
+            auto image = impl->disk.read(dir + "/" + mui, 128U << 20);
+            need(manifest_projects_file(
+                     raw, stem, mui,
+                     (driver ? S("$(runtime.drivers)\\") : S("$(runtime.system32)\\")) + lang + "\\",
+                     image),
+                 "localized message module differs from its registered manifest");
+            check(image, number(sys.read(langs_key + "\\" + language, "LCID")));
+        }
+    };
+    CsiIdentity native_peer;
+    Bytes native_manifest;
+    if (!c.native_contracts.empty()) {
+        need(c.assembly.arch == "arm64.x86", "shared native declaration on unknown architecture");
+        native_peer = c.assembly;
+        native_peer.arch = "arm64";
+        auto &sw = impl->state("SOFTWARE").edit;
+        auto expected = parse_version(c.assembly.version, 4);
+        auto branch = "Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners\\" +
+                      native_peer.family_name() + "\\" + std::to_string(expected[0]) + "." +
+                      std::to_string(expected[1]);
+        native_peer.version = ascii_sz(sw.read(branch, ""));
+        auto chosen = parse_version(native_peer.version, 4);
+        need(std::equal(chosen.begin(), chosen.begin() + 3, expected.begin()) &&
+                 sw.read(branch, native_peer.version) == HiveValue{3, {1}},
+             "missing corresponding native component winner");
+        auto stem = native_peer.store_name();
+        verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
+                                     dictionary);
+        native_manifest = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
+        if (native_manifest.size() >= 4 && !memcmp(native_manifest.data(), "DCM\1", 4))
+            native_manifest = decode_manifest(dictionary, native_manifest);
+        need(same_native_contracts(native_manifest, native_peer, c),
+             "WOW declaration does not match the installed native winner");
+        if (c.native_contracts.contains("taskScheduler")) {
+            for (const auto &task : c.tasks) {
+                const auto &leaf = task.callback_dll;
+                need(!task.subscription.empty() && impl->disk.member_projects_to(stem, leaf, "/Windows/System32"),
+                     "event task has no native callback projection");
+                auto image = impl->disk.read("/Windows/System32/" + leaf, 128U << 20);
+                need(manifest_projects_file(native_manifest, stem, leaf, "$(runtime.system32)\\", image),
+                     "task callback differs from its native manifest");
+                verify_setup_exports(image, {task.callback_export});
+            }
+        }
+        // WINEVT has one publisher registration. Its System32 resource must
+        // still belong to the native winner even when applying a SysWOW64 DLL.
+        if (c.native_contracts.contains("instrumentation")) {
+            std::set<S> modules;
+            for (const auto &p : c.event_providers)
+                modules.insert(folded(p.module.substr(p.module.rfind('\\') + 1)));
+            for (const auto &leaf : modules) {
+                auto member = c.files.find(leaf);
+                need(member != c.files.end() &&
+                         folded(member->second.destination) == "$(runtime.system32)\\" &&
+                         impl->disk.member_projects_to(stem, leaf, "/Windows/System32"),
+                     "shared event resource does not belong to the native winner");
+                auto image = impl->disk.read("/Windows/System32/" + leaf, 128U << 20);
+                need(manifest_projects_file(native_manifest, stem, leaf, "$(runtime.system32)\\", image),
+                     "shared event resource differs from its native manifest");
+            }
+        }
+    }
+    std::map<S, Bytes> external;
+    std::map<S, std::pair<S, S>> publisher_changes;
+    auto registered_module = [&](const S &name, const S &dest, bool wow) {
+        const auto &inventory = impl->state("COMPONENTS").edit;
+        need(!wow || (c.assembly.arch == "arm64.x86" && dest == "$(runtime.system32)\\"),
+             "invalid WOW setup launcher destination");
+        const S arch = wow ? c.assembly.arch : "arm64";
+        need(dest == "$(runtime.system32)\\" || dest == "$(runtime.system32)\\setup\\" ||
+                 dest == "$(runtime.drivers)\\",
+             "unsupported registered module destination");
+        const S dir = wow                                      ? "/Windows/SysWOW64"
+                      : dest == "$(runtime.system32)\\setup\\" ? "/Windows/System32/setup"
+                      : dest == "$(runtime.system32)\\"        ? "/Windows/System32"
+                                                               : "/Windows/System32/drivers";
+        auto owners = inventory.children("DerivedData\\Components", csi_file_reference(name));
+        S owner;
+        for (auto &stem : owners) {
+            stem = folded(stem);
+            if (!stem.starts_with(arch + "_") || !impl->disk.member_projects_to(stem, name, dir))
+                continue;
+            need(owner.empty(), "ambiguous installed external resource projection");
+            owner = stem;
+        }
+        need(!owner.empty(), "external resource has no installed native projection");
+        verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); }, {owner},
+                                     dictionary);
+        auto raw = impl->disk.read("/Windows/WinSxS/Manifests/" + owner + ".manifest", 32U << 20);
+        if (raw.size() >= 4 && !memcmp(raw.data(), "DCM\1", 4))
+            raw = decode_manifest(dictionary, raw);
+        auto image = impl->disk.read(dir + "/" + name, 128U << 20);
+        need(manifest_projects_file(raw, owner, name, dest, image, arch),
+             "external module does not match its registered manifest");
+        return image;
+    };
+    for (const auto &[name, dest] : c.external_modules)
+        external.emplace(name, registered_module(name, dest, c.wow_setup_launchers.contains(name)));
+    for (const auto &[name, exports] : c.external_setup_exports) {
+        const auto &dest = c.external_modules.at(name);
+        need(c.assembly.arch == "arm64" &&
+                 (dest == "$(runtime.system32)\\setup\\" ||
+                  (dest == "$(runtime.system32)\\" && c.inherited_xml.contains("unattendActions"))),
+             "external Setup callback has the wrong resource location");
+        verify_setup_exports(external.at(name), exports);
+    }
+    if (c.os_loader_group || c.inherited_migration || c.inherited_directories || c.language_pack ||
+        !c.inherited_xml.empty() || !c.tasks.empty() || !c.resource_aliases.empty() ||
+        c.mui_cache || !c.classic_counter_ini.empty() || !c.profile_actions.empty() || !c.retained_profile_keys.empty() || !c.firewall.rules.empty() ||
+        !c.firewall.authenticated_execute_url.empty() || deferred) {
+        // Inherit only from a registered, hash-verified manifest in the same family.
+        const auto &inventory = impl->state("COMPONENTS").edit;
+        const auto index = active_component_families(inventory);
+        const S family = index + "\\" + c.assembly.family_name();
+        need(inventory.has_key(family), "inherited declaration has no registered family");
+        const auto wanted = parse_version(c.assembly.version, 4);
+        auto old = c.assembly;
+        old.version.clear();
+        auto winner = impl->previous_winners.find(c.identity);
+        if (winner != impl->previous_winners.end())
+            old.version = winner->second;
+        else
+            // Staged components need not have a SOFTWARE winner. Select the
+            // highest already-staged revision of this build from COMPONENTS.
+            old.version = staged_family_version(inventory, family, wanted);
+        need(!old.version.empty(), "inherited declaration needs an existing member");
+        auto previous = parse_version(old.version, 4);
+        need(std::equal(previous.begin(), previous.begin() + 3, wanted.begin()) && previous <= wanted &&
+                 (number(inventory.read(family + "\\v!" + old.version, "")) & 0xc0) == 0x40,
+             "declaration predecessor is not staged in this build");
+        auto categories = c.category_groups;
+        if (c.os_loader_group || c.self_category) {
+            need(!(c.os_loader_group && c.self_category), "ambiguous inherited category");
+            categories.emplace(c.self_category ? c.assembly.name
+                                               : "Microsoft-Windows-Base Technologies-OS Loader",
+                               c.assembly.arch);
+        }
+        for (const auto &[name, arch] : categories) {
+            CsiIdentity category{name, "neutral", old.version, old.token, arch, {}, {}, {}};
+            need(!inventory.has_key(index + "\\" + category.family_name()),
+                 "category has a separate store registration");
+            for (const auto &version : {old.version, c.assembly.version}) {
+                category.version = version;
+                need(!inventory.has_key("CanonicalData\\Deployments\\" + category.deployment_name()) &&
+                         !inventory.has_key("DerivedData\\Components\\" + category.store_name()),
+                     "category needs a separate store binding");
+            }
+        }
+        const auto stem = old.store_name();
+        verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
+                                     dictionary);
+        auto xml = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
+        if (xml.size() >= 4 && !memcmp(xml.data(), "DCM\1", 4))
+            xml = decode_manifest(dictionary, xml);
+        if (!c.profile_actions.empty()) {
+            need(same_profile_declarations(xml, old, c),
+                 "user or logon template declaration changed from predecessor");
+            if (install) {
+                std::map<S, std::unique_ptr<HiveEdit>> profiles;
+                for (const auto &a : c.profile_actions) {
+                    auto t = user_template_key(a.name);
+                    need(t.has_value(), "unrecognized registry profile");
+                    auto &p = profiles[t->hive];
+                    if (!p) {
+                        auto raw = t->hive == "DEFAULT"
+                                       ? impl->disk.read("/Windows/System32/config/DEFAULT", 128U << 20)
+                                       : impl->disk.default_user_hive();
+                        p = std::make_unique<HiveEdit>(raw);
+                    }
+                    if (!p->has_key(t->key)) {
+                        if (!a.entries.empty() && a.security.empty() &&
+                            std::all_of(a.entries.begin(), a.entries.end(),
+                                        [](const auto &v) { return v.mutable_default; }))
+                            continue;
+                        throw std::runtime_error("missing existing profile template binding: " + a.name);
+                    }
+                    for (const auto &e : a.entries) {
+                        auto installed = p->read(t->key, e.name),
+                             declared = std::optional<HiveValue>(registry_data(e, {}));
+                        if (e.mutable_default ? installed && installed->type != declared->type
+                                              : installed != declared)
+                            throw std::runtime_error("profile template value differs: " + a.name + "/" +
+                                                     e.name);
+                    }
+                    if (!a.security.empty()) {
+                        auto sd = c.file_sddl.find(a.security);
+                        need(sd != c.file_sddl.end() &&
+                                 matches_protected_registry_dacl(sd->second, p->security(t->key)),
+                             "profile key DACL differs from signed declaration");
+                    }
+                }
+            }
+        }
+        if (!c.retained_profile_keys.empty()) {
+            need(same_profile_keys(xml, old, c.retained_profile_keys),
+                 "per-user key declaration differs from signed predecessor");
+            if (install) {
+                // HKCU in the offline template is NTUSER.DAT, not HKU/.DEFAULT.
+                // An unchanged empty-key declaration does not reset values or
+                // change permissions in the template or in existing profiles.
+                HiveEdit profile(impl->disk.default_user_hive());
+                for (const auto &key : c.retained_profile_keys)
+                    if (!profile.has_key(key))
+                        throw std::runtime_error("missing registered key in the default user profile: " + key);
+            }
+        }
+        if (install && !c.retained_security_provider.empty()) {
+            impl->select_control();
+            char cs[20];
+            snprintf(cs, sizeof cs, "ControlSet%03u", impl->control);
+            auto order = impl->state("SYSTEM").edit.read(S(cs) + "\\Control\\SecurityProviders",
+                                                         "SecurityProviders");
+            need(order && order->type == 1, "missing installed security provider order");
+            S list = reg_text(*order);
+            unsigned matches = 0;
+            for (size_t pos = 0;;) {
+                auto end = list.find(',', pos);
+                auto item = folded(list.substr(pos, end - pos));
+                auto first = item.find_first_not_of(' ');
+                if (first != S::npos && item.substr(first, item.find_last_not_of(' ') - first + 1) ==
+                                            c.retained_security_provider)
+                    ++matches;
+                if (end == S::npos)
+                    break;
+                pos = end + 1;
+            }
+            const auto &mod = c.retained_security_provider;
+            need(matches == 1 && impl->disk.member_projects_to(stem, mod, "/Windows/System32") &&
+                     manifest_projects_file(xml, stem, mod, "$(runtime.system32)\\",
+                                            impl->disk.read("/Windows/System32/" + mod, 128U << 20)),
+                 "installed security provider membership or module differs from signed predecessor");
+        }
+        if (!c.classic_counter_ini.empty()) {
+            const auto &ini = c.classic_counter_ini;
+            need(same_registered_file(xml, old, ini, c.classic_counter_declaration),
+                 "classic counter installation declaration changed");
+            if (install) {
+                auto incoming = c.stored_manifest;
+                if (incoming.size() >= 4 && !memcmp(incoming.data(), "DCM\1", 4))
+                    incoming = decode_manifest(dictionary, incoming);
+                auto member = [&](const S &leaf) {
+                    auto f = c.files.find(leaf);
+                    need(f != c.files.end(), "missing owned counter file");
+                    auto dest = impl->disk.destination(f->second.destination, c.assembly.arch);
+                    auto data = impl->disk.read(dest + "/" + leaf, 1U << 20);
+                    S macro = folded(f->second.destination);
+                    need(impl->disk.member_projects_to(stem, leaf, dest) &&
+                             manifest_projects_file(xml, stem, leaf, macro, data) &&
+                             manifest_projects_file(incoming, c.identity, leaf, macro, data),
+                         "counter INI or header no longer matches signed predecessor");
+                    return data;
+                };
+                auto hdr = ini.substr(0, ini.size() - 4) + ".h";
+                auto def = parse_classic_counters(member(ini), member(hdr));
+                const auto inf = "$(runtime.inf)\\" + folded(def.service) + "\\";
+                need(folded(def.header) == hdr && folded(c.files.at(hdr).destination) == inf &&
+                         folded(c.files.at(ini).destination) == inf + "0000\\",
+                     "counter INI or header has wrong destination");
+                impl->select_control();
+                impl->read_runtime(c.assembly.arch);
+                char cs[20];
+                snprintf(cs, sizeof cs, "ControlSet%03u", impl->control);
+                auto &sys = impl->state("SYSTEM").edit;
+                auto key = S(cs) + "\\Services\\" + def.service + "\\Performance";
+                S lib;
+                std::set<S> exports;
+                unsigned matches = 0;
+                for (const auto &k : c.registry) {
+                    if (folded(k.name) != "hkey_local_machine\\system\\currentcontrolset\\services\\" +
+                                              folded(def.service) + "\\performance")
+                        continue;
+                    ++matches;
+                    for (const auto &e : k.entries) {
+                        auto name = folded(e.name);
+                        auto expected = registry_data(e, impl->runtime);
+                        need(sys.read(key, e.name) == expected, "counter service binding differs");
+                        if (name == "open" || name == "collect" || name == "close")
+                            exports.insert(reg_text(expected));
+                        else if (name == "library") {
+                            auto macro = folded(e.value);
+                            constexpr std::string_view prefix = "$(runtime.system32)\\";
+                            need(macro.starts_with(prefix) && macro.ends_with(".dll"),
+                                 "unsupported counter module");
+                            lib = macro.substr(prefix.size());
+                            need(!lib.empty() && lib.size() <= 255 &&
+                                     lib.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-_.") ==
+                                         S::npos,
+                                 "invalid counter DLL");
+                        }
+                    }
+                }
+                need(matches == 1 && !lib.empty() && exports.size() == 3,
+                     "incomplete counter service entry points");
+                verify_setup_exports(registered_module(lib, "$(runtime.system32)\\", false), exports);
+                verify_classic_registration(
+                    def, ini, sys, impl->state("SOFTWARE").edit, cs, [&](const S &leaf) {
+                        return impl->disk.read("/Windows/System32/" + leaf, 32U << 20);
+                    });
+            }
+        }
+        if (install && !c.registered_mofs.empty()) {
+            const auto &sw = impl->state("SOFTWARE").edit;
+            const S cim = "Microsoft\\WBEM\\CIMOM";
+            auto list = sw.read(cim, "Autorecover MOFs"), dir = sw.read(cim, "Repository Directory"),
+                 driver = sw.read(cim, "Default Repository Driver");
+            need(list && dir && dir->type == 2 &&
+                     folded(reg_text(*dir)) == "%systemroot%\\system32\\wbem\\repository" && driver &&
+                     driver->type == 1 &&
+                     folded(reg_text(*driver)) == "{7998dc37-d3fe-487c-a60a-7701fcc70cc6}",
+                 "unsupported active WMI repository configuration");
+            const S macro = "$(runtime.wbem)\\";
+            const S dir_path = impl->disk.destination(macro, c.assembly.arch);
+            auto incoming = c.stored_manifest;
+            if (incoming.size() >= 4 && !memcmp(incoming.data(), "DCM\1", 4))
+                incoming = decode_manifest(dictionary, incoming);
+            auto maps = impl->disk.wmi_mappings();
+            for (const auto &mof : c.registered_mofs) {
+                verify_registered_mof_path(*list, mof);
+                auto bytes = impl->disk.read(dir_path + "/" + mof, 1U << 20);
+                need(
+                    impl->disk.member_projects_to(stem, mof, dir_path) &&
+                        manifest_projects_file(xml, stem, mof, macro, bytes, c.assembly.arch) &&
+                        manifest_projects_file(incoming, c.identity, mof, macro, bytes, c.assembly.arch),
+                    "MOF requires recompilation or is not registered by its signed predecessor");
+                if (c.native_contracts.contains("mof")) {
+                    // The active autorecover entry names the native file. A WOW
+                    // projection can share its class only when both inputs agree.
+                    const S wow_cim = "Wow6432Node\\" + cim;
+                    auto wow_list = sw.read(wow_cim, "Autorecover MOFs");
+                    need(wow_list && sw.read(wow_cim, "Repository Directory") == dir &&
+                             sw.read(wow_cim, "Default Repository Driver") == driver,
+                         "WOW WMI uses a different repository");
+                    verify_inactive_mofs(*wow_list, {mof});
+                    const auto native = native_peer.store_name();
+                    const auto native_dir = impl->disk.destination(macro, native_peer.arch);
+                    need(impl->disk.member_projects_to(native, mof, native_dir) &&
+                             impl->disk.read(native_dir + "/" + mof, 1U << 20) == bytes &&
+                             manifest_projects_file(native_manifest, native, mof, macro, bytes),
+                         "WOW and registered native WMI inputs differ");
+                }
+                auto read_page = [&](WmiFile file, uint32_t page, uint32_t floor) {
+                    return impl->disk.wmi_page(file, page, floor);
+                };
+                if (mof == "win32_tpm.mof" &&
+                    folded(c.assembly.name) == "microsoft-windows-tpm-driver-wmi" &&
+                    c.assembly.arch == "arm64") {
+                    // This is a provider, not an ETW event class. Verify its methods,
+                    // namespace and registrations, then prove that we are retaining
+                    // the complete canonical repository (including namespace ACLs).
+                    auto clsid = verify_tpm_provider(bytes, maps, read_page);
+                    constexpr auto module = "win32_tpm.dll";
+                    auto member = c.files.find(module);
+                    need(member != c.files.end() && folded(member->second.destination) == macro,
+                         "TPM provider DLL does not belong to the signed MOF component");
+                    const S path = "Classes\\CLSID\\" + clsid + "\\InprocServer32";
+                    auto dll = sw.read(path, "");
+                    need(dll && dll->type == 1 && sw.read(path, "ThreadingModel") == reg_string("Both"),
+                         "TPM provider COM registration unavailable");
+                    S target = folded(reg_text(*dll)), expected = folded(dir_path) + "/" + module;
+                    std::replace(target.begin(), target.end(), '\\', '/');
+                    // OEM canonical hives can contain a setup-volume drive letter.
+                    // Verify the resource inside the offline Windows volume; the
+                    // ordinary CSI registry update binds the final runtime letter.
+                    need(target.size() > 2 && target[0] >= 'a' && target[0] <= 'z' && target[1] == ':' &&
+                             target.substr(2) == expected,
+                         "TPM class resolves to a different provider");
+                    auto prior_dll = impl->disk.read(dir_path + "/" + module, 128U << 20);
+                    need(
+                        impl->disk.member_projects_to(stem, module, dir_path) &&
+                            manifest_projects_file(xml, stem, module, macro, prior_dll, c.assembly.arch),
+                        "TPM provider predecessor hardlink or signed digest differs");
+                    verify_setup_exports(prior_dll, {"DllGetClassObject"});
+                    need(impl->setup_exports
+                             .emplace(std::make_pair(c.identity, S(module)),
+                                      std::set<S>{"DllGetClassObject"})
+                             .second,
+                         "duplicate TPM provider module verification");
+                    impl->disk.prove_wmi_retention(mof, bytes);
+                } else
+                    verify_etw_mof(bytes, maps, read_page);
+            }
+        }
+        if (!c.firewall.rules.empty() || !c.firewall.authenticated_execute_url.empty()) {
+            need(same_firewall_registration(xml, old, c.firewall),
+                 "firewall rules or HTTP reservation changed from their signed predecessor");
+            if (install) {
+                impl->select_control();
+                char cs[20];
+                snprintf(cs, sizeof cs, "ControlSet%03u", impl->control);
+                verify_firewall_registration(impl->state("SYSTEM").edit, cs, c.firewall);
+            }
+        }
+        if (c.inherited_xml.contains("mvid")) {
+            const auto &leaf = c.files.begin()->first;
+            auto bytes = impl->disk.read("/Windows/WinSxS/" + stem + "/" + leaf, 128U << 20);
+            need((!install || impl->disk.member_projects_to(stem, leaf, "/Windows/System32")) &&
+                     manifest_projects_file(xml, stem, leaf, "$(runtime.system32)\\", bytes),
+                 "native MVID placeholder has no signed predecessor DLL");
+            verify_native_arm64_dll(bytes);
+        }
+        for(const auto&svc:c.services)if(install && !svc.protected_executable.empty()){
+            auto &leaf=svc.protected_executable;
+            need(impl->disk.member_projects_to(stem,leaf,"/Windows/System32") &&
+                 manifest_projects_file(xml,stem,leaf,"$(runtime.system32)\\",impl->disk.read("/Windows/System32/"+leaf,128U<<20)),
+                 "existing protected service no longer uses its signed executable");
+            }
+        if (!c.tasks.empty()) {
+            need(install && impl->previous_winners.contains(c.identity),
+                 "scheduled task has no installed predecessor");
+            auto previous_tasks = predecessor_tasks(xml, old);
+            const bool unchanged = previous_tasks.size() == c.tasks.size() &&
+                                   std::ranges::all_of(c.tasks, [&](const auto &next) {
+                                       return std::ranges::any_of(previous_tasks, [&](const auto &p) {
+                                           return p.uri == next.uri && p.digest == next.digest;
+                                       });
+                                   });
+            const auto &sw = impl->state("SOFTWARE").edit;
+            if (!unchanged) {
+                need(feature_predecessor && c.assembly.arch == "arm64" &&
+                         c.assembly.language == "neutral" && c.assembly.token == "31bf3856ad364e35" &&
+                         c.assembly.scope == "nonSxS" &&
+                         folded(c.assembly.name) ==
+                             "microsoft-windows-flighting-featureconfiguration-tasks" &&
+                         !c.registry.empty(),
+                     "scheduled task requires a new or changed registration");
+                for (const auto &next : c.tasks) {
+                    if (next.feature != RegisteredTask::FeatureSchedule::bootstrap_time)
+                        continue;
+                    const S clsid = "Classes\\CLSID\\" + next.com_class;
+                    need(!sw.has_key(clsid), "new FeatureConfig class already registered");
+                    const auto server =
+                        folded("HKEY_CLASSES_ROOT\\CLSID\\" + next.com_class + "\\InProcServer32");
+                    need(std::ranges::any_of(
+                             c.registry,
+                             [&](const auto &k) {
+                                 if (folded(k.name) != server)
+                                     return false;
+                                 return std::ranges::any_of(k.entries, [](const auto &v) {
+                                     return v.name.empty() && v.type == "REG_SZ" && v.hint.empty() &&
+                                            folded(v.value) == "$(runtime.system32)\\fcon.dll";
+                                 });
+                             }),
+                         "signed component does not install the new task handler");
+                }
+                verify_setup_exports(registered_module("fcon.dll", "$(runtime.system32)\\", false),
+                                     {"DllGetClassObject"});
+                *feature_predecessor = std::move(previous_tasks);
+            } else
+                for (const auto &t : c.tasks) {
+                    if (!t.canonical_task) {
+                        verify_registered_task(sw, t);
+                        continue;
+                    }
+                    const auto module = impl->disk.prove_task_retention(sw, t);
+                    auto owned = c.files.find(module);
+                    auto check_module = [&](const Bytes &image) {
+                        if (t.com_class.empty())
+                            verify_native_arm64_executable(image);
+                        else
+                            verify_setup_exports(image, {"DllGetClassObject"});
+                    };
+                    if (owned == c.files.end())
+                        check_module(registered_module(module, "$(runtime.system32)\\", false));
+                    else {
+                        need(folded(owned->second.destination) == "$(runtime.system32)\\",
+                             "misplaced retained task server");
+                        auto image = impl->disk.read("/Windows/System32/" + module, 128U << 20);
+                        need(impl->disk.member_projects_to(stem, module, "/Windows/System32") &&
+                                 manifest_projects_file(xml, stem, module, "$(runtime.system32)\\",
+                                                        image),
+                             "retained task program differs from its signed predecessor");
+                        check_module(image);
+                        if (!t.com_class.empty())
+                            impl->setup_exports[{c.identity, module}].insert("DllGetClassObject");
+                    }
+                }
+        }
+        if (c.os_loader_group)
+            need(manifest_declares_os_loader(xml, old), "new or changed OS Loader category declaration");
+        if (!c.efi_transports.empty()) {
+            need(same_efi_transport_action(xml, old, c.efi_transports),
+                 "unsupported change in EFI transport deployment");
+            if (install) {
+                size_t total = 0;
+                for (const auto &name : c.efi_transports) {
+                    auto source = impl->disk.read("/Windows/WinSxS/" + stem + "/" + name, 16U << 20);
+                    total += source.size();
+                    need(total <= 128U << 20 &&
+                             manifest_projects_file(xml, stem, name, "$(runtime.system32)\\", source),
+                         "previous EFI transport differs from its registered manifest");
+                    need(impl->previous_transports
+                             .emplace(std::make_pair(c.identity, name), std::move(source))
+                             .second,
+                         "duplicate EFI transport action");
+                }
+            }
+        }
+        if (c.time_zone_update && install) {
+            impl->select_control();
+            char key[96];
+            std::snprintf(key, sizeof key, "ControlSet%03u\\Control\\TimeZoneInformation",
+                          impl->control);
+            auto &sys = impl->state("SYSTEM").edit;
+            auto value = sys.read(key, "TimeZoneKeyName");
+            need(value && value->type == 1 && value->bytes.size() <= 258 && value->bytes.size() % 2 == 0,
+                 "missing active time zone");
+            // TimeZoneKeyName is commonly stored as a padded fixed-size array.
+            auto &buf = value->bytes;
+            while (buf.size() >= 4 && !buf.back() && !buf[buf.size() - 2] && !buf[buf.size() - 3] &&
+                   !buf[buf.size() - 4])
+                buf.resize(buf.size() - 2);
+            S name = reg_text(*value);
+            auto current = c.stored_manifest;
+            if (current.size() >= 4 && !memcmp(current.data(), "DCM\1", 4))
+                current = decode_manifest(dictionary, current);
+            if (!c.native_contracts.contains("timezoneAI"))
+                need(same_active_time_zone(xml, current, old, c.assembly, name),
+                     "active time zone rules changed; current transitions need recomputation");
+            const S zone = "Microsoft\\Windows NT\\CurrentVersion\\Time Zones\\" + name;
+            auto &sw = impl->state("SOFTWARE").edit;
+            auto tzi = sw.read(zone, "TZI");
+            need(tzi && tzi->type == 3 && tzi->bytes.size() == 44,
+                 "missing active time zone definition");
+            std::set<S> confirmed;
+            for (const auto &k : c.registry) {
+                auto path = folded(k.name);
+                if (path.ends_with('\\'))
+                    path.pop_back();
+                if (path != folded("HKEY_LOCAL_MACHINE\\SOFTWARE\\" + zone))
+                    continue;
+                for (const auto &v : k.entries) {
+                    auto n = folded(v.name);
+                    if (n == "tzi" || n == "mui_std" || n == "mui_dlt") {
+                        need(sw.read(zone, v.name) == registry_data(v, {}),
+                             "active time zone catalog differs from manifest");
+                        confirmed.insert(n);
+                    }
+                }
+            }
+            if (c.native_contracts.contains("timezoneAI")) {
+                // The WOW component supplies its 32-bit date/time settings;
+                // the active zone is machine-wide and belongs to the native
+                // winner. Never re-author that driver's transition rules here.
+                for (const auto &k : c.registry)
+                    need(!folded(k.name).starts_with("hkey_local_machine\\software\\microsoft\\windows "
+                                                     "nt\\currentversion\\time zones"),
+                         "WOW64 package also declares native time zone rules");
+                for (const auto &[n, v] :
+                     registered_time_zone_values(native_manifest, native_peer, name)) {
+                    need(sw.read(zone, n) == v,
+                         "shared native time zone differs from its signed manifest");
+                    confirmed.insert(n);
+                }
+            }
+            need(confirmed.size() == 3, "incomplete active time zone catalog");
+            const auto &b = tzi->bytes;
+            auto field = [&](const char *n, uint32_t type, size_t off, size_t len) {
+                return sys.read(key, n) == HiveValue{type, {b.begin() + off, b.begin() + off + len}};
+            };
+            need(field("Bias", 4, 0, 4) && field("StandardBias", 4, 4, 4) &&
+                     field("DaylightBias", 4, 8, 4) && field("StandardStart", 3, 12, 16) &&
+                     field("DaylightStart", 3, 28, 16) &&
+                     sys.read(key, "StandardName") == sw.read(zone, "MUI_Std") &&
+                     sys.read(key, "DaylightName") == sw.read(zone, "MUI_Dlt"),
+                 "active time zone settings differ from the registered rules");
+        }
+        if (c.language_pack) {
+            const auto &policy = *c.language_pack;
+            need(same_language_pack(xml, old, policy), "new or changed language-pack selection policy");
+            impl->select_control();
+            char cs[20];
+            snprintf(cs, sizeof cs, "ControlSet%03u", impl->control);
+            const auto &system = impl->state("SYSTEM").edit;
+            auto key = S(cs) + "\\Control\\MUI\\UILanguages\\" + policy.language;
+            auto fallback = system.read(key, "DefaultFallback");
+            auto lcid = number(system.read(key, "LCID"));
+            need(fallback && fallback->type == 1 && folded(reg_text(*fallback)) == policy.fallback &&
+                     lcid > 0 && lcid <= 65535,
+                 "registered UI language does not match the language-pack sequence");
+        }
+        // A monthly update of the same offline OS does not run a setup
+        // upgrade/data migration. Preserve the declaration for future setup.
+        if (c.inherited_migration && installed_upgrade_migration(xml, old) != c.inherited_migration &&
+            !(c.data_migration && migration_accepts_previous(xml, old, *c.data_migration))) {
+            auto incoming = c.stored_manifest;
+            if (incoming.size() >= 4 && !memcmp(incoming.data(), "DCM\1", 4))
+                incoming = decode_manifest(dictionary, incoming);
+            need(additive_feature_migration(xml, incoming, old, c.assembly),
+                 "new or changed upgrade/data migration contract");
+        }
+        if (!c.resource_aliases.empty())
+            need(same_resource_aliases(xml, old, c), "new or changed localized resource family alias");
+        if (c.mui_cache) {
+            need(same_cached_mui_resources(xml, old, *c.mui_cache),
+                 "changed MUI cache policy");
+            if (install) {
+                impl->select_control();
+                impl->read_runtime(c.assembly.arch);
+                char cmf[64];
+                std::snprintf(cmf, sizeof cmf, "ControlSet%03u\\Control\\CMF", impl->control);
+                auto &sys = impl->state("SYSTEM").edit;
+                S key = cmf;
+                auto base = sys.read(key + "\\BaseFolder", "SYSTEM");
+                need(base && base->type == 1 &&
+                         folded(reg_text(*base)) ==
+                             folded(impl->runtime.at("runtime.windows") + "\\rescache") &&
+                         sys.read(key + "\\Config", "SYSTEM") == reg_dword(0) &&
+                         sys.has_key(key + "\\LatestIndex") &&
+                         sys.values(key + "\\LatestIndex").empty() &&
+                         sys.children(key + "\\LatestIndex").empty() &&
+                         impl->disk.empty_system_mui_cache(),
+                     "active composite MUI cache needs regeneration");
+                // A clean image has no merged boot resources to invalidate.
+                // The ordinary CSI projection installs the signed loose .mui.
+            }
+        }
+        if (c.inherited_directories)
+            need(same_directory_declarations(xml, old, *c.inherited_directories),
+                 "new directory or changed implicit directory policy");
+        if (!c.inherited_xml.empty() && !same_inherited_xml(xml, old, c)) {
+            auto current = c.stored_manifest;
+            if (current.size() >= 4 && !memcmp(current.data(), "DCM\1", 4))
+                current = decode_manifest(dictionary, current);
+            if (install && c.inherited_xml.contains("registryKeys") && c.event_providers.empty()) {
+                for (const auto &key : added_machine_keys(xml, current, old, c)) {
+                    auto target = machine_key_view(key, impl->control, c.assembly.arch);
+                    need(target.hive == "SOFTWARE" && !impl->state("SOFTWARE").edit.has_key(target.key),
+                         "new machine key already exists on the target");
+                    auto pos = target.key.rfind('\\');
+                    need(pos != S::npos &&
+                             impl->state("SOFTWARE").edit.has_key(target.key.substr(0, pos)),
+                         "new machine key has no registered parent");
+                }
+            } else if (std::any_of(c.event_providers.begin(), c.event_providers.end(),
+                            [](const auto &p) { return !p.control_guid.empty(); })) {
+                publisher_changes = changed_controlled_publishers(xml, current, old, c);
+            } else {
+                need(install && c.event_message_table && !c.event_providers.empty(),
+                     "changed inherited service or event declaration");
+                auto messages = added_event_messages(xml, current, old, c);
+                S module = folded(c.event_providers.front().module);
+                auto leaf = module.substr(module.rfind('\\') + 1);
+                need(c.files.contains(leaf) &&
+                         std::all_of(c.event_providers.begin(), c.event_providers.end(),
+                                     [&](const auto &p) {
+                                         auto path = folded(p.module);
+                                         return path.substr(path.rfind('\\') + 1) == leaf;
+                                     }),
+                     "added message table requires a single owned resource module");
+                localized_modules(leaf, [&](const Bytes &image, uint32_t lcid) {
+                    verify_event_texts(image, lcid, messages);
+                });
+            }
+        }
+        // Active components already resolve every alias through the language
+        // winner and its fallback chain in apply(). A staged component can
+        // instead refer to a staged resource with no SOFTWARE winner.
+        if (!c.sysprep_hooks.empty() && install)
+            rebind_sysprep_hooks(impl->disk, old, c.assembly, c.sysprep_hooks);
+        if (c.sysprep_registry && install) {
+            const auto &stage = c.sysprep_registry->stage;
+            auto before = impl->disk.read("/Windows/System32/Sysprep/ActionFiles/" + stage + ".xml", 4U << 20);
+            auto updated = rebind_sysprep_registry(before, old, c.assembly, *c.sysprep_registry);
+            impl->disk.replace_sysprep(stage, before, updated);
+        }
+        for (const auto &[module, exports] : c.setup_exports) {
+            auto &needed=impl->setup_exports[{c.identity,module}];
+            needed.insert(exports.begin(),exports.end());
+        }
+        std::map<S, std::set<uint32_t>> expected_satellites;
+        for (const auto &p : c.event_providers) {
+            if (install && p.check_shared_import) {
+                auto leaf = folded(p.module.substr(p.module.rfind('\\') + 1));
+                auto member = c.files.find(leaf);
+                need(member != c.files.end() &&
+                         folded(member->second.destination) == "$(runtime.system32)\\" &&
+                         impl->disk.member_projects_to(stem, leaf, "/Windows/System32"),
+                     "shared importing publisher has no installed native module");
+                auto image = impl->disk.read("/Windows/System32/" + leaf, 128U << 20);
+                need(manifest_projects_file(xml, stem, leaf, "$(runtime.system32)\\", image),
+                     "shared importing publisher module differs from signed predecessor");
+                auto templ = event_template_index(image);
+                auto contains = [&](const S &g) {
+                    return std::any_of(templ.begin(), templ.end(),
+                                       [&](const auto &e) { return e.second.contains(g); });
+                };
+                if (!contains(p.guid)) {
+                    need(std::any_of(c.event_providers.begin(), c.event_providers.end(),
+                                     [&](const auto &peer) {
+                                         return folded(p.module) == folded(peer.module) &&
+                                                contains(peer.guid) &&
+                                                std::any_of(peer.channels.begin(), peer.channels.end(),
+                                                            [](const auto &ch) { return !ch.imported; });
+                                     }),
+                         "no compiled local publisher shares the importing module");
+                    need(impl->retained_shared_imports
+                             .emplace(std::make_pair(c.identity, p.guid), std::move(templ))
+                             .second,
+                         "duplicate shared import-only publisher");
+                }
+            }
+            if (p.inherited_message_refs.empty())
+                continue;
+            auto leaf = folded(p.module.substr(p.module.rfind('\\') + 1));
+            auto member = c.files.find(leaf);
+            need(member != c.files.end() &&
+                     folded(member->second.destination) == "$(runtime.system32)\\" &&
+                     (!install || impl->disk.member_projects_to(stem,leaf,c.assembly.arch=="arm64.x86"?"/Windows/SysWOW64":"/Windows/System32")),
+                 "inherited event message needs the previous native resource projection");
+            auto image = impl->disk.read("/Windows/WinSxS/" + stem + "/" + leaf, 128U << 20);
+            need(manifest_projects_file(xml, stem, leaf, "$(runtime.system32)\\",image,c.assembly.arch),
+                 "predecessor event module does not match its registered manifest");
+            auto binding = pe_event_message_bindings(image, p.guid, p.inherited_message_refs);
+            if (leaf.ends_with(".exe") && binding.embedded.empty()) {
+                auto &ids = expected_satellites[leaf];
+                for (const auto &[lang, sites] : binding.sites)
+                    for (const auto &[site, id] : sites)
+                        ids.insert(id);
+            }
+            need(impl->prior_event_messages
+                     .emplace(std::make_pair(c.identity, p.guid),
+                              Impl::PriorEventMessages{p.inherited_message_refs, std::move(binding)})
+                     .second,
+                 "duplicate inherited event resource binding");
+        }
+        for (const auto &[module, ids] : expected_satellites)
+            localized_modules(
+                module, [&](const Bytes &image, uint32_t lcid) { verify_event_ids(image, lcid, ids); });
+        if ((!install || c.stack_member || !c.driver_inf.empty()) && !c.resource_aliases.empty()) {
+            impl->select_control();
+            char cs[20];
+            snprintf(cs, sizeof cs, "ControlSet%03u", impl->control);
+            const S mui = S(cs) + "\\Control\\MUI\\UILanguages";
+            const auto &system = impl->state("SYSTEM").edit;
+            const auto &software = impl->state("SOFTWARE").edit;
+            auto langs = system.children(mui);
+            need(!langs.empty() && langs.size() <= 128, "invalid staged UI language set");
+            std::set<S> resources;
+            for (const auto &edge : c.dependencies) {
+                if (!edge.localized_family ||
+                    !c.resource_aliases.contains(folded(edge.localized_family->name)))
+                    continue;
+                for (const auto &lang : langs)
+                    resources.insert(staged_localized_resource(inventory, index, system, mui, software,
+                                                               *edge.localized_family, lang, wanted,
+                                                               install && !c.driver_inf.empty()));
+            }
+            verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); },
+                                         resources, dictionary);
+        }
+        if (install && (!c.network_protocols.empty() || !c.network_filters.empty())) {
+            impl->select_control();
+            char cs[24];
+            std::snprintf(cs, sizeof cs, "ControlSet%03u", impl->control);
+            if (!c.network_protocols.empty())
+                verify_network_protocols(impl->state("SYSTEM").edit, impl->state("DRIVERS").edit, cs,
+                                         c.network_protocols);
+            if (!c.retained_network_provider.empty())
+                verify_network_provider_order(impl->state("SYSTEM").edit,cs,c.retained_network_provider);
+            if (!c.network_filters.empty()) {
+                // A CSI-owned filter INF can be installed directly in INF
+                // without a DriverStore package. Verify its live hardlink and
+                // the signed predecessor bytes, as well as the kernel driver.
+                std::set<S> verified;
+                for (const auto &f : c.network_filters) {
+                    for (const auto &[leaf, dir, macro] :
+                         {std::tuple{folded(f.inf), "/Windows/INF", "$(runtime.inf)\\"},
+                          std::tuple{folded(f.module), "/Windows/System32/drivers", "$(runtime.drivers)\\"}}) {
+                        if (!verified.insert(leaf).second)
+                            continue;
+                        need(impl->disk.member_projects_to(stem, leaf, dir) &&
+                                 manifest_projects_file(xml, stem, leaf, macro,
+                                     impl->disk.read(S(dir) + "/" + leaf, 128U << 20)),
+                             "network filter module or INF differs from its signed predecessor");
+                    }
+                }
+                verify_network_filters(impl->state("SYSTEM").edit, impl->state("DRIVERS").edit, cs,
+                                       c.network_filters);
+            }
+        }
+        if (deferred) {
+            auto &sw = impl->state("SOFTWARE").edit;
+            auto branch = "Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners\\" +
+                          c.assembly.family_name() + "\\" + std::to_string(wanted[0]) + "." +
+                          std::to_string(wanted[1]);
+            need(!sw.read(branch, ""), "deferred declaration has an active component winner");
+            need(same_staged_declarations(xml, old, c), "changed staged installer declarations");
+            if (c.staged_declarations.contains("configuration")) {
+                const S prefix = "wcm://" + folded(c.assembly.name) + "?";
+                for (const auto &k : impl->state("SCHEMA").edit.children(""))
+                    need(!folded(k).starts_with(prefix), "staged service has a compiled WCM schema");
+                for (const auto &g : c.service_groups) {
+                    need(c.staged_services.contains(folded(g.service)),
+                         "shared service group is not owned by the staged service");
+                    auto members = sw.read("Microsoft\\Windows NT\\CurrentVersion\\Svchost", g.group);
+                    if (!members)
+                        continue;
+                    for (const auto &member : registry_multi_items(*members))
+                        need(folded(reg_text({1, member})) != folded(g.service),
+                             "staged service is active in a shared service group");
+                }
+            }
+            if (!c.staged_sysprep.empty())
+                verify_staged_sysprep(impl->disk, c.assembly.name, c.staged_sysprep);
+            if (!c.staged_mofs.empty()) {
+                auto current = sw.read("Microsoft\\WBEM\\CIMOM", "Autorecover MOFs");
+                need(current.has_value(), "missing WMI autorecovery inventory");
+                verify_inactive_mofs(*current, c.staged_mofs);
+            }
+            const S events = "Microsoft\\Windows\\CurrentVersion\\WINEVT\\";
+            for (const auto &guid : c.staged_publishers)
+                need(!sw.has_key(events + "Publishers\\" + guid),
+                     "staged event publisher already active");
+            for (const auto &name : c.staged_channels)
+                need(!sw.has_key(events + "Channels\\" + name), "staged event channel already active");
+            if (!c.staged_services.empty() || !c.services.empty()) {
+                impl->select_control();
+                char cs[32];
+                snprintf(cs, sizeof cs, "ControlSet%03u\\Services\\", impl->control);
+                const auto &sys = impl->state("SYSTEM").edit;
+                for (const auto &name : c.staged_services)
+                    need(!sys.has_key(cs + name), "staged network service already active");
+                for (const auto &svc : c.services)
+                    need(!sys.has_key(cs + svc.name), "staged network service already active");
+            }
+        }
+    }
+    if (!c.inherited_policies.empty()) {
+        auto id = c.assembly;
+        auto known = impl->previous_winners.find(c.identity);
+        if (known != impl->previous_winners.end())
+            id.version = known->second;
+        else {
+            const auto pos = id.version.find('.', id.version.find('.') + 1);
+            need(pos != S::npos, "invalid policy branch");
+            const S root = "Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners\\" +
+                           id.family_name() + "\\" + id.version.substr(0, pos);
+            auto &sw = impl->state("SOFTWARE").edit;
+            auto ver = sw.read(root, "");
+            need(ver.has_value(), "policy declaration has no registered predecessor");
+            id.version = ascii_sz(ver);
+            need(sw.read(root, id.version) == HiveValue{3, {1}}, "unregistered policy winner");
+        }
+        const auto stem = id.store_name();
+        verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
+                                     dictionary);
+        auto manifest = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
+        if (manifest.size() >= 4 && !memcmp(manifest.data(), "DCM\1", 4))
+            manifest = decode_manifest(dictionary, manifest);
+        for (const auto &policy : c.inherited_policies) {
+            need(manifest_declares_override(manifest, policy),
+                 "new or changed installer override declaration");
+            if (folded(policy.key).starts_with("hkey_local_machine\\system\\currentcontrolset"))
+                impl->select_control();
+            auto target = machine_key_view(policy.key, impl->control, c.assembly.arch);
+            auto value = impl->state(target.hive).edit.read(target.key, policy.name);
+            need(!value || value->type == registry_override_type(policy.type).value(),
+                 "wrong type of configured override");
+        }
+    }
+    if (!c.performance.empty()) {
+        auto &sw = impl->state("SOFTWARE").edit;
+        if (install) {
+            auto it = impl->previous_winners.find(c.identity);
+            need(it != impl->previous_winners.end(),
+                 "new performance provider requires counter range allocation");
+            auto old = c.assembly;
+            old.version = it->second;
+            auto stem = old.store_name();
+            verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); },
+                                         {stem}, dictionary);
+            auto manifest =
+                impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
+            if (manifest.size() >= 4 && !memcmp(manifest.data(), "DCM\1", 4))
+                manifest = decode_manifest(dictionary, manifest);
+            auto existing = registered_perf_declarations(manifest);
+            need(existing.size() == c.performance.size(), "changed performance provider set");
+            for (const auto &p : c.performance) {
+                auto prior = std::find_if(existing.begin(), existing.end(),
+                                          [&](const auto &v) { return v.guid == p.guid; });
+                need(prior != existing.end(), "new performance provider requires registration");
+                if (prior->declaration == p.declaration) {
+                    verify_perf_provider(sw, p, true);
+                    continue;
+                }
+                check_perf_expansion(*prior, p);
+                verify_perf_provider(sw, *prior, true);
+                const S leaf = folded(p.module.substr(p.module.rfind('\\') + 1));
+                need(c.files.contains(leaf), "expanded Perflib provider must own its resource module");
+                auto &texts = impl->pending_perf_texts[{c.identity, leaf}];
+                for (const auto &[id, text] : p.resource_texts) {
+                    auto [i, added] = texts.emplace(id, text);
+                    need(added || i->second == text, "contradictory performance string ID");
+                }
+                localized_modules(
+                    leaf,
+                    [&](const Bytes &image, uint32_t lcid) {
+                        verify_perf_strings(image, lcid, p.resource_texts, lcid == 1033);
+                    },
+                    leaf.ends_with(".sys"));
+                impl->perf_expansions.push_back({*prior, p});
+            }
+        } else
+            for (const auto &p : c.performance)
+                verify_perf_provider(sw, p, false);
+    }
+    if (!c.transports.empty() || c.namespace_service || c.winsock_application) {
+        impl->select_control();
+        char cs[24];
+        std::snprintf(cs, sizeof cs, "ControlSet%03u", impl->control);
+        const auto &h = impl->state("SYSTEM").edit;
+        for (auto &t : c.transports)
+            verify_winsock(h, cs, t, install);
+        if (c.namespace_service)
+            verify_namespace(h, cs, *c.namespace_service, install);
+        if (c.winsock_application) {
+            impl->read_runtime(c.native_contracts.contains("WinsockAppPermittedLspCategories")
+                                   ? "arm64"
+                                   : c.assembly.arch);
+            verify_app_categories(h, cs, impl->runtime.at("runtime.system32"), *c.winsock_application,
+                                  install);
+        }
+    }
+    if (c.event_providers.empty())
+        return;
+    auto &edit = impl->state("SOFTWARE").edit;
+    const S base = "Microsoft\\Windows\\CurrentVersion\\WINEVT\\";
+    auto text = [&](const S &k, const S &n, unsigned type, const S &expected) {
+        auto v = edit.read(k, n);
+        return v && v->type == type && folded(reg_text(*v)) == folded(expected);
+    };
+    for (const auto &p : c.event_providers) {
+        auto pub = base + "Publishers\\" + p.guid, refs = pub + "\\ChannelReferences";
+        if (auto change = publisher_changes.find(p.guid); change != publisher_changes.end()) {
+            const auto &[old_guid, old_name] = change->second;
+            auto old_key = base + "Publishers\\" + old_guid;
+            need(!p.control_guid.empty() && p.channels.empty() && p.parameters.empty() &&
+                     !edit.has_key(pub),
+                 "controlled event publisher target already exists or has channels");
+            if (install) {
+                need(edit.has_key(old_key), "old generated event publisher is missing");
+                for (const auto &channel : edit.children(base + "Channels")) {
+                    auto owner = edit.read(base + "Channels\\" + channel, "OwningPublisher");
+                    need(!owner || (owner->type == 1 && folded(reg_text(*owner)) != old_guid),
+                         "previous generated event publisher owns a registered channel");
+                }
+                auto prior_sd = edit.security(old_key);
+                const HiveValue module{2, reg_utf16(p.module)};
+                std::map<S, HiveValue> fields{{"", reg_string(old_name)},
+                                              {"ResourceFileName", module},
+                                              {"MessageFileName", module}};
+                edit.retire_publisher_leaf(old_guid, fields);
+                edit.ensure(pub);
+                edit.set_security(pub, prior_sd);
+                edit.set(pub, "", reg_string(p.provider));
+                edit.set(pub, "ResourceFileName", module);
+                edit.set(pub, "MessageFileName", module);
+            } else
+                need(!edit.has_key(old_key),
+                     "staged publisher change conflicts with a live registration");
+        }
+        const bool deferred = std::any_of(p.channels.begin(), p.channels.end(),
+                                          [](const auto &ch) { return ch.id == UINT32_MAX; });
+        const auto leaf = folded(p.module.substr(p.module.rfind('\\') + 1));
+        Impl::Channels *expected = nullptr;
+        if (deferred || p.check_template || external.contains(leaf)) {
+            auto file = folded(p.module.substr(p.module.rfind('\\') + 1));
+            need(c.files.contains(file) || external.contains(file),
+                 "custom channel import needs a verified compiled event module");
+            auto &pending = impl->pending_templates[{c.identity, file}];
+            if (p.compiled_message)
+                need(impl->pending_messages.emplace(c.identity, p.guid).second,
+                     "duplicate event message binding");
+            auto [pos, added] = pending.try_emplace(p.guid);
+            need(added, "duplicate compiled event template request");
+            expected = &pos->second;
+            for (const auto &ch : p.channels)
+                expected->emplace(ch.name, CompiledChannel{ch.id, ch.imported});
+        }
+        if (!install && !edit.has_key(pub)) {
+            for (const auto &ch : p.channels)
+                if (!ch.imported && edit.has_key(base + "Channels\\" + ch.name))
+                    throw std::runtime_error("missing or different installed event channel: " + ch.name);
+            continue;
+        }
+        bool ok = text(pub, "", 1, p.provider) && text(pub, "MessageFileName", 2, p.module) &&
+                  text(pub, "ResourceFileName", 2, p.module) &&
+                  (p.parameters.empty() ? !edit.read(pub, "ParameterFileName")
+                                        : text(pub, "ParameterFileName", 2, p.parameters));
+        if (p.channels.empty())
+            ok = ok && !edit.has_key(refs);
+        else
+            ok = ok && edit.read(refs, "Count") == reg_dword(p.channels.size()) &&
+                 edit.children(refs).size() == p.channels.size();
+        for (unsigned i = 0; i < p.channels.size(); i++) {
+            const auto &ch = p.channels[i];
+            auto ref = refs + "\\" + std::to_string(i);
+            auto id = ch.id;
+            if (id == UINT32_MAX) {
+                id = number(edit.read(ref, "Id"));
+                need(id >= 16 && id <= 255, "invalid custom event channel id");
+                expected->at(ch.name).id = id;
+                if (ch.imported) {
+                    auto owner = edit.read(base + "Channels\\" + ch.name, "OwningPublisher");
+                    need(owner && owner->type == 1, "missing imported event channel owner");
+                    S g = folded(reg_text(*owner));
+                    need(g != p.guid && g.size() == 38 && g.front() == '{' && g.back() == '}' &&
+                             g.find_first_not_of("{}-0123456789abcdef") == S::npos,
+                         "invalid imported channel owner");
+                    const auto owner_refs = base + "Publishers\\" + g + "\\ChannelReferences";
+                    auto n = number(edit.read(owner_refs, "Count"));
+                    need(n && n <= 256, "invalid imported channel owner table");
+                    bool owned = false;
+                    for (unsigned j = 0; j < n; j++) {
+                        S slot = owner_refs + "\\" + std::to_string(j);
+                        if (text(slot, "", 1, ch.name) && edit.read(slot, "Flags") == reg_dword(0)) {
+                            if (impl->retained_shared_imports.contains({c.identity, p.guid})) {
+                                auto module = edit.read(base + "Publishers\\" + g, "ResourceFileName");
+                                need(module && module->type == 2, "missing owning publisher resource");
+                                auto path = folded(reg_text(*module));
+                                constexpr std::string_view prefix = "%systemroot%\\system32\\";
+                                need(path.starts_with(prefix) && path.ends_with(".dll"),
+                                     "unsupported owning publisher resource path");
+                                auto leaf = path.substr(prefix.size());
+                                need(!leaf.empty() && leaf.size() <= 255 &&
+                                         leaf.find_first_not_of(
+                                             "abcdefghijklmnopqrstuvwxyz0123456789-_.") == S::npos,
+                                     "invalid owning publisher module name");
+                                auto bytes = registered_module(leaf, "$(runtime.system32)\\", false);
+                                auto declared = pe_event_channels(bytes, g);
+                                auto ci = declared.find(ch.name);
+                                need(ci != declared.end() && !ci->second.imported &&
+                                         edit.read(slot, "Id") == reg_dword(ci->second.id),
+                                     "imported channel has no matching compiled owner");
+                            }
+                            owned = true;
+                            break;
+                        }
+                    }
+                    need(owned, "unbound imported event channel");
+                }
+            }
+            ok = ok && text(ref, "", 1, ch.name) && edit.read(ref, "Id") == reg_dword(id) &&
+                 edit.read(ref, "Flags") == reg_dword(ch.imported ? 1 : 0);
+            if (ch.imported)
+                continue;
+            auto key = base + "Channels\\" + ch.name;
+            auto acl = edit.read(key, "ChannelAccess"), enabled = edit.read(key, "Enabled");
+            ok = ok && text(key, "OwningPublisher", 1, p.guid) &&
+                 edit.read(key, "Type") == reg_dword(ch.type) &&
+                 edit.read(key, "Isolation") == reg_dword(ch.isolation) &&
+                 (enabled == reg_dword(0) || enabled == reg_dword(1)) &&
+                 (!ch.enabled || enabled == reg_dword(*ch.enabled)) && acl && acl->type == 1 &&
+                 !reg_text(*acl).empty() && (ch.access.empty() || reg_text(*acl) == ch.access);
+            for (const auto &[name, setting] : ch.settings)
+                ok = ok && edit.read(key, name) == reg_dword(setting);
+        }
+        if (!ok)
+            throw std::runtime_error("missing or different installed event channel: " + p.provider);
+    }
+    for (const auto &[file, image] : external)
+        verify_event_module(c.identity, file, image);
+}
+std::vector<uint8_t>
+RegistryTransaction::mutable_template_security(const CbsComponent &c, const ComponentFile &file,
+                                               std::span<const uint8_t> bytes,
+                                               std::span<const uint8_t> dictionary) {
+    const auto &inv = impl->state("COMPONENTS").edit;
+    auto old = c.assembly;
+    auto winner = impl->previous_winners.find(c.identity);
+    if (winner != impl->previous_winners.end())
+        old.version = winner->second;
+    else
+        old.version =
+            staged_family_version(inv, active_component_families(inv) + "\\" + old.family_name(),
+                                  parse_version(c.assembly.version, 4));
+    need(!old.version.empty() && parse_version(old.version, 4) < parse_version(c.assembly.version, 4),
+         "mutable template requires a previous registered version");
+    auto stem = old.store_name(), name = folded(file.name);
+    verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
+                                 dictionary);
+    auto xml = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
+    if (xml.size() >= 4 && !memcmp(xml.data(), "DCM\1", 4))
+        xml = decode_manifest(dictionary, xml);
+    auto before = impl->disk.read("/Windows/WinSxS/" + stem + "/" + name, 16U << 20);
+    need(inv.read("DerivedData\\Components\\" + stem, csi_file_reference(name)) == reg_dword(1) &&
+             same_mutable_file(xml, old, file) && std::ranges::equal(before, bytes) &&
+             manifest_projects_file(xml, stem, name, folded(file.destination), bytes, old.arch),
+         "mutable system template or policy differs from signed predecessor");
+    // The writable descriptor belongs to the working copy, never the store.
+    // Both baseline and factory WIM use the protected WRP owner/group/DACL
+    // on the template without the audit SACL of a projected WRP system file.
+    auto def = c.file_sddl.find("WRP_FILE_DEFAULT_SDDL");
+    need(c.file_sddl.at(file.descriptor) == "O:SYG:SYD:AIS:" && def != c.file_sddl.end(),
+         "unsupported mutable template descriptor");
+    constexpr std::string_view audit = "S:(AU;FASA;0x000D0116;;;WD)";
+    need(def->second.ends_with(audit), "unrecognized WRP audit declaration for mutable template");
+    auto sd = file_security_descriptor(def->second.substr(0, def->second.size() - audit.size()));
+    impl->disk.check_mutable_template(stem, name, sd);
+    return sd;
+}
+void RegistryTransaction::verify_carried_recovery_file(const CbsComponent &c, const ComponentFile &file,
+                                                       std::span<const uint8_t> bytes,
+                                                       std::span<const uint8_t> dictionary) {
+    const auto &inventory = impl->state("COMPONENTS").edit;
+    auto family = active_component_families(inventory) + "\\" + c.assembly.family_name();
+    auto wanted = parse_version(c.assembly.version, 4);
+    auto old = c.assembly;
+    auto win = impl->previous_winners.find(c.identity);
+    old.version = win != impl->previous_winners.end() ? win->second
+                                                      : staged_family_version(inventory, family, wanted);
+    need(!old.version.empty(), "unchanged boot file has no registered predecessor");
+    auto prior = parse_version(old.version, 4);
+    auto stem = old.store_name();
+    need(std::equal(prior.begin(), prior.begin() + 3, wanted.begin()) && prior < wanted &&
+             inventory.read("DerivedData\\Components\\" + stem, csi_file_reference(file.name)) ==
+                 reg_dword(1),
+         "unchanged boot file has no plain predecessor file record");
+    verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
+                                 dictionary);
+    auto raw = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
+    if (raw.size() >= 4 && !memcmp(raw.data(), "DCM\1", 4))
+        raw = decode_manifest(dictionary, raw);
+    auto before = impl->disk.read("/Windows/WinSxS/" + stem + "/" + file.name, 128U << 20);
+    if (!std::ranges::equal(before, bytes))
+        throw std::runtime_error("boot recovery member is not byte-identical to its predecessor: " +
+                                 stem + "/" + file.name);
+    if (!manifest_projects_file(raw, stem, folded(file.name), folded(file.destination), bytes,
+                                c.assembly.arch))
+        throw std::runtime_error("boot recovery member does not match its signed predecessor manifest: " +
+                                 stem + "/" + file.name);
+    impl->disk.check_recovery_stream(stem, file.name, before.size());
+}
+void RegistryTransaction::project_efi_transport(const S &component, const S &name,
+                                                std::span<const uint8_t> image) {
+    auto it = impl->previous_transports.find({component, name});
+    need(it != impl->previous_transports.end(), "unregistered BFsvc file projection");
+    impl->disk.project_efi_transport(component, name, it->second, image);
+    impl->previous_transports.erase(it);
+}
+void RegistryTransaction::verify_event_module(const S &component, const S &filename,
+                                              std::span<const uint8_t> file) {
+    auto perf = impl->pending_perf_texts.find({component, folded(filename)});
+    if (perf != impl->pending_perf_texts.end()) {
+        verify_perf_strings(file, 1033, perf->second, true);
+        impl->pending_perf_texts.erase(perf);
+    }
+    auto setup = impl->setup_exports.find({component, folded(filename)});
+    if (setup != impl->setup_exports.end()) {
+        verify_setup_exports(file, setup->second, component.starts_with("arm64.x86_"));
+        impl->setup_exports.erase(setup);
+    }
+    auto it = impl->pending_templates.find({component, folded(filename)});
+    if (it == impl->pending_templates.end())
+        return;
+    for (const auto &[guid, refs] : it->second) {
+        if (auto shared = impl->retained_shared_imports.find({component, guid});
+            shared != impl->retained_shared_imports.end()) {
+            need(refs.size() == 1 && refs.begin()->second.imported && refs.begin()->second.id >= 16 &&
+                     refs.begin()->second.id <= 255 &&
+                     !impl->pending_messages.contains({component, guid}) &&
+                     event_template_index(file) == shared->second,
+                 "shared importing publisher template directory differs");
+            impl->retained_shared_imports.erase(shared);
+            continue;
+        }
+        auto before = impl->prior_event_messages.find({component, guid});
+        if (before != impl->prior_event_messages.end()) {
+            need(pe_event_message_bindings(file, guid, before->second.sites) == before->second.bindings,
+                 "declared ETW message references differ from the installed module");
+            impl->prior_event_messages.erase(before);
+        }
+        auto channels = pe_event_channels(
+            file, guid, impl->pending_messages.erase({component, guid}) != 0, refs.empty());
+        need(channels.size() == refs.size(), "compiled event channel count mismatch");
+        for (const auto &[name, want] : refs) {
+            auto n = channels.find(name);
+            need(n != channels.end() && n->second.imported == want.imported &&
+                     (want.id == UINT32_MAX ? n->second.id >= 16 : n->second.id == want.id),
+                 "manifest and PE event channel disagree");
+        }
+    }
+    impl->pending_templates.erase(it);
+}
+std::set<S> RegistryTransaction::foreign_driver_keys(const CbsComponent &c,
+                                                     std::span<const uint8_t> dictionary) {
+    std::set<S> keep;
+    if (c.driver_inf.empty())
+        return keep;
+    constexpr std::string_view resources =
+        "hkey_local_"
+        "machine\\software\\microsoft\\windows\\currentversion\\setup\\pnpresources\\registry\\hklm\\";
+    std::map<S, const RegistryKeyAction *> declarations;
+    for (const auto &a : c.registry)
+        declarations.emplace(folded(a.name), &a);
+    auto &sw = impl->state("SOFTWARE").edit;
+    for (const auto &a : c.registry) {
+        auto path = folded(a.name);
+        if (!path.starts_with(resources))
+            continue;
+        auto owner = std::find_if(a.entries.begin(), a.entries.end(),
+                                  [](const auto &v) { return folded(v.name) == "owners"; });
+        if (owner == a.entries.end())
+            continue;
+        auto claim = registry_multi_items(driver_registry_data(*owner, {}));
+        need(claim.size() == 1 && folded(reg_text({1, claim[0]})) == c.driver_inf,
+             "unrelated PnP resource owner claim");
+        auto target = machine_key_view(a.name, impl->control, c.assembly.arch);
+        need(target.hive == "SOFTWARE", "unexpected PnP resource store");
+        auto plan = impl->included_media_claims.find(c.identity);
+        if (plan != impl->included_media_claims.end() && plan->second.contains(folded(target.key)))
+            continue;
+        auto before = sw.read(target.key, "Owners");
+        if (!before)
+            continue;
+        auto owners = registry_multi_items(*before);
+        if (owners.empty() || std::any_of(owners.begin(), owners.end(), [&](const auto &bytes) {
+                return folded(reg_text({1, bytes})) == c.driver_inf;
+            }))
+            continue;
+        // An INF may repeat a device setting that PnP actually assigned to
+        // another INF. Preserve that existing data, ACL and owner list as a
+        // unit, but only for an unchanged, independently registered contract.
+        auto live = "hkey_local_machine\\" + path.substr(resources.size());
+        auto pos = live.rfind('\\');
+        auto key = live.substr(0, pos), name = live.substr(pos + 1);
+        auto it = declarations.find(key);
+        if (a.entries.size() != 1 || it == declarations.end() || it->second->entries.empty())
+            throw std::runtime_error("competing PnP claim has no matching live declaration: " + live);
+        if (key.starts_with("hkey_local_machine\\system\\currentcontrolset"))
+            impl->select_control();
+        auto actual = machine_key_view(it->second->name, impl->control, c.assembly.arch);
+        // PnP keeps one owner list per value. A media-category key may
+        // declare both Display and Name, each with a separate claim. Only
+        // retain the whole key when all values already match and every one
+        // has a corresponding signed owner declaration.
+        std::set<S> value_names;
+        for (const auto &val : it->second->entries) {
+            auto leaf = val.name.empty() ? S(" ") : folded(val.name);
+            if (!value_names.insert(leaf).second)
+                throw std::runtime_error("ambiguous PnP value: " + key + "\\" + leaf);
+            auto sibling_path = path.substr(0, path.rfind('\\') + 1) + leaf;
+            auto sibling = declarations.find(sibling_path);
+            if (sibling == declarations.end() || sibling->second->entries.size() != 1 ||
+                folded(sibling->second->entries[0].name) != "owners" ||
+                driver_registry_data(sibling->second->entries[0], {}) != driver_registry_data(*owner, {}))
+                throw std::runtime_error("unverified sibling PnP claim: " + sibling_path);
+            if (val.value.find("$(") != S::npos)
+                impl->read_runtime(c.assembly.arch);
+            if (impl->state(actual.hive).edit.read(actual.key, val.name) !=
+                driver_registry_data(val, impl->runtime))
+                throw std::runtime_error("another driver owns a different live PnP value: " +
+                                         key + "\\" + leaf);
+        }
+        need(value_names.contains(name), "PnP owner does not name a declared value");
+        keep.insert(key);
+        keep.insert(path);
+    }
+    if (!keep.empty()) {
+        auto old = c.assembly;
+        auto i = impl->previous_winners.find(c.identity);
+        if (i != impl->previous_winners.end())
+            old.version = i->second;
+        else {
+            auto &h = impl->state("COMPONENTS").edit;
+            old.version =
+                staged_family_version(h, active_component_families(h) + "\\" + old.family_name(),
+                                      parse_version(c.assembly.version, 4), true);
+        }
+        need(!old.version.empty(), "competing PnP resource has no registered predecessor");
+        auto stem = old.store_name();
+        verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
+                                     dictionary);
+        auto previous = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
+        auto decoded = [&](const Bytes &b) {
+            return b.size() >= 4 && !memcmp(b.data(), "DCM\1", 4) ? decode_manifest(dictionary, b) : b;
+        };
+        need(same_driver_resource_keys(decoded(previous), decoded(c.stored_manifest), old, c.assembly,
+                                       keep),
+             "changed PnP declaration for an externally owned resource");
+    }
+    return keep;
+}
+// A driver manifest describes all the model configurations the INF offers.
+// On an already provisioned disk only selected models have compiled settings;
+// their inherited services are not all present in the declarative registry XML.
+bool RegistryTransaction::prepare_media_consumer(const CbsComponent &c,
+                                                 std::span<const uint8_t> dictionary) {
+    if (c.assembly.arch != "arm64" || c.driver_inf.empty() || c.driver_inf == "ks.inf")
+        return false;
+    auto offered = "hkey_local_machine\\system\\driverdatabase\\driverpackages\\" + c.driver_repository +
+                   "\\configurations\\";
+    std::set<S> includes;
+    for (const auto &k : c.registry) {
+        const auto name = folded(k.name);
+        if (!name.starts_with(offered))
+            continue;
+        auto model = name.substr(offered.size());
+        if (model.find('\\') != S::npos)
+            continue;
+        bool inf = false, section = false;
+        for (const auto &v : k.entries) {
+            const auto tag = folded(v.name);
+            if (tag != "includedinfs" && tag != "includedconfigs")
+                continue;
+            auto entries = registry_multi_items(driver_registry_data(v, {}));
+            for (const auto &item : entries) {
+                auto label = folded(reg_text({1, item}));
+                if (tag == "includedinfs" && label == "ks.inf")
+                    inf = true;
+                if (tag == "includedconfigs" && label == "*:ks.registration.driver")
+                    section = true;
+            }
+        }
+        if (inf && section)
+            includes.insert(model);
+    }
+    if (includes.empty())
+        return false;
+    auto &drv = impl->state("DRIVERS").edit;
+    const S pkg = "DriverDatabase\\DriverPackages\\",
+            infkey = "DriverDatabase\\DriverInfFiles\\" + c.driver_inf;
+    auto prev = folded(ascii_sz(drv.read(infkey, "Active"))), pref = c.driver_inf + "_arm64_";
+    need(prev.starts_with(pref) && prev.size() == pref.size() + 16 &&
+             prev.find_first_not_of("0123456789abcdef", pref.size()) == S::npos &&
+             folded(ascii_sz(drv.read(pkg + prev, ""))) == c.driver_inf,
+         "unsupported predecessor for selected media consumer");
+    const auto old_enabled = drv.read(infkey, "Configurations");
+    std::set<S> wanted;
+    if (old_enabled)
+        for (const auto &name : registry_multi_items(*old_enabled)) {
+            auto k = folded(reg_text({1, name}));
+            need(includes.contains(k) && wanted.insert(k).second,
+                 "selected model needs a different installer");
+        }
+    const S old_root = pkg + prev + "\\Configurations",
+            new_root = pkg + c.driver_repository + "\\Configurations";
+    if (drv.has_key(old_root)) {
+        auto names = drv.children(old_root);
+        std::set<S> folded_names;
+        for (const auto &name : names)
+            folded_names.insert(folded(name));
+        need(wanted == folded_names, "incoming configuration does not match selected driver models");
+    } else
+        need(wanted.empty(), "missing registered model configuration");
+    if (drv.has_key(new_root)) {
+        for (const auto &name : drv.children(new_root))
+            need(wanted.contains(folded(name)),
+                 "another configuration already exists in the replacement repository");
+    }
+    auto [record, unique] = impl->selected_driver_models.try_emplace(c.identity);
+    need(unique, "driver model selection already processed");
+    auto &selected = record->second;
+    const S descriptor_prefix = "hkey_local_machine\\system\\driverdatabase\\driverpackages\\" +
+                                c.driver_repository + "\\descriptors\\";
+    for (const auto &k : c.registry) {
+        auto path = folded(k.name);
+        if (!path.starts_with(descriptor_prefix))
+            continue;
+        const auto hw = path.substr(descriptor_prefix.size());
+        auto cfg = std::find_if(k.entries.begin(), k.entries.end(),
+                                [](const auto &e) { return folded(e.name) == "configuration"; });
+        if (cfg == k.entries.end() || cfg->type != "REG_SZ" || !wanted.contains(folded(cfg->value)))
+            continue;
+        need(!hw.empty() && selected.hardware.insert(hw).second,
+             "ambiguous selected hardware descriptor");
+        auto old_key = pkg + prev + "\\Descriptors\\" + hw;
+        need(drv.has_key(old_key), "new hardware descriptor needs independent model selection");
+        for (const auto &e : k.entries) {
+            need(drv.read(old_key, e.name) == driver_registry_data(e, {}),
+                 "changed compiled hardware descriptor");
+            auto field = folded(e.name);
+            if (field != "description" && field != "manufacturer")
+                continue;
+            auto v = e.value;
+            need(e.type == "REG_SZ" && v.size() > 2 && v.front() == '%' && v.back() == '%' &&
+                     v.find('%', 1) == v.size() - 1,
+                 "unsupported device descriptor string reference");
+            selected.strings.insert(folded(v.substr(1, v.size() - 2)));
+        }
+    }
+    need(wanted.empty() || !selected.hardware.empty(),
+         "selected INF model has no verified hardware descriptors");
+    const auto strings = "hkey_local_machine\\system\\driverdatabase\\driverpackages\\" +
+                         c.driver_repository + "\\strings";
+    std::set<S> matched_strings;
+    for (const auto &k : c.registry) {
+        if (folded(k.name) != strings)
+            continue;
+        for (const auto &v : k.entries) {
+            auto name = folded(v.name);
+            if (!selected.strings.contains(name))
+                continue;
+            need(v.type == "REG_SZ" && matched_strings.insert(name).second &&
+                     drv.read(pkg + prev + "\\Strings", v.name) == driver_registry_data(v, {}),
+                 "localized descriptor string needs a verified update");
+        }
+    }
+    need(matched_strings == selected.strings, "missing string for a selected driver descriptor");
+    if (!wanted.empty()) {
+        auto known = impl->previous_winners.find(c.identity);
+        need(known != impl->previous_winners.end(), "no signed predecessor for compiled media settings");
+        auto old = c.assembly;
+        old.version = known->second;
+        const auto stem = old.store_name();
+        verify_registered_components([&](const S &path) { return impl->disk.read(path, 256U << 20); },
+                                     {stem}, dictionary);
+        auto xml = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
+        auto unpack = [&](const Bytes &b) {
+            return b.size() >= 4 && !memcmp(b.data(), "DCM\1", 4) ? decode_manifest(dictionary, b) : b;
+        };
+        need(same_selected_driver_configurations(unpack(xml), unpack(c.stored_manifest), old, c.assembly,
+                                                 prev, c.driver_repository, wanted),
+             "selected consumer model configuration changed beyond a repository rebind");
+        for (const auto &name : drv.children(old_root)) {
+            const auto key = old_root + "\\" + name;
+            auto dep = drv.read(key, "IncludedInfs"), scope = drv.read(key, "IncludeScope");
+            auto contains = [](const auto &v, const S &name) {
+                auto list = registry_multi_items(v);
+                return std::any_of(list.begin(), list.end(),
+                                   [&](const auto &x) { return folded(reg_text({1, x})) == name; });
+            };
+            need(dep && scope && contains(*dep, "ks.inf") && contains(*scope, "services"),
+                 "compiled model lacks its KS service dependency");
+            auto active = folded(ascii_sz(drv.read("DriverDatabase\\DriverInfFiles\\ks.inf", "Active")));
+            constexpr std::string_view ksprefix = "ks.inf_arm64_";
+            need(active.starts_with(ksprefix) && active.size() == ksprefix.size() + 16 &&
+                     active.find_first_not_of("0123456789abcdef", ksprefix.size()) == S::npos,
+                 "invalid registered KS library");
+            auto ks = impl->disk.read(
+                "/Windows/System32/DriverStore/FileRepository/" + active + "/ks.inf", 1U << 20);
+            auto contract = media_inf_declarations(ks);
+            for (const auto &[event, _] : contract.device_notifications)
+                need(drv.read(key + "\\Services\\swenum\\Notify", event) == reg_string("ks.inf"),
+                     "selected model is missing an inherited device notification");
+            drv.carry_driver_config(prev, c.driver_repository, name);
+        }
+    }
+    return true;
+}
+void RegistryTransaction::prepare_included_media(const CbsComponent &c,
+                                                 std::span<const uint8_t> dictionary) {
+    auto &drivers = impl->state("DRIVERS").edit;
+    const S inf_registration = "driverdatabase\\driverinffiles\\" + c.driver_inf;
+    auto active = folded(ascii_sz(drivers.read(inf_registration, "Active")));
+    const auto prefix = c.driver_inf + "_arm64_";
+    need(active.starts_with(prefix) && active.size() == prefix.size() + 16 &&
+             active.find_first_not_of("0123456789abcdef", prefix.size()) == S::npos &&
+             !drivers.read(inf_registration, "Configurations") &&
+             !drivers.has_key("DriverDatabase\\DriverPackages\\" + active + "\\Configurations"),
+         "KS is not exclusively installed through including drivers");
+    auto prior = impl->previous_winners.find(c.identity);
+    need(prior != impl->previous_winners.end(), "missing included media INF predecessor");
+    auto id = c.assembly;
+    id.version = prior->second;
+    const auto stem = id.store_name();
+    verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
+                                 dictionary);
+    auto xml = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
+    if (xml.size() >= 4 && !memcmp(xml.data(), "DCM\1", 4))
+        xml = decode_manifest(dictionary, xml);
+    const S folder = "/Windows/System32/DriverStore/FileRepository/" + active + "/";
+    auto bytes = impl->disk.read(folder + c.driver_inf, 1U << 20);
+    need(impl->disk.member_projects_to(stem, c.driver_inf, "/Windows/INF") &&
+             manifest_projects_file(xml, stem, c.driver_inf,
+                                    "$(runtime.system32)\\driverstore\\filerepository\\" + active + "\\",
+                                    bytes),
+         "included media INF predecessor differs from the signed store");
+    need(impl->included_media_predecessors.emplace(c.identity, media_inf_declarations(bytes)).second,
+         "duplicate included media INF in transaction");
+    // The INF's own manifest advertises the resource schema. The
+    // current PnP store identifies which configurations actually use
+    // it. Cross-check every predecessor anchor; guessing from unrelated
+    // installed audio device names would also admit non-consumers.
+    const auto &prior_media = impl->included_media_predecessors.at(c.identity);
+    const auto &sw = impl->state("SOFTWARE").edit;
+    constexpr std::string_view resource_root =
+        "Microsoft\\Windows\\CurrentVersion\\Setup\\PnpResources\\Registry\\HKLM\\";
+    std::set<S> checked;
+    std::vector<S> consumers;
+    for (const auto &[address, value] : prior_media.values) {
+        const auto &[key, name] = address;
+        if (!key.starts_with("system\\currentcontrolset\\control\\mediainterfaces\\"))
+            continue;
+        const auto owner_key = S(resource_root) + key + "\\" + (name.empty() ? " " : name);
+        auto claim = sw.read(owner_key, "Owners");
+        need(claim.has_value(), "missing registered KS interface owners");
+        auto entries = media_inf_consumers(drivers, *claim, c.driver_inf, prior_media);
+        std::set<S> names;
+        for (const auto &n : entries)
+            names.insert(folded(n));
+        if (consumers.empty()) {
+            consumers = entries;
+            checked = names;
+        } else
+            need(checked == names, "different device configurations own the media interfaces");
+    }
+    need(!consumers.empty(), "no independently registered media interface consumers");
+    HiveValue owners{7, {}};
+    for (const auto &n : consumers) {
+        auto item = reg_utf16(n);
+        owners.bytes.insert(owners.bytes.end(), item.begin(), item.end());
+    }
+    // PnP preserves the pre-existing machine registration separately
+    // from the named INF consumers. The sentinel is not itself an INF.
+    auto star = reg_utf16("*");
+    owners.bytes.insert(owners.bytes.end(), star.begin(), star.end());
+    owners.bytes.resize(owners.bytes.size() + 2);
+    constexpr std::string_view machine = "hkey_local_machine\\",
+                               categories = "system\\currentcontrolset\\control\\mediacategories\\";
+    std::set<std::pair<S, S>> requested;
+    std::set<S> claim_paths;
+    const S owner_prefix = folded(S(resource_root));
+    for (const auto &a : c.registry) {
+        auto k = folded(a.name);
+        if (!k.starts_with(machine))
+            continue;
+        k.erase(0, machine.size());
+        if (k.starts_with(categories)) {
+            std::array<uint8_t, 16> guid{};
+            need(parse_windows_guid(k.substr(categories.size()), guid) && a.entries.size() == 2,
+                 "invalid included media category");
+            for (const auto &v : a.entries) {
+                auto n = folded(v.name);
+                need((n == "display" || n == "name") && requested.emplace(k, n).second,
+                     "invalid KS category field");
+            }
+        } else if (k.starts_with("software\\" + owner_prefix + S(categories))) {
+            need(a.entries.size() == 1 && folded(a.entries[0].name) == "owners",
+                 "unexpected KS owner metadata");
+            auto item = registry_multi_items(driver_registry_data(a.entries[0], {}));
+            need(item.size() == 1 && folded(reg_text({1, item[0]})) == c.driver_inf,
+                 "incorrect KS declared owner");
+            claim_paths.insert(k.substr(9)); // SOFTWARE root is not part of a HiveEdit path.
+        }
+    }
+    if (!requested.empty()) {
+        impl->select_control();
+        char cs[20];
+        snprintf(cs, sizeof cs, "ControlSet%03u", impl->control);
+        auto &system = impl->state("SYSTEM").edit;
+        const S ui = S(cs) + "\\Control\\MUI\\UILanguages";
+        auto languages = system.children(ui);
+        need(!languages.empty() && languages.size() <= 128, "unexpected installed UI languages");
+        MediaInfValues localized;
+        auto index = active_component_families(impl->state("COMPONENTS").edit);
+        auto wanted = parse_version(c.assembly.version, 4);
+        for (auto lang : languages) {
+            lang = folded(lang);
+            need(!lang.empty() && lang.size() <= 85 &&
+                     lang.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") == S::npos,
+                 "invalid resource culture");
+            CsiIdentity id{"Microsoft-Windows-KernelStreaming.Resources",
+                           lang,
+                           c.assembly.version,
+                           c.assembly.token,
+                           c.assembly.arch,
+                           "nonSxS",
+                           {},
+                           {}};
+            S group = "Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners\\" + id.family_name() +
+                      "\\" + std::to_string(wanted[0]) + "." + std::to_string(wanted[1]);
+            auto win = sw.read(group, "");
+            if (!win)
+                continue;
+            id.version = ascii_sz(win);
+            auto v = parse_version(id.version, 4);
+            need(std::equal(v.begin(), v.begin() + 3, wanted.begin()) &&
+                     sw.read(group, id.version) == HiveValue{3, {1}} &&
+                     impl->state("COMPONENTS")
+                         .edit.has_key(index + "\\" + id.family_name() + "\\v!" + id.version),
+                 "missing registered localized media winner");
+            auto source = id.store_name();
+            verify_registered_components(
+                [&](const S &path) { return impl->disk.read(path, 256U << 20); }, {source}, dictionary);
+            auto manifest =
+                impl->disk.read("/Windows/WinSxS/Manifests/" + source + ".manifest", 32U << 20);
+            if (manifest.size() >= 4 && !memcmp(manifest.data(), "DCM\1", 4))
+                manifest = decode_manifest(dictionary, manifest);
+            auto fields = localized_media_values(manifest, id, requested);
+            for (auto &[loc, data] : fields) {
+                auto [it, added] = localized.emplace(loc, data);
+                need(added || it->second == data, "conflicting localized media owners");
+            }
+        }
+        need(claim_paths.size() == requested.size(), "incomplete per-value media resource ownership");
+        for (const auto &[key, name] : requested) {
+            const auto live = machine_key_view(S(machine) + key, impl->control, c.assembly.arch);
+            auto actual = system.read(live.key, name);
+            auto l = localized.find({key, name});
+            // If no installed localized component declares the value,
+            // it must not already exist: never erase an unexplained
+            // machine value or overwrite a translated name with English.
+            need(l == localized.end() ? !actual : (actual && *actual == l->second),
+                 "live media value does not match its localized owner");
+            impl->included_media_live_keys[c.identity].insert(S(machine) + key);
+            auto owner_key = owner_prefix + key + "\\" + name;
+            need(claim_paths.contains(owner_key), "missing media value owner declaration");
+            auto before = sw.read(owner_key, "Owners");
+            if (before) {
+                auto items = registry_multi_items(*before);
+                std::set<S> registered;
+                for (auto &b : items)
+                    need(registered.insert(folded(reg_text({1, b}))).second,
+                         "duplicate media resource owner");
+                auto required = checked;
+                required.insert("*");
+                need(registered == required, "changed existing included media owners");
+            } else {
+                // Admit a new shared claim only when this is the signed
+                // transition that introduced the category in ks.inf.
+                need(!prior_media.values.contains({key, name}) && !sw.has_key(owner_key),
+                     "missing media claim from predecessor or conflicting owner key");
+            }
+            impl->included_media_claims[c.identity].emplace(owner_key, before.value_or(owners));
+        }
+    }
+}
+
+void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> dictionary) {
+    std::set<S> localized;
+    for (const auto &edge : c.dependencies) {
+        if (!edge.localized_family || c.stack_member || !c.driver_inf.empty())
+            continue;
+        impl->select_control();
+        char set[16];
+        snprintf(set, sizeof set, "ControlSet%03u", impl->control);
+        const S mui = S(set) + "\\Control\\MUI\\UILanguages";
+        auto &system = impl->state("SYSTEM").edit;
+        auto langs = system.children(mui);
+        need(!langs.empty() && langs.size() <= 128, "invalid installed UI language list");
+        const auto &software = impl->state("SOFTWARE").edit;
+        for (const auto &language : langs) {
+            const auto &request = *edge.localized_family;
+            auto second = request.version.find('.', request.version.find('.') + 1);
+            need(second != S::npos, "invalid resource version branch");
+            const auto branch = request.version.substr(0, second);
+            std::set<S> visited;
+            S culture = folded(language);
+            for (;;) {
+                need(!culture.empty() && culture.size() <= 85 &&
+                         culture.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") == S::npos &&
+                         visited.size() < 8 && visited.insert(culture).second,
+                     "invalid UI language fallback chain");
+                std::optional<S> winner;
+                // versionScope is an optional manifest predicate. A missing
+                // scope can resolve to the installed nonSxS family, but must
+                // not conflate two distinct registered winners.
+                std::vector<S> scopes{request.scope};
+                if (request.scope.empty())
+                    scopes.push_back("nonSxS");
+                for (const auto &scope : scopes) {
+                    auto id = request;
+                    id.language = culture;
+                    id.scope = scope;
+                    S group = "Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners\\" +
+                              id.family_name() + "\\" + branch;
+                    auto selected = software.read(group, "");
+                    if (!selected)
+                        continue;
+                    id.version = ascii_sz(selected);
+                    need(id.version.starts_with(branch + ".") && id.version.size() <= 32 &&
+                             id.version.find_first_not_of("0123456789.") == S::npos &&
+                             std::count(id.version.begin(), id.version.end(), '.') == 3 &&
+                             software.read(group, id.version) == HiveValue{3, {1}},
+                         "unregistered localized resource winner");
+                    need(!winner, "ambiguous localized resource scope");
+                    winner = id.store_name();
+                }
+                if (winner) {
+                    localized.insert(*winner);
+                    break;
+                }
+                auto fallback = system.read(mui + "\\" + culture, "DefaultFallback");
+                if (!fallback || fallback->type != 1)
+                    throw std::runtime_error("resource winner missing for " + request.name + " / " +
+                                             culture);
+                culture = folded(reg_text(*fallback));
+            }
+        }
+    }
+    if (!localized.empty())
+        verify_registered_components([&](const S &path) { return impl->disk.read(path, 256U << 20); },
+                                     localized, dictionary);
+    if (!c.transform_versions.empty()) {
+        auto prior = impl->previous_winners.find(c.identity);
+        need(prior != impl->previous_winners.end(),
+             "new transform declaration has no installed predecessor");
+        auto old = c.assembly;
+        old.version = prior->second;
+        auto stem = old.store_name();
+        verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
+                                     dictionary);
+        auto manifest = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
+        if (manifest.size() >= 4 && !memcmp(manifest.data(), "DCM\1", 4))
+            manifest = decode_manifest(dictionary, manifest);
+        need(installed_transform_markers(manifest) == c.transform_versions,
+             "changed CSI transform needs execution");
+        const auto &h = impl->state("COMPONENTS").edit;
+        for (const auto &[id, version] : c.transform_versions) {
+            auto key = "DerivedData\\TransformSettingsVersion\\" + id;
+            if (h.has_key(key))
+                need(h.read(key, "SettingsVersion") == reg_dword(version),
+                     "existing CSI transform state differs");
+        }
+    }
+    std::vector<RegisteredTask> feature_predecessor;
+    verify_bindings(c, true, dictionary, &feature_predecessor);
+    if (!c.services.empty() || !c.service_groups.empty()) {
+        impl->select_control();
+        char control[24];
+        snprintf(control, sizeof control, "ControlSet%03u", impl->control);
+        auto &sys = impl->state("SYSTEM").edit;
+        auto &sw = impl->state("SOFTWARE").edit;
+        std::set<S> previous_services;
+        for (const auto &svc : c.services)
+            if (sys.has_key(S(control) + "\\Services\\" + svc.name))
+                previous_services.insert(folded(svc.name));
+        for (const auto &svc : c.services) {
+            S key = S(control) + "\\Services\\" + svc.name;
+            const bool existed = sys.has_key(key);
+            const auto previous_type = sys.read(key, "Type");
+            if (svc.type == 0x60) {
+                need(existed && previous_type == reg_dword(0x60) && svc.account.empty() &&
+                         c.inherited_xml.contains("memberships") && !sys.read(key,"ObjectName") &&
+                         !sys.read(key,"UserServiceFlags"),
+                     "unsupported existing per-user service template");
+                auto prefix = folded(svc.name) + "_";
+                for (const auto &name : sys.children(S(control)+"\\Services"))
+                    need(!folded(name).starts_with(prefix), "per-user service instance needs rebinding");
+            }
+            if(!svc.protected_executable.empty()){
+                auto path=sys.read(key,"ImagePath");
+                need(existed && c.inherited_xml.contains("memberships") && previous_type==reg_dword(svc.type) &&
+                     sys.read(key,"LaunchProtected")==reg_dword(2) && path && path->type==2 &&
+                     folded(reg_text(*path))==folded(svc.command) && sys.read(key,"ObjectName")==reg_string(svc.account),
+                     "installed Windows-light service protection or executable differs");
+            }
+            if (!svc.alias.empty())
+                need(existed && sys.read(key, "Alias") == reg_string(svc.alias) &&
+                         !sys.has_key(S(control) + "\\Services\\" + svc.alias),
+                     "ambiguous or changed SCM alias");
+            need(existed || !svc.descriptor.empty(), "new service has no explicit security policy");
+            bool driver = svc.type == 1 || svc.type == 2;
+            if (svc.paired_display_driver) {
+                auto first = S(control) + "\\Services\\" + svc.group_sibling;
+                need(existed && c.inherited_xml.contains("memberships") && svc.tag &&
+                         previous_services.contains(folded(svc.group_sibling)) &&
+                         sys.read(first, "Type") == reg_dword(1) &&
+                         sys.read(first, "Start") == reg_dword(0) &&
+                         sys.read(first, "Group") == reg_string(svc.group) &&
+                         sys.read(first, "Tag") == reg_dword(*svc.tag) &&
+                         sys.read(key, "Type") == reg_dword(1) &&
+                         sys.read(key, "Start") == reg_dword(3) &&
+                         sys.read(key, "ImagePath") == HiveValue{2, reg_utf16(svc.command)},
+                     "display miniport and kernel service no longer share the registered boot group");
+                auto order = sys.read(S(control) + "\\Control\\GroupOrderList", svc.group);
+                need(order && order->type == 3 && order->bytes.size() >= 8 &&
+                         order->bytes.size() % 4 == 0,
+                     "missing Video Init driver tag order");
+                auto count = number(HiveValue{4, {order->bytes.begin(), order->bytes.begin() + 4}});
+                need(count > 0 && count <= 65535 && order->bytes.size() == 4 + size_t(count) * 4,
+                     "invalid Video Init tag count");
+                std::set<uint32_t> tags;
+                for (size_t i = 4; i < order->bytes.size(); i += 4) {
+                    auto n =
+                        number(HiveValue{4, {order->bytes.begin() + i, order->bytes.begin() + i + 4}});
+                    need(n && tags.insert(n).second, "invalid duplicate Video Init tag");
+                }
+                need(tags.contains(*svc.tag), "missing shared display-driver tag");
+            }
+            if (svc.tag && svc.group.empty()) {
+                // SCM retains the tag on its demand-start alias even though
+                // there is no load-order group. Never allocate a new tag here.
+                need(existed && svc.type == 1 && svc.start == 3 && svc.dependencies.size() == 1 &&
+                         c.inherited_xml.contains("memberships") && !sys.read(key, "Group") &&
+                         sys.read(key, "Tag") == reg_dword(*svc.tag) &&
+                         sys.read(key, "Type") == reg_dword(1) &&
+                         sys.read(key, "Start") == reg_dword(3) &&
+                         sys.read(key, "ImagePath") == HiveValue{2, reg_utf16(svc.command)},
+                     "unregistered group-less driver tag");
+                auto peer = S(control) + "\\Services\\" + svc.dependencies.front();
+                need(previous_services.contains(folded(svc.dependencies.front())) &&
+                         sys.read(peer, "Type") == reg_dword(1) &&
+                         sys.read(peer, "Tag") == reg_dword(*svc.tag) &&
+                         sys.read(peer, "ImagePath") == HiveValue{2, reg_utf16(svc.command)},
+                     "group-less service tag has no installed driver dependency");
+            }
+            if (svc.default_driver_path) {
+                need(existed && sys.read(key, "Type") == reg_dword(svc.type) &&
+                         sys.read(key, "Start") == reg_dword(svc.start) &&
+                         sys.read(key, "ErrorControl") == reg_dword(svc.error) &&
+                         sys.read(key, "Group") == reg_string(svc.group) &&
+                         !sys.read(key, "ImagePath") &&
+                         (svc.display.empty()
+                              ? !sys.read(key, "DisplayName")
+                              : sys.read(key, "DisplayName") == reg_string(svc.display)) &&
+                         !sys.read(key, "ObjectName") && c.inherited_xml.contains("memberships"),
+                     "default filesystem driver registration differs from predecessor");
+                if (!svc.dependencies.empty()) {
+                    Bytes deps;
+                    for (const auto &dependency : svc.dependencies) {
+                        auto text = reg_utf16(dependency);
+                        deps.insert(deps.end(), text.begin(), text.end());
+                    }
+                    deps.resize(deps.size() + 2);
+                    need(sys.read(key, "DependOnService") == HiveValue{7, deps} && !sys.read(key, "Tag"),
+                         "default filesystem filter dependencies or tag differ");
+                }
+                continue;
+            }
+            if (svc.retained_unnamed_driver) {
+                // The signed service entry has only five SCM values. In
+                // particular Windows does not allocate a tag or display name.
+                need(existed && c.inherited_xml.contains("memberships") &&
+                         previous_type == reg_dword(svc.type) &&
+                         sys.read(key, "Start") == reg_dword(svc.start) &&
+                         sys.read(key, "Group") == reg_string(svc.group) &&
+                         sys.read(key, "ErrorControl") == reg_dword(svc.error) &&
+                         sys.read(key, "ImagePath") == HiveValue{2, reg_utf16(svc.command)} &&
+                         !sys.read(key, "Tag") && !sys.read(key, "DisplayName") &&
+                         !sys.read(key, "ObjectName"),
+                     "retained filesystem driver differs from signed registration");
+                continue;
+            }
+            if (svc.verify_existing_service) {
+                Bytes deps;
+                for (const auto &dep : svc.dependencies) {
+                    auto item = reg_utf16(dep);
+                    deps.insert(deps.end(), item.begin(), item.end());
+                }
+                if (!deps.empty())
+                    deps.resize(deps.size() + 2);
+                need(existed && sys.read(key, "Type") == reg_dword(svc.type) &&
+                         sys.read(key, "Start") == reg_dword(svc.start) &&
+                         sys.read(key, "ErrorControl") == reg_dword(svc.error) &&
+                         sys.read(key, "ImagePath") == HiveValue{2, reg_utf16(svc.command)} &&
+                         sys.read(key, "ObjectName") == reg_string(svc.account) &&
+                         sys.read(key, "DisplayName") == reg_string(svc.display) &&
+                         (svc.description.empty() ||
+                          sys.read(key, "Description") == reg_string(svc.description)) &&
+                         (svc.group.empty() || sys.read(key, "Group") == reg_string(svc.group)) &&
+                         (deps.empty() || sys.read(key, "DependOnService") == HiveValue{7, deps}),
+                     "legacy service does not match existing SCM registration");
+                continue;
+            }
+            if (svc.inherited_driver) {
+                auto group = sys.read(key, "Group"), path = sys.read(key, "ImagePath");
+                need(driver && sys.read(key, "Type") == reg_dword(svc.type) &&
+                         sys.read(key, "Start") == reg_dword(svc.start) && group && group->type == 1 &&
+                         folded(reg_text(*group)) == folded(svc.group) && path && path->type == 2 &&
+                         folded(reg_text(*path)) == folded(svc.command),
+                     "legacy driver membership does not match existing SCM registration");
+            }
+            if (svc.async_start)
+                need(sys.has_key(key) && sys.read(key, "Type") == reg_dword(svc.type) &&
+                         sys.read(key, "Start") == reg_dword(svc.start) &&
+                         sys.read(key, "ImagePath") == HiveValue{2, reg_utf16(svc.command)},
+                     "live service start would require a new running driver");
+            if (!svc.group.empty()) {
+                auto order = sys.read(S(control) + "\\Control\\ServiceGroupOrder", "List");
+                need(order.has_value(), "missing service load order");
+                auto groups = registry_multi_items(*order);
+                bool ordered = std::any_of(groups.begin(), groups.end(), [&](const auto &b) {
+                    return folded(reg_text({1, b})) == folded(svc.group);
+                });
+                auto prior_group = sys.read(key, "Group");
+                bool unchanged = prior_group && prior_group->type == 1 &&
+                                 folded(reg_text(*prior_group)) == folded(svc.group);
+                auto tag_order = sys.read(S(control) + "\\Control\\GroupOrderList", svc.group);
+                // The existing Core boot group has neither a global ordinal
+                // nor a tag-order vector on a clean image. Keep its assigned
+                // tag only when the signed predecessor and live boot binding
+                // agree; a new driver cannot use this path.
+                const bool retained_boot =
+                    !ordered && !tag_order && unchanged && existed && svc.type == 1 && svc.start == 0 &&
+                    svc.tag && c.inherited_xml.contains("memberships") &&
+                    sys.read(key, "Tag") == reg_dword(*svc.tag) &&
+                    sys.read(key, "Type") == reg_dword(svc.type) &&
+                    sys.read(key, "Start") == reg_dword(0) &&
+                    sys.read(key, "ImagePath") == HiveValue{2, reg_utf16(svc.command)};
+                if ((!ordered || svc.tag) && !retained_boot) {
+                    // Some existing SCM groups have per-driver tag order but
+                    // are not in the global service group ordering list.
+                    const auto &order = tag_order;
+                    bool shared = false;
+                    if (!existed && previous_services.contains(folded(svc.group_sibling)) &&
+                        svc.type == 1 && svc.start == 3 && !svc.tag) {
+                        auto sibling = S(control) + "\\Services\\" + svc.group_sibling;
+                        shared = sys.read(sibling, "Group") == reg_string(svc.group) &&
+                                 sys.read(sibling, "Type") == reg_dword(1) &&
+                                 sys.read(sibling, "Start") == reg_dword(3) && !sys.read(sibling, "Tag");
+                    }
+                    if ((!unchanged && !shared) || !order || order->type != 3 ||
+                        order->bytes.size() < 4 || order->bytes.size() % 4)
+                        throw std::runtime_error("unknown driver service group: " + svc.name + " / " +
+                                                 svc.group);
+                    const auto &b = order->bytes;
+                    auto word = [&](size_t pos) {
+                        return b[pos] | uint32_t(b[pos + 1]) << 8 | uint32_t(b[pos + 2]) << 16 |
+                               uint32_t(b[pos + 3]) << 24;
+                    };
+                    auto n = word(0);
+                    need(n <= 65535 && b.size() == 4 + size_t(n) * 4, "invalid driver tag count");
+                    std::set<uint32_t> sorted_tags;
+                    for (size_t i = 1; i <= n; i++) {
+                        auto v = word(4 * i);
+                        need(v && sorted_tags.insert(v).second, "invalid driver tag order");
+                    }
+                }
+                if (svc.tag)
+                    need(sys.read(key, "Tag") == reg_dword(*svc.tag) && unchanged,
+                         "driver requires a new load-order tag assignment");
+                sys.set(key, "Group", reg_string(svc.group));
+            }
+
+            sys.set(key, "Type", reg_dword(svc.type));
+            sys.set(key, "ErrorControl", reg_dword(svc.error));
+            bool policy =
+                std::any_of(c.registry_policies.begin(), c.registry_policies.end(), [&](const auto &p) {
+                    return folded(p.key) == "hkey_local_machine\\system\\currentcontrolset\\services\\" +
+                                                folded(svc.name) &&
+                           folded(p.name) == "start";
+                });
+            bool retain_start = false;
+            if ((policy || c.wcm) && existed) {
+                auto configured = sys.read(key, "Start");
+                if (configured && *configured != reg_dword(svc.start)) {
+                    // The edition can override an unchanged service default.
+                    // Keep its target-specific setting only when both the
+                    // prior service and its explicit override contract match.
+                    auto winner = impl->previous_winners.find(c.identity);
+                    need(policy && !driver && svc.start >= 2 && number(configured) >= 2 &&
+                             number(configured) <= 4 && c.inherited_xml.contains("memberships") &&
+                             winner != impl->previous_winners.end() &&
+                             previous_type == reg_dword(svc.type) &&
+                             sys.read(key, "ImagePath") == HiveValue{2, reg_utf16(svc.command)},
+                         "service has a configured WCM start override");
+                    auto prior = c.assembly;
+                    prior.version = winner->second;
+                    auto stem = prior.store_name();
+                    verify_registered_components(
+                        [&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem}, dictionary);
+                    auto old =
+                        impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
+                    if (old.size() >= 4 && !memcmp(old.data(), "DCM\1", 4))
+                        old = decode_manifest(dictionary, old);
+                    need(
+                        manifest_declares_override(
+                            old, {"HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\" + svc.name,
+                                  "Start", "REG_DWORD"}),
+                        "service start was not overridable in its predecessor");
+                    retain_start = true;
+                }
+            }
+            if (!retain_start)
+                sys.set(key, "Start", reg_dword(svc.start));
+            sys.set(key, "ImagePath", {2, reg_utf16(svc.command)});
+            if (!svc.account.empty())
+                sys.set(key, "ObjectName", reg_string(svc.account));
+            else
+                need((driver || svc.type == 0x60) && !sys.read(key, "ObjectName"),
+                     "unexpected account on driver or per-user service template");
+            if (!svc.display.empty())
+                sys.set(key, "DisplayName", reg_string(svc.display));
+            else
+                need(existed && driver && svc.tag && svc.start == 0 && !sys.read(key, "DisplayName"),
+                     "unexpected display name on existing boot driver");
+            if (!svc.description.empty())
+                sys.set(key, "Description", reg_string(svc.description));
+            if (svc.sid)
+                sys.set(key, "ServiceSidType", reg_dword(*svc.sid));
+            if (!svc.dependencies.empty()) {
+                Bytes names;
+                for (const auto &dep : svc.dependencies) {
+                    auto n = reg_utf16(dep);
+                    names.insert(names.end(), n.begin(), n.end());
+                }
+                names.resize(names.size() + 2);
+                sys.set(key, "DependOnService", {7, std::move(names)});
+            }
+            if (svc.recovery_on_non_crash)
+                sys.set(key, "FailureActionsOnNonCrashFailures", reg_dword(*svc.recovery_on_non_crash));
+            if (!svc.privileges.empty()) {
+                Bytes encoded;
+                for (auto &p : svc.privileges) {
+                    auto raw = reg_utf16(p);
+                    encoded.insert(encoded.end(), raw.begin(), raw.end());
+                }
+                encoded.resize(encoded.size() + 2);
+                sys.set(key, "RequiredPrivileges", {7, std::move(encoded)});
+            }
+            if (!svc.triggers.empty()) {
+                S root = key + "\\TriggerInfo";
+                auto existing = sys.children(root);
+                need(existing.empty() || existing.size() == svc.triggers.size(),
+                     "additional existing service triggers");
+                for (size_t i = 0; i < svc.triggers.size(); i++) {
+                    auto loc = root + "\\" + std::to_string(i);
+                    auto &tr = svc.triggers[i];
+                    if (!svc.alias.empty()) {
+                        need(!existing.empty() && sys.read(loc, "Type") == reg_dword(tr.type) &&
+                                 sys.read(loc, "Action") == reg_dword(tr.action) &&
+                                 sys.read(loc, "GUID") == HiveValue{3, tr.subtype} &&
+                                 (!tr.data_type ||
+                                  (sys.read(loc, "DataType0") == reg_dword(tr.data_type) &&
+                                   sys.read(loc, "Data0") == HiveValue{3, tr.data})),
+                             "registered alias service trigger differs from signed predecessor");
+                    }
+                    if (!existing.empty()) {
+                        std::set<S> names;
+                        for (const auto &n : sys.values(loc))
+                            names.insert(folded(n));
+                        std::set<S> expected{"action", "guid", "type"};
+                        if (tr.data_type) {
+                            expected.insert("data0");
+                            expected.insert("datatype0");
+                        }
+                        need(sys.has_key(loc) && sys.children(loc).empty() && names == expected,
+                             "unsupported existing service trigger");
+                    }
+                    sys.set(loc, "Type", reg_dword(tr.type));
+                    sys.set(loc, "Action", reg_dword(tr.action));
+                    if (tr.data_type) {
+                        sys.set(loc, "DataType0", reg_dword(tr.data_type));
+                        sys.set(loc, "Data0", {3, tr.data});
+                    }
+                    sys.set(loc, "GUID", {3, tr.subtype});
+                }
+            }
+            if (svc.reset) {
+                Bytes data;
+                auto dw = [&](uint32_t v) {
+                    for (unsigned i = 0; i < 4; i++)
+                        data.push_back(v >> (8 * i));
+                };
+                dw(*svc.reset);
+                dw(0);
+                dw(0);
+                dw(svc.recovery.size());
+                dw(20);
+                for (auto [type, delay] : svc.recovery) {
+                    dw(type);
+                    dw(delay);
+                }
+                if (svc.inherited_recovery_defaults)
+                    need(existed && sys.read(key, "FailureActions") == HiveValue{3, data},
+                         "installed no-action recovery policy differs from the signed default");
+                else
+                    sys.set(key, "FailureActions", {3, std::move(data)});
+            }
+            if (!svc.descriptor.empty()) {
+                auto def = c.file_sddl.find(svc.descriptor);
+                need(def != c.file_sddl.end(), "missing service security descriptor definition");
+                auto path = key + "\\Security";
+                auto old = sys.read(path, "Security");
+                if (old)
+                    need(old->type == 3, "wrong service security value type");
+                S policy = def->second;
+                if (svc.verify_legacy_acl) {
+                    auto pos = policy.find("((A;");
+                    need(existed && old && old->type == 3 && pos != S::npos &&
+                             policy.find("((", pos + 1) == S::npos,
+                         "unresolved legacy service ACL");
+                    policy.erase(pos, 1);
+                    need(same_file_security(old->bytes, service_security_descriptor(policy, old->bytes)),
+                         "installed service ACL differs from its legacy declaration");
+                    continue;
+                }
+                // SCM creates an on-demand kernel service as LocalSystem.
+                // Only supply the creator's owner/group when both access
+                // lists are explicit; never borrow another service's ACL.
+                if (!existed && !old && svc.type == 1 && svc.start == 3 && !svc.tag &&
+                    policy.starts_with("D:") && policy.find("S:") != S::npos &&
+                    policy.find("O:") == S::npos && policy.find("G:") == S::npos)
+                    policy = "O:SYG:SY" + policy;
+                auto sd = service_security_descriptor(policy, old ? std::span<const uint8_t>(old->bytes)
+                                                                  : std::span<const uint8_t>{});
+                if (!old || old->type != 3 || !same_file_security(old->bytes, sd))
+                    sys.set(path, "Security", {3, std::move(sd)});
+            }
+        }
+        for (const auto &g : c.service_groups)
+            append_svchost_members(sw, g.group, {g.service});
+    }
+    if (c.wcm) {
+        auto &schema = impl->state("SCHEMA").edit;
+        const auto &id = c.assembly;
+        need(id.type.empty() && id.type_name.empty() && !id.language.empty() && !id.scope.empty(),
+             "unsupported WCM assembly identity");
+        const S wcm_arch = id.arch == "arm64.x86" ? "x86" : id.arch;
+        const S pre = "wcm://" + id.name + "?version=",
+                post = "&language=" + id.language + "&processorArchitecture=" + wcm_arch +
+                       "&publicKeyToken=" + id.token + "&versionScope=" + id.scope + "&scope=allUsers";
+        S before, version;
+        for (const auto &k : schema.children("")) {
+            if (k.size() <= pre.size() + post.size() || !folded(k).starts_with(folded(pre)) ||
+                !folded(k).ends_with(folded(post)))
+                continue;
+            need(before.empty(), "ambiguous registered WCM family");
+            before = k;
+            version = k.substr(pre.size(), k.size() - pre.size() - post.size());
+        }
+        need(!before.empty() && version.size() <= 32 &&
+                 std::count(version.begin(), version.end(), '.') == 3 &&
+                 version.find_first_not_of("0123456789.") == S::npos,
+             "no matching compiled WCM predecessor");
+        S meta = before + "\\metadata";
+        constexpr uint32_t string_type = 0x1000000c;
+        auto value = [&](const S &key, const S &name, const S &expected) {
+            return schema.read(key, name) == HiveValue{string_type, reg_utf16(expected)};
+        };
+        need(value(meta, "@version", version) && value(meta, "@_targetNamespace", c.wcm->name_space) &&
+                 value(meta, "@publicKeyToken", id.token) && value(meta, "@language", id.language) &&
+                 value(meta, "@processorArchitecture", wcm_arch),
+             "inconsistent compiled WCM identity");
+        std::optional<WcmContract> contract;
+        std::set<S> added;
+        auto elements_list = [](const WcmContract &def) {
+            Bytes list;
+            for (const auto &b : def.bindings) {
+                auto text = reg_utf16(b.name);
+                list.insert(list.end(), text.begin(), text.end());
+            }
+            list.resize(list.size() + 2);
+            return HiveValue{0x1000800c, std::move(list)};
+        };
+        auto string_fields = [&](const WcmBinding &b, const S &def) {
+            const uint32_t str = 0x1000000c;
+            return std::map<S, HiveValue>{{"@xsd:type", {str, reg_utf16(b.xsd_type)}},
+                                          {"@_type", {0x10000005, {12, 0, 0, 0}}},
+                                          {"@default", {str, reg_utf16(def)}},
+                                          {"@legacyType", {str, reg_utf16(b.legacy_type)}},
+                                          {"@handler", {str, reg_utf16(b.handler)}},
+                                          {"@scope", {str, reg_utf16(b.scope)}},
+                                          {"@subScope", {str, reg_utf16(b.sub_scope)}}};
+        };
+        std::map<S, Bytes> sibling_security;
+        if (version != id.version) {
+            auto old = id;
+            old.version = version;
+            auto stem = old.store_name();
+            verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); },
+                                         {stem}, dictionary);
+            auto raw = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
+            if (raw.size() >= 4 && !memcmp(raw.data(), "DCM\1", 4))
+                raw = decode_manifest(dictionary, raw);
+            contract = installed_wcm_contract(raw);
+            need(contract.has_value(), "unsupported registered WCM predecessor");
+            if (!c.wcm->flat_settings.empty() || !contract->flat_settings.empty())
+                need(contract->digest == c.wcm->digest &&
+                         contract->flat_settings == c.wcm->flat_settings &&
+                         contract->integer_enumerations == c.wcm->integer_enumerations,
+                     "a flat WCM registry schema changed and requires compilation");
+            if (contract->structural_digest != c.wcm->structural_digest) {
+                auto incoming = c.stored_manifest;
+                if (incoming.size() >= 4 && !memcmp(incoming.data(), "DCM\1", 4))
+                    incoming = decode_manifest(dictionary, incoming);
+                added = added_wcm_strings(incoming, id, *contract);
+                auto children = schema.children(meta + "\\elements");
+                std::set<S> present;
+                for (const auto &name : children)
+                    present.insert(folded(name));
+                std::set<S> declared;
+                for (const auto &b : contract->bindings)
+                    declared.insert(folded(b.name));
+                need(present == declared &&
+                         schema.read(meta, "@_elementsList") == elements_list(*contract),
+                     "registered WCM element inventory differs from signed predecessor");
+            }
+        }
+        if (c.wcm->bindings.empty())
+            need(schema.has_key(meta + "\\elements") && schema.children(meta + "\\elements").empty(),
+                 "an empty WCM declaration has registered elements");
+        if (!c.wcm->integer_enumerations.empty()) {
+            const auto &enums = c.wcm->integer_enumerations;
+            auto types = meta + "\\simpleTypes";
+            need(enums.size() == 1 && schema.children(types).size() == 1,
+                 "unexpected compiled WCM integer types");
+            auto &[name, members] = *enums.begin();
+            auto list = reg_utf16(name);
+            list.resize(list.size() + 2);
+            auto type = types + "\\" + name, restriction = type + "\\restriction",
+                 rows = restriction + "\\enumeration";
+            need(schema.read(meta, "@_simpleTypesList") == HiveValue{0x1000800c, list} &&
+                     schema.values(type).size() == 3 && schema.children(type).size() == 1 &&
+                     schema.read(type, "@_type") == HiveValue{0x10000005, reg_dword(0x2006).bytes} &&
+                     schema.read(type, "@_hint") == HiveValue{0x10000006, reg_dword(2).bytes} &&
+                     value(type, "@xsd:type", "xsd:integer") && schema.values(restriction).empty() &&
+                     schema.children(restriction).size() == 1 && schema.children(rows).empty() &&
+                     schema.values(rows).size() == 1 && schema.read(rows, "") == members,
+                 "compiled WCM integer enumeration differs from signed declaration");
+        }
+        if (!c.wcm->flat_settings.empty()) {
+            auto els = meta + "\\elements";
+            need(schema.children(els).size() == c.wcm->flat_settings.size() &&
+                     schema.read(meta, "@_elementsList") == elements_list(*c.wcm),
+                 "flat WCM element list differs");
+            for (const auto &[name, fields] : c.wcm->flat_settings) {
+                auto path = els + "\\" + name;
+                need(schema.has_key(path) && schema.children(path).empty() &&
+                         schema.values(path).size() == fields.size(),
+                     "flat WCM field inventory differs");
+                for (const auto &[key, expected] : fields) {
+                    if (schema.read(path, key) != expected)
+                        throw std::runtime_error("flat WCM value differs: " + name + "/" + key);
+                    if (key == "@accessControl")
+                        need(c.file_sddl.contains(reg_text({1, expected.bytes})),
+                             "unresolved flat WCM access control");
+                }
+            }
+        }
+        for (const auto &b : c.wcm->bindings) {
+            auto path = meta + "\\elements\\" + b.name;
+            if (added.contains(b.name)) {
+                need(!schema.has_key(path), "new WCM string already has an unrelated registration");
+                const auto &def = c.wcm->plain_strings.at(b.name);
+                need(!def.empty(), "new WCM string is not a literal");
+                // The previous compiled schema must contain the same binding
+                // shape and handler. Verify each field before reusing the
+                // sibling's security, independently of allocated hive cells.
+                auto sibling = std::find_if(
+                    contract->bindings.begin(), contract->bindings.end(), [&](const auto &v) {
+                        return contract->plain_strings.contains(v.name) && v.handler == b.handler;
+                    });
+                need(sibling != contract->bindings.end(), "no compiled prototype for WCM string");
+                auto from = meta + "\\elements\\" + sibling->name;
+                auto fields = string_fields(*sibling, contract->plain_strings.at(sibling->name));
+                need(schema.children(from).empty() && schema.values(from).size() == fields.size(),
+                     "unexpected WCM string metadata");
+                for (const auto &[field, value] : fields)
+                    need(schema.read(from, field) == value, "WCM string prototype differs");
+                sibling_security.emplace(b.name, schema.security(from));
+                continue;
+            }
+            for (const auto &[field, expected] :
+                 std::initializer_list<std::pair<std::string_view, const S &>>{
+                     {"@handler", b.handler},
+                     {"@scope", b.scope},
+                     {"@xsd:type", b.xsd_type},
+                     {"@legacyName", b.legacy_name},
+                     {"@legacyType", b.legacy_type},
+                     {"@subScope", b.sub_scope},
+                     {"@passes", b.passes}}) {
+                auto registered = schema.read(path, S(field));
+                // A present, empty legacyName binds the unnamed registry
+                // value; omitting it instead uses the WCM element's name.
+                bool present = !expected.empty() || (field == "@legacyName" && b.legacy_name_present);
+                if (present ? registered != HiveValue{string_type, reg_utf16(expected)}
+                            : registered.has_value())
+                    throw std::runtime_error("compiled WCM binding differs: " + id.name + "/" + b.name +
+                                             "/" + S(field));
+            }
+            if (auto i = c.wcm->binary_defaults.find(b.name); i != c.wcm->binary_defaults.end()) {
+                const auto &[descriptor, bytes] = i->second;
+                need(c.file_sddl.contains(descriptor) && value(path, "@accessControl", descriptor) &&
+                         schema.read(path, "@_type") == HiveValue{0x10000005, {1, 0x81, 0, 0}} &&
+                         schema.read(path, "@default") == HiveValue{0x10008101, bytes},
+                     "compiled WCM binary default or policy descriptor differs");
+            }
+            if (b.visible_machine_setting) {
+                auto type = reg_dword(b.xsd_type == "wcm:multiString" ? 0xa00c
+                                      : b.xsd_type == "xsd:boolean"   ? 11
+                                      : b.xsd_type == "xsd:string"    ? 12
+                                                                      : 5);
+                type.type = 0x10000005;
+                need(schema.read(path, "@_type") == type &&
+                         schema.read(path, "@visible") ==
+                             HiveValue{0x1000000b, {static_cast<uint8_t>(b.setting_visible)}} &&
+                         schema.read(path, "@dataOnly") == HiveValue{0x1000000b, {1}} &&
+                         (b.data_default.has_value() || !schema.read(path, "@default")),
+                     "compiled machine setting type, visibility or default differs");
+                const auto &prior = contract ? contract->deprecations : c.wcm->deprecations;
+                auto it = prior.find(b.name);
+                need(it == prior.end() ? !schema.read(path, "@deprecated")
+                                       : value(path, "@deprecated", it->second),
+                     "compiled WCM deprecation differs from its registered manifest");
+            }
+            if (b.hidden_user_tree)
+                need(schema.read(path, "@visible") == HiveValue{0x1000000b, {0}} &&
+                         schema.read(path, "@_type") == HiveValue{0x10000005, {12, 0, 0, 0}} &&
+                         !schema.read(path, "@dataOnly") && !schema.read(path, "@default"),
+                     "compiled per-user tree differs from its signed definition");
+            if (b.string_default)
+                need(schema.read(path, "@dataOnly") == HiveValue{0x1000000b, {1}} &&
+                         value(path, "@default", *b.string_default),
+                     "compiled WCM string default differs");
+            if (b.data_default) {
+                auto encoded = reg_dword(*b.data_default);
+                encoded.type = 0x10000005;
+                need(schema.read(path, "@dataOnly") == HiveValue{0x1000000b, {1}} &&
+                         schema.read(path, "@default") == encoded,
+                     "compiled WCM data-only default differs");
+            }
+        }
+        if (version != id.version) {
+            std::map<std::pair<S, S>, S> revised;
+            if (contract->digest != c.wcm->digest) {
+                auto compare = [&](const S &field, const auto &prior, const auto &next) {
+                    need(prior.size() == next.size(), "changed WCM literal field set needs compilation");
+                    for (const auto &[name, literal] : next) {
+                        auto it = prior.find(name);
+                        need(it != prior.end(), "missing predecessor WCM literal");
+                        if (it->second == literal)
+                            continue;
+                        need(value(meta + "\\elements\\" + name, field, it->second),
+                             "compiled WCM text differs from predecessor");
+                        revised.emplace(std::make_pair(name, field), literal);
+                    }
+                };
+                compare("@description", contract->descriptions, c.wcm->descriptions);
+                compare("@displayName", contract->display_names, c.wcm->display_names);
+                // Deprecating a setting changes its schema annotation only;
+                // the configured machine value remains intact.
+                for (const auto &[name, _] : contract->deprecations)
+                    need(c.wcm->deprecations.contains(name), "removed WCM deprecation");
+                for (const auto &[name, reason] : c.wcm->deprecations) {
+                    auto old = contract->deprecations.find(name);
+                    if (old == contract->deprecations.end() || old->second != reason)
+                        revised[{name, "@deprecated"}] = reason;
+                }
+                need(!revised.empty() || !added.empty(), "unexplained WCM compiler input change");
+            }
+            auto after =
+                before.substr(0, pre.size()) + id.version + before.substr(pre.size() + version.size());
+            std::optional<S> builtin;
+            if (std::any_of(c.wcm->bindings.begin(), c.wcm->bindings.end(),
+                            [](const auto &b) { return b.xsd_type == "wcm:multiString"; })) {
+                auto &inventory = impl->state("COMPONENTS").edit;
+                auto version =
+                    ascii_sz(inventory.read("ServicingStackVersions", "LastWCPVersionToAccessStore"));
+                version = version.substr(0, version.find(' '));
+                need(version.size() <= 32 && version.find_first_not_of("0123456789.") == S::npos,
+                     "invalid WCM engine version");
+                const S branch =
+                    "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\Version";
+                const auto location =
+                    folded(ascii_sz(impl->state("SOFTWARE").edit.read(branch, version)));
+                const S prefix = "%systemroot%\\winsxs\\";
+                need(location.starts_with(prefix), "invalid registered WCM engine path");
+                auto native = location.substr(prefix.size());
+                need(native.starts_with("arm64_microsoft-windows-servicingstack_31bf3856ad364e35_" +
+                                        version + "_none_") &&
+                         native.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789.-_") == S::npos,
+                     "wrong WCM engine identity");
+                verify_registered_components([&](const S &k) { return impl->disk.read(k, 256U << 20); },
+                                             {native}, dictionary);
+                auto man =
+                    impl->disk.read("/Windows/WinSxS/Manifests/" + native + ".manifest", 32U << 20);
+                if (man.size() >= 4 && !memcmp(man.data(), "DCM\1", 4))
+                    man = decode_manifest(dictionary, man);
+                builtin = wcm_multistring_description(
+                    man, impl->disk.read("/Windows/WinSxS/" + native + "/WcmTypes.xsd", 2U << 20));
+                auto key = meta + "\\simpleTypes\\wcm:multiString";
+                need(value(key, "@xsd:type", "xsd:string") &&
+                         schema.read(key, "@_type") == HiveValue{0x10000005, {0x0c, 0xa0, 0, 0}},
+                     "incompatible compiled WCM multiString");
+            }
+            schema.move_wcm_schema(before, after);
+            schema.set(after + "\\metadata", "@version", {string_type, reg_utf16(id.version)});
+            if (!added.empty()) {
+                for (const auto &b : c.wcm->bindings)
+                    if (added.contains(b.name)) {
+                        auto path = after + "\\metadata\\elements\\" + b.name;
+                        schema.ensure(path);
+                        schema.set_security(path, sibling_security.at(b.name));
+                        for (const auto &[key, value] :
+                             string_fields(b, c.wcm->plain_strings.at(b.name)))
+                            schema.set(path, key, value);
+                    }
+                schema.set(after + "\\metadata", "@_elementsList", elements_list(*c.wcm));
+            }
+            for (const auto &[key, literal] : revised) {
+                auto path = after + "\\metadata\\elements\\" + key.first;
+                schema.set(path, key.second, {string_type, reg_utf16(literal)});
+                need(value(path, key.second, literal), "WCM text readback failed");
+            }
+            if (builtin)
+                schema.set(after + "\\metadata\\simpleTypes\\wcm:multiString", "@description",
+                           {string_type, reg_utf16(*builtin)});
+        }
+    }
+    if (c.registry.empty())
+        return;
+    const bool included_media = c.assembly.arch == "arm64" && c.driver_inf == "ks.inf";
+    const S driver_configs =
+                "driverdatabase\\driverpackages\\" + c.driver_repository + "\\configurations",
+            inf_registration = "driverdatabase\\driverinffiles\\" + c.driver_inf;
+    if (included_media)
+        prepare_included_media(c, dictionary);
+    const bool retained_configuration = included_media || prepare_media_consumer(c, dictionary);
+    const S descriptor_root = "driverdatabase\\driverpackages\\" + c.driver_repository + "\\descriptors",
+            strings_key = "driverdatabase\\driverpackages\\" + c.driver_repository + "\\strings";
+    const auto model_it = impl->selected_driver_models.find(c.identity);
+    const auto *model = model_it == impl->selected_driver_models.end() ? nullptr : &model_it->second;
+    const auto foreign = foreign_driver_keys(c, dictionary);
+    need(c.assembly.arch == "arm64" || c.assembly.arch == "amd64" || c.assembly.arch == "x86" ||
+             c.assembly.arch == "arm64.x86" || c.assembly.arch == "neutral",
+         "registry view needs WOW64 redirection");
+    for (const auto &a : c.registry) {
+        if (foreign.contains(folded(a.name)) ||
+            (included_media && impl->included_media_live_keys[c.identity].contains(folded(a.name))))
+            continue;
+        std::string path = a.name;
+        for (auto &c : path)
+            if (c >= 'A' && c <= 'Z')
+                c += 32;
+        if (path.starts_with("hkey_local_machine\\system\\currentcontrolset"))
+            impl->select_control();
+        auto target = machine_key_view(a.name, impl->control, c.assembly.arch);
+        if (retained_configuration && target.hive == "DRIVERS" &&
+            (folded(target.key) == driver_configs || folded(target.key).starts_with(driver_configs + "\\")))
+            continue; // The including devices own these sections, not the library INF.
+        if (retained_configuration && target.hive == "DRIVERS") {
+            auto path = folded(target.key);
+            if (path == descriptor_root || path.starts_with(descriptor_root + "\\")) {
+                if (!model || model->hardware.empty())
+                    continue;
+                if (path != descriptor_root &&
+                    !model->hardware.contains(path.substr(descriptor_root.size() + 1)))
+                    continue;
+            }
+            if (path == strings_key && (!model || model->strings.empty()))
+                continue;
+        }
+        auto &edit = impl->state(target.hive).edit;
+        need(++impl->keys <= 200000, "excessive registry keys");
+        if (a.disable_recurse)
+            edit.require_disable_recurse(target.key);
+        if (a.require_existing_owner || a.retain_local_admin_acl || a.retain_offline_dacl)
+            need(edit.has_key(target.key), "missing previously owned CSI registry key");
+        if (!edit.has_key(target.key) && a.security.empty() && !a.entries.empty() &&
+            std::all_of(a.entries.begin(), a.entries.end(),
+                        [](const auto &v) { return v.mutable_default; }))
+            continue;
+        edit.ensure(target.key);
+        if (!a.security.empty()) {
+            auto def = c.file_sddl.find(a.security);
+            need(def != c.file_sddl.end() && !def->second.empty(),
+                 "unresolved registry security descriptor");
+            if (a.retain_offline_dacl)
+                need(matches_protected_registry_dacl(def->second, edit.security(target.key)),
+                     "protected offline registry DACL differs from its signed declaration");
+            else if (a.retain_local_admin_acl)
+                need(matches_existing_local_admin_dacl(def->second, edit.security(target.key)),
+                     "existing machine-relative Administrator DACL differs from the signed predecessor");
+            else if (def->second != "(inherit)")
+                edit.set_security(target.key,
+                                  registry_security_descriptor(def->second, edit.security(target.key)));
+        }
+        for (const auto &v : a.entries) {
+            if (retained_configuration && target.hive == "DRIVERS" && folded(target.key) == inf_registration &&
+                folded(v.name) == "configurations")
+                continue;
+            if (model && target.hive == "DRIVERS" && folded(target.key) == strings_key &&
+                !model->strings.contains(folded(v.name)))
+                continue;
+            need(++impl->entries <= 1000000, "excessive registry values");
+            if (a.shared_provider_order) {
+                need(target.hive == "SYSTEM" && c.inherited_xml.contains("registryKeys"),
+                     "missing signed shared provider order");
+                if (folded(v.name) == "providerorder" && v.type == "REG_MULTI_SZ" &&
+                    v.hint == "append") {
+                    auto literal = v;
+                    literal.hint.clear();
+                    auto members = registry_multi_items(registry_data(literal, {}));
+                    std::vector<S> add;
+                    std::set<S> unique;
+                    for (const auto &m : members) {
+                        S n = reg_text({1, m});
+                        need(unique.insert(folded(n)).second &&
+                                 std::any_of(c.services.begin(), c.services.end(),
+                                             [&](const auto &svc) {
+                                                 return svc.type == 1 && folded(svc.name) == folded(n);
+                                             }),
+                             "network provider order append is not a declared driver");
+                        add.push_back(std::move(n));
+                    }
+                    need(!add.empty() && edit.read(target.key, v.name).has_value(),
+                         "missing provider order");
+                    append_service_names(edit, target.key, v.name, add);
+                    continue;
+                }
+                need(folded(v.name) == "excludedproviders" && v.type == "REG_SZ" && v.value.empty() &&
+                         v.hint.empty(),
+                     "unsupported shared service-provider order declaration");
+                auto old = edit.read(target.key, v.name);
+                if (old) {
+                    need(old->type == 1, "invalid configured provider exclusion list");
+                    continue;
+                }
+            }
+            if (v.value.find("$(") != std::string::npos)
+                impl->read_runtime(c.assembly.arch);
+            if (v.mutable_default) {
+                need(c.inherited_xml.contains("registryKeys") && c.driver_inf.empty(),
+                     "mutable registry default has no matching predecessor");
+                // An unchanged mutable default can be overridden or removed
+                // by the machine. Never restore it on an in-place update.
+                auto installed = edit.read(target.key, v.name);
+                auto declared = registry_data(v, impl->runtime);
+                need(!installed || installed->type == declared.type,
+                     "incompatible configured registry value type");
+                continue;
+            }
+            if (!c.driver_inf.empty()) {
+                auto value = driver_registry_data(v, impl->runtime);
+                auto path = folded(target.key);
+                if (target.hive == "SOFTWARE" && folded(v.name) == "owners" &&
+                    path.starts_with(
+                        "microsoft\\windows\\currentversion\\setup\\pnpresources\\registry\\hklm\\")) {
+                    auto owners = registry_multi_items(value);
+                    need(owners.size() == 1 && folded(reg_text({1, owners.front()})) == c.driver_inf,
+                         "driver claimed a PnP registry resource on behalf of another INF");
+                    auto plan = impl->included_media_claims.find(c.identity);
+                    if (plan != impl->included_media_claims.end()) {
+                        auto inherited = plan->second.find(path);
+                        if (inherited != plan->second.end()) {
+                            edit.set(target.key, v.name, inherited->second);
+                            continue;
+                        }
+                    }
+                    auto &claims = impl->pnp_resource_claims[path];
+                    if (std::find(claims.begin(), claims.end(), c.driver_inf) == claims.end())
+                        claims.push_back(c.driver_inf);
+                    continue;
+                }
+                if (value.type == 7 &&
+                    ((target.hive == "DRIVERS" && v.name.empty() &&
+                      path == "driverdatabase\\driverinffiles\\" + c.driver_inf) ||
+                     (target.hive == "SOFTWARE" &&
+                      path.starts_with(
+                          "microsoft\\windows\\currentversion\\setup\\pnplockdownfiles\\") &&
+                      folded(v.name) == "owners")))
+                    value = merge_multi(std::move(value), edit.read(target.key, v.name));
+                edit.set(target.key, v.name, value);
+                continue;
+            }
+            if (v.hint == "append" && v.type == "REG_MULTI_SZ" && target.hive == "SOFTWARE" &&
+                folded(target.key) == "microsoft\\windows nt\\currentversion\\svchost") {
+                auto literal = v;
+                literal.hint.clear();
+                auto encoded = registry_data(literal, impl->runtime);
+                std::vector<S> names;
+                for (const auto &item : registry_multi_items(encoded)) {
+                    auto name = reg_text({1, item});
+                    auto command = "%systemroot%\\system32\\svchost.exe -k " + folded(v.name);
+                    need(std::any_of(c.services.begin(), c.services.end(),
+                                     [&](const auto &svc) {
+                                         return folded(svc.name) == folded(name) &&
+                                                (folded(svc.command) == command ||
+                                                 folded(svc.command) == command + " -p");
+                                     }),
+                         "Svchost append has no matching declared service command");
+                    names.push_back(std::move(name));
+                }
+                need(!names.empty(), "empty Svchost append");
+                append_svchost_members(edit, v.name, names);
+                continue;
+            }
+            // Each print provider declares its own membership in this shared
+            // ordered list. Reinstalling one provider must preserve the others.
+            if (path == "hkey_local_machine\\system\\currentcontrolset\\control\\print\\providers" &&
+                folded(v.name) == "order" && v.type == "REG_MULTI_SZ") {
+                need(c.assembly.arch == "arm64" &&
+                         folded(c.assembly.name) ==
+                             "microsoft-windows-printing-internetprinting-client" &&
+                         v.hint.empty() && v.value == "Internet Print Provider",
+                     "unsupported print provider order declaration");
+                const auto existing = edit.read(target.key, v.name);
+                need(existing.has_value() && edit.has_key(target.key + "\\" + v.value),
+                     "print provider is not already registered");
+                const auto members = registry_multi_items(*existing);
+                need(std::ranges::count_if(members,
+                                           [&](const auto &item) {
+                                               return folded(reg_text({1, item})) == folded(v.value);
+                                           }) == 1,
+                     "print provider is missing or duplicated in the configured order");
+                continue;
+            }
+            auto value = registry_data(v, impl->runtime);
+            if (path == "hkey_local_machine\\system\\currentcontrolset\\control\\lsa" &&
+                folded(v.name) == "authentication packages" && value.type == 7) {
+                // This same-build registration is inherited. Keep the target's
+                // authentication providers and their configured load order.
+                need(c.inherited_xml.contains("registryKeys"),
+                     "changed LSA authentication registration");
+                auto existing = edit.read(target.key, v.name);
+                need(existing && *existing == value,
+                     "configured LSA authentication packages differ from the manifest");
+                continue;
+            }
+            for (const auto &policy : c.registry_policies)
+                if (folded(policy.key) == folded(a.name) && folded(policy.name) == folded(v.name)) {
+                    auto old = edit.read(target.key, v.name);
+                    need(value.type == registry_override_type(policy.type).value() &&
+                             (!old || *old == value),
+                         "configured override differs from signed registry default");
+                }
+            edit.set(target.key, v.name, value);
+        }
+    }
+    if (!feature_predecessor.empty())
+        impl->disk.update_feature_tasks(impl->state("SOFTWARE").edit, feature_predecessor, c.tasks);
+}
+void RegistryTransaction::stage_content(const CbsComponent &c, const std::map<S, uint32_t> &file_flags) {
+    auto &edit = impl->state("COMPONENTS").edit;
+    const S parent = "DerivedData\\Components";
+    need(edit.has_key(parent), "missing installed component index");
+    auto key = parent + "\\" + c.identity;
+    auto binary = [](const std::string &s) { return HiveValue{3, {s.begin(), s.end()}}; };
+    auto exact = [&](const S &name, const HiveValue &v) {
+        auto old = edit.read(key, name);
+        // Never overwrite a conflicting immutable version, or remove its
+        // existing catalog/deployment owners.
+        need(!old || *old == v, "conflicting immutable CSI component record");
+        edit.set(key, name, v);
+    };
+    exact("identity", binary(c.assembly.app_id()));
+    exact("S256H", registry_data({"", "REG_BINARY", c.manifest_sha256, ""}, {}));
+    for (const auto &[relative, file] : c.files) {
+        need((relative.size() <= 255 && relative.find('/') == S::npos) ||
+                 (file.nested_print_file && !c.driver_inf.empty() && !c.boot_recovery),
+             "unsupported CSI file reference form");
+        auto flags = file_flags.at(relative);
+        need(flags == 1 || flags == 0x101 || flags == 0x201, "unverified CSI file flags");
+        exact(csi_file_reference(file.name), reg_dword(flags));
+        ++impl->file_refs;
+    }
+    if (edit.has_key("DerivedData\\VersionedIndex")) {
+        auto parent = active_component_families(edit);
+        auto key = parent + "\\" + c.assembly.family_name() + "\\v!" + c.assembly.version;
+        auto flags = edit.read(key, "");
+        auto existing = flags ? number(flags) : 0;
+        // Non-staging bits accumulate (e.g. catalog verification). Replace
+        // the file-presence mask only after checking every staged stream.
+        auto updated = (existing & ~0xc0U) | c.version_index_flags;
+        need((updated & 0xc0) == 0x40, "incomplete versioned CSI file set");
+        edit.set(key, "", reg_dword(updated));
+    }
+    ++impl->assemblies;
+}
+namespace {
+S sha256(std::span<const uint8_t> bytes) {
+    std::array<uint8_t, 32> hash;
+    unsigned length = 0;
+    need(EVP_Digest(bytes.data(), bytes.size(), hash.data(), &length, EVP_sha256(), nullptr) &&
+             length == 32,
+         "cannot hash CSI catalog");
+    constexpr char digits[] = "0123456789abcdef";
+    S result;
+    for (auto v : hash) {
+        result += digits[v >> 4];
+        result += digits[v & 15];
+    }
+    return result;
+}
+void immutable(HiveEdit &edit, const S &key, const S &name, const HiveValue &value) {
+    auto old = edit.read(key, name);
+    if (old && *old != value)
+        throw std::runtime_error("conflicting versioned CSI record: " + key + " / " + name);
+    edit.set(key, name, value);
+}
+bool marker(const HiveValue &v) {
+    // A reference with private, identity-dependent data must never be copied
+    // onto a different object. Only a simple presence marker is reusable.
+    return ((v.type == 0 || v.type == 3) && v.bytes.empty()) || v == reg_dword(0) || v == reg_dword(1);
+}
+} // namespace
+bool RegistryTransaction::select_winner(const CsiIdentity &id, const S &native_arch) {
+    need(native_arch == "arm64" || native_arch == "amd64", "unsupported native winner view");
+    auto wanted = parse_version(id.version, 4);
+    S branch = std::to_string(wanted[0]) + "." + std::to_string(wanted[1]);
+    // The native servicing engine owns one install map for all component
+    // architectures. The architecture already participates in the family key.
+    auto &edit = impl->state("SOFTWARE").edit;
+    S family = "Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners\\" + id.family_name();
+    S group = family + "\\" + branch;
+    auto selected = edit.read(group, ""), current = edit.read(family, "");
+    if (selected)
+        impl->previous_winners.try_emplace(id.store_name(), ascii_sz(selected));
+    immutable(edit, group, id.version, {3, {1}});
+    S scope = id.scope;
+    for (auto &ch : scope)
+        if (ch >= 'A' && ch <= 'Z')
+            ch += 32;
+    bool nonsxs = scope == "nonsxs";
+    if (current && nonsxs) {
+        auto active = parse_version(ascii_sz(current), 2);
+        if (active[0] > wanted[0] || (active[0] == wanted[0] && active[1] > wanted[1])) {
+            ++impl->newer_winners;
+            return false;
+        }
+    }
+    if (selected) {
+        auto prior = parse_version(ascii_sz(selected), 4);
+        need(prior[0] == wanted[0] && prior[1] == wanted[1], "winner belongs to another version branch");
+        if (prior > wanted) {
+            ++impl->newer_winners;
+            return false;
+        }
+    }
+    if (nonsxs)
+        edit.set(family, "", reg_string(branch));
+    edit.set(group, "", reg_string(id.version));
+    ++impl->winners;
+    return true;
+}
+void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std::map<S, S> &external,
+                                            bool install) {
+    auto &edit = impl->state("COMPONENTS").edit;
+    const S components = "DerivedData\\Components", deployments = "CanonicalData\\Deployments",
+            catalogs = "CanonicalData\\Catalogs";
+    need(edit.has_key(components) && edit.has_key(deployments) && edit.has_key(catalogs),
+         "missing canonical CSI indexes");
+    // Identify the reference representation on the target, using a real
+    // component -> deployment -> catalog path with an intact catalog file.
+    std::optional<HiveValue> forward, reverse;
+    std::set<S> checked;
+    std::optional<S> separator;
+    size_t examined = 0;
+    auto probe = [&](const S &component) {
+        const auto key = components + "\\" + component;
+        for (const auto &name : edit.values(key)) {
+            if (!name.starts_with("c!") || !checked.insert(name).second)
+                continue;
+            auto owner = deployments + "\\" + name.substr(2);
+            if (!edit.has_key(owner))
+                continue;
+            auto f = edit.read(key, name), t = edit.read(owner, "CatalogThumbprint");
+            if (!f || !marker(*f) || !t)
+                continue;
+            auto thumb = ascii_sz(t);
+            if (thumb.size() != 64 || thumb.find_first_not_of("0123456789abcdef") != thumb.npos)
+                continue;
+            auto r = edit.read(catalogs + "\\" + thumb, name);
+            if (!r || !marker(*r))
+                continue;
+            if (sha256(impl->disk.catalog(thumb)) != thumb)
+                throw std::runtime_error("catalog file differs from registered thumbprint");
+            forward = *f;
+            reverse = *r;
+            for (auto &k : edit.values(owner)) {
+                if (!k.starts_with("s!CBS_"))
+                    continue;
+                auto value = edit.read(owner, k);
+                if (!value)
+                    continue;
+                auto mark = CbsSourceMark::parse(k, *value);
+                if (!mark)
+                    continue;
+                if (++examined > 96)
+                    return false;
+                std::vector<uint8_t> mum;
+                try {
+                    mum = impl->disk.package_mum(mark->package);
+                } catch (const std::runtime_error &) {
+                    continue;
+                }
+                if (!mum_names_deployment(mum, mark->package, mark->update, name.substr(2)))
+                    continue;
+                if (install) {
+                    auto paired = k;
+                    paired[0] = 'i';
+                    if (edit.read(owner, paired) != value)
+                        continue;
+                }
+                separator = mark->separator;
+                return true;
+            }
+        }
+        return false;
+    };
+    for (const auto &[_, component] : external)
+        if (probe(component))
+            break;
+    if (!separator) {
+        size_t count = 0;
+        for (const auto &node : edit.children(components)) {
+            if (probe(node))
+                break;
+            if (++count == 256)
+                break;
+        }
+    }
+    need(forward && reverse, "unsupported CSI reference/catalog representation");
+    need(separator.has_value(),
+         "no MUM-confirmed CBS installer source-reference schema in target store");
+    const auto thumb = sha256(payload.catalog);
+    std::map<S, const CbsComponent *> bundled;
+    for (const auto &c : payload.components)
+        bundled.emplace(c.identity, &c);
+    if (std::any_of(payload.deployment_roots.begin(), payload.deployment_roots.end(),
+                    [&](const auto &r) { return bundled.contains(r.identity); }))
+        impl->disk.catalog_link(payload.package_identity, thumb);
+    for (const auto &[root, update, live, declared] : payload.deployment_roots) {
+        auto entry = bundled.find(root);
+        auto &id = entry == bundled.end() ? declared : entry->second->assembly;
+        auto owner = id.deployment_name();
+        auto binding = "c!" + owner;
+        auto key = deployments + "\\" + owner;
+        auto text = id.app_id();
+        auto registered = edit.read(key, "CatalogThumbprint");
+        const bool shared = entry != bundled.end() && registered && ascii_sz(registered) != thumb;
+        if (entry == bundled.end() || shared) {
+            // The MUM can reference a deployment already supplied by Windows.
+            // A bundled, identical driver can also have multiple catalog
+            // owners. Verify the original binding before extending it.
+            auto present = external.find(root);
+            need((present != external.end() || shared) && declared.store_name() == root &&
+                     edit.read(key, "appid") == HiveValue{3, {text.begin(), text.end()}},
+                 "referenced deployment identity does not match the existing store");
+            if (shared) {
+                const auto &driver = *entry->second;
+                if (driver.driver_inf.empty())
+                    throw std::runtime_error("competing catalogs for non-driver deployment " + root);
+                if (install && live) {
+                    // Several installed packages can name one identical driver.
+                    // Prove it is already the actual active INF and WinSxS
+                    // winner before adding another installed ownership edge.
+                    auto revision = parse_version(id.version, 4);
+                    const S branch = "Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners\\" +
+                                     id.family_name() + "\\" + std::to_string(revision[0]) + "." +
+                                     std::to_string(revision[1]);
+                    auto &sw = impl->state("SOFTWARE").edit;
+                    auto inf = driver.files.find(driver.driver_inf);
+                    need(inf != driver.files.end() && inf->second.inf_file &&
+                             sw.read(branch, "") == reg_string(id.version) &&
+                             sw.read(branch, id.version) == HiveValue{3, {1}} &&
+                             impl->disk.member_projects_to(root, driver.driver_inf, "/Windows/INF"),
+                         "shared active driver has no matching winner or INF projection");
+                    verify_driver(driver);
+                }
+            }
+            auto old_thumb = ascii_sz(registered);
+            need(old_thumb.size() == 64 && old_thumb.find_first_not_of("0123456789abcdef") == S::npos,
+                 "invalid original catalog thumbprint");
+            auto original = impl->disk.catalog(old_thumb);
+            need(sha256(original) == old_thumb, "referenced deployment catalog changed");
+            auto node = components + "\\" + (shared ? root : present->second);
+            auto f = edit.read(node, binding), r = edit.read(catalogs + "\\" + old_thumb, binding),
+                 digest = edit.read(node, "S256H");
+            need(f && r && marker(*f) && marker(*r) && digest && digest->type == 3 &&
+                     digest->bytes.size() == 32,
+                 "missing original deployment ownership or manifest hash");
+            std::array<uint8_t, 32> member{};
+            std::copy(digest->bytes.begin(), digest->bytes.end(), member.begin());
+            need(catalog_subjects(original).contains(member),
+                 "original deployment catalog omits its manifest");
+            bool witnessed = false;
+            S witness_package;
+            unsigned checked = 0;
+            for (auto &source : edit.values(key)) {
+                if (!source.starts_with("s!CBS_"))
+                    continue;
+                auto data = edit.read(key, source);
+                if (!data)
+                    continue;
+                auto mark = CbsSourceMark::parse(source, *data);
+                if (!mark || ++checked > 256)
+                    continue;
+                if (install && live) {
+                    auto paired = source;
+                    paired[0] = 'i';
+                    if (edit.read(key, paired) != data)
+                        continue;
+                }
+                try {
+                    auto mum = impl->disk.package_mum(mark->package);
+                    if (!mum_names_deployment(mum, mark->package, mark->update, owner))
+                        continue;
+                    (void)verify_cbs_package_metadata(mark->package, mum, original);
+                    witnessed = true;
+                    witness_package = mark->package;
+                    break;
+                } catch (const std::runtime_error &) {
+                    continue;
+                }
+            }
+            if (!witnessed)
+                throw std::runtime_error("no catalog-backed prior source for external deployment " +
+                                         owner);
+            if (shared) {
+                need(catalog_subjects(payload.catalog).contains(member) &&
+                         mum_names_deployment(payload.mum, payload.package_identity, update, owner),
+                     "additional driver catalog or MUM omits its deployment");
+                immutable(edit, catalogs + "\\" + thumb, binding, *reverse);
+                // All supplying catalogs own this deployment, but it has
+                // only one primary thumbprint. Preserve the choice of the
+                // previous version, independent of package processing order.
+                auto old = id;
+                old.version = staged_family_version(
+                    edit, active_component_families(edit) + "\\" + id.family_name(),
+                    parse_version(id.version, 4), true);
+                need(!old.version.empty(), "shared driver has no staged predecessor");
+                auto parent = deployments + "\\" + old.deployment_name();
+                auto old_binding = "c!" + old.deployment_name();
+                auto old_component = components + "\\" + old.store_name();
+                auto parent_thumb = ascii_sz(edit.read(parent, "CatalogThumbprint"));
+                need(parent_thumb.size() == 64 &&
+                         parent_thumb.find_first_not_of("0123456789abcdef") == S::npos,
+                     "invalid shared driver predecessor thumbprint");
+                auto primary = impl->disk.catalog(parent_thumb);
+                auto hash = edit.read(old_component, "S256H");
+                auto app = old.app_id();
+                need(sha256(primary) == parent_thumb && hash && hash->type == 3 &&
+                         hash->bytes.size() == 32 &&
+                         edit.read(parent, "appid") == HiveValue{3, {app.begin(), app.end()}} &&
+                         edit.read(old_component, old_binding) == f &&
+                         edit.read(catalogs + "\\" + parent_thumb, old_binding) == r,
+                     "unverified shared driver predecessor binding");
+                std::copy(hash->bytes.begin(), hash->bytes.end(), member.begin());
+                need(catalog_subjects(primary).contains(member),
+                     "shared driver predecessor manifest not signed");
+                auto family = [](const S &package) {
+                    return folded(package.substr(0, package.rfind('~')));
+                };
+                S primary_family;
+                for (const auto &name : edit.values(parent)) {
+                    if (!name.starts_with("s!CBS_"))
+                        continue;
+                    auto value = edit.read(parent, name);
+                    auto mark = value ? CbsSourceMark::parse(name, *value) : std::nullopt;
+                    if (!mark)
+                        continue;
+                    if (install && live) {
+                        auto installed = name;
+                        installed[0] = 'i';
+                        if (edit.read(parent, installed) != value)
+                            continue;
+                    }
+                    try {
+                        auto mum = impl->disk.package_mum(mark->package);
+                        if (!mum_names_deployment(mum, mark->package, mark->update,
+                                                  old.deployment_name()))
+                            continue;
+                        (void)verify_cbs_package_metadata(mark->package, mum, primary);
+                    } catch (const std::runtime_error &) {
+                        continue;
+                    }
+                    auto role = family(mark->package);
+                    need(primary_family.empty() || primary_family == role,
+                         "ambiguous shared driver primary family");
+                    primary_family = std::move(role);
+                }
+                if (primary_family == family(payload.package_identity))
+                    edit.set(key, "CatalogThumbprint", reg_string(thumb));
+                else
+                    need(!primary_family.empty() && primary_family == family(witness_package),
+                         "shared driver primary family is not among the verified catalogs");
+            }
+        } else {
+            immutable(edit, key, "appid", {3, {text.begin(), text.end()}});
+            immutable(edit, key, "CatalogThumbprint", reg_string(thumb));
+            immutable(edit, catalogs + "\\" + thumb, binding, *reverse);
+        }
+        CbsSourceMark mark{payload.package_identity, update, *separator};
+        immutable(edit, key, mark.key(), mark.data());
+        ++impl->source_marks;
+        if (install && live) {
+            auto installed = mark.key();
+            installed[0] = 'i';
+            immutable(edit, key, installed, mark.data());
+            ++impl->installed_marks;
+        }
+        ++impl->deployments;
+        if (entry == bundled.end())
+            continue;
+        std::vector<S> pending{root};
+        std::set<S> seen;
+        while (!pending.empty()) {
+            auto dep = std::move(pending.back());
+            pending.pop_back();
+            if (!seen.insert(dep).second)
+                continue;
+            auto here = bundled.find(dep);
+            S target;
+            if (here == bundled.end()) {
+                auto found = external.find(dep);
+                need(found != external.end(), "CSI external dependency is not verified");
+                target = found->second;
+            } else {
+                target = here->second->identity;
+                for (const auto &next : here->second->dependencies) {
+                    // Language satellites are discovered independently of the
+                    // neutral deployment. No concrete identity can be owned via '*'.
+                    if (next.resource_satellite)
+                        continue;
+                    need(next.install, "conditional CSI dependency");
+                    pending.push_back(next.identity);
+                }
+            }
+            need(edit.has_key(components + "\\" + target), "missing CSI content record");
+            immutable(edit, components + "\\" + target, binding, *forward);
+            ++impl->ownership_edges;
+        }
+    }
+}
+void RegistryTransaction::register_staged_package(const CbsPayload &payload) {
+    need(!payload.deployment_roots.empty() && impl->source_marks == payload.deployment_roots.size() &&
+             impl->deployments == impl->source_marks && impl->assemblies == payload.components.size(),
+         "cannot register a package before all deployments are staged");
+    record_package_state(payload.package_identity, payload.self_update, 64);
+}
+void RegistryTransaction::register_staged_container(const S &id, bool self_update,
+                                                    const std::vector<S> &children, bool top_level) {
+    need(!children.empty(), "empty CBS container");
+    auto &edit = impl->state("SOFTWARE").edit;
+    const S packages = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\Packages\\";
+    auto state = record_package_state(id, self_update, 64, top_level);
+    for (auto &child : children) {
+        need(child != id && child.find_first_of("/\\:") == child.npos, "invalid CBS child identity");
+        auto current = number(edit.read(packages + child, "CurrentState"));
+        need(current == 64 || current == 112 || current == 128,
+             "cannot stage container before its contents");
+        auto owners = packages + child + "\\Owners";
+        auto mark = edit.read(owners, id);
+        // The high word records hidden package ownership. The low word
+        // records the parent's state, independently of the child's state.
+        if (!mark) {
+            need(state == 64, "installed container is missing a child owner record");
+            edit.set(owners, id, reg_dword(0x30000 | state));
+        } else
+            need(*mark == reg_dword(0x30000 | state), "conflicting hidden CBS package owner");
+    }
+}
+void RegistryTransaction::register_installed_container(const S &id, bool self_update,
+                                                       const std::vector<S> &children, unsigned relation,
+                                                       bool visible) {
+    need(relation >= 2 && relation <= 4, "unsupported CBS owner relation");
+    auto flags = uint32_t(relation) << 16;
+    need(!children.empty(), "empty installed CBS container");
+    auto &edit = impl->state("SOFTWARE").edit;
+    const S packages = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\Packages\\";
+    auto prior = edit.read(packages + id, "CurrentState");
+    auto previous = prior ? number(prior) : 0;
+    // Check the entire closure before recording its parent's install state.
+    for (const auto &child : children) {
+        need(child != id && child.find_first_of("/\\:") == child.npos, "invalid CBS child identity");
+        auto state = number(edit.read(packages + child, "CurrentState"));
+        if (state != 112 && state != 128)
+            throw std::runtime_error("CBS dependency has not been installed: " + child);
+        auto mark = edit.read(packages + child + "\\Owners", id);
+        if (previous == 112 || previous == 128)
+            need(mark == reg_dword(flags | previous), "installed container has no matching owner edge");
+        else if (mark)
+            need(previous == 64 && mark == reg_dword(flags | 64),
+                 "conflicting owner on promoted package");
+    }
+    auto current = record_package_state(id, self_update, 112, visible);
+    if (visible) {
+        auto key = packages + id + "\\Owners";
+        auto own = edit.read(key, id);
+        if (own)
+            need(own == reg_dword(0x20070) || own == reg_dword(0x20080) ||
+                     (previous == 64 && own == reg_dword(0x20040)),
+                 "conflicting top-level CBS owner");
+        if (!own || own == reg_dword(0x20040))
+            edit.set(key, id, reg_dword(0x20000 | current));
+    }
+    for (const auto &child : children) {
+        edit.set(packages + child + "\\Owners", id, reg_dword(flags | current));
+        // A liberated payload is independently visible after the wrapper is
+        // installed. Other hidden owners remain intact.
+        if (relation == 4)
+            edit.set(packages + child, "Visibility", reg_dword(1));
+    }
+}
+void RegistryTransaction::register_installed_leaf(const CbsPayload &payload) {
+    auto expected = std::count_if(payload.deployment_roots.begin(), payload.deployment_roots.end(),
+                                  [](const CbsDeployment &d) { return d.live; });
+    need(!payload.deployment_roots.empty() && impl->installed_marks == size_t(expected) &&
+             impl->source_marks == payload.deployment_roots.size() &&
+             impl->assemblies == payload.components.size() &&
+             impl->winners == payload.live_components.size() && !impl->newer_winners,
+         "incomplete deployment ownership or component winner set");
+    for (const auto &component : payload.components)
+        need(component.other_actions.empty(), "unfinished component actions in CBS installation");
+    record_package_state(payload.package_identity, payload.self_update, 112);
+}
+void RegistryTransaction::register_selected_package(const S &name, bool self_update,
+                                                    const CbsPackageAction &action,
+                                                    const CbsPayload *payload) {
+    need(action.state == 64 || action.state == 112, "invalid selected package state");
+    need(bool(payload) == !action.component_updates.empty(),
+         "package component actions not accounted for");
+    auto &edit = impl->state("SOFTWARE").edit;
+    const S root = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\";
+    const S pk = root + "Packages\\";
+    for (const auto &[child, edge] : action.children) {
+        need(edge.relation >= 2 && edge.relation <= 4 && (edge.request == 64 || edge.request == 112) &&
+                 (edge.required == 64 || edge.required == 112) && child != name,
+             "invalid selected ownership edge");
+        auto actual = number(edit.read(pk + child, "CurrentState"));
+        if (actual != edge.required && !(edge.required == 112 && actual == 128))
+            throw std::runtime_error("selected child has not reached its required state: " + child);
+        auto prior = edit.read(pk + child + "\\Owners", name);
+        if (prior) {
+            auto mark = number(prior);
+            need(mark >> 16 == edge.relation &&
+                     ((mark & 0xffff) == edge.request || ((mark & 0xffff) == 64 && edge.request == 112)),
+                 "conflicting persisted package owner");
+        }
+    }
+    if (payload) {
+        if (action.state == 112)
+            register_installed_leaf(*payload);
+        else
+            register_staged_package(*payload);
+    } else
+        record_package_state(name, self_update, action.state);
+    for (const auto &[child, edge] : action.children) {
+        edit.set(pk + child + "\\Owners", name, reg_dword((edge.relation << 16) | edge.request));
+        if (edge.relation == 4)
+            edit.set(pk + child, "Visibility", reg_dword(1));
+    }
+    // These are discovery indexes, not the actual enabled/disabled state.
+    for (const auto &[parent, mode] : action.detect_packages)
+        immutable(edit, root + "PackageDetect\\" + parent + "~0.0.0.0", name, reg_dword(mode));
+    for (const auto &update : action.detect_updates)
+        immutable(edit, root + "UpdateDetect\\" + update, name, reg_dword(0));
+    for (const auto &update : action.selectable)
+        immutable(edit, pk + name + "\\Updates", update, reg_dword(255));
+    for (const auto &[cap, identity] : action.capabilities)
+        immutable(edit, root + "CapabilityIndex\\" + cap, name, reg_string(identity));
+    for (const auto &[cap, identity] : action.capability_dependencies)
+        immutable(edit, root + "CapabilityIndex\\" + cap + "\\Dependencies", name, reg_string(identity));
+}
+uint32_t RegistryTransaction::record_package_state(const S &id, bool self_update, uint32_t desired,
+                                                   bool visible) {
+    need(!id.empty() && id.size() <= 250 && std::count(id.begin(), id.end(), '~') == 4 &&
+             id.find_first_of("/\\:") == id.npos,
+         "invalid CBS package key");
+    auto &edit = impl->state("SOFTWARE").edit;
+    const S root = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\";
+    need(edit.has_key(root + "Packages") && edit.has_key(root + "PackageIndex"),
+         "incomplete CBS package store");
+    const auto key = root + "Packages\\" + id;
+    const auto index = root + "PackageIndex\\" + id.substr(0, id.rfind('~') + 1) + "0.0.0.0";
+    auto state = edit.read(key, "CurrentState");
+    auto current = state ? number(state) : 0U;
+    need(!edit.has_key(key) || state.has_value(), "existing CBS package is missing its state");
+    // Never repair pending/superseded state by converting it into a staged package.
+    need(current == 0 || current == 64 || current == 112 || current == 128,
+         "unsupported existing CBS package state");
+    if (!current) {
+        edit.set(key, "InstallName", reg_string(id + ".mum"));
+        edit.set(key, "InstallClient", reg_string("wintool"));
+        edit.set(key, "SelfUpdate", reg_dword(self_update));
+        // A top-level servicing package is visible; hidden wrappers and
+        // shared payloads keep their subordinate visibility.
+        edit.set(key, "Visibility", reg_dword(visible ? 1 : 2));
+        current = 64;
+    }
+    if (desired == 112 && current == 64) {
+        // CBS records installation time as a split Windows FILETIME. A
+        // repeated install must retain the time and pre-existing package owner.
+        auto now = std::chrono::system_clock::now().time_since_epoch();
+        using Ticks = std::chrono::duration<int64_t, std::ratio<1, 10000000>>;
+        auto ticks = std::chrono::duration_cast<Ticks>(now).count() + 116444736000000000LL;
+        need(ticks >= 0, "invalid package installation time");
+        edit.set(key, "InstallTimeLow", reg_dword(uint32_t(ticks)));
+        edit.set(key, "InstallTimeHigh", reg_dword(uint32_t(uint64_t(ticks) >> 32)));
+        current = 112;
+    }
+    immutable(edit, index, id, reg_dword(0));
+    edit.set(key, "CurrentState", reg_dword(current));
+    impl->package_state = current;
+    impl->staged_identity = id;
+    return current;
+}
+Json::Value RegistryTransaction::commit() {
+    need(impl->previous_transports.empty(), "unverified EFI transport projection");
+    // A merged CBS package can supply several INFs for a single registry
+    // resource. Combine only the signed ownership claims, then submit one
+    // write to HiveEdit. Other contradictory writes remain errors.
+    if (!impl->pnp_resource_claims.empty()) {
+        auto &sw = impl->state("SOFTWARE").edit;
+        for (const auto &[path, claims] : impl->pnp_resource_claims)
+            sw.set(path, "Owners", pnp_resource_owner_list(sw.read(path, "Owners"), claims));
+    }
+    need(impl->pending_templates.empty() && impl->pending_messages.empty() &&
+             impl->prior_event_messages.empty() && impl->setup_exports.empty() && impl->retained_shared_imports.empty(),
+         "unverified compiled event bindings");
+    need(impl->pending_perf_texts.empty(), "unverified Perflib string resources");
+    if (!impl->perf_expansions.empty()) {
+        impl->select_control();
+        char cs[24];
+        std::snprintf(cs, sizeof cs, "ControlSet%03u", impl->control);
+        register_perf_expansions(impl->state("SOFTWARE").edit, impl->state("SYSTEM").edit, cs,
+                                 impl->perf_expansions);
+    }
+    Json::Value r;
+    r["component_winners"] = Json::UInt64(impl->winners);
+    r["newer_winners_preserved"] = Json::UInt64(impl->newer_winners);
+    r["installed_source_marks"] = Json::UInt64(impl->installed_marks);
+    r["staged_source_marks"] = Json::UInt64(impl->source_marks);
+    if (impl->package_state) {
+        r["package_state"] = Json::UInt(*impl->package_state);
+        r["indexed_package"] = impl->staged_identity;
+    }
+    r["canonical_deployments"] = Json::UInt64(impl->deployments);
+    r["component_owner_edges"] = Json::UInt64(impl->ownership_edges);
+    r["keys"] = Json::UInt64(impl->keys);
+    r["values"] = Json::UInt64(impl->entries);
+    r["versioned_component_records"] = Json::UInt64(impl->assemblies);
+    r["file_references"] = Json::UInt64(impl->file_refs);
+    r["changed_hives"] = Json::Value(Json::arrayValue);
+    // Verify every serialized buffer before the first write. The outer
+    // unpublished disk transaction also covers failures during NTFS readback.
+    std::map<S, Bytes> edits;
+    for (auto &[name, state] : impl->states)
+        if (state->edit.changed())
+            edits.emplace(name, state->edit.finish());
+    for (auto &[name, image] : edits) {
+        impl->disk.replace_hive(name, impl->states.at(name)->original, image);
+        r["changed_hives"].append(name);
+    }
+    return r;
+}

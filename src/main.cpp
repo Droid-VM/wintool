@@ -5,8 +5,22 @@
 #include "jobs.hpp"
 #include "uup.hpp"
 #include "uup_image.hpp"
+#include "psf.hpp"
+#include "servicing_disk.hpp"
+#include "wmi_baseline.hpp"
+#include "task_registration.hpp"
+#include "catdb.hpp"
+#include "csi_paths.hpp"
+#include "hive_edit.hpp"
+#include "update_metadata.hpp"
+#include <map>
+#include <set>
+#include "delta.hpp"
+#include "reversal.hpp"
+#include "file_security.hpp"
 #include "receipt.hpp"
 #include <wimlib.h>
+#include <openssl/evp.h>
 #include <json/json.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -129,18 +143,26 @@ struct Wim {
     WIMStruct *w = nullptr;
     wimlib_wim_info info{};
     bool own = true;
+    Source *previous_input = nullptr;
     explicit Wim(WIMStruct *borrowed) : w(borrowed), own(false) {
         wc(wimlib_get_wim_info(w, &info), "inspect UUP OS");
     }
-    explicit Wim(Source &s) {
+    explicit Wim(Source &s) : previous_input(input) {
         input = &s;
-        wc(wimlib_open_wim("wintool:source", WIMLIB_OPEN_FLAG_ERROR_IF_SPLIT, &w), "open image");
-        wc(wimlib_get_wim_info(w, &info), "inspect");
+        try {
+            wc(wimlib_open_wim("wintool:source", WIMLIB_OPEN_FLAG_ERROR_IF_SPLIT, &w), "open image");
+            wc(wimlib_get_wim_info(w, &info), "inspect");
+        } catch (...) {
+            if (w)
+                wimlib_free(w);
+            input = previous_input;
+            throw;
+        }
     }
     ~Wim() {
         if (own) {
             wimlib_free(w);
-            input = nullptr;
+            input = previous_input;
         }
     }
     std::string prop(int i, const char *k) {
@@ -160,6 +182,158 @@ struct Wim {
         return v;
     }
 };
+extern "C" int wt_wim_read_blob(WIMStruct *, const uint8_t *, void *, size_t);
+std::string read_express_index(int fd, uint64_t offset, uint64_t size) {
+    Source view(fd, offset, size);
+    Wim w(view);
+    wimlib_resource_entry resource{};
+    auto entry = +[](const wimlib_dir_entry *e, void *p) {
+        *static_cast<wimlib_resource_entry *>(p) = e->streams[0].resource;
+        return 0;
+    };
+    if (w.info.image_count != 1)
+        throw std::runtime_error("ambiguous LCU metadata WIM");
+    wc(wimlib_iterate_dir_tree(w.w, 1, "/express.psf.cix.xml",
+                               WIMLIB_ITERATE_DIR_TREE_FLAG_RESOURCES_NEEDED, entry, &resource),
+       "find express index");
+    if (!resource.uncompressed_size || resource.uncompressed_size > (128U << 20))
+        throw std::runtime_error("invalid express index size");
+    std::string xml(resource.uncompressed_size, 0);
+    wc(wt_wim_read_blob(w.w, resource.sha1_hash, xml.data(), xml.size()), "read express index");
+    uint8_t digest[EVP_MAX_MD_SIZE];
+    unsigned length = 0;
+    if (!EVP_Digest(xml.data(), xml.size(), digest, &length, EVP_sha1(), nullptr) ||
+        length != sizeof(resource.sha1_hash) || memcmp(digest, resource.sha1_hash, length))
+        throw std::runtime_error("express index WIM resource hash mismatch");
+    return xml;
+}
+namespace {
+std::string member_key(std::string name) {
+    for (char &c : name)
+        if (c >= 'A' && c <= 'Z')
+            c += 32;
+    return name;
+}
+} // namespace
+struct UpdateMetadata::Impl {
+    Source source;
+    Wim wim;
+    struct Blob {
+        std::array<uint8_t, 20> hash;
+        uint64_t length;
+    };
+    std::map<std::string, Blob> members;
+    std::map<std::array<uint8_t, 20>, std::vector<uint8_t>> cached;
+    std::exception_ptr error;
+    Impl(int fd, UpdateRange range) : source(fd, range.offset, range.length), wim(source) {
+        if (wim.info.image_count != 1)
+            throw std::runtime_error("invalid servicing metadata WIM");
+        auto scan = +[](const wimlib_dir_entry *e, void *ctx) {
+            auto &self = *static_cast<Impl *>(ctx);
+            try {
+                if (!e->filename || !*e->filename)
+                    return 0;
+                if (e->attributes &
+                    (WIMLIB_FILE_ATTRIBUTE_REPARSE_POINT | WIMLIB_FILE_ATTRIBUTE_DIRECTORY))
+                    throw std::runtime_error(
+                        "unexpected directory or reparse point in CBS metadata WIM");
+                const auto &r = e->streams[0].resource;
+                auto name = member_key(e->filename);
+                if (name.size() > 512 || self.members.size() >= 300000 || r.is_missing ||
+                    e->num_named_streams)
+                    throw std::runtime_error("invalid CBS metadata resource");
+                Blob blob{{}, r.uncompressed_size};
+                std::copy_n(r.sha1_hash, 20, blob.hash.begin());
+                if (!self.members.emplace(std::move(name), blob).second)
+                    throw std::runtime_error("duplicate CBS metadata member");
+                return 0;
+            } catch (...) {
+                self.error = std::current_exception();
+                return 1;
+            }
+        };
+        auto rc =
+            wimlib_iterate_dir_tree(wim.w, 1, "/", WIMLIB_ITERATE_DIR_TREE_FLAG_CHILDREN, scan, this);
+        if (error)
+            std::rethrow_exception(error);
+        wc(rc, "index CBS metadata");
+    }
+};
+UpdateMetadata::UpdateMetadata(int fd, UpdateRange range) : impl(std::make_unique<Impl>(fd, range)) {}
+UpdateMetadata::~UpdateMetadata() = default;
+extern "C" int wt_wim_read_blobs(WIMStruct *, const uint8_t (*)[20], const size_t *, void *const *,
+                                 size_t);
+void UpdateMetadata::prefetch_members(const std::vector<std::string> &members) const {
+    if (members.size() < 2)
+        return;
+    impl->cached.clear();
+    decltype(impl->cached) batch;
+    constexpr size_t limit = 96U << 20;
+    size_t total = 0;
+    for (const auto &name : members) {
+        auto found = impl->members.find(member_key(name));
+        if (found == impl->members.end())
+            continue;
+        auto &blob = found->second;
+        if (!blob.length || blob.length > (32U << 20) || blob.length > limit - total ||
+            batch.size() >= 65536 || batch.contains(blob.hash))
+            continue;
+        batch[blob.hash].resize(blob.length);
+        total += blob.length;
+    }
+    if (batch.empty())
+        return;
+    using Digest = uint8_t[20];
+    auto hashes = std::make_unique<Digest[]>(batch.size());
+    std::vector<size_t> sizes;
+    std::vector<void *> destinations;
+    for (auto &[hash, bytes] : batch) {
+        std::copy(hash.begin(), hash.end(), hashes[sizes.size()]);
+        sizes.push_back(bytes.size());
+        destinations.push_back(bytes.data());
+    }
+    wc(wt_wim_read_blobs(impl->wim.w, hashes.get(), sizes.data(), destinations.data(), batch.size()),
+       "read selected CBS manifests");
+    impl->cached.swap(batch);
+}
+std::string UpdateMetadata::exact_manifest(const std::string &prefix) const {
+    std::string key = member_key(prefix), match;
+    for (auto it = impl->members.lower_bound(key);
+         it != impl->members.end() && it->first.starts_with(key); ++it) {
+        if (!it->first.ends_with(".manifest") || it->first.size() != key.size() + 16 + 9)
+            continue;
+        if (!match.empty())
+            throw std::runtime_error("ambiguous WinSxS manifest identity");
+        match = it->first.substr(0, it->first.size() - 9);
+    }
+    return match;
+}
+bool UpdateMetadata::contains(const std::string &name) const {
+    return impl->members.contains(member_key(name));
+}
+std::vector<uint8_t> UpdateMetadata::read(const std::string &name, size_t limit) const {
+    auto it = impl->members.find(member_key(name));
+    if (it == impl->members.end() || !it->second.length || it->second.length > limit)
+        throw std::runtime_error("missing or oversized CBS metadata: " + name);
+    const auto &b = it->second;
+    if (auto cached = impl->cached.find(b.hash); cached != impl->cached.end())
+        return cached->second;
+    std::vector<uint8_t> bytes(b.length);
+    wc(wt_wim_read_blob(impl->wim.w, b.hash.data(), bytes.data(), bytes.size()), "read CBS metadata");
+    std::array<uint8_t, 20> digest;
+    unsigned n = 0;
+    if (!EVP_Digest(bytes.data(), bytes.size(), digest.data(), &n, EVP_sha1(), nullptr) || n != 20 ||
+        digest != b.hash)
+        throw std::runtime_error("damaged CBS metadata: " + name);
+    return bytes;
+}
+std::vector<std::string> UpdateMetadata::names(const std::string &suffix) const {
+    std::vector<std::string> ret;
+    for (const auto &[n, _] : impl->members)
+        if (n.ends_with(suffix))
+            ret.push_back(n);
+    return ret;
+}
 static int visit(const struct wimlib_dir_entry *, void *) {
     return 0;
 }
@@ -216,75 +390,920 @@ static Options options(int argc, char **argv, int start) {
         throw std::runtime_error("invalid disk format or size");
     return o;
 }
-static Bytes file_from_windows(const char *path) {
+static Bytes file_from_windows(const char *path, size_t limit = 64U << 20) {
     void *ptr = nullptr;
     size_t n = 0;
-    if (wt_get_ntfs_file(path, &ptr, &n, 64 << 20) || !ptr)
+    if (wt_get_ntfs_file(path, &ptr, &n, limit) || !ptr)
         throw std::runtime_error(std::string("cannot read deployed ") + path);
     std::unique_ptr<void, decltype(&free)> mem(ptr, free);
     return Bytes((uint8_t *)ptr, (uint8_t *)ptr + n);
+}
+struct TargetScope {
+    Layout *old = target;
+    bool was_readonly = readonly;
+    TargetScope(Layout &layout, bool ro) {
+        target = &layout;
+        readonly = ro;
+    }
+    ~TargetScope() {
+        target = old;
+        readonly = was_readonly;
+    }
+};
+template <class F> static Bytes on_readonly_disk(int fd, F read) {
+    auto disk = open_disk(fd);
+    auto layout = read_layout(*disk);
+    TargetScope scope(layout, true);
+    return read();
+}
+Bytes read_disk_basis(int fd, const std::string &path) {
+    if (path.empty() || path.front() != '/')
+        throw std::runtime_error("expected absolute path inside Windows partition");
+    return on_readonly_disk(fd, [&] { return file_from_windows(path.c_str(), psfx::max_file); });
+}
+static Bytes current_store_basis(const std::string &label, std::span<const uint8_t> hash) {
+    auto slash = label.find('/');
+    auto identity = label.substr(0, slash), file = label.substr(slash + 3);
+    auto tail = identity.rfind('_');
+    auto lang = tail != std::string::npos ? identity.rfind('_', tail - 1) : tail;
+    auto version = lang != std::string::npos ? identity.rfind('_', lang - 1) : lang;
+    if (version == std::string::npos || !version || tail <= lang + 1 || lang <= version + 1 ||
+        file.starts_with('/') || file.ends_with('/') || file.find(':') != file.npos)
+        throw std::runtime_error("invalid component identity or relative path");
+    for (const auto &part : fs::path(file))
+        if (part == "." || part == "..")
+            throw std::runtime_error("invalid component path");
+    struct Search {
+        std::string prefix, lang;
+        std::vector<std::string> matches;
+        std::exception_ptr error;
+    };
+    Search query{identity.substr(0, version + 1), identity.substr(lang + 1, tail - lang - 1), {}, {}};
+    auto names = +[](const char *name, void *p) {
+        auto &q = *static_cast<Search *>(p);
+        try {
+            std::string id(name);
+            for (char &c : id)
+                if (c >= 'A' && c <= 'Z')
+                    c += 32;
+            if (!id.starts_with(q.prefix))
+                return 0;
+            auto end = id.rfind('_'), start = id.find('_', q.prefix.size());
+            if (start == id.npos || end <= start || id.substr(start + 1, end - start - 1) != q.lang)
+                return 0;
+            if (q.matches.size() >= 128)
+                throw std::runtime_error("too many basis candidates");
+            q.matches.emplace_back(name);
+            return 0;
+        } catch (...) {
+            q.error = std::current_exception();
+            return -1;
+        }
+    };
+    auto rc = wt_visit_entries("/Windows/WinSxS", 1, names, &query);
+    if (query.error)
+        std::rethrow_exception(query.error);
+    if (rc)
+        throw std::runtime_error("cannot enumerate Windows component store");
+    size_t scanned = 0;
+    auto match = [&](const std::string &path, Bytes &result) {
+        void *ptr = nullptr;
+        size_t n = 0;
+        if (wt_get_ntfs_file(path.c_str(), &ptr, &n, psfx::max_file)) {
+            free(ptr);
+            return false;
+        }
+        std::unique_ptr<void, decltype(&free)> mem(ptr, free);
+        if (n > (512U << 20) - scanned)
+            throw std::runtime_error("basis search exceeded byte limit");
+        scanned += n;
+        std::array<unsigned char, 32> d;
+        unsigned len = 0;
+        if (!EVP_Digest(ptr, n, d.data(), &len, EVP_sha256(), nullptr) || len != d.size())
+            throw std::runtime_error("cannot hash WinSxS basis");
+        if (!std::ranges::equal(hash, d))
+            return false;
+        auto *begin = static_cast<uint8_t *>(ptr);
+        result.assign(begin, begin + n);
+        return true;
+    };
+    Bytes result;
+    for (const auto &candidate : query.matches)
+        if (match("/Windows/WinSxS/" + candidate + "/" + file, result))
+            return result;
+    // A forward patch may introduce a new filename using an older sibling
+    // as its base. Match by digest inside the same component and subdirectory.
+    for (const auto &candidate : query.matches) {
+        auto parent = "/Windows/WinSxS/" + candidate + "/";
+        auto slash = file.rfind('/');
+        if (slash != file.npos)
+            parent += file.substr(0, slash + 1);
+        struct Siblings {
+            std::vector<std::string> names;
+            std::exception_ptr error;
+        } siblings;
+        auto collect = +[](const char *n, void *ctx) {
+            auto &s = *static_cast<Siblings *>(ctx);
+            try {
+                if (s.names.size() >= 1024)
+                    throw std::runtime_error("too many basis siblings");
+                s.names.emplace_back(n);
+                return 0;
+            } catch (...) {
+                s.error = std::current_exception();
+                return -1;
+            }
+        };
+        auto status =
+            wt_visit_entries(parent.substr(0, parent.size() - 1).c_str(), 0, collect, &siblings);
+        if (siblings.error)
+            std::rethrow_exception(siblings.error);
+        if (status)
+            continue;
+        for (const auto &n : siblings.names)
+            if (n != file.substr(slash + 1) && match(parent + n, result))
+                return result;
+    }
+    // A serviced image can retain the checkpoint only as an r/ sidecar,
+    // even though the current projected file has a different digest.
+    for (const auto &candidate : query.matches) {
+        auto dir = "/Windows/WinSxS/" + candidate + "/";
+        void *ptr = nullptr;
+        size_t n = 0;
+        if (wt_get_ntfs_file((dir + "r/" + file).c_str(), &ptr, &n, psfx::max_file + 65536)) {
+            free(ptr);
+            continue;
+        }
+        std::unique_ptr<void, decltype(&free)> mem(ptr, free);
+        if (n > (512U << 20) - scanned)
+            throw std::runtime_error("reverse basis search exceeded byte limit");
+        scanned += n;
+        std::span<const uint8_t> rev(static_cast<const uint8_t *>(ptr), n);
+        if (psfx::reverse_matches(rev, hash)) {
+            auto installed = file_from_windows((dir + file).c_str(), psfx::max_file);
+            return psfx::restore_reverse(installed, rev);
+        }
+    }
+    throw std::runtime_error("matching basis SHA-256 not found in WinSxS: " + label);
+}
+Bytes find_store_basis(int fd, const std::string &label, std::span<const uint8_t> hash) {
+    return on_readonly_disk(fd, [&] { return current_store_basis(label, hash); });
+}
+namespace {
+class ChangedSectors final : public Disk {
+    Disk &base;
+    static constexpr size_t page = 4096;
+
+  public:
+    std::map<uint64_t, std::array<uint8_t, page>> dirty;
+    explicit ChangedSectors(Disk &d) : Disk(d.size), base(d) {
+        if (size % page)
+            throw std::runtime_error("unaligned projection disk");
+    }
+    void read(uint64_t pos, void *p, size_t n) override {
+        range(pos, n, size);
+        auto data = static_cast<uint8_t *>(p);
+        while (n) {
+            auto i = pos / page, off = pos % page, run = std::min(n, page - off);
+            auto it = dirty.find(i);
+            if (it == dirty.end())
+                base.read(pos, data, run);
+            else
+                memcpy(data, it->second.data() + off, run);
+            pos += run;
+            data += run;
+            n -= run;
+        }
+    }
+    void write(uint64_t pos, const void *p, size_t n) override {
+        range(pos, n, size);
+        auto data = static_cast<const uint8_t *>(p);
+        while (n) {
+            auto i = pos / page, off = pos % page, run = std::min(n, page - off);
+            if (dirty.size() >= 65536 && !dirty.contains(i))
+                throw std::runtime_error("file projection exceeds 256 MiB trial budget");
+            auto [it, created] = dirty.try_emplace(i);
+            if (created) {
+                if (run != page)
+                    base.read(i * page, it->second.data(), page);
+            }
+            memcpy(it->second.data() + off, data, run);
+            pos += run;
+            data += run;
+            n -= run;
+        }
+    }
+    void sync() override {}
+};
+} // namespace
+struct ServicingDisk::Impl {
+    WmiBaseline *wmi_baseline = nullptr;
+    TaskBaseline *task_baseline = nullptr;
+    bool provision_new_esp=false;
+    std::set<std::string> efi_files;
+
+    std::optional<CsiPaths> paths;
+    std::unique_ptr<Disk> base;
+    std::unique_ptr<ChangedSectors> overlay;
+    Layout layout;
+    std::map<std::array<uint8_t, 32>, std::string> staged;
+    std::unique_ptr<CatalogDatabase> trust;
+    Bytes db_before, map_before;
+    std::map<std::string, std::pair<uint64_t, uint64_t>> catalogs;
+    CatalogBindings bindings;
+    explicit Impl(int fd)
+        : base(open_disk(fd)), overlay(std::make_unique<ChangedSectors>(*base)),
+          layout(read_layout(*overlay)) {}
+    explicit Impl(const Layout &candidate) : layout(candidate) {}
+};
+ServicingDisk::ServicingDisk(int fd) : impl(std::make_unique<Impl>(fd)) {}
+ServicingDisk::ServicingDisk(const Layout &candidate,bool provision_new_esp) : impl(std::make_unique<Impl>(candidate)) {impl->provision_new_esp=provision_new_esp;}
+ServicingDisk::~ServicingDisk() = default;
+std::string ServicingDisk::destination(const std::string &raw, const std::string &arch) const {
+    if (!impl->paths)
+        impl->paths = CsiPaths::installed(HiveEdit(hive("SOFTWARE")));
+    return impl->paths->destination(raw, arch);
+}
+size_t ServicingDisk::changed_bytes() const {
+    if (!impl->overlay)
+        throw std::logic_error("changed sector count requires a verification overlay");
+    return impl->overlay->dirty.size() * 4096;
+}
+Bytes ServicingDisk::basis(const std::string &label, std::span<const uint8_t> hash) const {
+    TargetScope scope(impl->layout, true);
+    if (hash.size() == 32) {
+        std::array<uint8_t, 32> key;
+        std::copy_n(hash.begin(), 32, key.begin());
+        auto found = impl->staged.find(key);
+        if (found != impl->staged.end())
+            return file_from_windows(found->second.c_str(), psfx::max_file);
+    }
+    return current_store_basis(label, hash);
+}
+// Only the architecture subdirectory named in a dual-mode driver manifest
+// can enter this path. Keep ordinary WinSxS member APIs leaf-only otherwise.
+static std::pair<std::string, std::string> store_member(const std::string &component,
+                                                        const std::string &member) {
+    auto sep = member.find('\\');
+    if (sep == member.npos)
+        return {"", member};
+    auto dir = member.substr(0, sep), leaf = member.substr(sep + 1);
+    std::string arch = dir;
+    for (char &c : arch)
+        if (c >= 'A' && c <= 'Z')
+            c += 'a' - 'A';
+    if (arch != "arm64" || component.size() > 255 || !component.starts_with("arm64_dual_") ||
+        component.find(".inf_31bf3856ad364e35_") == component.npos ||
+        component.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789._-") != component.npos ||
+        leaf.empty() || leaf.size() > 255 || leaf.ends_with('.') ||
+        leaf.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") !=
+            leaf.npos)
+        throw std::runtime_error("unsupported nested driver member: " + member);
+    return {"/" + arch, leaf};
+}
+bool ServicingDisk::file_attributes(const std::string &component, const std::string &member,
+                                    uint32_t flags, bool newly_created) {
+    auto [subdir, leaf] = store_member(component, member);
+    auto safe = [](const std::string &s) {
+        return !s.empty() && s.size() <= 255 && !s.ends_with('.') && !s.ends_with(' ') &&
+               s.find_first_of("/\\:*?\"<>|") == s.npos &&
+               std::none_of(s.begin(), s.end(), [](unsigned char ch) { return ch < 32; });
+    };
+    if (!flags || (flags & ~7U) || !safe(component) || !safe(leaf))
+        throw std::runtime_error("invalid DOS attributes or CSI file path");
+    const auto dir = "/Windows/WinSxS/" + component + subdir, path = dir + "/" + leaf;
+    TargetScope scope(impl->layout, true);
+    const int state = wt_regular_file_state(dir.c_str(), leaf.c_str());
+    if (!newly_created && state == 0)
+        return false;
+    if (state != 1)
+        throw std::runtime_error("cannot inspect versioned file: " + path);
+    uint32_t before = 0;
+    if (wt_csi_file_attributes(path.c_str(), &before, 0))
+        throw std::runtime_error("cannot read attributes of versioned file: " + path);
+    if (newly_created && (before & 7U) != flags) {
+        readonly = false;
+        if (wt_csi_file_attributes(path.c_str(), &flags, 1))
+            throw std::runtime_error("cannot set attributes of new versioned file: " + path);
+        readonly = true;
+    }
+    uint32_t actual = 0;
+    if (wt_csi_file_attributes(path.c_str(), &actual, 0) || actual != ((before & ~7U) | flags))
+        throw std::runtime_error("versioned file attributes differ: " + path);
+    return true;
+}
+bool ServicingDisk::driver_projection(const std::string &component, const std::string &member,
+                                      const std::string &repository, const std::string &live) const {
+    const auto [subdir, leaf] = store_member(component, member);
+    if (subdir.empty())
+        throw std::runtime_error("expected a nested driver member");
+    constexpr std::string_view dual = "arm64_dual_";
+    const auto inf_end = component.find(".inf_31bf3856ad364e35_") + 4;
+    const auto prefix = component.substr(dual.size(), inf_end - dual.size()) + "_arm64_";
+    if (!repository.starts_with(prefix) || repository.size() != prefix.size() + 16 ||
+        repository.find_first_not_of("0123456789abcdef", prefix.size()) != repository.npos ||
+        (live != "/Windows/System32" && live != "/Windows/System32/spool/drivers/arm64/3"))
+        throw std::runtime_error("invalid nested driver projection");
+    const auto store = "/Windows/WinSxS/" + component + subdir;
+    const auto repo = "/Windows/System32/DriverStore/FileRepository/" + repository + subdir;
+    TargetScope scope(impl->layout, true);
+    if (wt_same_ntfs_inode((store + "/" + leaf).c_str(), (repo + "/" + leaf).c_str()))
+        throw std::runtime_error("missing versioned DriverStore hardlink: " + member);
+    int flat = wt_regular_file_state(live.c_str(), leaf.c_str());
+    if (flat < 0 || wt_regular_file_state((live + subdir).c_str(), leaf.c_str()) != 0 ||
+        (flat && wt_same_ntfs_inode((store + "/" + leaf).c_str(), (live + "/" + leaf).c_str())))
+        throw std::runtime_error("unresolved live printer projection: " + leaf);
+    return flat != 0;
+}
+void ServicingDisk::delta_resource(const std::string &component, const std::string &member, char kind,
+                                   std::span<const uint8_t> data) {
+    const auto [subdir, file] = store_member(component, member);
+    if ((kind != 'r' && kind != 'n') || component.empty() || file.empty() || component.size() > 255 ||
+        file.size() > 255 || component.find_first_of("/\\:*?\"<>|") != component.npos ||
+        file.find_first_of("/\\:*?\"<>|") != file.npos || component.ends_with('.') ||
+        file.ends_with('.') || file.ends_with(' '))
+        throw std::runtime_error("invalid WinSxS delta path");
+    auto dir = "/Windows/WinSxS/" + component + "/" + kind + subdir;
+    TargetScope scope(impl->layout, false);
+    if (wt_store_metadata(dir.c_str(), file.c_str(), data.data(), data.size(), 1, nullptr, 0))
+        throw std::system_error(errno, std::generic_category(), "write verified WinSxS delta");
+    readonly = true;
+    if (!std::ranges::equal(file_from_windows((dir + "/" + file).c_str(), psfx::max_file + 65536), data))
+        throw std::runtime_error("WinSxS delta NTFS readback failed");
+}
+void ServicingDisk::versioned_file(const std::string &component, const std::string &file,
+                                   std::span<const uint8_t> data, std::span<const uint8_t> security) {
+    auto leaf = [](const std::string &name) {
+        return !name.empty() && name.size() <= 255 && !name.ends_with('.') && !name.ends_with(' ') &&
+               name.find_first_of("/\\:*?\"<>|") == name.npos &&
+               std::all_of(name.begin(), name.end(), [](unsigned char c) { return c >= 32 && c < 127; });
+    };
+    if (!leaf(component) || !leaf(file))
+        throw std::runtime_error("invalid versioned component file");
+    auto dir = "/Windows/WinSxS/" + component;
+    TargetScope scope(impl->layout, false);
+    if (wt_store_metadata(dir.c_str(), file.c_str(), data.data(), data.size(), 1, security.data(), security.size()))
+        throw std::system_error(errno, std::generic_category(),
+                                "store versioned component file: " + file);
+    readonly = true;
+    if (!security.empty()) {
+        std::vector<uint8_t> stored(65536);
+        int n = wt_file_descriptor((dir + "/" + file).c_str(), stored.data(), stored.size());
+        if (n <= 0 || !same_file_security(std::span(stored).first(n), security))
+            throw std::runtime_error("versioned component security readback mismatch: " + file);
+    }
+    if (!std::ranges::equal(file_from_windows((dir + "/" + file).c_str(), psfx::max_file), data))
+        throw std::runtime_error("versioned component file readback mismatch: " + file);
+}
+void ServicingDisk::check_recovery_stream(const std::string &component, const std::string &file,
+                                          size_t size) const {
+    const auto path = "/Windows/WinSxS/" + component + "/" + file;
+    TargetScope scope(impl->layout, true);
+    if (wt_check_recovery_stream(path.c_str(), size))
+        throw std::system_error(errno, std::generic_category(), "unsupported recovery store: " + path);
+}
+void ServicingDisk::project_efi_transport(const std::string &component, const std::string &file,
+                                          std::span<const uint8_t> previous,
+                                          std::span<const uint8_t> image) {
+    auto simple = [](const std::string &s) {
+        return !s.empty() && s.size() <= 255 &&
+               s.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_.-") == s.npos && s != "." &&
+               s != "..";
+    };
+    if (!simple(component) || !simple(file) || !file.starts_with("kd") || !file.ends_with(".dll") ||
+        previous.empty() || image.empty() || previous.size() > (16U << 20) || image.size() > (16U << 20))
+        throw std::runtime_error("invalid native EFI transport projection");
+    auto source = "/Windows/WinSxS/" + component + "/" + file, target = "/Windows/Boot/EFI/" + file;
+    {
+        TargetScope scope(impl->layout, true);
+        if (wt_same_ntfs_inode(source.c_str(), target.c_str()) ||
+            !std::ranges::equal(file_from_windows(target.c_str(), 16U << 20), image))
+            throw std::runtime_error("EFI transport does not match its signed NTFS projection: " + file);
+    }
+    if (!impl->provision_new_esp) {
+        TargetScope scope(impl->layout, false);
+        auto rc = wt_fat_refresh_transport(file.c_str(), previous.data(), previous.size(), image.data(),
+                                           image.size());
+        if (rc)
+            throw std::runtime_error("cannot refresh verified EFI transport " + file + " (FatFs " +
+                                     std::to_string(rc) + ")");
+    }
+    impl->efi_files.insert(file);
+}
+const std::set<std::string> &ServicingDisk::efi_transports() const {
+    return impl->efi_files;
+}
+void ServicingDisk::verify_efi_transports(const std::set<std::string> &files) const {
+    if (files.empty())
+        return;
+    TargetScope scope(impl->layout, true);
+    if (wt_fat_open())
+        throw std::runtime_error("cannot reopen EFI transport store");
+    try {
+        for (const auto &file : files) {
+            auto bytes = file_from_windows(("/Windows/Boot/EFI/" + file).c_str(), 16U << 20);
+            void *raw = nullptr;
+            size_t size = 0;
+            int rc = wt_fat_get(("EFI/Microsoft/Boot/" + file).c_str(), &raw, &size, 16U << 20);
+            std::unique_ptr<void, decltype(&free)> hold(raw, free);
+            if (rc || size != bytes.size() || !size || memcmp(raw, bytes.data(), size))
+                throw std::runtime_error("reopened EFI transport differs from Windows: " + file);
+        }
+    } catch (...) {
+        wt_fat_close();
+        throw;
+    }
+    if (wt_fat_close())
+        throw std::runtime_error("cannot close EFI transport store");
+}
+bool ServicingDisk::has_pending_servicing_xml() const {
+    TargetScope scope(impl->layout, true);
+    int state = wt_pending_servicing_xml();
+    if (state < 0)
+        throw std::runtime_error("cannot inspect WinSxS pending.xml on the offline disk");
+    return state != 0;
+}
+bool ServicingDisk::empty_system_mui_cache() const {
+    TargetScope scope(impl->layout,true);
+    unsigned count=0;
+    auto only_merged=[](const char *name,int dir,void *p) {
+        return dir && std::string_view(name)=="_merged" && ++*static_cast<unsigned*>(p)==1 ? 0 : -1;
+    };
+    auto reject=[](const char *,int,void *){return -1;};
+    return !wt_visit_boot_dir("/Windows/rescache",only_merged,&count) && count==1 &&
+           !wt_visit_boot_dir("/Windows/rescache/_merged",reject,nullptr);
+}
+std::vector<uint8_t> ServicingDisk::directory_security(const std::string &dir) const {
+    if ((!dir.starts_with("/Windows/") && (!impl->paths || !impl->paths->permits(dir))) ||
+        dir.find_first_of(":$\\") != dir.npos)
+        throw std::runtime_error("invalid CSI directory security path");
+    for (const auto &part : fs::path(dir))
+        if (part == "." || part == "..")
+            throw std::runtime_error("invalid CSI directory traversal");
+    TargetScope scope(impl->layout, true);
+    std::vector<uint8_t> old(65536);
+    if (wt_check_csi_dir(dir.c_str(), false, false))
+        throw std::runtime_error("missing CSI directory for partial security: " + dir);
+    int n = wt_file_descriptor(dir.c_str(), old.data(), old.size());
+    if (n <= 0)
+        throw std::runtime_error("cannot read existing CSI directory security: " + dir);
+    old.resize(n);
+    return old;
+}
+void ServicingDisk::directory(const std::string &dir, std::span<const uint8_t> security, bool owned,
+                              bool uncompressed, uint32_t attributes) {
+    if ((!dir.starts_with("/Windows/") && (!impl->paths || !impl->paths->permits(dir))) ||
+        dir.find_first_of(":$\\") != dir.npos)
+        throw std::runtime_error("invalid CSI directory path");
+    for (const auto &part : fs::path(dir))
+        if (part == "." || part == "..")
+            throw std::runtime_error("invalid CSI directory traversal");
+    TargetScope scope(impl->layout, !owned);
+    if (owned ? wt_make_csi_dir(dir.c_str(), security.data(), security.size(), uncompressed, attributes)
+              : wt_check_csi_dir(dir.c_str(), uncompressed, attributes))
+        throw std::system_error(errno, std::generic_category(), "resolve CSI directory " + dir);
+    if (owned && (uncompressed || attributes)) {
+        readonly = true;
+        if (wt_check_csi_dir(dir.c_str(), uncompressed, attributes))
+            throw std::system_error(errno, std::generic_category(),
+                                    "verify CSI directory attributes: " + dir);
+    }
+    if (!security.empty()) {
+        readonly = true;
+        std::vector<uint8_t> actual(65536);
+        int n = wt_file_descriptor(dir.c_str(), actual.data(), actual.size());
+        if (n <= 0 || !same_file_security(std::span(actual).first(n), security))
+            throw std::runtime_error("CSI directory security readback mismatch: " + dir);
+    }
+}
+void ServicingDisk::metadata(const std::string &dir, const std::string &name,
+                             std::span<const uint8_t> data) {
+    if ((dir != "/Windows/WinSxS/Manifests" && dir != "/Windows/servicing/Packages" &&
+         dir != "/Windows/WinSxS/Catalogs") ||
+        name.empty() || name.size() > 255 || name.find_first_of("/\\:*?\"<>|") != name.npos ||
+        name.ends_with('.') || name.ends_with(' '))
+        throw std::runtime_error("invalid offline servicing metadata path");
+    TargetScope scope(impl->layout, false);
+    if (wt_store_metadata(dir.c_str(), name.c_str(), data.data(), data.size(), 0, nullptr, 0))
+        throw std::system_error(errno, std::generic_category(), "store servicing metadata: " + name);
+    readonly = true;
+    if (!std::ranges::equal(file_from_windows((dir + "/" + name).c_str(), 64U << 20), data))
+        throw std::runtime_error("servicing metadata NTFS readback mismatch: " + name);
+}
+std::vector<uint8_t> ServicingDisk::package_mum(const std::string &id) const {
+    if (id.empty() || id.size() > 250 || id.find_first_of("/\\:*?\"<>|") != id.npos)
+        throw std::runtime_error("invalid CBS package identity");
+    TargetScope scope(impl->layout, true);
+    return file_from_windows(("/Windows/servicing/Packages/" + id + ".mum").c_str(), 32U << 20);
+}
+static const std::string cat_db_path =
+    "/Windows/System32/catroot2/{F750E6C3-38EE-11D1-85E5-00C04FC295EE}/catdb";
+static std::string file_digest(std::span<const uint8_t> bytes) {
+    std::array<uint8_t, 32> hash{};
+    unsigned n = 0;
+    if (!EVP_Digest(bytes.data(), bytes.size(), hash.data(), &n, EVP_sha256(), nullptr) ||
+        n != hash.size())
+        throw std::runtime_error("cannot hash catalog");
+    static constexpr char digits[] = "0123456789abcdef";
+    std::string hex;
+    hex.reserve(64);
+    for (auto c : hash) {
+        hex += digits[c >> 4];
+        hex += digits[c & 15];
+    }
+    return hex;
+}
+void ServicingDisk::package_catalog(const std::string &package, std::span<const uint8_t> bytes) {
+    metadata("/Windows/servicing/Packages", package + ".cat", bytes);
+    catalog_link(package);
+    auto file = package + ".cat";
+    if (!impl->trust) {
+        impl->db_before = read(cat_db_path, 256U << 20);
+        impl->map_before = read(cat_db_path + ".jfm", 4U << 20);
+        impl->trust = std::make_unique<CatalogDatabase>(impl->db_before, impl->map_before);
+    }
+    TargetScope scope(impl->layout, true);
+    uint64_t created, modified;
+    if (wt_catalog_times(("/Windows/servicing/Packages/" + file).c_str(), &created, &modified))
+        throw std::system_error(errno, std::generic_category(), "read catalog times: " + file);
+    try {
+        impl->trust->enroll(file, bytes, created, modified);
+    } catch (const std::exception &e) {
+        throw std::runtime_error(file + ": " + e.what());
+    }
+    impl->catalogs[file] = {created, modified};
+    impl->bindings[file].digest = file_digest(bytes);
+}
+const CatalogBindings &ServicingDisk::catalog_bindings() const {
+    return impl->bindings;
+}
+void ServicingDisk::verify_catalog_bindings(const CatalogBindings &bindings) const {
+    if (bindings.empty())
+        return;
+    CatalogDatabase db(read(cat_db_path, 256U << 20), read(cat_db_path + ".jfm", 4U << 20));
+    TargetScope scope(impl->layout, true);
+    for (const auto &[name, b] : bindings) {
+        auto src = "/Windows/servicing/Packages/" + name;
+        auto pub = "/Windows/System32/CatRoot/{F750E6C3-38EE-11D1-85E5-00C04FC295EE}/" + name;
+        auto bytes = read(src, 64U << 20);
+        uint64_t ct = 0, mt = 0;
+        if (file_digest(bytes) != b.digest || wt_same_ntfs_inode(src.c_str(), pub.c_str()) ||
+            (b.component_store &&
+             wt_same_ntfs_inode(src.c_str(),
+                                ("/Windows/WinSxS/Catalogs/" + b.digest + ".cat").c_str())) ||
+            wt_catalog_times(src.c_str(), &ct, &mt))
+            throw std::runtime_error("reopened disk has an invalid catalog binding: " + name);
+        db.verify(name, bytes, ct, mt);
+    }
+}
+void ServicingDisk::verify_package_catalog(const std::string &package,
+                                           std::span<const uint8_t> bytes) const {
+    auto file = package + ".cat";
+    auto it = impl->catalogs.find(file);
+    if (!impl->trust || it == impl->catalogs.end())
+        throw std::runtime_error("catalog not enrolled: " + file);
+    impl->trust->verify(file, bytes, it->second.first, it->second.second);
+}
+void ServicingDisk::flush_catalogs() {
+    if (!impl->trust)
+        return;
+    if (impl->trust->changed_pages()) {
+        TargetScope scope(impl->layout, false);
+        for (int m : {0, 1}) {
+            const auto &before = m ? impl->map_before : impl->db_before;
+            const auto &after = m ? impl->trust->flush_map() : impl->trust->database();
+            if (wt_replace_catalog_db(m, before.data(), before.size(), after.data(), after.size()))
+                throw std::system_error(errno, std::generic_category(), "write CatRoot2 index");
+        }
+    }
+    impl->trust.reset();
+    Bytes{}.swap(impl->db_before);
+    Bytes{}.swap(impl->map_before);
+    CatalogDatabase reopened(read(cat_db_path, 256U << 20), read(cat_db_path + ".jfm", 4U << 20));
+    for (auto &[name, t] : impl->catalogs)
+        reopened.verify(name, read("/Windows/servicing/Packages/" + name, 64U << 20), t.first, t.second);
+    impl->catalogs.clear();
+}
+void ServicingDisk::catalog_link(const std::string &package, const std::string &store_digest) {
+    if (package.empty() || package.size() > 250 ||
+        std::count(package.begin(), package.end(), '~') != 4 ||
+        std::any_of(package.begin(), package.end(),
+                    [](unsigned char c) { return c < 32 || c >= 127; }) ||
+        package.find_first_of("/\\:*?\"<>|") != package.npos ||
+        (!store_digest.empty() &&
+         (store_digest.size() != 64 ||
+          store_digest.find_first_not_of("0123456789abcdef") != store_digest.npos)))
+        throw std::runtime_error("invalid package catalog alias");
+    const std::string src = "/Windows/servicing/Packages", file = package + ".cat";
+    const std::string dst = store_digest.empty()
+                                ? "/Windows/System32/CatRoot/{F750E6C3-38EE-11D1-85E5-00C04FC295EE}"
+                                : "/Windows/WinSxS/Catalogs",
+                      alias = store_digest.empty() ? file : store_digest + ".cat";
+    TargetScope scope(impl->layout, false);
+    if (wt_link_metadata(src.c_str(), file.c_str(), dst.c_str(), alias.c_str()))
+        throw std::system_error(errno, std::generic_category(), "link catalog " + dst + "/" + alias);
+    readonly = true;
+    if (wt_same_ntfs_inode((src + "/" + file).c_str(), (dst + "/" + alias).c_str()))
+        throw std::runtime_error("catalog hardlink readback failed: " + alias);
+    if (!store_digest.empty()) {
+        auto it = impl->bindings.find(file);
+        if(it==impl->bindings.end() || it->second.digest!=store_digest)
+            throw std::runtime_error("unexpected component catalog digest: "+file);
+        it->second.component_store=true;
+    }
+}
+std::vector<uint8_t> ServicingDisk::catalog(const std::string &thumbprint) const {
+    if (thumbprint.size() != 64 ||
+        thumbprint.find_first_not_of("0123456789abcdefABCDEF") != thumbprint.npos)
+        throw std::runtime_error("invalid CSI catalog name");
+    TargetScope scope(impl->layout, true);
+    return file_from_windows(("/Windows/WinSxS/Catalogs/" + thumbprint + ".cat").c_str(), 64U << 20);
+}
+bool ServicingDisk::member_projects_to(const std::string &component, const std::string &file,
+                                       const std::string &destination) const {
+    auto simple = [](const std::string &s) {
+        return !s.empty() && s.size() <= 255 && s != "." && s != ".." &&
+               s.find_first_not_of(
+                   "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_") == s.npos;
+    };
+    constexpr std::string_view system32 = "/Windows/System32/";
+    bool localized = false;
+    if (destination.starts_with(system32)) {
+        auto locale = destination.substr(system32.size());
+        if(locale.starts_with("drivers/"))locale.erase(0,8);
+        localized =
+            !locale.empty() && locale.size() <= 85 &&
+            locale.find_first_not_of(
+                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-") == locale.npos;
+    }
+    const bool inf = destination == "/Windows/INF" && component.starts_with("arm64_") &&
+                     file.ends_with(".inf");
+    bool perf_inf = false;
+    if (component.starts_with("arm64_") && destination.starts_with("/Windows/INF/")) {
+        auto sub = destination.substr(sizeof("/Windows/INF/") - 1);
+        if (file.ends_with(".ini") && sub.ends_with("/0000")) {
+            sub.resize(sub.size() - 5);
+            perf_inf = simple(sub);
+        } else if (file.ends_with(".h"))
+            perf_inf = simple(sub);
+    }
+    const bool wow = component.starts_with("arm64.x86_") &&
+                     (destination == "/Windows/SysWOW64" ||
+                      (destination == "/Windows/SysWOW64/wbem" && file.ends_with(".mof")));
+    if (!simple(component) || !simple(file) ||
+        (destination != "/Windows/System32" && destination != "/Windows/System32/drivers" &&
+         !localized && !inf && !wow && !perf_inf))
+        throw std::runtime_error("invalid external component file reference");
+    TargetScope scope(impl->layout, true);
+    return !wt_same_ntfs_inode(("/Windows/WinSxS/" + component + "/" + file).c_str(),
+                               (destination + "/" + file).c_str());
+}
+void ServicingDisk::check_mutable_template(const std::string &component, const std::string &file,
+                                          std::span<const uint8_t> sd) const {
+    auto leaf = [](const std::string &s) {
+        return !s.empty() && s.size() <= 255 &&
+               s.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") == s.npos;
+    };
+    if (!leaf(component) || !component.starts_with("arm64_") || !leaf(file) ||
+        !file.ends_with(".sam") || sd.empty())
+        throw std::runtime_error("invalid writable system template");
+    const auto store = "/Windows/WinSxS/" + component + "/" + file;
+    const auto working = "/Windows/System32/drivers/etc/" + file;
+    TargetScope scope(impl->layout, true);
+    std::vector<uint8_t> actual(65536);
+    int n = wt_file_descriptor(store.c_str(), actual.data(), actual.size());
+    if (n <= 0 || !same_file_security(std::span(actual).first(n), sd) ||
+        wt_check_mutable_template(store.c_str(), working.c_str()))
+        throw std::runtime_error("mutable system template has incorrect security or links: " + store);
+}
+std::vector<std::vector<uint8_t>> ServicingDisk::wmi_mappings() const {
+    const std::string root = "/Windows/System32/wbem/Repository";
+    std::set<std::string> paths;
+    TargetScope scope(impl->layout, true);
+    auto visit = [](const char *name, void *ctx) {
+        std::string n = name;
+        for (char &c : n)
+            if (c >= 'A' && c <= 'Z')
+                c += 'a' - 'A';
+        if (n == "mapping1.map" || n == "mapping2.map" || n == "mapping3.map")
+            if (!static_cast<std::set<std::string> *>(ctx)->insert(n).second)
+                return -1;
+        return 0;
+    };
+    if (wt_visit_entries(root.c_str(), 0, visit, &paths) || paths.empty())
+        throw std::runtime_error("cannot enumerate native WMI page mappings");
+    std::vector<std::vector<uint8_t>> maps;
+    for (const auto &n : paths)
+        maps.push_back(file_from_windows((root + "/" + n).c_str(), 64U << 20));
+    return maps;
+}
+void ServicingDisk::use_task_baseline(TaskBaseline &baseline) {
+    if (impl->task_baseline && impl->task_baseline != &baseline)
+        throw std::logic_error("cannot replace a bound canonical task hive");
+    impl->task_baseline = &baseline;
+}
+std::string ServicingDisk::prove_task_retention(const HiveEdit &software,
+                                                const RegisteredTask &t) const {
+    if (!impl->task_baseline)
+        throw std::runtime_error("retained task requires the original canonical image: " + t.uri);
+    return impl->task_baseline->verify(software, t);
+}
+void ServicingDisk::update_feature_tasks(HiveEdit &software, const std::vector<RegisteredTask> &previous,
+                                         const std::vector<RegisteredTask> &incoming) {
+    if (!impl->task_baseline)
+        throw std::runtime_error("FeatureConfig update requires the original SOFTWARE hive");
+    {
+        TargetScope scope(impl->layout, true);
+        const std::string prefix = "\\Microsoft\\Windows\\Flighting\\FeatureConfig\\";
+        for (const auto &t : incoming) {
+            if (!t.uri.starts_with(prefix))
+                throw std::runtime_error("invalid FeatureConfig URI");
+            const auto leaf = t.uri.substr(prefix.size());
+            if (leaf.empty() || leaf.find_first_of("/\\") != std::string::npos ||
+                wt_regular_file_state(
+                    "/Windows/System32/Tasks/Microsoft/Windows/Flighting/FeatureConfig", leaf.c_str()) !=
+                    0)
+                throw std::runtime_error("cannot update a file-backed FeatureConfig task: " + t.uri);
+        }
+    }
+    impl->task_baseline->update_feature_tasks(software, previous, incoming);
+}
+void ServicingDisk::use_wmi_baseline(WmiBaseline &baseline) {
+    if (impl->wmi_baseline && impl->wmi_baseline != &baseline)
+        throw std::logic_error("cannot replace a bound canonical WMI source");
+    impl->wmi_baseline = &baseline;
+}
+void ServicingDisk::prove_wmi_retention(const std::string &mof, std::span<const uint8_t> bytes) const {
+    if (!impl->wmi_baseline)
+        throw std::runtime_error("WMI provider retention requires the original canonical image");
+    impl->wmi_baseline->prove(mof, bytes,
+                              [&](const std::string &p, size_t limit) { return read(p, limit); });
+}
+WmiPage ServicingDisk::wmi_page(WmiFile file, uint32_t physical, uint32_t minimum_pages) const {
+    TargetScope scope(impl->layout, true);
+    WmiPage page{};
+    const char *path = file == WmiFile::index ? "/Windows/System32/wbem/Repository/INDEX.BTR"
+                                              : "/Windows/System32/wbem/Repository/OBJECTS.DATA";
+    if (wt_read_repository_page(path, physical, minimum_pages, page.data()))
+        throw std::runtime_error(std::string("invalid or truncated WMI repository page: ") + path);
+    return page;
+}
+std::vector<uint8_t> ServicingDisk::default_user_hive() const {
+    auto profile = destination("$(runtime.userprofile)\\", "arm64");
+    if (profile.empty() || profile == "/")
+        throw std::runtime_error("invalid default user profile path");
+    TargetScope scope(impl->layout, true);
+    return file_from_windows((profile + "/NTUSER.DAT").c_str(), 128U << 20);
+}
+std::vector<uint8_t> ServicingDisk::read(const std::string &path, size_t limit) const {
+    if (!path.starts_with("/Windows/") || path.find_first_of(":\\") != path.npos || limit > (256U << 20))
+        throw std::runtime_error("invalid offline Windows read");
+    for (auto &p : fs::path(path))
+        if (p == "." || p == "..")
+            throw std::runtime_error("invalid offline Windows path");
+    TargetScope scope(impl->layout, true);
+    return file_from_windows(path.c_str(), limit);
+}
+std::vector<uint8_t> ServicingDisk::hive(const std::string &name) const {
+    if(name=="SCHEMA")return read("/Windows/System32/SMI/Store/Machine/SCHEMA.DAT",256U<<20);
+    if (name != "COMPONENTS" && name != "SOFTWARE" && name != "SYSTEM" && name != "DRIVERS")
+        throw std::runtime_error("unsupported offline machine hive");
+    TargetScope scope(impl->layout, true);
+    return file_from_windows(("/Windows/System32/config/" + name).c_str(), 256U << 20);
+}
+void ServicingDisk::replace_hive(const std::string &name, std::span<const uint8_t> before,
+                                 std::span<const uint8_t> after) {
+    TargetScope scope(impl->layout, false);
+    if (name == "SOFTWARE")
+        impl->paths.reset();
+    if (wt_replace_hive(name.c_str(), before.data(), before.size(), after.data(), after.size()))
+        throw std::system_error(errno, std::generic_category(), "replace offline " + name + " hive");
+    if (!std::ranges::equal(hive(name), after))
+        throw std::runtime_error("NTFS hive readback mismatch: " + name);
+}
+void ServicingDisk::replace_sysprep(const std::string &stage,std::span<const uint8_t> before, std::span<const uint8_t> after) {
+    TargetScope scope(impl->layout, false);
+    if (wt_replace_sysprep(stage.c_str(),before.data(), before.size(), after.data(), after.size()))
+        throw std::system_error(errno, std::generic_category(), "update offline Sysprep registration");
+    if (!std::ranges::equal(read("/Windows/System32/Sysprep/ActionFiles/"+stage+".xml", 4U << 20),
+                            after))
+        throw std::runtime_error("Sysprep registration readback mismatch");
+}
+void ServicingDisk::put(const std::string &component, const std::string &member, const std::string &dir,
+                        std::span<const uint8_t> data, std::span<const uint8_t> security,
+                        const std::string &target_name) {
+    const auto [subdir, file] = store_member(component, member);
+    const auto &alias = target_name.empty() ? file : target_name;
+    auto valid_leaf = [](const std::string &s) {
+        return !s.empty() && s.size() <= 255 && !s.ends_with('.') && !s.ends_with(' ') &&
+               s.find_first_of("/\\:*?\"<>|") == s.npos &&
+               std::none_of(s.begin(), s.end(), [](unsigned char c) { return c < 32; });
+    };
+    if (!valid_leaf(component) || !valid_leaf(file) || !valid_leaf(alias))
+        throw std::runtime_error("invalid projected filename");
+    if (impl->paths ? !impl->paths->permits(dir)
+                    : !(CsiPaths::canonical().permits(dir) &&
+                        (dir == "/Windows" || dir.starts_with("/Windows/"))))
+        throw std::runtime_error("invalid component projection path");
+    std::string store = "/Windows/WinSxS/" + component + subdir;
+    TargetScope scope(impl->layout, true);
+    auto a = store + "/" + file, b = dir + "/" + alias;
+    std::array<uint8_t, 32> digest;
+    unsigned n = 0;
+    if (!EVP_Digest(data.data(), data.size(), digest.data(), &n, EVP_sha256(), nullptr) ||
+        n != digest.size())
+        throw std::runtime_error("cannot index a verified projection");
+    auto verify_security = [&] {
+        if (security.empty())
+            return;
+        std::vector<uint8_t> actual(65536);
+        int n = wt_file_descriptor(a.c_str(), actual.data(), actual.size());
+        if (n < 0 || !same_file_security(std::span(actual).first(n), security))
+            throw std::runtime_error("component file security readback mismatch: " + a);
+    };
+    if (!wt_same_ntfs_inode(a.c_str(), b.c_str())) {
+        if (!std::ranges::equal(file_from_windows(a.c_str(), psfx::max_file), data))
+            throw std::runtime_error("conflicting file in existing component: " + a);
+        verify_security();
+        impl->staged.try_emplace(digest, a);
+        return;
+    }
+    if (!security.empty() && !wt_same_ntfs_inode(a.c_str(), a.c_str()))
+        verify_security();
+    readonly = false;
+    const char *step = nullptr;
+    if (wt_project_file(store.c_str(), file.c_str(), dir.c_str(), alias.c_str(), data.data(),
+                        data.size(), security.data(), security.size(), &step))
+        throw std::system_error(errno, std::generic_category(), std::string("NTFS ") + step + ": " + b);
+    readonly = true;
+    if (wt_same_ntfs_inode(a.c_str(), b.c_str()) ||
+        !std::ranges::equal(file_from_windows(a.c_str(), psfx::max_file), data))
+        throw std::runtime_error("NTFS hardlink or content readback failed: " + b);
+    verify_security();
+    impl->staged.try_emplace(digest, a);
 }
 static void fatok(int r) {
     if (r)
         throw std::runtime_error("FatFs error " + std::to_string(r));
 }
-struct BootEntry {
-    std::string source, relative;
-    bool dir;
-};
-struct BootTree {
-    std::string prefix;
-    std::vector<BootEntry> files;
-};
-static int add_boot_entry(const wimlib_dir_entry *e, void *ctx) noexcept {
-    try {
-        auto &tree = *static_cast<BootTree *>(ctx);
-        std::string path = e->full_path;
-        std::replace(path.begin(), path.end(), '\\', '/');
-        if (path.size() == tree.prefix.size())
-            return 0;
-        if (path.size() <= tree.prefix.size() ||
-            strncasecmp(path.c_str(), tree.prefix.c_str(), tree.prefix.size()) ||
-            path[tree.prefix.size()] != '/')
-            return WIMLIB_ERR_INVALID_PARAM;
-        auto relative = path.substr(tree.prefix.size() + 1);
-        if (relative.empty() || relative.size() > 1024 || tree.files.size() >= 4096 ||
-            e->attributes & WIMLIB_FILE_ATTRIBUTE_REPARSE_POINT)
-            return WIMLIB_ERR_UNSUPPORTED_FILE;
-        for (auto &token : fs::path(relative)) {
-            std::string part = token.string();
-            if (part.empty() || part == "." || part == ".." || part.back() == '.' ||
-                part.back() == ' ' || part.find_first_of(":*?\"<>|") != part.npos ||
-                !std::all_of(part.begin(), part.end(),
-                             [](unsigned char c) { return c >= 32 && c < 127; }))
-                return WIMLIB_ERR_UNSUPPORTED_FILE;
+static void copy_boot_tree(const std::string &source, const std::string &dest, bool required, bool verify = false) {
+    struct Entry {
+        std::string name;
+        bool dir;
+    };
+    std::vector<std::string> dirs{""};
+    size_t count = 0;
+    for (size_t i = 0; i < dirs.size(); ++i) {
+        const auto suffix = dirs[i];
+        std::vector<Entry> entries;
+        auto collect = [](const char *name, int dir, void *ctx) noexcept {
+            auto &items = *static_cast<std::vector<Entry> *>(ctx);
+            if (items.size() >= 4096) {
+                errno = E2BIG;
+                return -1;
+            }
+            try {
+                items.push_back({name, dir != 0});
+                return 0;
+            } catch (...) {
+                errno = ENOMEM;
+                return -1;
+            }
+        };
+        if (wt_visit_boot_dir((source + suffix).c_str(), collect, &entries)) {
+            if (i == 0 && !required && errno == ENOENT)
+                return;
+            throw std::system_error(errno, std::generic_category(),
+                                    "enumerate deployed boot directory " + source + suffix);
         }
-        tree.files.push_back({path, relative, bool(e->attributes & WIMLIB_FILE_ATTRIBUTE_DIRECTORY)});
-        return 0;
-    } catch (...) {
-        return WIMLIB_ERR_NOMEM;
-    }
-}
-static void copy_boot_tree(Wim &w, unsigned index, const std::string &source, const std::string &dest,
-                           bool required) {
-    BootTree t{source, {}};
-    int r = wimlib_iterate_dir_tree(w.w, index, source.c_str(), WIMLIB_ITERATE_DIR_TREE_FLAG_RECURSIVE,
-                                    add_boot_entry, &t);
-    if (r == WIMLIB_ERR_PATH_DOES_NOT_EXIST && !required)
-        return;
-    wc(r, "enumerate Windows boot resources");
-    fatok(wt_fat_dir(dest.c_str()));
-    for (auto &e : t.files) {
-        checked();
-        auto path = dest + "/" + e.relative;
-        if (e.dir)
-            fatok(wt_fat_dir(path.c_str()));
-        else {
-            // BCD is built separately from the installed system's template.
-            if (!strcasecmp(e.relative.c_str(), "BCD"))
-                continue;
-            auto bytes = file_from_windows(e.source.c_str());
-            fatok(wt_fat_put(path.c_str(), bytes.data(), bytes.size()));
+        count += entries.size();
+        if (count > 4096)
+            throw std::runtime_error("excessive Windows boot resources");
+        if(!verify) fatok(wt_fat_dir((dest + suffix).c_str()));
+        std::set<std::string> names;
+        for (const auto &e : entries) {
+            checked();
+            auto folded = e.name;
+            for (char &c : folded)
+                if (c >= 'A' && c <= 'Z')
+                    c += 32;
+            if (!names.insert(folded).second)
+                throw std::runtime_error("duplicate Windows boot filename");
+            auto rel = suffix + "/" + e.name;
+            if (rel.size() > 1024)
+                throw std::runtime_error("excessive Windows boot path length");
+            if (e.dir)
+                dirs.push_back(rel);
+            else if (!suffix.empty() || folded != "bcd") {
+                auto bytes = file_from_windows((source + rel).c_str());
+                if(verify) {
+                    void *raw=nullptr;size_t size=0;
+                    fatok(wt_fat_get((dest+rel).c_str(),&raw,&size,64U<<20));
+                    std::unique_ptr<void,decltype(&free)> hold(raw,free);
+                    if(size!=bytes.size() || (size && memcmp(raw,bytes.data(),size)))
+                        throw std::runtime_error("serviced EFI resource differs from Windows: "+rel);
+                }else fatok(wt_fat_put((dest + rel).c_str(), bytes.data(), bytes.size()));
+            }
         }
     }
 }
@@ -295,9 +1314,9 @@ static void install_boot(Wim &w, unsigned index, const Layout &l) {
     fatok(wt_fat_open());
     for (auto p : {"EFI", "EFI/BOOT", "EFI/Microsoft", "EFI/Microsoft/Boot"})
         fatok(wt_fat_dir(p));
-    copy_boot_tree(w, index, "/Windows/Boot/EFI", "EFI/Microsoft/Boot", true);
-    copy_boot_tree(w, index, "/Windows/Boot/Fonts", "EFI/Microsoft/Boot/Fonts", false);
-    copy_boot_tree(w, index, "/Windows/Boot/Resources", "EFI/Microsoft/Boot/Resources", false);
+    copy_boot_tree("/Windows/Boot/EFI", "EFI/Microsoft/Boot", true);
+    copy_boot_tree("/Windows/Boot/Fonts", "EFI/Microsoft/Boot/Fonts", false);
+    copy_boot_tree("/Windows/Boot/Resources", "EFI/Microsoft/Boot/Resources", false);
     fatok(wt_fat_put(w.prop(index, "WINDOWS/ARCH") == "12" ? "EFI/BOOT/BOOTAA64.EFI"
                                                            : "EFI/BOOT/BOOTX64.EFI",
                      efi.data(), efi.size()));
@@ -363,7 +1382,7 @@ struct Output {
             close(dir);
     }
 };
-static Json::Value verify_file(const char *, bool);
+static Json::Value verify_file(const char *, bool, bool = false);
 static uint64_t host_write_bytes() {
     std::ifstream f("/proc/self/io");
     std::string key;
@@ -373,31 +1392,57 @@ static uint64_t host_write_bytes() {
             return value;
     return 0;
 }
-static Json::Value build_disk(Wim &w, const Options &o, Json::Value origin = Json::nullValue) {
+static Json::Value build_disk(Wim &w, const Options &o, Json::Value origin = Json::nullValue,
+                              const UupServicing *servicing = nullptr) {
     auto begin = std::chrono::steady_clock::now();
     auto before = host_write_bytes();
     preflight(w, o.index, o.boot);
     checked();
     Output dst(o.out);
-    auto disk = create_disk(dst.fd, uint64_t(o.mib) << 20, o.format);
-    phase("partition");
-    auto layout = partition_disk(*disk);
-    target = &layout;
-    phase("format");
-    fatok(wt_format_esp());
-    if (wt_format_ntfs())
-        throw std::runtime_error("NTFS quick format failed: " + failure);
-    phase("apply_windows");
-    wimlib_register_progress_function(w.w, progress, nullptr);
-    wc(wimlib_extract_image(w.w, o.index, "wintool:windows", WIMLIB_EXTRACT_FLAG_NTFS), "apply WIM");
-    if (o.boot) {
-        phase("configure_boot");
-        install_boot(w, o.index, layout);
+    CatalogBindings catalog_bindings;
+    std::set<std::string> efi_transports;
+    {
+        auto disk = create_disk(dst.fd, uint64_t(o.mib) << 20, o.format);
+        phase("partition");
+        auto layout = partition_disk(*disk);
+        TargetScope disk_scope(layout, false);
+        phase("format");
+        fatok(wt_format_esp());
+        if (wt_format_ntfs())
+            throw std::runtime_error("NTFS quick format failed: " + failure);
+        phase("apply_windows");
+        wimlib_register_progress_function(w.w, progress, nullptr);
+        wc(wimlib_extract_image(w.w, o.index, "wintool:windows", WIMLIB_EXTRACT_FLAG_NTFS), "apply WIM");
+        if (servicing) {
+            if (!servicing->apply || !servicing->verify)
+                throw std::logic_error("incomplete offline servicing transaction");
+            phase("service_windows");
+            ServicingDisk private_disk(layout,o.boot);
+            origin["checkpoints"] = servicing->apply(private_disk);
+            private_disk.flush_catalogs();
+            catalog_bindings=private_disk.catalog_bindings();
+            efi_transports=private_disk.efi_transports();
+            checked();
+        }
+        if (o.boot) {
+            phase("configure_boot");
+            install_boot(w, o.index, layout);
+        }
+        phase("verify");
+        disk->sync();
     }
-    phase("verify");
-    disk->sync();
     auto self = "/proc/self/fd/" + std::to_string(dst.fd);
-    (void)verify_file(self.c_str(), o.boot);
+    (void)verify_file(self.c_str(), o.boot, servicing != nullptr);
+    if (servicing) {
+        phase("verify_serviced_image");
+        ServicingDisk reopened(dst.fd);
+        servicing->verify(reopened);
+        reopened.verify_catalog_bindings(catalog_bindings);
+        reopened.verify_efi_transports(efi_transports);
+        origin["verified_efi_transports"]=Json::UInt64(efi_transports.size());
+        origin["verified_catalog_bindings"]=Json::UInt64(catalog_bindings.size());
+        origin["servicing_applied"] = true;
+    }
     checked();
     struct stat identity{};
     if (fstat(dst.fd, &identity))
@@ -437,7 +1482,7 @@ static void build(const Options &o) {
     std::cout << json(build_disk(w, o)) << '\n';
 }
 Json::Value write_uup_disk(WIMStruct *image, unsigned index, const std::string &output,
-                           unsigned size_mib, Json::Value origin) {
+                           unsigned size_mib, Json::Value origin, const UupServicing *servicing) {
     signal(SIGINT, stop);
     signal(SIGTERM, stop);
     Wim w(image);
@@ -445,9 +1490,9 @@ Json::Value write_uup_disk(WIMStruct *image, unsigned index, const std::string &
     o.index = index;
     o.out = output;
     o.mib = size_mib;
-    return build_disk(w, o, std::move(origin));
+    return build_disk(w, o, std::move(origin), servicing);
 }
-static Json::Value verify_file(const char *path, bool boot) {
+static Json::Value verify_file(const char *path, bool boot, bool verify_resources) {
     int f = open(path, O_RDONLY | O_CLOEXEC);
     if (f < 0)
         throw std::system_error(errno, std::generic_category(), "open disk");
@@ -459,14 +1504,19 @@ static Json::Value verify_file(const char *path, bool boot) {
     } closefd{f};
     auto disk = open_disk(f);
     auto l = read_layout(*disk);
-    target = &l;
-    readonly = true;
+    TargetScope verification_scope(l, true);
     verify_geometry(l);
     Json::Value result;
     result["gpt"] = "both copies valid";
     result["ntfs_bytes"] = Json::UInt64(l.windows.size);
     if (boot) {
         fatok(wt_fat_open());
+        if(verify_resources){
+            copy_boot_tree("/Windows/Boot/EFI","EFI/Microsoft/Boot",true,true);
+            copy_boot_tree("/Windows/Boot/Fonts","EFI/Microsoft/Boot/Fonts",false,true);
+            copy_boot_tree("/Windows/Boot/Resources","EFI/Microsoft/Boot/Resources",false,true);
+        }
+
         auto get = [](const char *p) {
             void *b = nullptr;
             size_t n = 0;
@@ -534,6 +1584,17 @@ static int usage() {
            "    [--size-mib N] [--offline] [--base-only] [--allow-http]\n"
            "  Without a catalog, pin the most recently listed matching update (default: arm64) in DIR.\n"
            "  --base-only: deploy the CompDB OSVersion, without slipstreaming a newer catalog update.\n"
+           "wintool uup servicing-plan [CATALOG LOCK] [--disk DISK] --cache-dir DIR --language LANG "
+           "--edition SKU\n"
+           "    [--architecture arm64|amd64] [--catalog-build BUILD.REVISION] [--offline] "
+           "[--allow-http]\n"
+           "wintool uup verify-stack MSU SHA256 VERSION [MSU SHA256 VERSION ...] --from-disk DISK\n"
+           "wintool uup verify-package [--stage-only] MSU CBS_PACKAGE [MSU CBS_PACKAGE ...] --from-disk DISK\n"
+           "wintool uup apply-file MSU FORWARD_MEMBER [--from-disk DISK] BASIS NEW_FILE\n"
+           "wintool uup apply-file MSU FORWARD_MEMBER --from-disk DISK NEW_FILE (find WinSxS basis)\n"
+           "wintool uup apply-file MSU COMPONENT/FILE --from-disk DISK NEW_FILE (use CBS manifest)\n"
+           "wintool uup apply-file MSU BASELESS_OR_COMPLETE_MEMBER NEW_FILE\n"
+           "  Reconstruct one PSFX component file; does not install a CBS package.\n"
            "wintool uup check-image CATALOG LOCK CACHE_DIR METADATA_SHA256 INDEX\n"
            "wintool uup fetch CATALOG LOCK CACHE_DIR [PACKAGE_SHA256] [--allow-http]\n"
            "  --allow-http: permit publisher-issued HTTP for public packages; requires an HTTPS "

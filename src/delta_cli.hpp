@@ -1,0 +1,23 @@
+#pragma once
+#include "delta_pe.hpp"
+#include <array>
+#include <functional>
+#include <optional>
+
+namespace psfx::detail {
+// The preprocessing stream describes the target CLR metadata layout. The
+// bytes to normalize still come exclusively from the verified source PE.
+struct CliLayout {
+    std::array<uint32_t, 15> directory{};
+    uint32_t heap_widths{};
+    uint64_t valid{};
+    std::array<uint32_t, 64> rows{};
+    // Four heaps (strings, user strings, blobs, GUIDs), then one map per ECMA table.
+    std::array<OffsetMap, 68> indices;
+    bool mapped = false;
+    static std::optional<CliLayout> read(Bits &bits);
+    void normalize_tables(Bytes &image, size_t source_offset, size_t length, const OffsetMap &rvas,
+                          const std::function<size_t(uint32_t, size_t)> &locate,
+                          OffsetMap &window) const;
+};
+} // namespace psfx::detail

@@ -1,0 +1,54 @@
+#pragma once
+#include "component.hpp"
+#include "cbs_plan.hpp"
+#include "servicing_disk.hpp"
+#include <json/json.h>
+#include <memory>
+
+class RegistryTransaction {
+    uint32_t record_package_state(const std::string &identity, bool self_update, uint32_t desired,
+                                  bool visible = false);
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+    bool prepare_media_consumer(const CbsComponent &driver, std::span<const uint8_t> dictionary);
+    void prepare_included_media(const CbsComponent &driver, std::span<const uint8_t> dictionary);
+    std::set<std::string> foreign_driver_keys(const CbsComponent &driver,
+                                              std::span<const uint8_t> dictionary);
+
+  public:
+    explicit RegistryTransaction(ServicingDisk &disk);
+    ~RegistryTransaction();
+    void stage_content(const CbsComponent &component, const std::map<std::string, uint32_t> &file_flags);
+    void stage_deployments(const CbsPayload &payload, const std::map<std::string, std::string> &external,
+                           bool install = false);
+    // Register a fully staged payload, without promoting OS/package install state.
+    void register_staged_container(const std::string &identity, bool self_update,
+                                   const std::vector<std::string> &contained, bool top_level);
+    void register_installed_container(const std::string &identity, bool self_update,
+                                      const std::vector<std::string> &children, unsigned relation = 3,
+                                      bool visible = false);
+    void register_selected_package(const std::string &name, bool self_update,
+                                   const CbsPackageAction &action, const CbsPayload *payload);
+    void register_installed_leaf(const CbsPayload &payload);
+    void register_staged_package(const CbsPayload &payload);
+    void require_driver_upgrade(const CbsComponent &driver);
+    std::map<std::string, bool> prepare_nested_driver(const CbsComponent &driver,
+                                                      std::span<const uint8_t> dictionary);
+    void verify_driver(const CbsComponent &driver) const;
+    bool select_winner(const CsiIdentity &component, const std::string &native_arch);
+    std::vector<uint8_t> mutable_template_security(const CbsComponent &, const ComponentFile &,
+                                                  std::span<const uint8_t> bytes,
+                                                  std::span<const uint8_t> dictionary);
+    void verify_carried_recovery_file(const CbsComponent &component, const ComponentFile &file,
+                                      std::span<const uint8_t> bytes,
+                                      std::span<const uint8_t> dictionary);
+    void verify_event_module(const std::string &component, const std::string &filename,
+                             std::span<const uint8_t> image);
+    void project_efi_transport(const std::string &component, const std::string &name,
+                               std::span<const uint8_t> image);
+    void verify_bindings(const CbsComponent &component, bool install,
+                         std::span<const uint8_t> dictionary = {},
+                         std::vector<RegisteredTask> *feature_predecessor = nullptr);
+    void apply(const CbsComponent &component, std::span<const uint8_t> dictionary = {});
+    Json::Value commit();
+};

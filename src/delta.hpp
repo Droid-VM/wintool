@@ -1,0 +1,21 @@
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <functional>
+#include <vector>
+
+namespace psfx {
+constexpr size_t max_file = 128U << 20;
+// Accept a CRC-prefixed PSFX f/ or n/ file. A baseless n/ entry must not
+// declare a source hash. All outputs must pass the target SHA-256.
+std::vector<uint8_t> apply_delta(std::span<const uint8_t> source, std::span<const uint8_t> delta,
+                                 bool baseless);
+using BasisResolver = std::function<std::vector<uint8_t>(std::span<const uint8_t>)>;
+std::vector<uint8_t> apply_from_store(std::span<const uint8_t> delta, const BasisResolver &resolve,
+                                      std::vector<uint8_t> *reversal = nullptr);
+// Unwrap a CIX Source of type PA30 (the envelope may carry a PA31 stream).
+std::vector<uint8_t> unpack_cix(std::span<const uint8_t> delta);
+// A named CAB CIX basis is another verified member of the same cabinet.
+std::vector<uint8_t> unpack_cix(std::span<const uint8_t> basis, std::span<const uint8_t> delta);
+} // namespace psfx

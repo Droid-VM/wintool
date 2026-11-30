@@ -16,7 +16,35 @@ int wt_fat_open(void);
 int wt_fat_dir(const char *name);
 int wt_fat_put(const char *name, const void *data, size_t size);
 int wt_fat_close(void);
+int wt_fat_refresh_transport(const char *file,const void *previous,size_t old_size,
+                             const void *image,size_t size);
+int wt_project_file(const char *store_dir, const char *name, const char *dest_dir, const char *dest_name,
+                    const void *data, size_t size, const void *security, size_t security_size,
+                    const char **step);
+int wt_store_metadata(const char *dir, const char *name, const void *data, size_t size,
+                      int component_delta, const void *security, size_t security_size);
+int wt_link_metadata(const char *source_dir, const char *source_name, const char *dest_dir,
+                     const char *dest_name);
+int wt_catalog_times(const char *path, uint64_t *created, uint64_t *modified);
+int wt_replace_catalog_db(int map, const void *before, size_t old_size, const void *after,
+                          size_t new_size);
+int wt_replace_sysprep(const char *stage,const void *before, size_t old_size, const void *after, size_t new_size);
+int wt_replace_hive(const char *name, const void *before, size_t old_size, const void *after,
+                    size_t new_size);
+int wt_make_csi_dir(const char *path, const void *security, size_t size,int uncompressed, uint32_t attributes);
+int wt_check_csi_dir(const char *path,int uncompressed, uint32_t attributes);
+int wt_pending_servicing_xml(void);
+int wt_regular_file_state(const char *parent, const char *leaf);
+int wt_csi_file_attributes(const char *path, uint32_t *flags, int set);
+int wt_file_descriptor(const char *path, void *buf, size_t limit);
+int wt_check_recovery_stream(const char *path, size_t size);
+int wt_same_ntfs_inode(const char *a, const char *b);
+int wt_check_mutable_template(const char *source, const char *working);
+// Enumerate actual NTFS boot resources, rejecting links and names FAT cannot represent.
+int wt_visit_boot_dir(const char *path, int (*visit)(const char *, int, void *), void *ctx);
+int wt_visit_entries(const char *path, int dirs, int (*visit)(const char *, void *), void *ctx);
 int wt_get_ntfs_file(const char *name, void **data, size_t *size, size_t limit);
+int wt_read_repository_page(const char *name, uint32_t physical, uint32_t minimum_pages, void *data);
 #ifdef __cplusplus
 }
 #endif

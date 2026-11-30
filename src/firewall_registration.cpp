@@ -1,0 +1,162 @@
+#include "firewall_registration.hpp"
+#include <algorithm>
+#include <charconv>
+#include <set>
+#include <stdexcept>
+
+namespace {
+using S = std::string;
+bool tag(xmlNode *n, const char *name) {
+    return n && n->ns && xmlStrEqual(n->ns->href, BAD_CAST "urn:schemas-microsoft-com:asm.v3") &&
+           xmlStrEqual(n->name, BAD_CAST name);
+}
+S fold(S s) {
+    for (auto &c : s)
+        if (c >= 'A' && c <= 'Z')
+            c += 'a' - 'A';
+    return s;
+}
+S value(xmlNode *n, const xmlChar *name) {
+    xmlChar *s = xmlGetNoNsProp(n, name);
+    if (!s)
+        return {};
+    S v(reinterpret_cast<const char *>(s));
+    xmlFree(s);
+    return v;
+}
+bool identifier(const S &s) {
+    return !s.empty() && s.size() <= 255 &&
+           s.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") ==
+               S::npos;
+}
+bool port(const S &s) {
+    unsigned n = 0;
+    auto [end, err] = std::from_chars(s.data(), s.data() + s.size(), n);
+    return err == std::errc{} && end == s.data() + s.size() && n && n <= 65535 && std::to_string(n) == s;
+}
+} // namespace
+bool read_firewall_rule(xmlNode *n, FirewallRegistration &out) {
+    if (!tag(n, "firewallRule") || xmlChildElementCount(n) || out.rules.size() >= 256)
+        return false;
+    static const std::set<S> supported{"action",   "active",       "binary", "desc",  "dir",
+                                       "group",    "internalname", "lport",  "name",  "profile",
+                                       "protocol", "ra4",          "ra6",    "rport", "svc"};
+    std::map<S, S> fields;
+    for (auto a = n->properties; a; a = a->next) {
+        auto key = fold(reinterpret_cast<const char *>(a->name)), v = value(n, a->name);
+        if (a->ns || !supported.contains(key) || v.empty() || v.size() > 4096 ||
+            v.find_first_of("|\r\n") != S::npos || !fields.emplace(key, v).second)
+            return false;
+    }
+    if (!identifier(fields["internalname"]) || fold(fields["action"]) != "allow" ||
+        fold(fields["active"]) != "true" || (fields["dir"] != "In" && fields["dir"] != "Out") ||
+        fields["name"].empty() || fields["desc"].empty() || fields["group"].empty())
+        return false;
+    auto proto = fold(fields["protocol"]);
+    if (proto == "tcp")
+        proto = "6";
+    if (proto == "udp")
+        proto = "17";
+    if (proto != "6" && proto != "17")
+        return false;
+    S encoded = "v2.33|Action=Allow|Active=TRUE|Dir=" + fields["dir"] + "|Protocol=" + proto + "|";
+    auto add = [&](const S &k, const S &v) { encoded += k + "=" + v + "|"; };
+    auto split = [&](const char *k, auto item) {
+        if (!fields.contains(k))
+            return true;
+        std::set<S> seen;
+        const auto &list = fields.at(k);
+        for (size_t pos = 0;;) {
+            auto end = list.find(',', pos);
+            auto v = list.substr(pos, end - pos);
+            if (!seen.insert(v).second || seen.size() > 128 || !item(v))
+                return false;
+            if (end == S::npos)
+                return true;
+            pos = end + 1;
+        }
+    };
+    if (!split("profile", [&](const S &v) {
+            if (v != "Domain" && v != "Private" && v != "Public")
+                return false;
+            add("Profile", v);
+            return true;
+        }))
+        return false;
+    for (auto k : {"LPort", "RPort"})
+        if (!split(fold(k).c_str(), [&](const S &v) {
+                if (v == "Ply2Disc" && S(k) == "LPort")
+                    add("LPort2_20", v);
+                else if (port(v))
+                    add(k, v);
+                else
+                    return false;
+                return true;
+            }))
+            return false;
+    for (auto k : {"RA4", "RA6"})
+        if (fields.contains(fold(k))) {
+            auto v = fields.at(fold(k));
+            if (v == "LocalSubnet")
+                add(k, v);
+            else if (v == "Ply2Renders")
+                add(S(k) + "2", v);
+            else
+                return false;
+        }
+    auto binary = fields["binary"], module = fold(binary);
+    constexpr std::string_view sys = "%systemroot%\\system32\\";
+    if (binary != "System" &&
+        !(module.starts_with(sys) && module.ends_with(".exe") && identifier(module.substr(sys.size()))))
+        return false;
+    add("App", binary);
+    if (fields.contains("svc")) {
+        if (!identifier(fields.at("svc")))
+            return false;
+        add("Svc", fields.at("svc"));
+    }
+    add("Name", fields["name"]);
+    add("Desc", fields["desc"]);
+    add("EmbedCtxt", fields["group"]);
+    return out.rules.emplace(fold(fields["internalname"]), std::move(encoded)).second;
+}
+bool read_http_reservation(xmlNode *n, FirewallRegistration &out) {
+    if (!tag(n, "HTTPAI") || n->properties || xmlChildElementCount(n) != 1 ||
+        !out.authenticated_execute_url.empty())
+        return false;
+    auto row = xmlFirstElementChild(n);
+    if (!tag(row, "AddUrl") || xmlChildElementCount(row))
+        return false;
+    unsigned count = 0;
+    for (auto a = row->properties; a; a = a->next)
+        if (a->ns || ++count > 2)
+            return false;
+    auto url = value(row, BAD_CAST "url");
+    const S prefix = "http://+:";
+    if (count != 2 || value(row, BAD_CAST "sddl") != "D:(A;;GX;;;AU)" || !url.starts_with(prefix) ||
+        !url.ends_with('/'))
+        return false;
+    auto slash = url.find('/', prefix.size());
+    if (slash == S::npos || !port(url.substr(prefix.size(), slash - prefix.size())) ||
+        !identifier(url.substr(slash + 1, url.size() - slash - 2)))
+        return false;
+    out.authenticated_execute_url = url;
+    return true;
+}
+void verify_firewall_registration(const HiveEdit &sys, const S &control, const FirewallRegistration &r) {
+    const auto base = control + "\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\FirewallRules";
+    for (const auto &[id, expected] : r.rules)
+        if (sys.read(base, id) != reg_string(expected))
+            throw std::runtime_error("installed firewall policy differs from signed declaration: " + id);
+    if (!r.authenticated_execute_url.empty()) {
+        // Self-relative SD: one allow ACE granting GENERIC_EXECUTE only to
+        // Authenticated Users, with no owner, group or SACL.
+        const HiveValue expected{3, {1,  0, 4, 128, 0, 0, 0,  0, 0, 0, 0, 0, 0,  0, 0,  0,
+                                     20, 0, 0, 0,   2, 0, 28, 0, 1, 0, 0, 0, 0,  0, 20, 0,
+                                     0,  0, 0, 32,  1, 1, 0,  0, 0, 0, 0, 5, 11, 0, 0,  0}};
+        if (sys.read(control + "\\Services\\HTTP\\Parameters\\UrlAclInfo",
+                     r.authenticated_execute_url) != expected)
+            throw std::runtime_error("installed HTTP URL reservation differs from signed grant: " +
+                                     r.authenticated_execute_url);
+    }
+}

@@ -1,0 +1,57 @@
+diff --git a/src/resource.c b/src/resource.c
+--- a/src/resource.c
++++ b/src/resource.c
+@@ -1478,3 +1478,53 @@
+ 	disk_reshdr->offset_in_wim = cpu_to_le64(reshdr->offset_in_wim);
+ 	disk_reshdr->uncompressed_size = cpu_to_le64(reshdr->uncompressed_size);
+ }
++
++/* Private, bounded bulk read for the offline CBS metadata planner. Each
++ * target is a borrowed descriptor plus its caller-owned destination. Never
++ * reuse the lookup table's list links. Hashes must be unique and sorted. */
++struct wt_read_target {
++	struct blob_descriptor blob;
++	struct list_head link;
++	void *buffer;
++};
++
++static int
++wt_collect_chunk(const struct blob_descriptor *blob, u64 offset,
++		 const void *chunk, size_t size, void *unused)
++{
++	const struct wt_read_target *target = (const void *)blob;
++	if (offset > blob->size || size > blob->size - offset)
++		return WIMLIB_ERR_INVALID_RESOURCE_HASH;
++	memcpy((u8 *)target->buffer + offset, chunk, size);
++	return 0;
++}
++
++int
++wt_wim_read_blobs(WIMStruct *wim, const u8 (*hashes)[20], const size_t *sizes,
++		  void *const *buffers, size_t count)
++{
++	const struct read_blob_callbacks cbs = { .continue_blob = wt_collect_chunk };
++	LIST_HEAD(list);
++	struct wt_read_target *targets;
++	int ret = WIMLIB_ERR_INVALID_PARAM;
++	if (!count || count > 65536)
++		return ret;
++	targets = CALLOC(count, sizeof(*targets));
++	if (!targets)
++		return WIMLIB_ERR_NOMEM;
++	for (size_t i = 0; i < count; i++) {
++		const struct blob_descriptor *b = lookup_blob(wim->blob_table, hashes[i]);
++		if (!b || b->blob_location != BLOB_IN_WIM || !sizes[i] ||
++		    sizes[i] != b->size || !buffers[i] ||
++		    (i && memcmp(hashes[i - 1], hashes[i], 20) >= 0))
++			goto out;
++		targets[i].blob = *b;
++		targets[i].buffer = buffers[i];
++		list_add_tail(&targets[i].link, &list);
++	}
++	ret = read_blob_list(&list, offsetof(struct wt_read_target, link), &cbs,
++			     VERIFY_BLOB_HASHES);
++out:
++	FREE(targets);
++	return ret;
++}

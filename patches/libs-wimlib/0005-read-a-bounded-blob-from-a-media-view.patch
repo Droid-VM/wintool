@@ -1,0 +1,19 @@
+diff --git a/src/resource.c b/src/resource.c
+--- a/src/resource.c
++++ b/src/resource.c
+@@ -852,6 +852,15 @@ read_blob_into_buf(const struct blob_descriptor *blob, void *buf)
+ 	return read_blob_prefix(blob, blob->size, &cb, false);
+ }
+ 
++int
++wt_wim_read_blob(WIMStruct *wim, const u8 *hash, void *buf, size_t size)
++{
++	const struct blob_descriptor *blob = lookup_blob(wim->blob_table, hash);
++	if (!blob || blob->size != size)
++		return WIMLIB_ERR_RESOURCE_NOT_FOUND;
++	return read_blob_into_buf(blob, buf);
++}
++
+ /* Retrieve the full uncompressed data of the specified blob.  A buffer large
+  * enough hold the data is allocated and returned in @buf_ret.  The SHA-1
+  * message digest is *not* checked.  */

@@ -1,0 +1,104 @@
+diff --git a/lib/write.c b/lib/write.c
+--- a/lib/write.c
++++ b/lib/write.c
+@@ -818,6 +818,100 @@
+   return 0;
+ }
+ 
++/* Bounded access to the shared SK ring for offline CSI key descriptors. */
++static struct ntreg_sk_record *
++wt_sk (hive_h *h, size_t off)
++{
++  const size_t head = offsetof (struct ntreg_sk_record, sec_desc);
++  if (!IS_VALID_BLOCK (h, off) || h->size - off < head ||
++      !block_id_eq (h, off, "sk")) goto invalid;
++  size_t n = block_len (h, off, NULL);
++  struct ntreg_sk_record *sk = (void *) ((char *) h->addr + off);
++  if (n < head || n > h->size - off || le32toh (sk->sec_len) > n - head ||
++      !le32toh (sk->refcount)) goto invalid;
++  return sk;
++ invalid:
++  errno = EINVAL;
++  return NULL;
++}
++
++static size_t
++wt_key_sk (hive_h *h, hive_node_h node)
++{
++  if (!IS_VALID_BLOCK (h, node) || h->size - node < sizeof (struct ntreg_nk_record) ||
++      !block_id_eq (h, node, "nk") || block_len (h, node, NULL) < offsetof (struct ntreg_nk_record, name)) {
++    errno = EINVAL;
++    return 0;
++  }
++  struct ntreg_nk_record *nk = (void *) ((char *) h->addr + node);
++  return (size_t) le32toh (nk->sk) + 0x1000;
++}
++
++int wt_hive_get_security (hive_h *, hive_node_h, void *, size_t);
++int wt_hive_set_security (hive_h *, hive_node_h, const void *, size_t);
++
++int
++wt_hive_get_security (hive_h *h, hive_node_h node, void *buf, size_t capacity)
++{
++  size_t off = wt_key_sk (h, node);
++  struct ntreg_sk_record *sk = off ? wt_sk (h, off) : NULL;
++  if (!sk) return -1;
++  size_t n = le32toh (sk->sec_len);
++  if (n < 20 || n > 65536 || n > capacity) { errno = ERANGE; return -1; }
++  memcpy (buf, sk->sec_desc, n);
++  return (int) n;
++}
++
++int
++wt_hive_set_security (hive_h *h, hive_node_h node, const void *buf, size_t size)
++{
++  CHECK_WRITABLE (-1);
++  if (!buf || size < 20 || size > 65536) { errno = EINVAL; return -1; }
++  size_t old = wt_key_sk (h, node);
++  if (!old || !wt_sk (h, old)) return -1;
++  size_t off = old;
++  for (size_t visited = 0; ; ++visited) {
++    if (visited >= h->size / offsetof (struct ntreg_sk_record, sec_desc)) {
++      errno = ELOOP; return -1;
++    }
++    struct ntreg_sk_record *sk = wt_sk (h, off);
++    if (!sk) return -1;
++    if (le32toh (sk->sec_len) == size && memcmp (buf, sk->sec_desc, size) == 0) {
++      if (off == old) return 0;
++      uint32_t refs = le32toh (sk->refcount);
++      if (refs == UINT32_MAX) { errno = EOVERFLOW; return -1; }
++      sk->refcount = htole32 (refs + 1);
++      break;
++    }
++    size_t next = (size_t) le32toh (sk->sk_next) + 0x1000;
++    struct ntreg_sk_record *ns = wt_sk (h, next);
++    if (!ns || (size_t) le32toh (ns->sk_prev) + 0x1000 != off) {
++      errno = EINVAL; return -1;
++    }
++    if (next == old) {
++      /* Allocate before mutating the ring: allocation may move h->addr. */
++      const char tag[2] = { 's', 'k' };
++      size_t fresh = allocate_block (h, offsetof (struct ntreg_sk_record, sec_desc) + size, tag);
++      if (!fresh) return -1;
++      struct ntreg_sk_record *item = (void *) ((char *) h->addr + fresh);
++      sk = (void *) ((char *) h->addr + off);
++      ns = (void *) ((char *) h->addr + next);
++      item->sk_next = htole32 (next - 0x1000);
++      item->sk_prev = htole32 (off - 0x1000);
++      item->refcount = htole32 (1);
++      item->sec_len = htole32 (size);
++      memcpy (item->sec_desc, buf, size);
++      sk->sk_next = ns->sk_prev = htole32 (fresh - 0x1000);
++      off = fresh;
++      break;
++    }
++    off = next;
++  }
++  struct ntreg_nk_record *nk = (void *) ((char *) h->addr + node);
++  nk->sk = htole32 (off - 0x1000);
++  return delete_sk (h, old);
++}
++
+ /* Callback from hivex_node_delete_child which is called to delete a
+  * node AFTER its subnodes have been visited.  The subnodes have been
+  * deleted but we still have to delete any lf/lh/li/ri records and the
