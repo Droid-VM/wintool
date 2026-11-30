@@ -658,7 +658,16 @@ DefaultState decode_defaults(const ClassPart &part, const Slots &slots) {
         Value v;
         if (!(state & 1)) {
             size_t p = bitmap + slot.second;
-            v = read_value(slot.first & ~override_flag, dv, p, heap);
+            if (state & 2) {
+                // An inherited value comes from the parent; some subclass records
+                // (e.g. of __EventConsumer) keep a stale heap reference here.
+                try {
+                    v = read_value(slot.first & ~override_flag, dv, p, heap);
+                } catch (const std::runtime_error &) {
+                    v = {};
+                }
+            } else
+                v = read_value(slot.first & ~override_flag, dv, p, heap);
         }
         out.emplace(i, std::make_pair(state, std::move(v)));
     }

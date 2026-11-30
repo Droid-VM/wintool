@@ -150,6 +150,13 @@ class Parser {
     std::vector<Token> t;
     size_t i = 0;
     U16 ns;
+    // Default flavors from this file's qualifier declarations, by folded name.
+    std::map<U16, std::vector<S>> declared_flavors;
+    // mofcomp compiles into root\default until a namespace pragma says otherwise.
+    U16 current_ns() const { return ns.empty() ? U16(u"root\\default") : ns; }
+    inline static const std::set<S> flavor_names{"amended",     "tosubclass",   "toinstance",
+                                                 "disableoverride", "enableoverride", "restricted",
+                                                 "translatable", "notoinstance", "notosubclass"};
     const Token &peek() const {
         need(i < t.size(), "unexpected end of MOF source");
         return t[i];
@@ -256,6 +263,22 @@ class Parser {
                     q.flavors.push_back(narrow(folded(take().text)));
                 need(!q.flavors.empty(), "qualifier flavor expected");
             }
+            // The file's qualifier declaration supplies default flavors; explicit
+            // ones add to them ("Description : amended" stays ToSubclass under
+            // "Qualifier Description : ToSubClass Amended;"), and explicit
+            // negations cancel the matching default.
+            if (auto d = declared_flavors.find(folded(q.name)); d != declared_flavors.end()) {
+                auto has = [&](const char *f) {
+                    return std::find(q.flavors.begin(), q.flavors.end(), S(f)) != q.flavors.end();
+                };
+                for (const auto &f : d->second) {
+                    const bool cancelled = (f == "tosubclass" && (has("restricted") || has("notosubclass"))) ||
+                                           (f == "toinstance" && has("notoinstance")) ||
+                                           (f == "disableoverride" && has("enableoverride"));
+                    if (!cancelled && !has(f.c_str()))
+                        q.flavors.push_back(f);
+                }
+            }
             out.push_back(std::move(q));
             need(out.size() <= 256, "too many qualifiers");
             if (at(u",")) {
@@ -347,8 +370,16 @@ class Parser {
                             at_root = p;
                             break;
                         }
-                    need(at_root != U16::npos, "relative namespace pragmas are not supported");
-                    ns = arg.s.substr(at_root);
+                    if (at_root != U16::npos)
+                        ns = arg.s.substr(at_root);
+                    else {
+                        // A relative namespace ("ms_804") nests in the current one.
+                        auto rel = arg.s;
+                        while (!rel.empty() && rel.front() == u'\\')
+                            rel.erase(0, 1);
+                        need(!rel.empty() && rel.find(u"..") == U16::npos, "unsupported relative namespace");
+                        ns = current_ns() + u"\\" + rel;
+                    }
                 } else
                     need(word == u"classflags" || word == u"autorecover" || word == u"locale",
                          "unsupported pragma " + narrow(word));
@@ -359,7 +390,7 @@ class Parser {
                 take(u"class");
                 MofClass c;
                 c.name = identifier();
-                c.name_space = ns;
+                c.name_space = current_ns();
                 c.qualifiers = std::move(quals);
                 if (at(u":")) {
                     take(u":");
@@ -376,7 +407,6 @@ class Parser {
                 }
                 take(u"}");
                 take(u";");
-                need(!ns.empty(), "class outside a namespace");
                 out.classes.push_back(std::move(c));
                 continue;
             }
@@ -385,7 +415,7 @@ class Parser {
                 take(u"of");
                 MofInstance m;
                 m.class_name = identifier();
-                m.name_space = ns;
+                m.name_space = current_ns();
                 m.qualifiers = std::move(quals);
                 if (at(u"as")) {
                     take(u"as");
@@ -395,6 +425,11 @@ class Parser {
                 while (!at(u"}")) {
                     (void)qualifiers();
                     auto name = identifier();
+                    if (at(u";")) { // "Name;" lists the property without a value (NULL)
+                        take(u";");
+                        m.properties.emplace_back(name, Value{});
+                        continue;
+                    }
                     take(u"=");
                     m.properties.emplace_back(name, literal());
                     take(u";");
@@ -404,10 +439,20 @@ class Parser {
                 out.instances.push_back(std::move(m));
                 continue;
             }
-            if (at(u"qualifier")) { // qualifier declarations carry no class data
-                while (!at(u";"))
-                    take();
+            if (at(u"qualifier")) {
+                // A qualifier declaration stores no class data, but its flavors
+                // ("Qualifier Description : ToSubClass Amended;", or the
+                // Flavor(...) form) are the defaults of later uses in this file.
+                take();
+                auto name = folded(take().text);
+                std::vector<S> flavors;
+                while (!at(u";")) {
+                    auto f = narrow(folded(take().text));
+                    if (flavor_names.contains(f))
+                        flavors.push_back(f);
+                }
                 take(u";");
+                declared_flavors[name] = std::move(flavors);
                 continue;
             }
             need(false, "unexpected '" + narrow(peek().text) + "'");
@@ -447,7 +492,9 @@ Qualifier qualifier(const MofQualifier &q) {
     auto lower = folded(q.name);
     static const std::vector<U16> canonical{u"key", u"read", u"write", u"volatile", u"provider", u"dynamic"};
     out.name = std::find(canonical.begin(), canonical.end(), lower) != canonical.end() ? lower : q.name;
-    out.flavor = lower == u"key" ? 0x13 : lower == u"dynamic" ? 0x01 : 0;
+    // Implicit flavors: key and singleton are ToInstance|ToSubclass|DisableOverride
+    // (43 of 43 base singletons), dynamic is ToInstance.
+    out.flavor = lower == u"key" || lower == u"singleton" ? 0x13 : lower == u"dynamic" ? 0x01 : 0;
     for (const auto &f : q.flavors)
         if (auto it = flavor_bits.find(f); it != flavor_bits.end())
             out.flavor |= it->second;
@@ -487,7 +534,7 @@ U16 cimtype(const MofFeature &f) {
         return u"object";
     }
     if (cim_types.contains(t))
-        return t;
+        return f.type; // mofcomp keeps the type keyword as spelled ("String", "STRING")
     return u"object:" + f.type;
 }
 uint32_t prop_type(const MofFeature &f) {
@@ -526,6 +573,26 @@ Value convert(const Value &v, uint32_t type) {
         return v;
     case 13: need(false, "embedded object defaults are not supported"); return out;
     }
+    if (v.kind == Value::text) {
+        // mofcomp converts a quoted number ("0", typical for uint64) to the integer type.
+        auto s = narrow(v.s);
+        bool negative = s.starts_with('-');
+        std::string_view digits(s);
+        if (negative)
+            digits.remove_prefix(1);
+        int base = 10;
+        if (digits.starts_with("0x") || digits.starts_with("0X")) {
+            digits.remove_prefix(2);
+            base = 16;
+        }
+        uint64_t n = 0;
+        auto [end, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), n, base);
+        need(!digits.empty() && ec == std::errc{} && end == digits.data() + digits.size(),
+             "integer default expected");
+        out.kind = Value::integer;
+        out.i = negative ? -int64_t(n) : int64_t(n);
+        return out;
+    }
     need(v.kind == Value::integer, "integer default expected");
     return v;
 }
@@ -558,6 +625,10 @@ class Compiler {
         if (auto it = cache.find(key); it != cache.end())
             return &it->second;
         auto found = repo.class_definition(ns, name);
+        // System classes (__ExtrinsicEvent, __Win32Provider, ...) are stored once,
+        // in the __SystemClass namespace, and are visible in every namespace.
+        if (!found && name.starts_with(u"__"))
+            found = repo.class_definition(u"__SystemClass", name);
         if (!found)
             return nullptr;
         auto rec = decode_class(found->second);
@@ -847,9 +918,25 @@ std::optional<std::vector<Property>> sorted_side(const std::optional<std::vector
     sort_by_name(v);
     return v;
 }
+// Default values a class defines itself. An inherited slot's value is the
+// parent's (repdrvfs may leave a stale copy in the subclass), so only its
+// state flags are compared.
+bool same_defaults(const std::optional<DefaultState> &a, const std::optional<DefaultState> &b) {
+    if (a.has_value() != b.has_value())
+        return false;
+    if (!a)
+        return true;
+    if (a->size() != b->size())
+        return false;
+    for (auto x = a->begin(), y = b->begin(); x != a->end(); ++x, ++y)
+        if (x->first != y->first || x->second.first != y->second.first ||
+            (!(x->second.first & 2) && !(x->second.second == y->second.second)))
+            return false;
+    return true;
+}
 bool same_definition(const Def &a, const Def &b) {
     if (!same_name(a.name, b.name) || !same_name(a.superclass, b.superclass) ||
-        sorted_quals(a.qualifiers) != sorted_quals(b.qualifiers) || a.state != b.state ||
+        sorted_quals(a.qualifiers) != sorted_quals(b.qualifiers) || !same_defaults(a.state, b.state) ||
         a.properties.size() != b.properties.size() || a.methods.size() != b.methods.size())
         return false;
     auto pa = a.properties, pb = b.properties;
@@ -1019,7 +1106,8 @@ MofCompileReport compile_mof_classes(Repository &repo, const std::vector<const M
                         s[p.index] = {p.type & ~override_flag, p.offset};
                     return s;
                 };
-                need(repo.keys(cd).empty() || (layout(*before) == layout(compiled) && before->state == compiled.state),
+                need(repo.keys(cd).empty() ||
+                         (layout(*before) == layout(compiled) && same_defaults(before->state, compiled.state)),
                      "changed layout or defaults of a class with subclasses: " + label);
                 for (auto &m : compiled.methods) // keep the recorded compiling server
                     for (const auto &b : before->methods)
