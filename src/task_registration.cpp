@@ -309,6 +309,19 @@ RegisteredTask parse(xmlNode *n) {
             : t.uri == "\\Microsoft\\Windows\\DirectX\\DirectXDatabaseUpdater" ? K::logon_state
             : t.uri == "\\Microsoft\\OneCore\\DirectX\\DirectXDatabaseUpdater" ? K::expired_time
                                                                                : K::none;
+        // Any other minimal registration is accepted only in the retired form
+        // checked below: a Users task running "cmd" once in the past and deleted
+        // when it expires (e.g. \Microsoft\Windows\NetTrace\GatherNetworkInfo).
+        if (t.system_trigger == K::none && t.uri.size() > 1 && t.uri[0] == '\\') {
+            bool valid = true;
+            for (size_t at = 1; valid && at <= t.uri.size();) {
+                auto end = std::min(t.uri.find('\\', at), t.uri.size());
+                valid = name(t.uri.substr(at, end - at));
+                at = end + 1;
+            }
+            if (valid)
+                t.system_trigger = K::expired_time;
+        }
         need(t.system_trigger != K::none, "unknown minimal task registration");
         bool retired = t.system_trigger == K::expired_time, boot = t.system_trigger == K::boot_states;
         plain(reg, retired ? 1 : 2);
@@ -316,8 +329,11 @@ RegisteredTask parse(xmlNode *n) {
         if (!retired)
             t.sddl = t.registration["SecurityDescriptor"] = value(reg, "SecurityDescriptor");
         t.principal = attr(principal, "id");
+        // A retired task may spell out the default RunLevel (LeastPrivilege).
+        const bool least = retired && xmlChildElementCount(principal) == 2 &&
+                           one(principal, "RunLevel", false) && value(principal, "RunLevel") == "LeastPrivilege";
         need(t.principal == (retired ? "Users" : "LocalSystem") &&
-                 xmlChildElementCount(principal) == (retired ? 1U : 2U) &&
+                 (xmlChildElementCount(principal) == (retired ? 1U : 2U) || least) &&
                  (retired ? value(principal, "GroupId") == "S-1-5-4"
                           : value(principal, "UserId") == "S-1-5-18" &&
                                 value(principal, "RunLevel") == "HighestAvailable"),
@@ -336,8 +352,7 @@ RegisteredTask parse(xmlNode *n) {
             plain(tr, 3);
             t.start = filetime(value(tr, "StartBoundary"));
             t.end = filetime(value(tr, "EndBoundary"));
-            need(value(tr, "Enabled") == "true" && t.start == filetime("2001-01-01T01:00:00") &&
-                     t.end == filetime("2001-01-01T02:00:00"),
+            need(value(tr, "Enabled") == "true" && t.start < t.end && t.end <= filetime("2001-01-01T02:00:00"),
                  "unknown expired task interval");
             plain(settings, 2);
             need(value(settings, "DeleteExpiredTaskAfter") == "PT0S" &&
@@ -705,7 +720,9 @@ RegisteredTask canonical_task(xmlNode *n) {
     // the target's registration, including the persisted principal and action
     // context, to match the authenticated base image and the signed XML hash.
     t.principal = attr(principal, "id");
-    need(name(t.principal) && attr(actions, "Context") == t.principal &&
+    // Principal ids may be Task Scheduler variables such as "$creator".
+    const bool variable = t.principal.size() > 1 && t.principal[0] == '$' && name(t.principal.substr(1));
+    need((name(t.principal) || variable) && attr(actions, "Context") == t.principal &&
              (one(principal, "UserId", false) || one(principal, "GroupId", false)),
          "retained task is not bound to its declared principal");
     for (auto k = xmlFirstElementChild(reg); k; k = xmlNextElementSibling(k)) {
@@ -739,6 +756,8 @@ RegisteredTask canonical_task(xmlNode *n) {
     }
     if (is(handler, "ComHandler")) {
         t.com_class = value(handler, "ClassId");
+        if (t.com_class.size() == 36 && t.com_class.front() != '{') // WinSAT omits the braces
+            t.com_class = "{" + t.com_class + "}";
         std::array<uint8_t, 16> g{};
         need(parse_windows_guid(t.com_class, g), "invalid task COM identity");
         if (auto data = one(handler, "Data", false))
