@@ -102,6 +102,10 @@ bool read_event_providers(xmlNode *events, CbsComponent &out) {
             !safe(ref.substr(9, ref.size() - 10)))
             return false;
         auto loc = unique(events->parent->parent, asm3, "localization", false);
+        // Without a localization section the strings live only in the
+        // module's compiled resources (smbdirect.sys); WINEVT stores no text.
+        if (!loc)
+            return true;
         for (auto res = xmlFirstElementChild(loc); res; res = xmlNextElementSibling(res))
             if (is(res, asm3, "resources")) {
                 auto table = unique(res, asm3, "stringTable", false);
@@ -115,12 +119,15 @@ bool read_event_providers(xmlNode *events, CbsComponent &out) {
     std::set<S> guids, owned;
     bool cmi = false;
     bool message_table = false;
+    std::set<uint32_t> message_ids; // unique across all message tables
     for (auto p = xmlFirstElementChild(events); p; p = xmlNextElementSibling(p)) {
         // A manifest message table is compiled into the module's resources.
         // It has no independent registry installer. Only retain an existing
         // table with the same localized inputs and registered publishers.
-        if (is(p, evt, "messageTable") && !message_table && only_attrs(p, {})) {
-            std::set<uint32_t> ids;
+        // A manifest may split its messages over several tables.
+        if (is(p, evt, "messageTable") && only_attrs(p, {})) {
+            auto &ids = message_ids;
+            const auto before = ids.size();
             for (auto m = xmlFirstElementChild(p); m; m = xmlNextElementSibling(m)) {
                 auto value = attr(m, "value"), ref = attr(m, "message"), symbol = attr(m, "symbol");
                 bool hex = value.starts_with("0x");
@@ -136,7 +143,7 @@ bool read_event_providers(xmlNode *events, CbsComponent &out) {
                     ids.size() > 4096)
                     return false;
             }
-            if (ids.empty())
+            if (ids.size() == before)
                 return false;
             message_table = true;
             continue;
@@ -203,6 +210,8 @@ bool read_event_providers(xmlNode *events, CbsComponent &out) {
                 tail.remove_prefix(8);
             else if (tail.starts_with("wbem\\"))
                 tail.remove_prefix(5);
+            else if (tail.starts_with("oobe\\")) // e.g. setup-component's winlgdep.dll
+                tail.remove_prefix(5);
             return safe(S(tail));
         };
         // WINEVT stores ParameterFileName as a semicolon-separated search
@@ -234,14 +243,19 @@ bool read_event_providers(xmlNode *events, CbsComponent &out) {
                 provider.compiled_message = true;
             provider.check_template = true;
         }
+        // WINEVT stores both names as declared; they may spell the same file
+        // differently (%windir% for messages, %SystemRoot% for resources).
+        const auto message_file = attr(p, "messageFileName");
         if (!label(provider.provider) || !safe(attr(p, "symbol")) ||
             (!system_file(provider.module) && !local_dll) ||
-            lower(attr(p, "messageFileName")) != lower(provider.module) ||
+            event_system_path(message_file) != event_system_path(provider.module) ||
             (!provider.parameters.empty() && !parameter_files(provider.parameters)))
             return false;
+        if (lower(message_file) != lower(provider.module))
+            provider.message_module = message_file;
+        // An empty <channels/> group declares no channel.
         auto group = xmlFirstElementChild(p);
-        if (group &&
-            (!is(group, evt, "channels") || !only_attrs(group, {}) || !xmlChildElementCount(group)))
+        if (group && (!is(group, evt, "channels") || !only_attrs(group, {})))
             return false;
         uint32_t next = 16;
         std::set<S> explicit_names;
@@ -252,8 +266,11 @@ bool read_event_providers(xmlNode *events, CbsComponent &out) {
             if (!channel_name(chid) || !ids.insert(chid).second || !names.insert(lower(name)).second ||
                 provider.channels.size() >= 64)
                 return false;
-            if (is(ch, evt, "importChannel") && !ch->children && only_attrs(ch, {"chid", "name"}) &&
-                channel_name(name)) {
+            // An imported channel may carry its description as text; only the
+            // reference itself is registered.
+            if (is(ch, evt, "importChannel") && !xmlChildElementCount(ch) &&
+                only_attrs(ch, {"chid", "name", "symbol"}) &&
+                (attr(ch, "symbol").empty() || safe(attr(ch, "symbol"))) && channel_name(name)) {
                 const auto id = name == "System" ? 8U : name == "Application" ? 9U : UINT32_MAX;
                 provider.channels.push_back({name, id, 0, true, {}});
                 continue;
@@ -345,6 +362,25 @@ bool read_event_providers(xmlNode *events, CbsComponent &out) {
                     } else if (!logging && is(opt, evt, "clockType") && value == "QPC") {
                         key = "ClockType";
                         setting = 1;
+                    } else if (!logging && is(opt, evt, "keywords")) {
+                        // WINEVT splits the 64-bit keyword mask into two DWORDs.
+                        auto s = std::string_view(value);
+                        bool hex = s.starts_with("0x") || s.starts_with("0X");
+                        if (hex)
+                            s.remove_prefix(2);
+                        uint64_t mask = 0;
+                        auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), mask, hex ? 16 : 10);
+                        if (s.empty() || ec != std::errc{} || end != s.data() + s.size() ||
+                            !ref.settings.emplace("KeywordsUpper", uint32_t(mask >> 32)).second)
+                            return false;
+                        key = "KeywordsLower";
+                        setting = uint32_t(mask);
+                    } else if (!logging && is(opt, evt, "controlGuid")) {
+                        std::array<uint8_t, 16> g{};
+                        if (!parse_windows_guid(value, g) ||
+                            !ref.text_settings.emplace("ControlGuid", value).second)
+                            return false;
+                        continue;
                     } else if (!logging && is(opt, evt, "level")) {
                         key = "Level";
                         auto s = std::string_view(value);
@@ -387,7 +423,8 @@ bool read_event_providers(xmlNode *events, CbsComponent &out) {
         constexpr std::string_view sys = "%systemroot%\\system32\\";
         if (message_table || !std::all_of(parsed.begin(), parsed.end(), [&](const auto &p) {
                 auto m = event_system_path(p.module);
-                return m.starts_with(sys) && m.ends_with(".dll") && safe(m.substr(sys.size())) &&
+                return m.starts_with(sys) && (m.ends_with(".dll") || m.ends_with(".exe")) &&
+                       safe(m.substr(sys.size())) &&
                        p.control_guid.empty() && p.parameters.empty();
             }))
             return false;
@@ -3768,6 +3805,9 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                 out.native_contracts.insert("WinsockAppPermittedLspCategories");
             continue;
         }
+        // An empty instrumentation section (namespace declarations only) registers nothing.
+        if (is(f, asm3, "instrumentation") && only_attrs(f, {}) && !xmlChildElementCount(f))
+            continue;
         if (is(f, asm3, "instrumentation") && only_attrs(f, {}) && xmlChildElementCount(f)) {
             for (auto g = xmlFirstElementChild(f); g; g = xmlNextElementSibling(g)) {
                 if (is(g, "http://schemas.microsoft.com/win/2004/08/events", "events")) {
@@ -4507,7 +4547,7 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                                                  "satelliteCategory"};
             const S tag = reinterpret_cast<const char *>(f->name);
             if (declarative.contains(tag) && is(f, asm3, tag.c_str()) &&
-                (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86") &&
+                (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86" || out.assembly.arch == "wow64") &&
                 unique(root, asm3, tag.c_str()) == f) {
                 out.inherited_xml[tag] = alias_hash(f, out.assembly);
                 continue;
@@ -5054,8 +5094,10 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
             if (!owned)
                 out.other_actions.insert("driver service module");
         }
+    // A boot recovery declaration of a component without files (e.g. an empty
+    // arm64.x86 resource assembly) has nothing to keep for recovery.
     if (out.boot_recovery && out.files.empty())
-        out.other_actions.insert("fileless_boot_recovery");
+        out.boot_recovery = false;
     out.version_index_flags |= 0x2 | 0x4 | 0x40;
     if (out.dependencies.empty())
         out.version_index_flags |= 0x8;

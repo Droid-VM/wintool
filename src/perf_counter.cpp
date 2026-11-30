@@ -120,7 +120,7 @@ bool counter_block(xmlNode *set, PerfSet &s, bool user_mode, std::map<uint32_t, 
         {"perf_counter_large_rawcount", 0x10100}, {"perf_counter_100ns_queuelen_type", 0x550500},
         {"perf_sample_fraction", 0x20c20400},     {"perf_sample_base", 0x40030401},
         {"perf_100nsec_timer", 0x20510500},       {"perf_large_raw_fraction", 0x20020500},
-        {"perf_large_raw_base", 0x40030500}};
+        {"perf_large_raw_base", 0x40030500},      {"perf_counter_timer", 0x20410500}};
     std::set<S> structs;
     std::map<uint32_t, uint32_t> counters;
     std::vector<std::pair<uint32_t, uint32_t>> bases;
@@ -136,8 +136,10 @@ bool counter_block(xmlNode *set, PerfSet &s, bool user_mode, std::map<uint32_t, 
         }
         if (!tag(n, "counter") ||
             !attrs(n, {"description", "descriptionID", "id", "type", "nameID", "name", "symbol", "uri",
-                       "detailLevel", "field", "struct", "baseID", "defaultScale"}) ||
+                       "detailLevel", "field", "struct", "baseID", "defaultScale", "aggregate"}) ||
             !label(attr(n, "uri")) ||
+            // Only the default aggregation (PERF_AGGREGATE_UNDEFINED) is written.
+            (xmlHasProp(n, BAD_CAST "aggregate") && attr(n, "aggregate") != "undefined") ||
             (attr(n, "detailLevel") != "standard" && attr(n, "detailLevel") != "advanced"))
             return false;
         uint32_t attributes = 0;

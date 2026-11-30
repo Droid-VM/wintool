@@ -1438,7 +1438,10 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
             std::vector<uint8_t> sd;
             if (file.mutable_system_data) {
                 require(kind == 3 && sidecar.empty() && file.links.empty() && c.driver_inf.empty(),
-                        "changed mutable system template requires an explicit update policy");
+                        "changed mutable system template requires an explicit update policy: " + c.identity +
+                            "/" + file.name + " (payload kind " + std::to_string(kind) + ", sidecar " +
+                            std::to_string(sidecar.size()) + ", links " + std::to_string(file.links.size()) +
+                            (c.driver_inf.empty() ? S{} : ", driver " + c.driver_inf) + ")");
                 sd = registry.mutable_template_security(c, file, data, dict);
             } else if (!file.descriptor.empty()) {
                 auto def = c.file_sddl.find(file.descriptor);

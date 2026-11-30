@@ -1626,7 +1626,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                     throw std::runtime_error("missing or different installed event channel: " + ch.name);
             continue;
         }
-        bool ok = text(pub, "", 1, p.provider) && text(pub, "MessageFileName", 2, p.module) &&
+        bool ok = text(pub, "", 1, p.provider) &&
+                  text(pub, "MessageFileName", 2, p.message_module.empty() ? p.module : p.message_module) &&
                   text(pub, "ResourceFileName", 2, p.module) &&
                   (p.parameters.empty() ? !edit.read(pub, "ParameterFileName")
                                         : text(pub, "ParameterFileName", 2, p.parameters));
@@ -1700,6 +1701,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                  !reg_text(*acl).empty() && (ch.access.empty() || reg_text(*acl) == ch.access);
             for (const auto &[name, setting] : ch.settings)
                 ok = ok && edit.read(key, name) == reg_dword(setting);
+            for (const auto &[name, setting] : ch.text_settings)
+                ok = ok && text(key, name, 1, setting);
         }
         if (!ok)
             throw std::runtime_error("missing or different installed event channel: " + p.provider);

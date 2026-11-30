@@ -44,9 +44,12 @@ struct EventReference {
     unsigned isolation = 0;
     std::string access;
     std::map<std::string, uint32_t> settings;
+    std::map<std::string, std::string> text_settings; // REG_SZ channel settings (ControlGuid)
 };
 struct EventProvider {
     std::string guid, provider, module, parameters;
+    // messageFileName when spelled differently from resourceFileName (same file).
+    std::string message_module;
     std::vector<EventReference> channels;
     bool check_template = false;
     bool compiled_message = false;
