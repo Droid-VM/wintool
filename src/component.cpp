@@ -4290,7 +4290,8 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
         }
         // A Disk Cleanup cache declaration (Defender definition updates). Online
         // cleanup consumes it; offline it must stay unchanged from the predecessor.
-        if (is(f, asm3, "cleanupCache") && out.assembly.arch == "arm64" &&
+        // The WOW copy repeats it (windows-defender-service arm64.x86).
+        if (is(f, asm3, "cleanupCache") && (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86") &&
             only_attrs(f, {"CacheType", "Location", "LocationType"}) && !xmlChildElementCount(f) &&
             unique(root, asm3, "cleanupCache") == f) {
             out.inherited_xml["cleanupCache"] = alias_hash(f, out.assembly);
