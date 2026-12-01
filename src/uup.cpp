@@ -1376,7 +1376,7 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                                 def->second.substr(dacl + 2, def->second.find('(', dacl) - dacl - 2)
                                         .find('P') == S::npos &&
                                 trial.has_directory(dest);
-                            if(c.borrowed_directories.contains(dir) || groupless || unprotected || (def->second.starts_with("D:") && def->second.find(':',2)==S::npos))
+                            if(c.borrowed_directories.contains(dir) || groupless || unprotected || (def->second.starts_with("D:") && def->second.find("O:")==S::npos && def->second.find("G:")==S::npos))
                                 sd=existing_directory_security_descriptor(def->second,trial.directory_security(dest));
                             else sd=file_security_descriptor(def->second);
                         } catch (const std::runtime_error &e) {
@@ -1440,6 +1440,7 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
     uint64_t bytes = 0;
     std::set<S> projected;
     for (auto &c : payload.components) {
+        try {
         std::map<S, uint32_t> file_flags;
         for (auto &[name, file] : c.files) {
             const bool new_attributed =
@@ -1460,9 +1461,18 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                                          e.what());
             }
             if (file.pe_trust != PeCatalogTrust::none) {
-                (void)verify_pe_catalog_pages(payload.catalog, data,
-                                              file.pe_trust == PeCatalogTrust::image_and_pages,file.drm_level);
-                trial.verify_package_catalog(payload.package_identity, payload.catalog);
+                // An unchanged boot file carried from its predecessor (no PSF
+                // record) is proven byte-identical to the signed predecessor
+                // below; this package's catalog need not list its pages.
+                const bool carried = c.boot_recovery && kind == 3 && sidecar.empty();
+                try {
+                    (void)verify_pe_catalog_pages(payload.catalog, data,
+                                                  file.pe_trust == PeCatalogTrust::image_and_pages, file.drm_level);
+                    trial.verify_package_catalog(payload.package_identity, payload.catalog);
+                } catch (const std::runtime_error &) {
+                    if (!carried)
+                        throw;
+                }
             }
             auto dest = file.destination.empty() || !active.contains(c.identity)
                             ? S{}
@@ -1587,6 +1597,14 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
         registry.stage_content(c, file_flags);
         if (active.contains(c.identity) && c.inherited_xml.contains("bfsvc"))
             trial.service_boot_files();
+        } catch (const std::system_error &) {
+            throw;
+        } catch (const std::runtime_error &e) {
+            // Name the component when the message does not already.
+            if (S(e.what()).find(c.identity) == S::npos)
+                throw std::runtime_error(S(e.what()) + " [" + c.identity + "]");
+            throw;
+        }
     }
     for (const auto &c : payload.components) {
         auto [it, fresh] = prior.emplace(c.identity, c.identity);

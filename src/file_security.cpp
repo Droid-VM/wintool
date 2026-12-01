@@ -110,7 +110,10 @@ uint32_t rights(S s, bool registry, bool service, bool keep_generic = false) {
         {"GX", 0x20000000}, {"RC", 0x20000},  {"SD", 0x10000},    {"WD", 0x40000},    {"WO", 0x80000},
         {"NW", 1},          {"NR", 2},        {"NX", 4}};
     uint32_t m =
-        s.starts_with("0x") || s.starts_with("0X") ? uint32_t(num(s, UINT32_MAX)) : values(s, masks);
+        s.starts_with("0x") || s.starts_with("0X") ||
+                (!s.empty() && s.find_first_not_of("0123456789") == S::npos) // decimal: (ML;CIOIIO;1;;;LW)
+            ? uint32_t(num(s, UINT32_MAX))
+            : values(s, masks);
     if (keep_generic)
         return m;
     uint32_t mapped = m & 0x0fffffff;
@@ -287,7 +290,11 @@ B acl(S s, bool audit, uint16_t &control, bool registry, bool service, bool dire
                 ace(0, mask);
             ace(flags | 8, generic);
             control |= 0x0400;
-        } else
+        } else if (directory && flags == 4)
+            // NO_PROPAGATE_INHERIT without OI/CI has nothing to stop: NTFS
+            // stores the ACE without it ($Recycle.Bin's (A;NP;0x1201AD;;;BU)).
+            ace(0, mask);
+        else
             ace(flags, mask);
     }
     put(result, 2, result.size(), 2);

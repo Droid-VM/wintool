@@ -5,6 +5,9 @@
 #include <memory>
 #include <libxml/tree.h>
 #include <map>
+#include <optional>
+#include <string>
+#include <vector>
 
 struct RegisteredTask {
     enum class SystemTrigger { none, boot_states, logon_state, expired_time } system_trigger{};
@@ -52,7 +55,22 @@ struct RegisteredTask {
         uint64_t start{};
     };
     std::vector<BootJobTrigger> boot_job;
+    // The TaskCache registration offline CBS writes for this XML, when its
+    // form is modelled: the JobBucket (with CRC), the action cache, the index
+    // (1 Boot, 2 Logon, 3 Plain) and whether it is a maintenance task too.
+    // Checked against every registered task of the 26100.1 image and the
+    // new registrations of the 26100.1742 reference (qa/taskenc.py).
+    struct Cache {
+        std::vector<uint8_t> triggers, actions;
+        uint32_t index{};
+        bool maintenance = false;
+    };
+    std::optional<Cache> cache;
 };
+// Register a new task, or re-register a changed one under a new GUID (the
+// previous Tasks record and index links are removed), exactly as offline CBS
+// does: TaskCache only, no System32\Tasks file. Returns the GUID.
+std::string write_task_registration(HiveEdit &software, const RegisteredTask &task);
 bool read_registered_tasks(xmlNode *group, std::vector<RegisteredTask> &out);
 void verify_registered_task(const HiveEdit &software, const RegisteredTask &task);
 

@@ -179,6 +179,9 @@ struct CbsComponent {
     std::set<std::string> native_contracts;
     std::vector<NetworkProtocol> network_protocols;
     std::vector<NetworkFilter> network_filters;
+    // A NetSetup declaration this reader cannot model (the bridge MUX filter),
+    // retained only when it equals the registered predecessor's.
+    bool retained_network_components = false;
     FirewallRegistration firewall;
     std::optional<DataMigration> data_migration;
     std::optional<LanguagePackPolicy> language_pack;

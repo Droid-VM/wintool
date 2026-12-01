@@ -26,6 +26,10 @@ struct SysprepRegistryActions {
     // Any component's registryActions, copied verbatim into the action file:
     // each row's element name and attributes.
     std::vector<std::pair<std::string, std::map<std::string, std::string>>> rows;
+    // Several action groups (DeliveryOptimization: serviceActions, then
+    // fileActions), each copied verbatim in order: (group tag, its rows).
+    std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::map<std::string, std::string>>>>>
+        groups;
 };
 std::vector<uint8_t> rebind_sysprep_registry(std::span<const uint8_t> before, const CsiIdentity &old,
                                              const CsiIdentity &updated,

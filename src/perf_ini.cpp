@@ -79,10 +79,14 @@ ClassicCounters parse_classic_counters(View ini, View header) {
              "duplicate or invalid item");
     });
     ClassicCounters out;
+    // [objects] is optional: tapiperf.ini (TAPISRV) has only [info],
+    // [languages] and [text], and the base image registers its counters.
+    const bool listed_objects = fields.contains("objects");
     auto &info = fields["info"];
     // "trusted=" is optional (rasctrs.ini omits it); nothing else may appear.
     const bool trusted = info.contains("trusted");
-    need(fields.size() == 4 && info.size() == (trusted ? 3U : 2U) && info.contains("drivername") &&
+    need(fields.size() == (listed_objects ? 4U : 3U) && info.size() == (trusted ? 3U : 2U) &&
+             info.contains("drivername") &&
              info.contains("symbolfile") && (!trusted || info.at("trusted").empty()),
          "unsupported driver info");
     out.service = info.at("drivername");
@@ -137,6 +141,10 @@ ClassicCounters parse_classic_counters(View ini, View header) {
             need(offset <= 65534 && !(offset & 1), "invalid or duplicate counter offset");
             ids.insert(offset);
             offsets[key] = offset;
+        } else if (v.starts_with('(') && v.ends_with(')')) {
+            // A computed constant (idxcntrs.h: NUM_OBJECT_INDEXER_PLUGIN
+            // (1 + (MAX - MIN) / 2)) is no counter offset. A symbol with
+            // [text] still needs a numeric offset below.
         } else {
             need(key.starts_with("LAST_") && offsets.contains(v), "unsupported counter symbol alias");
             offsets[key] = offsets.at(v);
@@ -148,7 +156,8 @@ ClassicCounters parse_classic_counters(View ini, View header) {
     const auto &objects = fields["objects"];
     const auto &texts = fields["text"];
     size_t text_count = 0;
-    need(!langs.empty() && langs.size() <= 128 && !objects.empty(), "missing languages or objects");
+    need(!langs.empty() && langs.size() <= 128 && (!listed_objects || !objects.empty()),
+         "missing languages or objects");
     for (auto &[lang, language] : langs) {
         need(lang.size() >= 3 && lang.size() <= 4 &&
                  lang.find_first_not_of("0123456789abcdefABCDEF") == S::npos && !language.empty(),
@@ -178,7 +187,8 @@ ClassicCounters parse_classic_counters(View ini, View header) {
         need(rows.size() == ids.size(), "not all declared symbols have localized strings");
         text_count += rows.size();
     }
-    need(!objects.empty() && objects.size() <= text_count && texts.size() == 2 * text_count,
+    need((!listed_objects || !objects.empty()) && objects.size() <= text_count &&
+             texts.size() == 2 * text_count,
          "unexpected Perflib text assignments");
     return out;
 }
@@ -228,10 +238,20 @@ void verify_classic_registration(const ClassicCounters &c, const S &ini_name, co
              index(system, perf, "First Help") == first + 1 &&
              index(system, perf, "Last Help") == last + 1 &&
              index(software, global, "Last Counter") >= last &&
-             index(software, global, "Last Help") >= last + 1 &&
-             system.read(perf, "PerfIniFile") == reg_string(ini_name) &&
-             system.read(perf, "InstallType") == reg_dword(1),
-         "installed counter ranges or INI differ");
+             index(software, global, "Last Help") >= last + 1,
+         "installed counter ranges differ");
+    // lodctr records the INI name as spelled (ReadyBoostPerfCounters.ini);
+    // the manifest file name is compared case-insensitively.
+    auto recorded = system.read(perf, "PerfIniFile");
+    auto folded = [](S s) {
+        for (auto &ch : s)
+            if (ch >= 'A' && ch <= 'Z')
+                ch += 32;
+        return s;
+    };
+    need(recorded && recorded->type == 1 && folded(reg_text(*recorded)) == folded(ini_name),
+         "installed counter INI name differs");
+    need(system.read(perf, "InstallType") == reg_dword(1), "installed counter install type differs");
     for (const auto &[lang, rows] : c.localized) {
         // 000 (Neutral) has no perfc000.dat table: the Windows Search INIs
         // repeat their English text as 000, which only the 009 table holds.

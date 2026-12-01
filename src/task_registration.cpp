@@ -1096,6 +1096,503 @@ void verify_triggers(const B &b, const RegisteredTask &t) {
          "scheduled task WNF trigger mismatch");
 }
 } // namespace
+namespace {
+// TaskCache JobBucket (Triggers, version 23) and action cache writer. Every
+// rule below was checked against all 280 registered tasks of the modelled
+// forms in the 26100.1 image, and against the 26100.1742 reference's new
+// registrations (OOBEFodSetup, SustainabilityTelemetry, UnifiedConsentSyncTask).
+// Fields are 8-byte aligned relative to their record; bytes the scheduler
+// leaves uninitialized are written as zero.
+struct JobBlob {
+    B b;
+    size_t base = 0;
+    void zero(size_t n) { b.insert(b.end(), n, 0); }
+    void bytes(const B &v) { b.insert(b.end(), v.begin(), v.end()); }
+    void u8(unsigned v, size_t pad = 7) {
+        b.push_back(uint8_t(v));
+        zero(pad);
+    }
+    void u16(unsigned v) {
+        b.push_back(uint8_t(v));
+        b.push_back(uint8_t(v >> 8));
+    }
+    void u32(uint32_t v, size_t pad = 4) {
+        for (int i = 0; i < 4; ++i)
+            b.push_back(uint8_t(v >> (8 * i)));
+        zero(pad);
+    }
+    void u64(uint64_t v) {
+        for (int i = 0; i < 8; ++i)
+            b.push_back(uint8_t(v >> (8 * i)));
+    }
+    void align() {
+        while ((b.size() - base) % 8)
+            b.push_back(0);
+    }
+    void tstime(std::pair<bool, uint64_t> t) {
+        u8(t.first ? 1 : 0);
+        u64(t.second);
+    }
+};
+std::optional<S> optional_value(xmlNode *parent, const char *field) {
+    if (!parent || !one(parent, field, false))
+        return std::nullopt;
+    auto v = value(parent, field);
+    auto a = v.find_first_not_of(" \t\r\n"), z = v.find_last_not_of(" \t\r\n");
+    return a == S::npos ? S{} : v.substr(a, z - a + 1);
+}
+bool flag(xmlNode *parent, const char *field, bool fallback) {
+    auto v = optional_value(parent, field);
+    if (!v)
+        return fallback;
+    need(*v == "true" || *v == "false", "invalid task boolean");
+    return *v == "true";
+}
+// ISO 8601 duration parts: years, months, weeks, days, hours, minutes, seconds.
+std::array<uint32_t, 7> duration_parts(const S &s) {
+    std::array<uint32_t, 7> out{};
+    need(s.size() >= 2 && s.size() <= 64 && s[0] == 'P', "invalid task duration");
+    bool time = false;
+    size_t pos = 1, digits = 1;
+    while (pos < s.size()) {
+        if (s[pos] == 'T') {
+            need(!time, "invalid task duration");
+            time = true;
+            ++pos;
+            continue;
+        }
+        auto end = s.find_first_not_of("0123456789", pos);
+        need(end != S::npos && end > pos && end - pos <= 9, "invalid task duration");
+        auto n = numeric(std::string_view(s).substr(pos, end - pos), 999999999);
+        const char unit = s[end];
+        int slot = time ? (unit == 'H' ? 4 : unit == 'M' ? 5 : unit == 'S' ? 6 : -1)
+                        : (unit == 'Y' ? 0 : unit == 'M' ? 1 : unit == 'W' ? 2 : unit == 'D' ? 3 : -1);
+        need(slot >= 0 && !out[slot], "invalid task duration");
+        out[slot] = n;
+        pos = end + 1;
+        digits = 0;
+    }
+    need(!digits || s.size() > 1, "invalid task duration");
+    return out;
+}
+uint32_t seconds(const S &s) {
+    auto p = duration_parts(s);
+    need(!p[0] && !p[1], "calendar duration in seconds field");
+    uint64_t v = ((uint64_t(p[2]) * 7 + p[3]) * 24 + p[4]) * 3600 + uint64_t(p[5]) * 60 + p[6];
+    need(v < UINT32_MAX, "task duration too long");
+    return uint32_t(v);
+}
+uint32_t seconds_or(xmlNode *parent, const char *field, uint32_t fallback) {
+    auto v = optional_value(parent, field);
+    return v ? seconds(*v) : fallback;
+}
+std::pair<bool, uint64_t> boundary(const S &s) {
+    // A time without Z is local: stored as written, flagged as localized.
+    const bool utc = s.ends_with('Z');
+    return {!utc, filetime(utc ? s.substr(0, s.size() - 1) : s)};
+}
+B sid_of(const S &s) {
+    std::vector<S> parts;
+    for (size_t p = 0;;) {
+        auto e = s.find('-', p);
+        parts.push_back(s.substr(p, e - p));
+        if (e == S::npos)
+            break;
+        p = e + 1;
+    }
+    need(parts.size() >= 3 && parts.size() <= 18 && parts[0] == "S" && parts[1] == "1", "invalid task SID");
+    B out{1, uint8_t(parts.size() - 3), 0, 0, 0, 0, 0, uint8_t(numeric(parts[2], 255))};
+    for (size_t i = 3; i < parts.size(); ++i) {
+        auto v = numeric(parts[i], UINT32_MAX);
+        for (int k = 0; k < 4; ++k)
+            out.push_back(uint8_t(v >> (8 * k)));
+    }
+    return out;
+}
+void trigger_id(xmlNode *x, JobBlob &o) {
+    auto id = reg_utf16(attr(x, "id"));
+    id.resize(id.size() - 2); // stored without its terminating NUL
+    o.u32(uint32_t(id.size()), 0);
+    o.bytes(id);
+    o.align();
+}
+void encode_trigger(xmlNode *x, JobBlob &o) {
+    const S k(reinterpret_cast<const char *>(x->name));
+    const bool schedule = k == "TimeTrigger" || k == "CalendarTrigger";
+    const uint32_t magic = k == "LogonTrigger"            ? 0xaaaa
+                           : k == "BootTrigger"           ? 0xffff
+                           : k == "IdleTrigger"           ? 0xeeee
+                           : k == "WnfStateChangeTrigger" ? 0x6666
+                           : schedule                     ? 0xdddd
+                                                          : 0;
+    need(magic && is(x, k.c_str()), "unmodelled task trigger");
+    o.u32(magic);
+    auto start = optional_value(x, "StartBoundary"), end = optional_value(x, "EndBoundary");
+    o.tstime(start ? boundary(*start) : std::pair<bool, uint64_t>{false, 0});
+    const bool enabled = flag(x, "Enabled", true);
+    auto rep = one(x, "Repetition", false);
+    const uint32_t interval = seconds_or(rep, "Interval", 0), span = seconds_or(rep, "Duration", 0);
+    const bool stop = flag(rep, "StopAtDurationEnd", false);
+    if (schedule) {
+        o.tstime(end ? boundary(*end) : std::pair<bool, uint64_t>{false, 0});
+        o.zero(16);
+        o.u32(interval, 0);
+        o.u32(span, 0);
+        o.u32(seconds_or(x, "ExecutionTimeLimit", UINT32_MAX), 0);
+        if (k == "TimeTrigger") {
+            o.u32(0, 0);
+            o.u32(0, 0);
+        } else {
+            auto day = one(x, "ScheduleByDay", false);
+            need(day && xmlChildElementCount(day) <= 1, "unmodelled calendar schedule");
+            o.u32(1, 0);
+            auto every = optional_value(day, "DaysInterval");
+            o.u32(every ? numeric(*every, 365) : 1, 0);
+        }
+        o.u32(0, 0);
+        o.b.push_back(stop ? 1 : 0);
+        o.b.push_back(enabled ? 1 : 0);
+        o.u16(0);
+        o.u32(1, 0);
+        o.u32(seconds_or(x, "RandomDelay", 0), 0);
+        o.zero(4);
+        trigger_id(x, o);
+        return;
+    }
+    o.tstime(end ? boundary(*end) : std::pair<bool, uint64_t>{false, UINT64_MAX});
+    o.u32(seconds_or(x, "Delay", 0), 0);
+    o.u32(seconds_or(x, "ExecutionTimeLimit", UINT32_MAX), 0);
+    o.u32(interval, 0);
+    o.u32(span, 0);
+    o.u32(0, 0);
+    o.u8(stop ? 1 : 0, 3);
+    o.u8(enabled ? 1 : 0, 15);
+    trigger_id(x, o);
+    if (k == "LogonTrigger") {
+        need(!one(x, "UserId", false), "unmodelled logon trigger user");
+        o.u8(1);
+    } else if (k == "WnfStateChangeTrigger") {
+        auto state = optional_value(x, "StateName");
+        need(state && state->size() == 16, "invalid WNF state name");
+        for (size_t i = 0; i < 16; i += 2)
+            o.b.push_back(uint8_t(numeric(std::string_view(*state).substr(i, 2), 255, 16)));
+        auto data = optional_value(x, "Data").value_or("");
+        need(data.size() % 2 == 0 && data.size() <= 512, "invalid WNF trigger data");
+        o.u32(uint32_t(data.size() / 2), 4);
+        for (size_t i = 0; i < data.size(); i += 2)
+            o.b.push_back(uint8_t(numeric(std::string_view(data).substr(i, 2), 255, 16)));
+    }
+}
+RegisteredTask::Cache encode_task_cache(xmlNode *task, uint32_t crc) {
+    RegisteredTask::Cache c;
+    auto settings = one(task, "Settings", false), triggers = one(task, "Triggers", false),
+         principal = one(one(task, "Principals"), "Principal"), idle = one(settings, "IdleSettings", false),
+         maintenance = one(settings, "MaintenanceSettings", false);
+    std::vector<xmlNode *> list;
+    for (auto x = triggers ? xmlFirstElementChild(triggers) : nullptr; x; x = xmlNextElementSibling(x))
+        list.push_back(x);
+    need(list.size() <= 32, "too many task triggers");
+    JobBlob o;
+    o.u8(23);
+    // The job spans its triggers: one without a start starts at 0, one
+    // without an end never ends; no trigger leaves start at its maximum.
+    std::pair<bool, uint64_t> first{false, UINT64_MAX}, last{false, list.empty() ? 0 : 0};
+    bool any = false;
+    for (auto x : list) {
+        auto s = optional_value(x, "StartBoundary"), e = optional_value(x, "EndBoundary");
+        auto sv = s ? boundary(*s) : std::pair<bool, uint64_t>{false, 0};
+        auto ev = e ? boundary(*e) : std::pair<bool, uint64_t>{false, UINT64_MAX};
+        if (!any || sv.second < first.second)
+            first = sv;
+        if (!any || ev.second > last.second)
+            last = ev;
+        any = true;
+    }
+    o.tstime(first);
+    o.tstime(last);
+    // Flags: Settings booleans, instance policy, principal kind, run level.
+    auto uid = optional_value(principal, "UserId"), gid = optional_value(principal, "GroupId");
+    need(uid.has_value() != gid.has_value(), "task principal needs one SID");
+    S sid = uid ? *uid : *gid;
+    if (sid == "NT AUTHORITY\\SYSTEM")
+        sid = "S-1-5-18";
+    else if (sid == "NT AUTHORITY\\LOCAL SERVICE")
+        sid = "S-1-5-19";
+    else if (sid == "NT AUTHORITY\\NETWORK SERVICE")
+        sid = "S-1-5-20";
+    const bool service = sid == "S-1-5-18" || sid == "S-1-5-19" || sid == "S-1-5-20";
+    const bool group = gid && !service;
+    const auto level = optional_value(principal, "RunLevel");
+    need(!level || *level == "HighestAvailable" || *level == "LeastPrivilege", "invalid task run level");
+    for (auto k = xmlFirstElementChild(principal); k; k = xmlNextElementSibling(k))
+        need(is(k, "UserId") || is(k, "GroupId") || is(k, "RunLevel"), "unmodelled task principal");
+    const auto policy = optional_value(settings, "MultipleInstancesPolicy").value_or("IgnoreNew");
+    uint32_t flags = 0x2000000;
+    flags |= flag(settings, "RunOnlyIfIdle", false) ? 0x2 : 0;
+    flags |= flag(idle, "RestartOnIdle", false) ? 0x4 : 0;
+    flags |= flag(idle, "StopOnIdleEnd", true) ? 0x8 : 0;
+    flags |= flag(settings, "DisallowStartIfOnBatteries", true) ? 0x10 : 0;
+    flags |= flag(settings, "StopIfGoingOnBatteries", true) ? 0x20 : 0;
+    flags |= flag(settings, "StartWhenAvailable", false) ? 0x40 : 0;
+    flags |= flag(settings, "RunOnlyIfNetworkAvailable", false) ? 0x80 : 0;
+    flags |= flag(settings, "AllowStartOnDemand", true) ? 0x100 : 0;
+    flags |= flag(settings, "WakeToRun", false) ? 0x200 : 0;
+    flags |= policy == "Parallel"       ? 0x400
+             : policy == "StopExisting" ? 0x800
+             : policy == "Queue"        ? 0x1000
+             : policy == "IgnoreNew"    ? 0x2000
+                                        : throw std::runtime_error("invalid task instance policy");
+    flags |= group ? 0x8000 : 0x20000;
+    flags |= flag(settings, "Enabled", true) ? 0x400000 : 0;
+    flags |= flag(settings, "Hidden", false) ? 0x800000 : 0;
+    flags |= level == "HighestAvailable" ? 0x1000000 : 0;
+    flags |= flag(settings, "DisallowStartOnRemoteAppSession", false) ? 0x4000000 : 0;
+    flags |= flag(settings, "AllowHardTerminate", true) ? 0x40000000 : 0;
+    // Settings this writer does not model change other bits or blocks.
+    for (auto k = settings ? xmlFirstElementChild(settings) : nullptr; k; k = xmlNextElementSibling(k)) {
+        static const std::set<S> known{"AllowStartOnDemand", "RestartOnIdle", "DisallowStartIfOnBatteries",
+                                       "StopIfGoingOnBatteries", "AllowHardTerminate", "StartWhenAvailable",
+                                       "RunOnlyIfNetworkAvailable", "Enabled", "Hidden", "RunOnlyIfIdle",
+                                       "WakeToRun", "DisallowStartOnRemoteAppSession", "UseUnifiedSchedulingEngine",
+                                       "MultipleInstancesPolicy", "IdleSettings", "MaintenanceSettings",
+                                       "ExecutionTimeLimit", "Priority", "DeleteExpiredTaskAfter",
+                                       "RestartOnFailure"};
+        need(known.contains(reinterpret_cast<const char *>(k->name)) && is(k, reinterpret_cast<const char *>(k->name)),
+             "unmodelled task setting");
+    }
+    o.u32(flags);
+    o.u32(crc);
+    auto id = reg_utf16(attr(principal, "id"));
+    o.u32(attr(principal, "id").empty() ? 0 : uint32_t(id.size()));
+    if (!attr(principal, "id").empty())
+        o.bytes(id);
+    o.align();
+    o.u32(0);
+    o.u8(0);
+    o.u8(0);
+    o.u32(sid.starts_with("S-1-5-32-") ? 4 : 5);
+    auto sb = sid_of(sid);
+    o.u32(uint32_t(sb.size()));
+    o.bytes(sb);
+    o.align();
+    o.u32(0);
+    // Optional settings: 0x2c when a numeric setting is declared (even at its
+    // default), 0x58 with maintenance settings.
+    auto rof = one(settings, "RestartOnFailure", false);
+    const bool numbers = optional_value(settings, "ExecutionTimeLimit") || optional_value(settings, "Priority") ||
+                         optional_value(settings, "DeleteExpiredTaskAfter") || optional_value(idle, "Duration") ||
+                         optional_value(idle, "WaitTimeout") || rof;
+    if (!maintenance && !numbers) {
+        o.u32(0);
+    } else {
+        o.u32(maintenance ? 0x58 : 0x2c);
+        o.u32(seconds_or(idle, "Duration", 0), 0);
+        o.u32(seconds_or(idle, "WaitTimeout", UINT32_MAX), 0);
+        o.u32(seconds_or(settings, "ExecutionTimeLimit", 259200), 0);
+        o.u32(seconds_or(settings, "DeleteExpiredTaskAfter", UINT32_MAX), 0);
+        auto priority = optional_value(settings, "Priority");
+        o.u32(priority ? numeric(*priority, 10) : 7, 0);
+        o.u32(rof ? seconds(value(rof, "Interval")) : 0, 0);
+        o.u32(rof ? numeric(value(rof, "Count"), 999) : 0, 0);
+        o.zero(16 + 4); // network profile GUID, padding
+        if (maintenance) {
+            // u16 duration parts; the period uses the deadline's layout 14
+            // bytes earlier. Block offsets 48..87.
+            B area(40, 0);
+            auto place = [&](size_t base, const std::optional<S> &v) {
+                if (!v)
+                    return;
+                auto p = duration_parts(*v);
+                for (size_t i = 0; i < p.size(); ++i) {
+                    need(p[i] <= 0xffff, "maintenance duration too long");
+                    area[base + 2 * i - 48] = uint8_t(p[i]);
+                    area[base + 2 * i - 47] = uint8_t(p[i] >> 8);
+                }
+            };
+            place(56, optional_value(maintenance, "Period"));
+            place(70, optional_value(maintenance, "Deadline"));
+            area[84 - 48] = flag(maintenance, "Exclusive", false) ? 1 : 0;
+            o.bytes(area);
+        }
+    }
+    for (auto x : list) {
+        o.base = o.b.size(); // records are packed
+        encode_trigger(x, o);
+    }
+    c.triggers = std::move(o.b);
+    // Action cache: version 3, context, then Exec (0x6666) or COM (0x7777).
+    auto actions = one(task, "Actions");
+    B a{3, 0};
+    auto text = [&](const S &s) {
+        auto v = reg_utf16(s);
+        v.resize(v.size() - 2);
+        for (int i = 0; i < 4; ++i)
+            a.push_back(uint8_t(v.size() >> (8 * i)));
+        a.insert(a.end(), v.begin(), v.end());
+    };
+    auto context = attr(actions, "Context");
+    while (!context.empty() && context.back() == ' ')
+        context.pop_back();
+    text(context);
+    for (auto x = xmlFirstElementChild(actions); x; x = xmlNextElementSibling(x)) {
+        if (is(x, "Exec")) {
+            a.insert(a.end(), {0x66, 0x66});
+            text(attr(x, "id"));
+            text(optional_value(x, "Command").value_or(""));
+            text(optional_value(x, "Arguments").value_or(""));
+            text(optional_value(x, "WorkingDirectory").value_or(""));
+            a.insert(a.end(), {0, 0});
+        } else if (is(x, "ComHandler")) {
+            a.insert(a.end(), {0x77, 0x77, 0, 0, 0, 0});
+            std::array<uint8_t, 16> g{};
+            need(parse_windows_guid(value(x, "ClassId"), g), "invalid COM task class");
+            a.insert(a.end(), g.begin(), g.end());
+            text(optional_value(x, "Data").value_or(""));
+        } else
+            throw std::runtime_error("unmodelled task action");
+    }
+    c.actions = std::move(a);
+    // Index: Boot with any boot trigger, else Logon with any logon trigger,
+    // else Plain; maintenance tasks are also linked under Maintenance.
+    c.index = std::any_of(list.begin(), list.end(), [](auto x) { return is(x, "BootTrigger"); })    ? 1
+              : std::any_of(list.begin(), list.end(), [](auto x) { return is(x, "LogonTrigger"); }) ? 2
+                                                                                                     : 3;
+    c.maintenance = maintenance != nullptr;
+    return c;
+}
+} // namespace
+namespace {
+// Self-relative SD piece at the offset stored in header field `field`.
+B sd_sid(std::span<const uint8_t> sd, size_t field) {
+    need(sd.size() >= 20 && sd[0] == 1, "invalid task folder security");
+    uint32_t off = sd[field] | sd[field + 1] << 8 | sd[field + 2] << 16 | uint32_t(sd[field + 3]) << 24;
+    need(off && off + 8 <= sd.size() && off + 8 + 4u * sd[off + 1] <= sd.size(), "invalid task folder SID");
+    return B(sd.begin() + off, sd.begin() + off + 8 + 4 * sd[off + 1]);
+}
+S sid_text(const B &sid) {
+    uint64_t auth = 0;
+    for (int i = 2; i < 8; ++i)
+        auth = auth << 8 | sid[i];
+    S s = "S-1-" + std::to_string(auth);
+    for (unsigned i = 0; i < sid[1]; ++i) {
+        size_t p = 8 + 4 * i;
+        s += "-" + std::to_string(sid[p] | sid[p + 1] << 8 | sid[p + 2] << 16 | uint32_t(sid[p + 3]) << 24);
+    }
+    return s;
+}
+// The Tree SD offline registration gives a task: owner Administrators, the
+// folder's (machine) group, and either the task's protected DACL or the
+// folder's object-inheritable ACEs (CREATOR OWNER/GROUP resolved), as
+// matches_task_dacl() verifies.
+B task_tree_security(const S &sddl, std::span<const uint8_t> folder) {
+    const B owner = sid_of("S-1-5-32-544"), group = sd_sid(folder, 8);
+    if (!sddl.empty()) {
+        need(sddl.starts_with("D:P("), "unmodelled task security descriptor");
+        auto sd = file_security_descriptor("O:BAG:" + sid_text(group) + sddl);
+        sd[2] = 0x04;
+        sd[3] = 0x9c;
+        return sd;
+    }
+    need((folder[2] & 4) && (folder[3] & 0x80), "task folder has no DACL");
+    uint32_t off = folder[16] | folder[17] << 8 | folder[18] << 16 | uint32_t(folder[19]) << 24;
+    need(off && off + 8 <= folder.size(), "invalid task folder DACL");
+    const unsigned n = folder[off + 4] | folder[off + 5] << 8;
+    B acl{2, 0, 0, 0, 0, 0, 0, 0};
+    unsigned count = 0;
+    size_t pos = off + 8;
+    const B co = sid_of("S-1-3-0"), cg = sid_of("S-1-3-1");
+    for (unsigned i = 0; i < n; ++i) {
+        need(pos + 8 <= folder.size(), "truncated task folder ACE");
+        size_t len = folder[pos + 2] | folder[pos + 3] << 8;
+        need(len >= 16 && pos + len <= folder.size() && folder[pos] <= 1, "unsupported task folder ACE");
+        B trustee(folder.begin() + pos + 8, folder.begin() + pos + len);
+        if (folder[pos + 1] & 1) {
+            if (trustee == co)
+                trustee = owner;
+            else if (trustee == cg)
+                trustee = group;
+            acl.push_back(folder[pos]);
+            acl.push_back(0x10);
+            auto size = 8 + trustee.size();
+            acl.push_back(uint8_t(size));
+            acl.push_back(uint8_t(size >> 8));
+            acl.insert(acl.end(), folder.begin() + pos + 4, folder.begin() + pos + 8);
+            acl.insert(acl.end(), trustee.begin(), trustee.end());
+            ++count;
+        }
+        pos += len;
+    }
+    acl[2] = uint8_t(acl.size());
+    acl[3] = uint8_t(acl.size() >> 8);
+    acl[4] = uint8_t(count);
+    acl[5] = uint8_t(count >> 8);
+    B sd{1, 0, 0x04, 0x8c};
+    auto put32 = [&](uint32_t v) {
+        for (int i = 0; i < 4; ++i)
+            sd.push_back(uint8_t(v >> (8 * i)));
+    };
+    const uint32_t o = 20, g = o + uint32_t(owner.size()), d = g + uint32_t(group.size());
+    put32(o);
+    put32(g);
+    put32(0);
+    put32(d);
+    sd.insert(sd.end(), owner.begin(), owner.end());
+    sd.insert(sd.end(), group.begin(), group.end());
+    sd.insert(sd.end(), acl.begin(), acl.end());
+    return sd;
+}
+} // namespace
+std::string write_task_registration(HiveEdit &h, const RegisteredTask &t) {
+    need(t.cache.has_value(), "unmodelled task registration");
+    const S root = "Microsoft\\Windows NT\\CurrentVersion\\Schedule\\TaskCache\\", tree = root + "Tree" + t.uri;
+    const S folder = tree.substr(0, tree.rfind('\\'));
+    need(h.has_key(folder), "task folder is not registered");
+    // A reproducible GUID from the signed XML digest (Task Scheduler picks a
+    // random one; nothing refers to it but TaskCache itself).
+    char g[39];
+    const auto &d = t.digest;
+    snprintf(g, sizeof g, "{%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X}", d[0], d[1],
+             d[2], d[3], d[4], d[5], (d[6] & 0x0f) | 0x40, d[7], (d[8] & 0x3f) | 0x80, d[9], d[10], d[11], d[12],
+             d[13], d[14], d[15]);
+    if (auto old = h.read(tree, "Id")) {
+        // Re-registration: the previous record and its index links go.
+        need(old->type == 1, "invalid registered task GUID");
+        if (old->bytes.size() == 80 && !old->bytes[78] && !old->bytes[79])
+            old->bytes.resize(78);
+        auto previous = reg_text(*old);
+        need(guid(previous), "invalid registered task GUID");
+        for (const char *label : {"Boot", "Logon", "Plain", "Maintenance"})
+            if (h.has_key(root + label + "\\" + previous))
+                h.retire_versioned_key(root + label + "\\" + previous, {});
+        const S record = root + "Tasks\\" + previous;
+        need(h.read(record, "Path") == reg_string(t.uri), "registered task GUID belongs to another task");
+        std::set<S> names;
+        for (auto n : h.values(record)) {
+            for (auto &c : n)
+                if (c >= 'A' && c <= 'Z')
+                    c += 32;
+            names.insert(n);
+        }
+        h.retire_versioned_key(record, names);
+    }
+    h.ensure(tree);
+    h.set(tree, "SD", HiveValue{3, task_tree_security(t.sddl, binary(h, folder, "SD"))});
+    h.set(tree, "Id", reg_string(g));
+    h.set(tree, "Index", reg_dword(t.cache->index));
+    const S record = root + "Tasks\\" + g;
+    need(!h.has_key(record), "task GUID already registered");
+    h.ensure(record);
+    h.set(record, "Path", reg_string(t.uri));
+    h.set(record, "Hash", HiveValue{3, B(t.digest.begin(), t.digest.end())});
+    for (const auto &[name, text] : t.registration)
+        h.set(record, name, reg_string(text));
+    h.set(record, "Triggers", HiveValue{3, t.cache->triggers});
+    h.set(record, "Actions", HiveValue{3, t.cache->actions});
+    h.ensure(root + (t.cache->index == 1 ? "Boot\\" : t.cache->index == 2 ? "Logon\\" : "Plain\\") + g);
+    if (t.cache->maintenance)
+        h.ensure(root + "Maintenance\\" + g);
+    return g;
+}
 bool read_registered_tasks(xmlNode *group, std::vector<RegisteredTask> &out) {
     try {
         const auto count = xmlChildElementCount(group);
@@ -1117,6 +1614,11 @@ bool read_registered_tasks(xmlNode *group, std::vector<RegisteredTask> &out) {
                 task = parse(t);
             } catch (const std::runtime_error &) {
                 task = canonical_task(t);
+            }
+            // Forms the TaskCache writer does not model keep cache empty.
+            try {
+                task.cache = encode_task_cache(t, task.trigger_crc);
+            } catch (const std::runtime_error &) {
             }
             need(uris.insert(key(task.uri)).second, "duplicate task URI");
             tasks.push_back(std::move(task));
@@ -1265,7 +1767,11 @@ S check_canonical_task(const HiveEdit &h, const HiveEdit &base, const Registered
         }
     }
     auto triggers = binary(h, task, "Triggers");
-    need(found && read(triggers, 0, 1) == 23 && read(triggers, 48, 4) == t.trigger_crc,
+    // A retained registration made from another build of the XML (its Hash
+    // already differs, equal to the canonical image) keeps that build's
+    // trigger checksum as well.
+    const bool foreign = hash != B(t.digest.begin(), t.digest.end());
+    need(found && read(triggers, 0, 1) == 23 && (foreign || read(triggers, 48, 4) == t.trigger_crc),
          "canonical task trigger checksum differs from signed XML");
     verify_actions(binary(h, task, "Actions"), t);
     if (t.com_class.empty())

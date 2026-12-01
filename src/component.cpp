@@ -255,7 +255,9 @@ bool read_event_providers(xmlNode *events, CbsComponent &out) {
         };
         bool local_dll = safe(provider.module) && lower(provider.module).ends_with(".dll");
         auto msg = attr(p, "message");
-        if (!message(msg)) {
+        // A literal message equal to the provider name (IE-SmartScreen) is
+        // compiled into the template only; WINEVT records no message for it.
+        if (msg != attr(p, "name") && !message(msg)) {
             if (!msg.starts_with("$(string.") || !msg.ends_with(')') ||
                 !safe(msg.substr(9, msg.size() - 10)))
                 return false;
@@ -3322,7 +3324,7 @@ bool manifest_projects_file(std::span<const uint8_t> raw, const S &store, const 
     auto doc = document(raw, true);
     auto root = xmlDocGetRootElement(doc.get());
     auto id = reference_identity(unique(root, asm3, "assemblyIdentity"));
-    if ((arch!="arm64" && arch!="arm64.x86" && arch!="x86") || id.arch!=arch || id.token != "31bf3856ad364e35" || id.store_name() != store)
+    if ((arch!="arm64" && arch!="arm64.x86" && arch!="x86" && arch!="msil") || id.arch!=arch || id.token != "31bf3856ad364e35" || id.store_name() != store)
         return false;
     xmlNode *member = nullptr;
     for (auto n = xmlFirstElementChild(root); n; n = xmlNextElementSibling(n))
@@ -3586,6 +3588,82 @@ bool read_sysprep_registry(xmlNode *n, CbsComponent &c) {
             }
             if (ok) {
                 c.sysprep_registry = std::move(decl);
+                c.inherited_xml["imaging"] = alias_hash(n, c.assembly);
+                return true;
+            }
+        }
+    }
+    if (!wof && !tpm && c.assembly.name != "Microsoft-Windows-ServicingStack") {
+        // Any component: one provider with several action groups
+        // (DeliveryOptimization's cleanup: serviceActions then fileActions).
+        // ActionFiles\<Stage>.xml holds them verbatim; the entry is verified
+        // group by group and rebound to the new version.
+        auto info = xmlFirstElementChild(n), provider = info ? xmlFirstElementChild(info) : nullptr;
+        auto stage = attr(provider, "stage");
+        auto order = provider ? xmlFirstElementChild(provider) : nullptr;
+        static const std::map<S, std::map<S, std::set<S>>> kinds{
+            {"serviceActions", {{"stopService", {"serviceName"}}}},
+            {"fileActions", {{"deleteFile", {"path"}}, {"deleteDirectory", {"path"}}}},
+            {"registryActions",
+             {{"setValue", {"name", "path", "type", "value"}},
+              {"deleteValue", {"name", "path"}},
+              {"deleteKey", {"path"}}}}};
+        if (is(info, asm3, "sysprepInformation") && only_attrs(info, {}) && xmlChildElementCount(info) == 1 &&
+            is(provider, asm3, "sysprepProvider") && only_attrs(provider, {"stage"}) &&
+            (stage == "generalize" || stage == "specialize" || stage == "cleanup") &&
+            xmlChildElementCount(provider) >= 3 && xmlChildElementCount(provider) <= 9 &&
+            is(order, asm3, "sysprepOrder") && only_attrs(order, {"order"}) && !xmlChildElementCount(order)) {
+            S cap = stage;
+            cap[0] = char(cap[0] - 32);
+            SysprepRegistryActions decl{cap, attr(order, "order"), {}};
+            std::set<S> group_tags;
+            bool ok = true;
+            std::map<S, std::set<S>> modules;
+            for (auto g = xmlNextElementSibling(order); g && ok; g = xmlNextElementSibling(g)) {
+                S tag = g->name ? reinterpret_cast<const char *>(g->name) : "";
+                // A module callback next to the action groups (EnrollEngine:
+                // registryActions, then sysprepModule dmenrollengine.dll).
+                if (tag == "sysprepModule" && is(g, asm3, "sysprepModule") &&
+                    only_attrs(g, {"methodName", "moduleName"}) && !xmlChildElementCount(g)) {
+                    auto method = attr(g, "methodName"), module = attr(g, "moduleName");
+                    S leaf = lower(module);
+                    constexpr std::string_view sys = "$(runtime.system32)\\";
+                    ok = leaf.starts_with(sys) && service_name(leaf.substr(sys.size())) &&
+                         leaf.ends_with(".dll") && service_name(method);
+                    if (ok) {
+                        modules[leaf.substr(sys.size())].insert(method);
+                        decl.groups.push_back(
+                            {tag, {{S{}, {{"methodName", method}, {"moduleName", module}}}}});
+                    }
+                    continue;
+                }
+                auto kind = kinds.find(tag);
+                ok = kind != kinds.end() && is(g, asm3, tag.c_str()) && only_attrs(g, {}) &&
+                     xmlChildElementCount(g) && xmlChildElementCount(g) <= 128 && group_tags.insert(tag).second;
+                if (!ok)
+                    break;
+                auto &rows = decl.groups.emplace_back(tag, decltype(decl.groups)::value_type::second_type{}).second;
+                for (auto row = xmlFirstElementChild(g); row && ok; row = xmlNextElementSibling(row)) {
+                    S row_tag = reinterpret_cast<const char *>(row->name);
+                    auto allowed = kind->second.find(row_tag);
+                    ok = allowed != kind->second.end() && is(row, asm3, row_tag.c_str()) &&
+                         !xmlChildElementCount(row);
+                    std::map<S, S> attrs;
+                    for (auto a = row->properties; a && ok; a = a->next) {
+                        S key = reinterpret_cast<const char *>(a->name);
+                        ok = !a->ns && allowed->second.contains(key);
+                        if (ok) {
+                            attrs[key] = attr(row, key.c_str());
+                            ok = attrs[key].size() <= 1024;
+                        }
+                    }
+                    rows.emplace_back(std::move(row_tag), std::move(attrs));
+                }
+            }
+            if (ok && decl.groups.size() >= 2 && decl.groups.size() > modules.size()) {
+                c.sysprep_registry = std::move(decl);
+                for (const auto &[leaf, names] : modules)
+                    c.setup_exports[leaf].insert(names.begin(), names.end());
                 c.inherited_xml["imaging"] = alias_hash(n, c.assembly);
                 return true;
             }
@@ -4371,6 +4449,9 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                 } else if (auto filters = read_network_filters(f)) {
                     out.network_filters = std::move(*filters);
                     out.inherited_xml["networkComponents"] = alias_hash(f, out.assembly);
+                } else {
+                    out.retained_network_components = true;
+                    out.inherited_xml["networkComponents"] = alias_hash(f, out.assembly);
                 }
             }
             record_staged(f, out);
@@ -4806,12 +4887,14 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                         (!xmlHasProp(v, BAD_CAST "perUserVirtualization") ||
                          attr(v, "perUserVirtualization") == "Default"))
                         continue;
+                    // IEDownlevelValue (Internet Settings zones) is a hint for
+                    // down-level IE; the image stores value= ("Computer").
                     bool mutable_default = is(v, asm3, "registryValue") &&
                                            attr(v, "mutable") == "true" &&
                                            only_attrs(v, {"name", "value", "valueType", "mutable"});
                     if (!is(v, asm3, "registryValue") ||
                         (!mutable_default &&
-                         !only_attrs(v, {"name", "value", "valueType", "operationHint"})) ||
+                         !only_attrs(v, {"name", "value", "valueType", "operationHint", "IEDownlevelValue"})) ||
                         xmlFirstElementChild(v) || !xmlHasProp(v, BAD_CAST "value")) {
                         out.other_actions.insert("registry_key_security_or_operation");
                         continue;
@@ -5388,7 +5471,8 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
         auto file = out.files.find(module);
         // A Sysprep hook may call into a System32 DLL of another component
         // (eventlog's wevtapi.dll): verify it as an installed external module.
-        if (file == out.files.end() && out.assembly.arch == "arm64" && !methods.empty() &&
+        if (file == out.files.end() &&
+            (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86") && !methods.empty() &&
             out.inherited_xml.contains("imaging") && !out.sysprep_hooks.empty()) {
             out.external_modules[module] = "$(runtime.system32)\\";
             out.external_setup_exports[module].insert(methods.begin(), methods.end());

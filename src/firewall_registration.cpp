@@ -39,8 +39,9 @@ bool read_firewall_rule(xmlNode *n, FirewallRegistration &out) {
     if (!tag(n, "firewallRule") || xmlChildElementCount(n) || out.rules.size() >= 256)
         return false;
     static const std::set<S> supported{"action",   "active",       "binary", "desc",  "dir",
-                                       "group",    "internalname", "lport",  "name",  "profile",
-                                       "protocol", "ra4",          "ra6",    "rport", "svc"};
+                                       "edge",     "edgedefer",    "group",  "internalname",
+                                       "lport",    "name",         "profile", "protocol",
+                                       "ra4",      "ra6",          "rport",  "svc"};
     std::map<S, S> fields;
     for (auto a = n->properties; a; a = a->next) {
         auto key = fold(reinterpret_cast<const char *>(a->name)), v = value(n, a->name);
@@ -50,6 +51,11 @@ bool read_firewall_rule(xmlNode *n, FirewallRegistration &out) {
     }
     // A rule can ship disabled (Active=FALSE); the stored string records that.
     const auto active = fold(fields["active"]);
+    // The direction is stored as In/Out whatever its declared case (DeliveryOptimization: dir="in").
+    if (fold(fields["dir"]) == "in")
+        fields["dir"] = "In";
+    else if (fold(fields["dir"]) == "out")
+        fields["dir"] = "Out";
     if (!identifier(fields["internalname"]) || fold(fields["action"]) != "allow" ||
         (active != "true" && active != "false") || (fields["dir"] != "In" && fields["dir"] != "Out") ||
         fields["name"].empty() || fields["desc"].empty() || fields["group"].empty())
@@ -163,6 +169,22 @@ bool read_firewall_rule(xmlNode *n, FirewallRegistration &out) {
     add("Name", fields["name"]);
     add("Desc", fields["desc"]);
     add("EmbedCtxt", fields["group"]);
+    // Edge traversal follows the group: "Edge=TRUE|" and, for edgedefer="App"
+    // (PNRP), "Defer=App|". edgedefer="None" stores nothing (DeliveryOptimization).
+    if (fields.contains("edge")) {
+        auto edge = fold(fields.at("edge"));
+        if (edge != "true" && edge != "false")
+            return false;
+        if (edge == "true")
+            add("Edge", "TRUE");
+    }
+    if (fields.contains("edgedefer")) {
+        const auto &defer = fields.at("edgedefer");
+        if (defer == "App" || defer == "User")
+            add("Defer", defer);
+        else if (defer != "None")
+            return false;
+    }
     return out.rules.emplace(fold(fields["internalname"]), std::move(encoded)).second;
 }
 bool read_http_reservation(xmlNode *n, FirewallRegistration &out) {

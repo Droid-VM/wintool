@@ -10,10 +10,11 @@
 namespace {
 using View = std::span<const uint8_t>;
 using S = std::string;
-void need(bool ok) {
+void need_at(bool ok, int line) {
     if (!ok)
-        throw std::runtime_error("invalid PE resource");
+        throw std::runtime_error("invalid PE resource (check " + std::to_string(line) + ")");
 }
+#define need(ok) need_at((ok), __LINE__)
 View slice(View a, size_t pos, size_t n) {
     need(pos <= a.size() && n <= a.size() - pos);
     return a.subspan(pos, n);

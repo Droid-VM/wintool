@@ -511,7 +511,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             if ((kind == "registryKeys" && c.inherited_xml.contains(kind)) ||
                 (kind == "mof" && !c.retained_mofs.empty()) ||
                 (kind == "networkComponents" && c.inherited_xml.contains(kind) &&
-                 (!c.network_protocols.empty() || !c.network_filters.empty())))
+                 (!c.network_protocols.empty() || !c.network_filters.empty() ||
+                  c.retained_network_components)))
                 continue;
             throw std::runtime_error("no live installer for CSI declaration: " + kind);
         }
@@ -609,6 +610,12 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                        "\\" + std::to_string(expected[0]) + "." + std::to_string(expected[1]);
             prior.version = ascii_sz(sw.read(own, ""));
             need(sw.read(own, prior.version) == HiveValue{3, {1}}, "WOW-only component has no winner");
+            // This transaction may already have made the new version the
+            // winner (its store record comes later): use the winner before it.
+            if (auto before = impl->previous_winners.find(c.identity);
+                prior.version == c.assembly.version && before != impl->previous_winners.end() &&
+                before->second != c.assembly.version)
+                prior.version = before->second;
             // The versionScope (part of the identity hash) may differ between
             // builds; take the scope under which the predecessor is registered.
             const auto &inventory = impl->state("COMPONENTS").edit;
@@ -763,8 +770,13 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         if (raw.size() >= 4 && !memcmp(raw.data(), "DCM\1", 4))
             raw = decode_manifest(dictionary, raw);
         auto image = impl->disk.read(dir + "/" + name, 128U << 20);
-        need(manifest_projects_file(raw, owner, name, dest, image, arch),
-             "external module does not match its registered manifest");
+        // A driver's manifest may spell its directory either way (dam.sys:
+        // $(runtime.system32)\drivers\).
+        if (!manifest_projects_file(raw, owner, name, dest, image, arch) &&
+            !(dest == "$(runtime.drivers)\\" &&
+              manifest_projects_file(raw, owner, name, "$(runtime.system32)\\drivers\\", image, arch)))
+            throw std::runtime_error("external module does not match its registered manifest: " + owner +
+                                     "/" + name);
         return image;
     };
     for (const auto &[name, dest] : c.external_modules) {
@@ -805,7 +817,31 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         const auto &inventory = impl->state("COMPONENTS").edit;
         return !inventory.has_key(active_component_families(inventory) + "\\" + c.assembly.family_name());
     }();
-    if (!new_membership_only &&
+    // A new component (OOBE-SetupHelper's OOBEFodSetup, absent from the base)
+    // whose only registration is its scheduled tasks: offline CBS registers
+    // them in TaskCache, which the Microsoft-serviced image shows.
+    const bool new_tasks_only = [&] {
+        if (c.tasks.empty() || !c.inherited_xml.empty() || c.os_loader_group || c.inherited_migration ||
+            c.inherited_directories || c.language_pack || !c.resource_aliases.empty() || c.mui_cache ||
+            !c.classic_counter_inis.empty() || !c.retained_counter_inis.empty() || !c.profile_actions.empty() ||
+            !c.retained_profile_keys.empty() || !c.firewall.rules.empty() ||
+            !c.firewall.authenticated_execute_url.empty() || deferred)
+            return false;
+        const auto &inventory = impl->state("COMPONENTS").edit;
+        if (inventory.has_key(active_component_families(inventory) + "\\" + c.assembly.family_name()))
+            return false;
+        const auto &software = impl->state("SOFTWARE").edit;
+        return std::ranges::all_of(c.tasks, [&](const auto &t) {
+            return t.cache.has_value() &&
+                   !software.has_key("Microsoft\\Windows NT\\CurrentVersion\\Schedule\\TaskCache\\Tree" + t.uri);
+        });
+    }();
+    if (new_tasks_only && install) {
+        auto &software = impl->state("SOFTWARE").edit;
+        for (const auto &t : c.tasks)
+            (void)write_task_registration(software, t);
+    }
+    if (!new_membership_only && !new_tasks_only &&
         (c.os_loader_group || c.inherited_migration || c.inherited_directories || c.language_pack ||
         !c.inherited_xml.empty() || !c.tasks.empty() || !c.resource_aliases.empty() ||
         c.mui_cache || !c.classic_counter_inis.empty() || !c.retained_counter_inis.empty() ||
@@ -1234,7 +1270,30 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                                        });
                                    });
             const auto &sw = impl->state("SOFTWARE").edit;
-            if (!unchanged) {
+            const bool feature_tasks =
+                folded(c.assembly.name) == "microsoft-windows-flighting-featureconfiguration-tasks";
+            const bool rewritable =
+                !feature_tasks &&
+                std::ranges::all_of(c.tasks, [](const auto &t) { return t.cache.has_value(); }) &&
+                std::ranges::all_of(previous_tasks, [&](const auto &p) {
+                    return std::ranges::any_of(c.tasks,
+                                               [&](const auto &n) { return folded(n.uri) == folded(p.uri); });
+                });
+            if (!unchanged && rewritable) {
+                // A changed (or added) task is registered again under a new
+                // GUID, exactly as offline CBS does (TaskCache only); an
+                // unchanged one keeps its canonical registration.
+                auto &software = impl->state("SOFTWARE").edit;
+                for (const auto &t : c.tasks) {
+                    const bool same = std::ranges::any_of(previous_tasks, [&](const auto &p) {
+                        return folded(p.uri) == folded(t.uri) && p.digest == t.digest;
+                    });
+                    if (same)
+                        (void)impl->disk.prove_task_retention(software, t);
+                    else
+                        (void)write_task_registration(software, t);
+                }
+            } else if (!unchanged) {
                 need(feature_predecessor && c.assembly.arch == "arm64" &&
                          c.assembly.language == "neutral" && c.assembly.token == "31bf3856ad364e35" &&
                          c.assembly.scope == "nonSxS" &&
@@ -1939,9 +1998,14 @@ RegistryTransaction::mutable_template_security(const CbsComponent &c, const Comp
         old.version =
             staged_family_version(inv, active_component_families(inv) + "\\" + old.family_name(),
                                   parse_version(c.assembly.version, 4));
-    if (old.version.empty() || parse_version(old.version, 4) >= parse_version(c.assembly.version, 4))
+    if (old.version.empty() || parse_version(old.version, 4) > parse_version(c.assembly.version, 4))
         throw std::runtime_error("mutable template requires a previous registered version: " +
                                  c.identity + "/" + file.name + " (found '" + old.version + "')");
+    // The same version, already installed by an earlier package of this
+    // update (lmhosts.sam in several packages): its store copy must be these
+    // exact bytes.
+    if (old.version == c.assembly.version)
+        changed = false;
     auto stem = old.store_name(), name = folded(file.name);
     verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
                                  dictionary);
@@ -4033,27 +4097,34 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
                 auto family = [](const S &package) {
                     return folded(package.substr(0, package.rfind('~')));
                 };
-                S primary_family;
+                S primary_family, skipped;
                 for (const auto &name : edit.values(parent)) {
                     if (!name.starts_with("s!CBS_"))
                         continue;
                     auto value = edit.read(parent, name);
                     auto mark = value ? CbsSourceMark::parse(name, *value) : std::nullopt;
-                    if (!mark)
+                    if (!mark) {
+                        skipped += " [" + name + ": unparsed]";
                         continue;
+                    }
                     if (install && live) {
                         auto installed = name;
                         installed[0] = 'i';
-                        if (edit.read(parent, installed) != value)
+                        if (edit.read(parent, installed) != value) {
+                            skipped += " [" + mark->package + ": unpaired]";
                             continue;
+                        }
                     }
                     try {
                         auto mum = impl->disk.package_mum(mark->package);
                         if (!mum_names_deployment(mum, mark->package, mark->update,
-                                                  old.deployment_name()))
+                                                  old.deployment_name())) {
+                            skipped += " [" + mark->package + ": not named]";
                             continue;
+                        }
                         (void)verify_cbs_package_metadata(mark->package, mum, primary);
-                    } catch (const std::runtime_error &) {
+                    } catch (const std::runtime_error &e) {
+                        skipped += " [" + mark->package + ": " + e.what() + "]";
                         continue;
                     }
                     auto role = family(mark->package);
@@ -4063,9 +4134,11 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
                 }
                 if (primary_family == family(payload.package_identity))
                     edit.set(key, "CatalogThumbprint", reg_string(thumb));
-                else
-                    need(!primary_family.empty() && primary_family == family(witness_package),
-                         "shared driver primary family is not among the verified catalogs");
+                else if (primary_family.empty() || primary_family != family(witness_package))
+                    throw std::runtime_error(
+                        "shared driver primary family is not among the verified catalogs: " + old.deployment_name() +
+                        " primary '" + primary_family + "' payload '" + family(payload.package_identity) +
+                        "' witness '" + family(witness_package) + "'" + skipped.substr(0, 700));
                 }
             }
         } else {

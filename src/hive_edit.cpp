@@ -201,8 +201,21 @@ void HiveEdit::set_security(const std::string &path, std::span<const uint8_t> sd
         if (declared.empty())
             declared.push_back(it->second);
         declared.emplace_back(sd.begin(), sd.end());
-        if (std::none_of(declared.begin(), declared.end(),
-                         [&](const auto &d) { return same_file_security(original, d); }))
+        // Compared by DACL: the existing key keeps its owner (SYSTEM) where
+        // the declaration names none, and stores no empty SACL.
+        auto dacl = [](std::span<const uint8_t> d) -> std::span<const uint8_t> {
+            if (d.size() < 20 || d[0] != 1 || !(d[2] & 4))
+                return {};
+            uint32_t off = d[16] | d[17] << 8 | d[18] << 16 | uint32_t(d[19]) << 24;
+            if (!off || off + 8 > d.size())
+                return {};
+            size_t size = d[off + 2] | d[off + 3] << 8;
+            return size >= 8 && off + size <= d.size() ? d.subspan(off, size) : std::span<const uint8_t>{};
+        };
+        auto kept = dacl(original);
+        if (kept.empty() || std::none_of(declared.begin(), declared.end(), [&](const auto &d) {
+                return std::ranges::equal(dacl(d), kept) && ((d[3] ^ original[3]) & 0x10) == 0;
+            }))
             throw std::runtime_error("conflicting registry security in transaction: " + path);
         it->second = original;
         sd = it->second;

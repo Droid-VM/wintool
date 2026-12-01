@@ -47,6 +47,72 @@ Doc action_document(std::span<const uint8_t> before) {
 std::vector<uint8_t> rebind_sysprep_registry(std::span<const uint8_t> before, const CsiIdentity &old,
                                              const CsiIdentity &updated,
                                              const SysprepRegistryActions &declaration) {
+    if (!declaration.groups.empty()) {
+        // A provider with several action groups: the action file holds the
+        // order and every group verbatim, in manifest order.
+        need(old.name == updated.name && old.arch == updated.arch && old.token == updated.token &&
+             (old.arch == "arm64" || old.arch == "arm64.x86") && declaration.groups.size() <= 8 &&
+             (declaration.stage == "Generalize" || declaration.stage == "Specialize" ||
+              declaration.stage == "Cleanup"));
+        auto doc = action_document(before);
+        bool found = false;
+        for (auto op = xmlFirstElementChild(xmlDocGetRootElement(doc.get())); op;
+             op = xmlNextElementSibling(op)) {
+            if (!is(op, "imaging"))
+                continue;
+            auto id = only(op, "assemblyIdentity");
+            if (prop(id, "name") != old.name || prop(id, "processorArchitecture") != old.arch)
+                continue;
+            if (!found && prop(id, "version") != old.version)
+                throw std::runtime_error("Sysprep registration of " + old.name + " (" + old.arch +
+                                         ") is bound to " + prop(id, "version") + ", not the predecessor " +
+                                         old.version);
+            auto order = only(op, "sysprepOrder");
+            need(!found && prop(op, "exclude").empty() &&
+                 xmlChildElementCount(op) == 2 + declaration.groups.size() &&
+                 prop(id, "publicKeyToken") == old.token && prop(id, "versionScope") == "NonSxS" &&
+                 order && prop(order, "order") == declaration.order && !xmlChildElementCount(order));
+            auto group = xmlNextElementSibling(order);
+            for (const auto &[tag, rows] : declaration.groups) {
+                if (rows.size() == 1 && rows.front().first.empty()) {
+                    // An element holding its own attributes (sysprepModule).
+                    const auto &attrs = rows.front().second;
+                    size_t count = 0;
+                    for (auto a = group ? group->properties : nullptr; a; a = a->next)
+                        ++count;
+                    need(group && is(group, tag.c_str()) && !xmlChildElementCount(group) &&
+                         count == attrs.size() &&
+                         std::all_of(attrs.begin(), attrs.end(),
+                                     [&](const auto &kv) { return prop(group, kv.first.c_str()) == kv.second; }));
+                    group = xmlNextElementSibling(group);
+                    continue;
+                }
+                need(group && is(group, tag.c_str()) && !group->properties &&
+                     xmlChildElementCount(group) == rows.size());
+                auto row = xmlFirstElementChild(group);
+                for (const auto &[row_tag, attrs] : rows) {
+                    size_t count = 0;
+                    for (auto a = row->properties; a; a = a->next)
+                        ++count;
+                    need(is(row, row_tag.c_str()) && !xmlChildElementCount(row) && count == attrs.size() &&
+                         std::all_of(attrs.begin(), attrs.end(),
+                                     [&](const auto &kv) { return prop(row, kv.first.c_str()) == kv.second; }));
+                    row = xmlNextElementSibling(row);
+                }
+                group = xmlNextElementSibling(group);
+            }
+            need(xmlSetProp(id, BAD_CAST "version", BAD_CAST updated.version.c_str()) != nullptr);
+            found = true;
+        }
+        if (!found)
+            throw std::runtime_error("no Sysprep registration of " + old.name + " (" + old.arch + ")");
+        xmlChar *raw = nullptr;
+        int len = 0;
+        xmlDocDumpMemory(doc.get(), &raw, &len);
+        std::unique_ptr<xmlChar, decltype(xmlFree)> guard(raw, xmlFree);
+        need(raw && len > 0 && len <= 4 << 20);
+        return {raw, raw + len};
+    }
     // Equal versions re-verify an entry already bound to this version.
     need(old.name == updated.name && old.arch == updated.arch && old.token == updated.token &&
          !declaration.entries.empty() &&
