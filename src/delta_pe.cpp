@@ -375,7 +375,9 @@ struct PE {
             }
         }
     }
-    void x86_code(const OffsetMap &m) {
+    // position_mask: hint bits that keep a CALL/JMP opcode itself from the
+    // transform; a target is only checked against data (bit 0).
+    void x86_code(const OffsetMap &m, bool calls_only = false, uint8_t position_mask = 1) {
         uint32_t base = get(opt + 28, 4), image_size = get(opt + 56, 4);
         auto [cfg, z] = extent(get(dirs + 80, 4));
         if (z >= 36 && get(cfg + 32, 4)) {
@@ -390,6 +392,7 @@ struct PE {
             }
         }
         for (bool calls : {false, true})
+            if (!calls_only || calls)
             for (auto &s : sections) {
                 if (!(s.flags & 0x20000000U))
                     continue;
@@ -406,7 +409,7 @@ struct PE {
                     if (jcc && hint[p++] & 1)
                         continue;
                     if (std::any_of(hint.begin() + p, hint.begin() + p + 5,
-                                    [](uint8_t x) { return x & 1; })) {
+                                    [position_mask](uint8_t x) { return x & position_mask; })) {
                         ++p;
                         continue;
                     }
@@ -729,6 +732,9 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
     from.order();
     bool il_only = false;
     OffsetMap cli_window;
+    // Data for the E8 transform of an IL-only image: IL bodies, the metadata,
+    // the managed resources and the strong-name signature (file extents).
+    std::vector<std::tuple<size_t, size_t, bool>> il_data; // (offset, length, IL code)
     if (cli) {
         auto header = pe.offset(pe.get(pe.dirs + 14 * 8, 4), 72);
         need(pe.get(pe.dirs + 14 * 8 + 4, 4) >= 72 && pe.get(header, 4) == 72,
@@ -751,7 +757,8 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
         il_only = (x86 || arm) && ((cli_flags & 0x11) == 1 || metadata_only);
         if (il_only) {
             // An IL-only image may carry the native mscoree import thunk.
-            // The PE import/relocation passes handle it. IL is never x86 code.
+            // The PE import/relocation passes handle it; only E8 calls take an
+            // x86 transform (below).
             auto entry = pe.get(pe.opt + 16, 4);
             need(!entry || (x86 && pe.get(pe.offset(entry, 6), 2) == 0x25ff),
                  "unrecognized managed entry stub");
@@ -761,7 +768,11 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
             need(arm, "mixed native/managed image of an unsupported architecture");
         cli->normalize_tables(
             pe.b, pe.offset(md, size), size, changes,
-            [&](uint32_t va, size_t len) { return pe.offset(va, len); }, cli_window);
+            [&](uint32_t va, size_t len) { return pe.offset(va, len); }, cli_window, &il_data);
+        il_data.emplace_back(pe.offset(md, size), size, false);
+        for (unsigned at : {24U, 32U}) // managed resources, strong-name signature
+            if (auto va = uint32_t(pe.get(header + at, 4)), n = uint32_t(pe.get(header + at + 4, 4)); va && n)
+                il_data.emplace_back(pe.offset(va, n), n, false);
     }
     for (unsigned n = 0; n < 16; ++n)
         // Without CLR transforms in the delta the managed metadata is copied
@@ -783,6 +794,20 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
         pe.relocations(changes, pe.get(pe.opt + (pe.wide ? 24 : 28), pe.wide ? 8 : 4), base);
     if (arm && !il_only)
         pe.arm_unwind(changes);
+    // An IL-only i386 image still takes MSDelta's E8 CALL transform (not its
+    // jumps). The IL code, metadata, managed resources and strong-name
+    // signature are data; method EH sections are not (iisclient.dll 1591 has
+    // E8 bytes there; verified against the 26100.1742 LTSC image's copy).
+    if (x86 && il_only) {
+        if (!native_tables)
+            pe.mark_data();
+        // IL code is data for the CALL and its target; the metadata and other
+        // managed data only keep a CALL out (a target there still counts).
+        for (auto [pos, n, code] : il_data)
+            for (size_t i = pos; i < std::min(pe.b.size(), pos + n); ++i)
+                pe.hint[i] |= code ? 1 : 4;
+        pe.x86_code(changes, true, 1 | 4);
+    }
     if (x86 && !il_only)
         pe.x86_code(changes);
     if (arm64ec)

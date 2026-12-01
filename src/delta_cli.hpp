@@ -3,6 +3,8 @@
 #include <array>
 #include <functional>
 #include <optional>
+#include <tuple>
+#include <vector>
 
 namespace psfx::detail {
 // The preprocessing stream describes the target CLR metadata layout. The
@@ -18,6 +20,7 @@ struct CliLayout {
     static std::optional<CliLayout> read(Bits &bits);
     void normalize_tables(Bytes &image, size_t source_offset, size_t length, const OffsetMap &rvas,
                           const std::function<size_t(uint32_t, size_t)> &locate,
-                          OffsetMap &window) const;
+                          OffsetMap &window,
+                          std::vector<std::tuple<size_t, size_t, bool>> *bodies = nullptr) const; // (offset, length, IL code)
 };
 } // namespace psfx::detail

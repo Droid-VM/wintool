@@ -238,7 +238,7 @@ void map_il(Bytes &image, uint32_t va, const std::function<size_t(uint32_t, size
 } // namespace
 void CliLayout::normalize_tables(Bytes &image, size_t start, size_t length, const OffsetMap &rvas,
                                  const std::function<size_t(uint32_t, size_t)> &locate,
-                                 OffsetMap &window) const {
+                                 OffsetMap &window, std::vector<std::tuple<size_t, size_t, bool>> *bodies) const {
     size_t anchor_budget = 1U << 20;
     auto add = [&](int64_t src, int64_t dst) {
         need(anchor_budget > 0, "excessive managed file offset map");
@@ -505,6 +505,49 @@ void CliLayout::normalize_tables(Bytes &image, size_t start, size_t length, cons
                         continue;
                     int64_t next = v;
                     if (c == RVA) {
+                        // The file extent of each IL body (header and code, not its
+                        // EH sections): data for the E8 transform of an IL-only image.
+                        if (t == 6 && field == 0 && bodies && !(get(at + row * stride + 4, 2) & 3)) {
+                            auto head = locate(uint32_t(v), 1);
+                            if ((image[head] & 3) == 2)
+                                bodies->emplace_back(head, 1 + (image[head] >> 2), true);
+                            else {
+                                head = locate(uint32_t(v), 12);
+                                size_t code = image[head + 4] | size_t(image[head + 5]) << 8 |
+                                              size_t(image[head + 6]) << 16 | size_t(image[head + 7]) << 24;
+                                bodies->emplace_back(head, 4 * size_t(image[head + 1] >> 4) + code, true);
+                            // Catch clause class tokens in the EH sections are data as
+                            // well (System.Management.Automation 1591); a finally
+                            // clause holds no token (iisclient.dll's E8 bytes there
+                            // do take the transform).
+                            if ((image[head] & 3) == 3 && (image[head] & 8)) {
+                                uint32_t at = (uint32_t(v) + 4 * uint32_t(image[head + 1] >> 4) + uint32_t(code) + 3) & ~3U;
+                                for (unsigned guard = 0; guard < 64; ++guard) {
+                                    auto sec = locate(at, 4);
+                                    const unsigned kind = image[sec];
+                                    const bool fat = kind & 0x40;
+                                    const size_t span = fat ? (image[sec + 1] | size_t(image[sec + 2]) << 8 |
+                                                               size_t(image[sec + 3]) << 16)
+                                                            : image[sec + 1];
+                                    if (!(kind & 1) || span < 4)
+                                        break;
+                                    const size_t clause = fat ? 24 : 12, token = fat ? 20 : 8;
+                                    sec = locate(at, span);
+                                    for (size_t c = 0; c + clause <= span - 4; c += clause) {
+                                        auto p = sec + 4 + c;
+                                        size_t flags = fat ? (image[p] | size_t(image[p + 1]) << 8 |
+                                                              size_t(image[p + 2]) << 16 | size_t(image[p + 3]) << 24)
+                                                           : (image[p] | size_t(image[p + 1]) << 8);
+                                        if (flags == 0)
+                                            bodies->emplace_back(p + token, 4, false);
+                                    }
+                                    if (!(kind & 0x80))
+                                        break;
+                                    at = (at + uint32_t(span) + 3) & ~3U;
+                                }
+                            }
+                            }
+                        }
                         // Only IL bodies: a mixed-mode image has native methods
                         // (ImplFlags CodeType 1) whose RVA points at machine code.
                         if (t == 6 && mapped && uint64_t(v) != last_body &&
