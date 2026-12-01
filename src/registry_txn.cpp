@@ -3617,6 +3617,22 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
         auto plan = impl->included_media_claims.find(c.identity);
         for (const auto &a : c.registry) {
             auto k = folded(a.name);
+            // PnpLockdownFiles: PnP adds a file's owner list when it installs a
+            // device with the INF; the reference has no new lockdown entries.
+            constexpr std::string_view lockdown =
+                "hkey_local_machine\\software\\microsoft\\windows\\currentversion\\setup\\pnplockdownfiles\\";
+            if (k.starts_with(lockdown)) {
+                auto owner = machine_key_view(a.name, impl->control, c.assembly.arch);
+                auto names = std::find_if(a.entries.begin(), a.entries.end(),
+                                          [](const auto &v) { return folded(v.name) == "owners"; });
+                if (names == a.entries.end())
+                    continue;
+                auto claim = registry_multi_items(driver_registry_data(*names, {}));
+                if (claim.size() == 1 && folded(reg_text({1, claim[0]})) == c.driver_inf &&
+                    owner.hive == "SOFTWARE" && !sw.read(owner.key, "Owners"))
+                    unowned_owner_keys.insert(k);
+                continue;
+            }
             if (!k.starts_with(resources) || a.entries.size() != 1 || folded(a.entries[0].name) != "owners")
                 continue;
             auto items = registry_multi_items(driver_registry_data(a.entries[0], {}));
@@ -3643,6 +3659,65 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             unowned_values.emplace(live, value);
         }
     }
+    constexpr std::string_view overrides =
+        "hkey_local_machine\\system\\currentcontrolset\\control\\featuremanagement\\overrides\\";
+    // CSI uninstalls the predecessor's registry when a component is upgraded:
+    // a key the old manifest declared and the new one does not is removed
+    // (FeatureConfiguration-External moved 69 feature overrides from priority
+    // 15 to 0; the reference has no Overrides\15 key for them). Only a leaf
+    // key whose values all come from the old declaration is removed.
+    // Decode the predecessor only for a component that declares feature
+    // overrides (FeatureConfiguration); the SSU path passes no dictionary.
+    if (c.driver_inf.empty() && !dictionary.empty() &&
+        std::any_of(c.registry.begin(), c.registry.end(),
+                    [&](const auto &a) { return folded(a.name).starts_with(overrides); }))
+        if (auto prev = impl->previous_winners.find(c.identity);
+            prev != impl->previous_winners.end() && prev->second != c.assembly.version) {
+            CsiIdentity prior = c.assembly;
+            prior.version = prev->second;
+            const auto &inventory = impl->state("COMPONENTS").edit;
+            S stem;
+            for (const S scope : {prior.scope, S("nonSxS"), S()}) {
+                auto probe = prior;
+                probe.scope = scope;
+                if (inventory.has_key("DerivedData\\Components\\" + probe.store_name())) {
+                    stem = probe.store_name();
+                    break;
+                }
+            }
+            const S manifest_path = "/Windows/WinSxS/Manifests/" + stem + ".manifest";
+            if (!stem.empty()) {
+                auto old_manifest = impl->disk.read(manifest_path, 32U << 20);
+                if (old_manifest.size() >= 4 && !memcmp(old_manifest.data(), "DCM\1", 4))
+                    old_manifest = decode_manifest(dictionary, old_manifest);
+                std::set<S> current;
+                for (const auto &a : c.registry)
+                    current.insert(folded(a.name));
+                for (const auto &a : c.profile_actions)
+                    current.insert(folded(a.name));
+                for (const auto &[key, names] : manifest_registry(old_manifest)) {
+                    // Only feature overrides for now: other keys move between
+                    // components (coreos dropped keys another component took
+                    // over; removing them broke Select\Current in run 52).
+                    if (current.contains(key) || !key.starts_with(overrides) ||
+                        key.find("$(") != S::npos || key.find("\\setup\\pnpresources\\") != S::npos)
+                        continue;
+                    if (key.starts_with("hkey_local_machine\\system\\currentcontrolset"))
+                        impl->select_control();
+                    auto t = machine_key_view(key, impl->control, c.assembly.arch);
+                    auto &e = impl->state(t.hive).edit;
+                    if (!e.has_key(t.key) || !e.children(t.key).empty())
+                        continue;
+                    auto present = e.values(t.key);
+                    if (present.empty() || !std::all_of(present.begin(), present.end(), [&](const S &n) {
+                            return names.contains(folded(n));
+                        }))
+                        continue;
+                    for (const auto &n : present)
+                        e.retire_value(t.key, n);
+                }
+            }
+        }
     const auto foreign = foreign_driver_keys(c, dictionary);
     need(c.assembly.arch == "arm64" || c.assembly.arch == "amd64" || c.assembly.arch == "x86" ||
              c.assembly.arch == "arm64.x86" || c.assembly.arch == "wow64" || c.assembly.arch == "neutral",
@@ -3858,6 +3933,13 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                     if (auto active = edit.read(target.key, "Active");
                         active && folded(ascii_sz(*active)).starts_with(c.driver_inf + "_arm64_"))
                         continue;
+                // An existing owner list (PnP lockdown, HKCR resource) is PnP's:
+                // an offline update leaves it as it is.
+                if (target.hive == "SOFTWARE" && folded(v.name) == "owners" &&
+                    (path.starts_with("microsoft\\windows\\currentversion\\setup\\pnplockdownfiles\\") ||
+                     path.starts_with("microsoft\\windows\\currentversion\\setup\\pnpresources\\registry\\hkcr\\"))) {
+                    continue;
+                }
                 const auto declared_value = value; // before merging the installed list
                 if (value.type == 7 &&
                     ((target.hive == driver_db && v.name.empty() &&

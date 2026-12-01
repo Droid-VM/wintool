@@ -72,10 +72,6 @@ std::vector<std::vector<uint8_t>> registry_multi_items(const HiveValue &v) {
 HiveValue pnp_resource_owner_list(const std::optional<HiveValue> &existing,
                                   const std::vector<S> &claims) {
     need(!claims.empty() && claims.size() <= 8192, "invalid number of PnP resource owner claims");
-    std::vector<std::vector<uint8_t>> items;
-    std::set<S> seen;
-    if (existing)
-        items = registry_multi_items(*existing);
     auto inf = [](const S &name) {
         auto v = lower(name);
         need(v.size() <= 255 && v.size() > 4 && v.ends_with(".inf") &&
@@ -83,23 +79,18 @@ HiveValue pnp_resource_owner_list(const std::optional<HiveValue> &existing,
              "invalid PnP resource owner INF");
         return v;
     };
-    // Existing owners are store identities and are not necessarily INF
-    // filenames. They are opaque to this update: preserve the original
-    // strings, casing and order; never interpret them as new file paths.
-    for (const auto &item : items)
-        seen.insert(lower(reg_text({1, item})));
-    bool added = false;
-    for (const auto &claim : claims) {
-        if (seen.insert(inf(claim)).second) {
-            items.push_back(reg_utf16(claim));
-            added = true;
-        }
-    }
-    if (existing && !added)
+    // PnP keeps one owner per INF installed on a device, and the list is its
+    // own: an offline update neither adds an owner nor reorders the list (the
+    // reference keeps every existing list as it was).
+    if (existing)
         return *existing;
     HiveValue result{7, {}};
-    for (const auto &item : items)
-        result.bytes.insert(result.bytes.end(), item.begin(), item.end());
+    std::set<S> seen;
+    for (const auto &claim : claims)
+        if (seen.insert(inf(claim)).second) {
+            auto item = reg_utf16(claim);
+            result.bytes.insert(result.bytes.end(), item.begin(), item.end());
+        }
     result.bytes.resize(result.bytes.size() + 2);
     return result;
 }

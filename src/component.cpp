@@ -3279,6 +3279,24 @@ bool additive_feature_migration(std::span<const uint8_t> previous, std::span<con
             return false;
     return true;
 }
+ManifestRegistry manifest_registry(std::span<const uint8_t> manifest) {
+    auto doc = document(manifest, true);
+    auto root = xmlDocGetRootElement(doc.get());
+    ManifestRegistry out;
+    auto keys = unique(root, asm3, "registryKeys", false);
+    if (!keys)
+        return out;
+    for (auto k = xmlFirstElementChild(keys); k; k = xmlNextElementSibling(k)) {
+        if (!is(k, asm3, "registryKey"))
+            continue;
+        auto name = lower(attr(k, "keyName"));
+        auto &values = out[name];
+        for (auto v = xmlFirstElementChild(k); v; v = xmlNextElementSibling(v))
+            if (is(v, asm3, "registryValue"))
+                values.insert(lower(attr(v, "name")));
+    }
+    return out;
+}
 bool manifest_declares_override(std::span<const uint8_t> manifest, const RegistryPolicy &p) {
     auto doc = document(manifest, true);
     auto root = xmlDocGetRootElement(doc.get());

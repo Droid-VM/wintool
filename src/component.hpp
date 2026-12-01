@@ -260,6 +260,9 @@ bool same_firewall_registration(std::span<const uint8_t> manifest, const CsiIden
                                 const FirewallRegistration &updated);
 std::vector<PerfProvider> registered_perf_declarations(std::span<const uint8_t> manifest);
 bool manifest_declares_override(std::span<const uint8_t> manifest, const RegistryPolicy &policy);
+// Declared registry keys (lowercase keyName) and their value names (lowercase).
+using ManifestRegistry = std::map<std::string, std::set<std::string>>;
+ManifestRegistry manifest_registry(std::span<const uint8_t> manifest);
 std::optional<std::array<uint8_t, 32>> installed_upgrade_migration(std::span<const uint8_t> manifest,
                                                                    const CsiIdentity &expected);
 bool manifest_declares_os_loader(std::span<const uint8_t> manifest, const CsiIdentity &expected);
