@@ -171,6 +171,15 @@ struct RegistryTransaction::Impl {
             p = std::make_unique<State>(disk.hive(name));
         return *p;
     }
+    // Boot-critical driver packages (pci, usbport, stornvme, BasicRender, ...)
+    // are registered in SYSTEM\DriverDatabase, the others in the DRIVERS hive.
+    // The two INF sets are disjoint (190 and 197 INFs in the base and the
+    // reference), and an update keeps an INF in the database that has it.
+    S driver_hive(const S &inf) {
+        if (!inf.empty() && state("SYSTEM").edit.has_key("DriverDatabase\\DriverInfFiles\\" + inf))
+            return "SYSTEM";
+        return "DRIVERS";
+    }
     void select_control() {
         if (control)
             return;
@@ -348,7 +357,7 @@ void RegistryTransaction::require_driver_upgrade(const CbsComponent &d) {
                 }
         }
     }
-    auto &edit = impl->state("DRIVERS").edit;
+    auto &edit = impl->state(impl->driver_hive(d.driver_inf)).edit;
     need(edit.has_key("DriverDatabase"), "missing offline driver database");
     const S packages = "DriverDatabase\\DriverPackages\\", target = packages + d.driver_repository;
     std::optional<HiveValue> version, signer, provider;
@@ -405,7 +414,7 @@ std::map<S, bool> RegistryTransaction::prepare_nested_driver(const CbsComponent 
     need(std::equal(ver.begin(), ver.begin() + 3, wanted.begin()) && ver <= wanted,
          "nested driver has no predecessor in the current build");
     auto &disk = impl->disk;
-    auto &drivers = impl->state("DRIVERS").edit;
+    auto &drivers = impl->state(impl->driver_hive(c.driver_inf)).edit;
     // The native driver's predecessor is the INF's Active package. The x86
     // one staged for x86 clients is listed next to it in the INF's package
     // list (ntprint.inf: x86_..., arm64_...; Active stays arm64).
@@ -456,7 +465,7 @@ std::map<S, bool> RegistryTransaction::prepare_nested_driver(const CbsComponent 
     return projections;
 }
 void RegistryTransaction::verify_driver(const CbsComponent &d) const {
-    auto &edit = impl->state("DRIVERS").edit;
+    auto &edit = impl->state(impl->driver_hive(d.driver_inf)).edit;
     const S inf_key = "DriverDatabase\\DriverInfFiles\\" + d.driver_inf;
     const auto active = folded(ascii_sz(edit.read(inf_key, "Active")));
     if (d.assembly.arch == "x86" && active.starts_with(d.driver_inf + "_arm64_")) {
@@ -2366,7 +2375,7 @@ bool RegistryTransaction::prepare_media_consumer(const CbsComponent &c,
     }
     if (includes.empty())
         return false;
-    auto &drv = impl->state("DRIVERS").edit;
+    auto &drv = impl->state(impl->driver_hive(c.driver_inf)).edit;
     const S pkg = "DriverDatabase\\DriverPackages\\",
             infkey = "DriverDatabase\\DriverInfFiles\\" + c.driver_inf;
     auto prev = folded(ascii_sz(drv.read(infkey, "Active"))), pref = c.driver_inf + "_arm64_";
@@ -2489,7 +2498,7 @@ bool RegistryTransaction::prepare_media_consumer(const CbsComponent &c,
 }
 void RegistryTransaction::prepare_included_media(const CbsComponent &c,
                                                  std::span<const uint8_t> dictionary) {
-    auto &drivers = impl->state("DRIVERS").edit;
+    auto &drivers = impl->state(impl->driver_hive(c.driver_inf)).edit;
     const S inf_registration = "driverdatabase\\driverinffiles\\" + c.driver_inf;
     auto active = folded(ascii_sz(drivers.read(inf_registration, "Active")));
     const auto prefix = c.driver_inf + "_arm64_";
@@ -3530,6 +3539,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
     if (included_media)
         prepare_included_media(c, dictionary);
     const bool retained_configuration = included_media || prepare_media_consumer(c, dictionary);
+    const S driver_db = impl->driver_hive(c.driver_inf);
     const S descriptor_root = "driverdatabase\\driverpackages\\" + c.driver_repository + "\\descriptors",
             strings_key = "driverdatabase\\driverpackages\\" + c.driver_repository + "\\strings";
     const auto model_it = impl->selected_driver_models.find(c.identity);
@@ -3551,7 +3561,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
     std::optional<CarriedSelection> carried;
     if (!c.driver_inf.empty() && !c.driver_repository.empty() && !retained_configuration &&
         (c.assembly.arch == "arm64" || c.assembly.arch == "x86")) {
-        auto &drv = impl->state("DRIVERS").edit;
+        auto &drv = impl->state(driver_db).edit;
         const S inf_key = "DriverDatabase\\DriverInfFiles\\" + c.driver_inf,
                 prefix = c.driver_inf + "_" + c.assembly.arch + "_";
         S old;
@@ -3581,8 +3591,10 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 if (folded(a.name).find("\\driverdatabase\\") == S::npos)
                     continue;
                 auto t = machine_key_view(a.name, impl->control, c.assembly.arch);
+                if (t.hive == "DRIVERS")
+                    t.hive = driver_db;
                 auto key = folded(t.key);
-                if (t.hive != "DRIVERS" || !key.starts_with(desc))
+                if (t.hive != driver_db || !key.starts_with(desc))
                     continue;
                 for (const auto &v : a.entries)
                     if (folded(v.name) == "configuration" && carried->configurations.contains(folded(v.value)))
@@ -3605,7 +3617,9 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
         if (path.starts_with("hkey_local_machine\\system\\currentcontrolset"))
             impl->select_control();
         auto target = machine_key_view(a.name, impl->control, c.assembly.arch);
-        if (carried && target.hive == "DRIVERS") {
+        if (target.hive == "DRIVERS")
+            target.hive = driver_db;
+        if (carried && target.hive == driver_db) {
             auto key = folded(target.key);
             const S configs = carried->package + "\\configurations\\";
             if (key.starts_with(configs)) {
@@ -3622,10 +3636,10 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                             [&](const auto &v) { return folded(v.name) == c.driver_inf; }))
                 continue;
         }
-        if (retained_configuration && target.hive == "DRIVERS" &&
+        if (retained_configuration && target.hive == driver_db &&
             (folded(target.key) == driver_configs || folded(target.key).starts_with(driver_configs + "\\")))
             continue; // The including devices own these sections, not the library INF.
-        if (retained_configuration && target.hive == "DRIVERS") {
+        if (retained_configuration && target.hive == driver_db) {
             auto path = folded(target.key);
             if (path == descriptor_root || path.starts_with(descriptor_root + "\\")) {
                 if (!model || model->hardware.empty())
@@ -3669,13 +3683,13 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                                   registry_security_descriptor(def->second, edit.security(target.key)));
         }
         for (const auto &v : a.entries) {
-            if (carried && target.hive == "DRIVERS" && folded(target.key) == carried->package + "\\strings" &&
+            if (carried && target.hive == driver_db && folded(target.key) == carried->package + "\\strings" &&
                 !carried->strings.contains(folded(v.name)))
                 continue;
-            if (retained_configuration && target.hive == "DRIVERS" && folded(target.key) == inf_registration &&
+            if (retained_configuration && target.hive == driver_db && folded(target.key) == inf_registration &&
                 folded(v.name) == "configurations")
                 continue;
-            if (model && target.hive == "DRIVERS" && folded(target.key) == strings_key &&
+            if (model && target.hive == driver_db && folded(target.key) == strings_key &&
                 !model->strings.contains(folded(v.name)))
                 continue;
             need(++impl->entries <= 1000000, "excessive registry values");
@@ -3760,14 +3774,14 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 // package list; the INF stays active as the native driver and
                 // keeps no Configurations of its own (ntprint.inf in the base
                 // and the reference).
-                if (c.assembly.arch == "x86" && target.hive == "DRIVERS" &&
+                if (c.assembly.arch == "x86" && target.hive == driver_db &&
                     folded(target.key) == "driverdatabase\\driverinffiles\\" + c.driver_inf &&
                     (folded(v.name) == "active" || folded(v.name) == "configurations"))
                     if (auto active = edit.read(target.key, "Active");
                         active && folded(ascii_sz(*active)).starts_with(c.driver_inf + "_arm64_"))
                         continue;
                 if (value.type == 7 &&
-                    ((target.hive == "DRIVERS" && v.name.empty() &&
+                    ((target.hive == driver_db && v.name.empty() &&
                       path == "driverdatabase\\driverinffiles\\" + c.driver_inf) ||
                      (target.hive == "SOFTWARE" &&
                       path.starts_with(
@@ -3777,7 +3791,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 // A new package of an INF replaces its predecessor of the same
                 // architecture in the INF's list (ntprint.inf_arm64_1726... ->
                 // ntprint.inf_arm64_5083... in the reference).
-                if (target.hive == "DRIVERS" && v.name.empty() &&
+                if (target.hive == driver_db && v.name.empty() &&
                     path == "driverdatabase\\driverinffiles\\" + c.driver_inf) {
                     auto incoming = registry_multi_items(value);
                     std::set<S> families, fresh;
