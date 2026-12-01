@@ -441,7 +441,7 @@ std::map<S, bool> RegistryTransaction::prepare_nested_driver(const CbsComponent 
         auto flags = number(cs.read("DerivedData\\Components\\" + stem, csi_file_reference(f.name)));
         auto bytes = disk.read("/Windows/WinSxS/" + stem + "/" + relative, 128U << 20);
         if (!(flags == 1 || flags == 0x101 || flags == 0x201) ||
-            !manifest_projects_file(xml, stem, folded(f.name), folded(f.destination), bytes))
+            !manifest_projects_file(xml, stem, folded(f.name), folded(f.destination), bytes, c.assembly.arch))
             throw std::runtime_error("nested printer member differs from its registered predecessor: " + relative);
         projections.emplace(relative,
                             disk.driver_projection(stem, f.name, old_repo,
