@@ -395,7 +395,7 @@ void RegistryTransaction::require_driver_upgrade(const CbsComponent &d) {
 std::map<S, bool> RegistryTransaction::prepare_nested_driver(const CbsComponent &c,
                                                              std::span<const uint8_t> dictionary) {
     need(!c.driver_inf.empty() && !c.driver_repository.empty() && !c.boot_recovery &&
-             c.assembly.arch == "arm64" && c.assembly.type == "dualModeDriver",
+             (c.assembly.arch == "arm64" || c.assembly.arch == "x86") && c.assembly.type == "dualModeDriver",
          "unrecognized nested driver deployment");
     auto old = c.assembly;
     auto choice = impl->previous_winners.find(c.identity);
@@ -406,9 +406,22 @@ std::map<S, bool> RegistryTransaction::prepare_nested_driver(const CbsComponent 
          "nested driver has no predecessor in the current build");
     auto &disk = impl->disk;
     auto &drivers = impl->state("DRIVERS").edit;
-    auto old_repo =
-        folded(ascii_sz(drivers.read("DriverDatabase\\DriverInfFiles\\" + c.driver_inf, "Active")));
-    auto prefix = c.driver_inf + "_arm64_";
+    // The native driver's predecessor is the INF's Active package. The x86
+    // one staged for x86 clients is listed next to it in the INF's package
+    // list (ntprint.inf: x86_..., arm64_...; Active stays arm64).
+    auto prefix = c.driver_inf + "_" + c.assembly.arch + "_";
+    S old_repo;
+    if (c.assembly.arch == "arm64")
+        old_repo = folded(ascii_sz(drivers.read("DriverDatabase\\DriverInfFiles\\" + c.driver_inf, "Active")));
+    else if (auto list = drivers.read("DriverDatabase\\DriverInfFiles\\" + c.driver_inf, ""); list && list->type == 7)
+        for (const auto &item : registry_multi_items(*list)) {
+            auto name = folded(reg_text({1, item}));
+            if (!name.starts_with(prefix))
+                continue;
+            need(old_repo.empty(), "ambiguous predecessor driver repository");
+            old_repo = name;
+        }
+    const S nest = c.assembly.arch == "arm64" ? "arm64" : "I386";
     need(old_repo.starts_with(prefix) && old_repo.size() == prefix.size() + 16 &&
              old_repo.find_first_not_of("0123456789abcdef", prefix.size()) == S::npos,
          "invalid predecessor driver repository");
@@ -437,16 +450,25 @@ std::map<S, bool> RegistryTransaction::prepare_nested_driver(const CbsComponent 
     // These implicit directories are part of the package, not spooler setup.
     // Use the existing same-family subdirectory as the security template.
     const S store = "/Windows/WinSxS/", repo = "/Windows/System32/DriverStore/FileRepository/";
-    disk.directory(store + c.identity + "/arm64", disk.directory_security(store + stem + "/arm64"));
-    disk.directory(repo + c.driver_repository + "/arm64",
-                   disk.directory_security(repo + old_repo + "/arm64"));
+    disk.directory(store + c.identity + "/" + nest, disk.directory_security(store + stem + "/" + nest));
+    disk.directory(repo + c.driver_repository + "/" + nest,
+                   disk.directory_security(repo + old_repo + "/" + nest));
     return projections;
 }
 void RegistryTransaction::verify_driver(const CbsComponent &d) const {
     auto &edit = impl->state("DRIVERS").edit;
-    need(folded(ascii_sz(edit.read("DriverDatabase\\DriverInfFiles\\" + d.driver_inf, "Active"))) ==
-             d.driver_repository,
-         "driver INF registration mismatch");
+    const S inf_key = "DriverDatabase\\DriverInfFiles\\" + d.driver_inf;
+    const auto active = folded(ascii_sz(edit.read(inf_key, "Active")));
+    if (d.assembly.arch == "x86" && active.starts_with(d.driver_inf + "_arm64_")) {
+        // Staged for x86 clients: listed, while the native package stays active.
+        auto list = edit.read(inf_key, "");
+        bool listed = false;
+        if (list && list->type == 7)
+            for (const auto &item : registry_multi_items(*list))
+                listed |= folded(reg_text({1, item})) == d.driver_repository;
+        need(listed, "driver INF registration mismatch");
+    } else
+        need(active == d.driver_repository, "driver INF registration mismatch");
     need(folded(ascii_sz(edit.read("DriverDatabase\\DriverPackages\\" + d.driver_repository, ""))) ==
              d.driver_inf,
          "driver repository registration mismatch");
@@ -3658,6 +3680,16 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                         claims.push_back(c.driver_inf);
                     continue;
                 }
+                // An x86 print driver staged for x86 clients joins the INF's
+                // package list; the INF stays active as the native driver and
+                // keeps no Configurations of its own (ntprint.inf in the base
+                // and the reference).
+                if (c.assembly.arch == "x86" && target.hive == "DRIVERS" &&
+                    folded(target.key) == "driverdatabase\\driverinffiles\\" + c.driver_inf &&
+                    (folded(v.name) == "active" || folded(v.name) == "configurations"))
+                    if (auto active = edit.read(target.key, "Active");
+                        active && folded(ascii_sz(*active)).starts_with(c.driver_inf + "_arm64_"))
+                        continue;
                 if (value.type == 7 &&
                     ((target.hive == "DRIVERS" && v.name.empty() &&
                       path == "driverdatabase\\driverinffiles\\" + c.driver_inf) ||
@@ -3666,6 +3698,33 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                           "microsoft\\windows\\currentversion\\setup\\pnplockdownfiles\\") &&
                       folded(v.name) == "owners")))
                     value = merge_multi(std::move(value), edit.read(target.key, v.name));
+                // A new package of an INF replaces its predecessor of the same
+                // architecture in the INF's list (ntprint.inf_arm64_1726... ->
+                // ntprint.inf_arm64_5083... in the reference).
+                if (target.hive == "DRIVERS" && v.name.empty() &&
+                    path == "driverdatabase\\driverinffiles\\" + c.driver_inf) {
+                    auto incoming = registry_multi_items(value);
+                    std::set<S> families, fresh;
+                    for (const auto &item : incoming) {
+                        auto name = folded(reg_text({1, item}));
+                        fresh.insert(name);
+                        if (name.size() > 17 && name[name.size() - 17] == '_')
+                            families.insert(name.substr(0, name.size() - 16));
+                    }
+                    HiveValue pruned{7, {}};
+                    for (const auto &item : registry_multi_items(value)) {
+                        auto name = folded(reg_text({1, item}));
+                        bool superseded = !fresh.contains(name) &&
+                                          std::any_of(families.begin(), families.end(),
+                                                      [&](const S &f) { return name.starts_with(f); });
+                        if (!superseded)
+                            pruned.bytes.insert(pruned.bytes.end(), item.begin(), item.end());
+                    }
+                    if (pruned.bytes.empty())
+                        pruned.bytes.resize(2);
+                    pruned.bytes.resize(pruned.bytes.size() + 2);
+                    value = std::move(pruned);
+                }
                 edit.set(target.key, v.name, value);
                 continue;
             }

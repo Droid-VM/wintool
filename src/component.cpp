@@ -5436,14 +5436,19 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
             else
                 file.links.push_back(dir + file.name);
         }
-        if (out.assembly.arch == "arm64" && out.assembly.type == "dualModeDriver" &&
-            out.assembly.token == "31bf3856ad364e35" && key.starts_with("arm64/") &&
-            lower(file.name) == "arm64\\" + lower(attr(f, "sourceName")) && !file.inf_file &&
+        // A dual-mode print driver's architecture subdirectory: arm64\ for
+        // the native driver, I386\ for the x86 one staged for x86 clients
+        // (x86_dual_ntprint.inf, spool\drivers\w32x86\3).
+        const S nest = out.assembly.arch == "arm64" ? "arm64" : out.assembly.arch == "x86" ? "i386" : "";
+        if (!nest.empty() && out.assembly.type == "dualModeDriver" &&
+            out.assembly.token == "31bf3856ad364e35" && key.starts_with(nest + "/") &&
+            lower(file.name) == nest + "\\" + lower(attr(f, "sourceName")) && !file.inf_file &&
             !system_data && file.links.empty() && !out.boot_recovery) {
-            auto leaf = key.substr(6), dest = lower(file.destination);
+            auto leaf = key.substr(nest.size() + 1), dest = lower(file.destination);
+            const S spool = nest == "arm64" ? "arm64" : "w32x86";
             file.nested_print_file = leaf.size() <= 255 && service_name(leaf) && !leaf.ends_with('.') &&
                                      (dest == "$(runtime.system32)\\" ||
-                                      dest == "$(runtime.system32)\\spool\\drivers\\arm64\\3\\");
+                                      dest == "$(runtime.system32)\\spool\\drivers\\" + spool + "\\3\\");
         }
         file.descriptor = attr(unique(f, asm3, "securityDescriptor", false), "name");
         if (system_data) {

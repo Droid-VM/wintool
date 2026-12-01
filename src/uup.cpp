@@ -1557,7 +1557,7 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                 auto repository = "/Windows/System32/DriverStore/FileRepository/" + c.driver_repository;
                 auto alias = file.inf_file ? S("/Windows/INF") : repository;
                 if (nested)
-                    alias += "/arm64";
+                    alias += c.assembly.arch == "x86" ? "/I386" : "/arm64";
                 if (lowercase(alias) != lowercase(dest)) {
                     require(projected.insert(lowercase(alias + "/" + leaf)).second,
                             "conflicting inbox driver projection");
