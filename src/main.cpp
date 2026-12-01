@@ -793,8 +793,15 @@ ServicingDisk::ServicingDisk(int fd) : impl(std::make_unique<Impl>(fd)) {}
 ServicingDisk::ServicingDisk(const Layout &candidate,bool provision_new_esp) : impl(std::make_unique<Impl>(candidate)) {impl->provision_new_esp=provision_new_esp;}
 ServicingDisk::~ServicingDisk() = default;
 std::string ServicingDisk::destination(const std::string &raw, const std::string &arch) const {
-    if (!impl->paths)
-        impl->paths = CsiPaths::installed(HiveEdit(hive("SOFTWARE")));
+    if (!impl->paths) {
+        // A live SOFTWARE hive (install_checkpoint) is read in place, not
+        // serialized and parsed again after every committed transaction.
+        if (impl->hives && impl->hives->live_edits)
+            if (auto it = impl->hives->live.find("SOFTWARE"); it != impl->hives->live.end() && it->second)
+                impl->paths = CsiPaths::installed(*it->second);
+        if (!impl->paths)
+            impl->paths = CsiPaths::installed(HiveEdit(hive("SOFTWARE")));
+    }
     return impl->paths->destination(raw, arch);
 }
 size_t ServicingDisk::changed_bytes() const {
