@@ -2196,6 +2196,14 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
     }
     check_required_states(installed, unchanged);
     progress("install_rollup_payloads", 0, execution.order.size());
+    // Hives stay in memory across the payload packages (HiveCache) and are
+    // written to NTFS once, before the catalogs.
+    HiveCache hive_cache;
+    disk.use_hive_cache(&hive_cache);
+    struct DetachHives {
+        ServicingDisk &d;
+        ~DetachHives() { d.use_hive_cache(nullptr); }
+    } detach_hives{disk};
     for (const auto &name : execution.order) {
         (void)execute_selected(source, name, execution.packages.at(name), disk, prior, progress, arch);
         done.insert(name);
@@ -2209,6 +2217,7 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
     }
     require(!wrappers.empty(), "rollup contains no applicable packages");
     store_container(root, "update", wrappers, 3, true);
+    disk.flush_hives();
     disk.flush_catalogs();
     // Never write UBR as a shortcut. The versioned payload, component
     // actions and package state must agree before the next checkpoint starts.

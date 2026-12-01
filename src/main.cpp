@@ -38,6 +38,8 @@
 #include <cstring>
 #include <filesystem>
 #include <vector>
+#include <tuple>
+#include <memory>
 #include <poll.h>
 #include <sys/resource.h>
 #include <fstream>
@@ -216,16 +218,105 @@ std::string member_key(std::string name) {
     return name;
 }
 } // namespace
+extern "C" int wt_wim_read_blobs(WIMStruct *, const uint8_t (*)[20], const size_t *, void *const *,
+                                 size_t);
 struct UpdateMetadata::Impl {
     Source source;
     Wim wim;
     struct Blob {
         std::array<uint8_t, 20> hash;
         uint64_t length;
+        uint64_t resource = 0, offset = 0; // solid resource, offset inside it
     };
     std::map<std::string, Blob> members;
     std::map<std::array<uint8_t, 20>, std::vector<uint8_t>> cached;
     std::exception_ptr error;
+    // Batch installs read the manifests of hundreds of packages. Each read of
+    // a member in an LZMS solid resource decompresses whole chunks again, which
+    // made metadata reads most of a KB5043080 install. From the second
+    // prefetch on, every member is read once in resource order (each chunk is
+    // decompressed once) and kept XPRESS-compressed in 64 KiB blocks.
+    static constexpr size_t block = 65536;
+    std::map<std::array<uint8_t, 20>, std::vector<std::vector<uint8_t>>> packed;
+    bool loaded = false;
+    unsigned prefetches = 0;
+    void load_all() {
+        if (loaded)
+            return;
+        std::vector<const Blob *> order;
+        std::set<std::array<uint8_t, 20>> seen;
+        for (const auto &[name, blob] : members)
+            if (blob.length && seen.insert(blob.hash).second)
+                order.push_back(&blob);
+        std::sort(order.begin(), order.end(), [](const Blob *a, const Blob *b) {
+            return std::tie(a->resource, a->offset) < std::tie(b->resource, b->offset);
+        });
+        wimlib_compressor *c = nullptr;
+        wc(wimlib_create_compressor(WIMLIB_COMPRESSION_TYPE_XPRESS, block, 0, &c), "create metadata cache");
+        std::unique_ptr<wimlib_compressor, decltype(&wimlib_free_compressor)> compressor(c, wimlib_free_compressor);
+        std::vector<uint8_t> out(block);
+        constexpr size_t batch_limit = 256U << 20;
+        for (size_t i = 0; i < order.size();) {
+            size_t total = 0, j = i;
+            while (j < order.size() && j - i < 65536 && (j == i || total + order[j]->length <= batch_limit))
+                total += order[j++]->length;
+            // wt_wim_read_blobs takes ascending digests and reads them in
+            // resource order itself.
+            std::sort(order.begin() + i, order.begin() + j,
+                      [](const Blob *a, const Blob *b) { return a->hash < b->hash; });
+            using Digest = uint8_t[20];
+            auto hashes = std::make_unique<Digest[]>(j - i);
+            std::vector<size_t> sizes;
+            std::vector<std::vector<uint8_t>> buffers(j - i);
+            std::vector<void *> destinations;
+            for (size_t k = i; k < j; ++k) {
+                std::copy(order[k]->hash.begin(), order[k]->hash.end(), hashes[k - i]);
+                buffers[k - i].resize(order[k]->length);
+                sizes.push_back(order[k]->length);
+                destinations.push_back(buffers[k - i].data());
+            }
+            wc(wt_wim_read_blobs(wim.w, hashes.get(), sizes.data(), destinations.data(), j - i),
+               "read CBS metadata");
+            for (size_t k = i; k < j; ++k) {
+                const auto &bytes = buffers[k - i];
+                auto &blocks = packed[order[k]->hash];
+                for (size_t p = 0; p < bytes.size(); p += block) {
+                    auto len = std::min(block, bytes.size() - p);
+                    auto size = wimlib_compress(bytes.data() + p, len, out.data(), len - 1, compressor.get());
+                    std::vector<uint8_t> stored(1 + (size ? size : len));
+                    stored[0] = size ? 1 : 0;
+                    std::copy_n(size ? out.data() : bytes.data() + p, stored.size() - 1, stored.begin() + 1);
+                    blocks.push_back(std::move(stored));
+                }
+            }
+            i = j;
+        }
+        cached.clear();
+        loaded = true;
+    }
+    std::vector<uint8_t> expand(const Blob &b) {
+        auto it = packed.find(b.hash);
+        if (it == packed.end())
+            throw std::runtime_error("missing cached CBS metadata");
+        wimlib_decompressor *d = nullptr;
+        wc(wimlib_create_decompressor(WIMLIB_COMPRESSION_TYPE_XPRESS, block, &d), "create metadata decoder");
+        std::unique_ptr<wimlib_decompressor, decltype(&wimlib_free_decompressor)> decoder(
+            d, wimlib_free_decompressor);
+        std::vector<uint8_t> bytes(b.length);
+        size_t p = 0;
+        for (const auto &stored : it->second) {
+            auto len = std::min(block, bytes.size() - p);
+            if (stored[0])
+                wc(wimlib_decompress(stored.data() + 1, stored.size() - 1, bytes.data() + p, len, d),
+                   "expand cached CBS metadata");
+            else
+                std::copy(stored.begin() + 1, stored.end(), bytes.begin() + p);
+            p += len;
+        }
+        if (p != bytes.size())
+            throw std::runtime_error("truncated cached CBS metadata");
+        return bytes;
+    }
     Impl(int fd, UpdateRange range) : source(fd, range.offset, range.length), wim(source) {
         if (wim.info.image_count != 1)
             throw std::runtime_error("invalid servicing metadata WIM");
@@ -243,7 +334,8 @@ struct UpdateMetadata::Impl {
                 if (name.size() > 512 || self.members.size() >= 300000 || r.is_missing ||
                     e->num_named_streams)
                     throw std::runtime_error("invalid CBS metadata resource");
-                Blob blob{{}, r.uncompressed_size};
+                Blob blob{{}, r.uncompressed_size, r.packed ? r.raw_resource_offset_in_wim : r.offset,
+                          r.packed ? r.offset : 0};
                 std::copy_n(r.sha1_hash, 20, blob.hash.begin());
                 if (!self.members.emplace(std::move(name), blob).second)
                     throw std::runtime_error("duplicate CBS metadata member");
@@ -267,6 +359,10 @@ extern "C" int wt_wim_read_blobs(WIMStruct *, const uint8_t (*)[20], const size_
 void UpdateMetadata::prefetch_members(const std::vector<std::string> &members) const {
     if (members.size() < 2)
         return;
+    if (++impl->prefetches >= 2) {
+        impl->load_all();
+        return;
+    }
     impl->cached.clear();
     decltype(impl->cached) batch;
     constexpr size_t limit = 96U << 20;
@@ -317,6 +413,8 @@ std::vector<uint8_t> UpdateMetadata::read(const std::string &name, size_t limit)
     if (it == impl->members.end() || !it->second.length || it->second.length > limit)
         throw std::runtime_error("missing or oversized CBS metadata: " + name);
     const auto &b = it->second;
+    if (impl->loaded)
+        return impl->expand(b);
     if (auto cached = impl->cached.find(b.hash); cached != impl->cached.end())
         return cached->second;
     std::vector<uint8_t> bytes(b.length);
@@ -599,6 +697,7 @@ class ChangedSectors final : public Disk {
 } // namespace
 struct ServicingDisk::Impl {
     WmiBaseline *wmi_baseline = nullptr;
+    HiveCache *hives = nullptr;
     TaskBaseline *task_baseline = nullptr;
     bool provision_new_esp=false;
     bool boot_files = false;
@@ -1276,6 +1375,29 @@ std::vector<uint8_t> ServicingDisk::default_user_hive() const {
     TargetScope scope(impl->layout, true);
     return file_from_windows((profile + "/NTUSER.DAT").c_str(), 128U << 20);
 }
+namespace {
+// "/Windows/System32/config/<NAME>" of a cacheable machine hive, any case.
+std::string cached_hive_name(const std::string &path) {
+    constexpr std::string_view prefix = "/windows/system32/config/";
+    if (path.size() <= prefix.size())
+        return {};
+    std::string lower = path;
+    for (auto &c : lower)
+        if (c >= 'A' && c <= 'Z')
+            c = char(c - 'A' + 'a');
+    if (!lower.starts_with(prefix))
+        return {};
+    auto leaf = lower.substr(prefix.size());
+    for (const char *name : {"COMPONENTS", "SOFTWARE", "SYSTEM", "DRIVERS"}) {
+        std::string folded = name;
+        for (auto &c : folded)
+            c = char(c - 'A' + 'a');
+        if (leaf == folded)
+            return name;
+    }
+    return {};
+}
+} // namespace
 std::vector<uint8_t> ServicingDisk::read(const std::string &path, size_t limit) const {
     // \Windows, or another CSI destination root (Program Files\Windows Defender).
     if ((!path.starts_with("/Windows/") && (!impl->paths || !impl->paths->permits(path))) ||
@@ -1284,6 +1406,14 @@ std::vector<uint8_t> ServicingDisk::read(const std::string &path, size_t limit) 
     for (auto &p : fs::path(path))
         if (p == "." || p == "..")
             throw std::runtime_error("invalid offline Windows path");
+    // A hive changed in the cache is not on NTFS until flush_hives().
+    if (impl->hives)
+        if (auto name = cached_hive_name(path); !name.empty())
+            if (auto it = impl->hives->current.find(name); it != impl->hives->current.end()) {
+                if (it->second->size() > limit)
+                    throw std::runtime_error("oversized offline Windows file");
+                return *it->second;
+            }
     TargetScope scope(impl->layout, true);
     return file_from_windows(path.c_str(), limit);
 }
@@ -1291,18 +1421,64 @@ std::vector<uint8_t> ServicingDisk::hive(const std::string &name) const {
     if(name=="SCHEMA")return read("/Windows/System32/SMI/Store/Machine/SCHEMA.DAT",256U<<20);
     if (name != "COMPONENTS" && name != "SOFTWARE" && name != "SYSTEM" && name != "DRIVERS")
         throw std::runtime_error("unsupported offline machine hive");
-    TargetScope scope(impl->layout, true);
-    return file_from_windows(("/Windows/System32/config/" + name).c_str(), 256U << 20);
+    if (impl->hives)
+        if (auto it = impl->hives->current.find(name); it != impl->hives->current.end())
+            return *it->second;
+    std::vector<uint8_t> bytes;
+    {
+        TargetScope scope(impl->layout, true);
+        bytes = file_from_windows(("/Windows/System32/config/" + name).c_str(), 256U << 20);
+    }
+    if (impl->hives) {
+        auto shared = std::make_shared<const std::vector<uint8_t>>(bytes);
+        impl->hives->current[name] = shared;
+        impl->hives->on_disk[name] = shared;
+    }
+    return bytes;
+}
+void ServicingDisk::use_hive_cache(HiveCache *cache) {
+    impl->hives = cache;
 }
 void ServicingDisk::replace_hive(const std::string &name, std::span<const uint8_t> before,
                                  std::span<const uint8_t> after) {
-    TargetScope scope(impl->layout, false);
     if (name == "SOFTWARE")
         impl->paths.reset();
+    if (impl->hives && name != "SCHEMA") {
+        // Deferred: checked against the cached content, written by flush_hives().
+        auto it = impl->hives->current.find(name);
+        if (it == impl->hives->current.end() || !std::ranges::equal(*it->second, before))
+            throw std::runtime_error("cached " + name + " hive changed underneath the transaction");
+        if (after.size() < 4096 || after.size() > (256U << 20))
+            throw std::runtime_error("invalid offline " + name + " hive size");
+        it->second = std::make_shared<const std::vector<uint8_t>>(after.begin(), after.end());
+        return;
+    }
+    TargetScope scope(impl->layout, false);
     if (wt_replace_hive(name.c_str(), before.data(), before.size(), after.data(), after.size()))
         throw std::system_error(errno, std::generic_category(), "replace offline " + name + " hive");
     if (!std::ranges::equal(hive(name), after))
         throw std::runtime_error("NTFS hive readback mismatch: " + name);
+}
+void ServicingDisk::flush_hives() {
+    if (!impl->hives)
+        return;
+    for (auto &[name, current] : impl->hives->current) {
+        auto &stored = impl->hives->on_disk.at(name);
+        if (stored == current || *stored == *current) {
+            stored = current;
+            continue;
+        }
+        {
+            TargetScope scope(impl->layout, false);
+            if (wt_replace_hive(name.c_str(), stored->data(), stored->size(), current->data(), current->size()))
+                throw std::system_error(errno, std::generic_category(), "replace offline " + name + " hive");
+        }
+        TargetScope scope(impl->layout, true);
+        if (!std::ranges::equal(file_from_windows(("/Windows/System32/config/" + name).c_str(), 256U << 20),
+                                *current))
+            throw std::runtime_error("NTFS hive readback mismatch: " + name);
+        stored = current;
+    }
 }
 void ServicingDisk::replace_wmi_file(const std::string &leaf, std::span<const uint8_t> before,
                                      std::span<const uint8_t> after) {

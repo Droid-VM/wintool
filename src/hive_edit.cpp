@@ -15,6 +15,8 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_map>
+#include <memory>
 
 extern "C" int wt_hive_transfer_only_subkey(hive_h *, hive_node_h, hive_node_h, hive_node_h);
 extern "C" int wt_hive_get_security(hive_h *, hive_node_h, void *, size_t);
@@ -41,7 +43,68 @@ struct MemoryFile {
         return "/proc/self/fd/" + std::to_string(fd);
     }
 };
-using Hive = std::unique_ptr<hive_h, decltype(&hivex_close)>;
+// hivex_node_get_child scans and recodes every child name on each lookup;
+// with tens of thousands of subkeys (COMPONENTS, CLSID) that dominated whole
+// installs. Each hive handle keeps a lazily built per-node index (ASCII
+// case-insensitive, first match wins, like hivex). Adding a key updates it;
+// deleting or moving keys drops it; closing the handle forgets it.
+class NodeIndex {
+    hive_h *h;
+    std::unordered_map<hive_node_h, std::unordered_map<std::string, hive_node_h>> kids;
+    static std::string fold(std::string s) {
+        for (auto &c : s)
+            if (c >= 'A' && c <= 'Z')
+                c = char(c - 'A' + 'a');
+        return s;
+    }
+    std::unordered_map<std::string, hive_node_h> &children(hive_node_h k) {
+        auto [it, fresh] = kids.try_emplace(k);
+        if (fresh) {
+            errno = 0;
+            std::unique_ptr<hive_node_h, decltype(&free)> list(hivex_node_children(h, k), free);
+            if (!list) {
+                kids.erase(it);
+                sys(false, "list registry subkeys");
+            }
+            for (auto p = list.get(); *p; ++p) {
+                std::unique_ptr<char, decltype(&free)> name(hivex_node_name(h, *p), free);
+                if (!name) {
+                    kids.erase(k);
+                    sys(false, "read registry subkey name");
+                }
+                it->second.try_emplace(fold(name.get()), *p);
+            }
+        }
+        return it->second;
+    }
+
+  public:
+    explicit NodeIndex(hive_h *hive) : h(hive) {}
+    hive_node_h child(hive_node_h parent, const std::string &name) {
+        auto &map = children(parent);
+        auto hit = map.find(fold(name));
+        return hit == map.end() ? 0 : hit->second;
+    }
+    void added(hive_node_h parent, const std::string &name, hive_node_h node) {
+        if (auto it = kids.find(parent); it != kids.end())
+            it->second.try_emplace(fold(name), node);
+    }
+};
+std::unordered_map<hive_h *, NodeIndex> &node_indexes() {
+    static std::unordered_map<hive_h *, NodeIndex> all;
+    return all;
+}
+NodeIndex &node_index(hive_h *h) {
+    return node_indexes().try_emplace(h, h).first->second;
+}
+void forget_index(hive_h *h) {
+    node_indexes().erase(h);
+}
+void close_hive(hive_h *h) {
+    forget_index(h);
+    hivex_close(h);
+}
+using Hive = std::unique_ptr<hive_h, decltype(&close_hive)>;
 void header(std::span<const uint8_t> image) {
     need(image.size() >= 4096 && image.size() <= (256U << 20) && !memcmp(image.data(), "regf", 4) &&
              !memcmp(image.data() + 4, image.data() + 8, 4),
@@ -67,14 +130,13 @@ hive_node_h find(hive_h *h, const std::string &path, bool create = false) {
         auto end = path.find('\\', off);
         auto part = path.substr(off, end - off);
         need(!part.empty() && part.size() <= 1024, "invalid registry key segment");
-        errno = 0;
-        auto child = hivex_node_get_child(h, k, part.c_str());
+        auto child = node_index(h).child(k, part);
         if (!child) {
-            sys(!errno || errno == ENOENT, "read registry key");
             if (!create)
                 return 0;
             child = hivex_node_add_child(h, k, part.c_str());
             sys(child != 0, "create registry key");
+            node_index(h).added(k, part, child);
         }
         k = child;
         if (end == path.npos)
@@ -115,7 +177,7 @@ std::vector<uint8_t> key_security(hive_h *h, const std::string &path) {
 }
 } // namespace
 struct HiveEdit::Impl {
-    Hive h{nullptr, hivex_close};
+    Hive h{nullptr, close_hive};
     size_t changes = 0;
     std::map<std::string, hive_node_h> moved;
     std::set<std::string> removed;
@@ -282,6 +344,7 @@ void HiveEdit::retire_publisher_leaf(const std::string &guid,
         need(read(path, name) == value, "existing publisher differs from its signed registration");
     auto h = impl->h.get();
     sys(hivex_node_delete_child(h, find(h, path)) == 0, "retire previous generated event publisher");
+    forget_index(h);
     impl->removed.insert(path);
     ++impl->changes;
 }
@@ -297,6 +360,7 @@ void HiveEdit::retire_versioned_key(const std::string &path, const std::set<std:
     need(present == names, "superseded key differs from its signed registration");
     auto h = impl->h.get();
     sys(hivex_node_delete_child(h, find(h, path)) == 0, "retire superseded versioned key");
+    forget_index(h);
     impl->removed.insert(path);
     ++impl->changes;
 }
@@ -389,6 +453,7 @@ void HiveEdit::move_version_index(const std::string &old_name, const std::string
     sys(wt_hive_transfer_only_subkey(handle, source, dest, families) == 0,
         "move component families to the new servicing stack");
     sys(hivex_node_delete_child(handle, source) == 0, "retire previous CSI index name");
+    forget_index(handle);
     impl->moved.emplace(after + "\\ComponentFamilies", families);
     impl->removed.insert(before);
     ++impl->changes;
@@ -408,7 +473,9 @@ void HiveEdit::move_wcm_schema(const std::string &before, const std::string &aft
     ensure(after);
     set_security(after, sd);
     sys(wt_hive_transfer_only_subkey(h, src, find(h, after), data) == 0, "relocate WCM metadata");
+    forget_index(h);
     sys(hivex_node_delete_child(h, src) == 0, "retire previous WCM schema registration");
+    forget_index(h);
     impl->moved.emplace(after + "\\metadata", data);
     impl->removed.insert(before);
     ++impl->changes;
@@ -416,6 +483,58 @@ void HiveEdit::move_wcm_schema(const std::string &before, const std::string &aft
 size_t HiveEdit::changed() const {
     return impl->changes;
 }
+// Read-only path lookup for a hive that no longer changes (the readback in
+// finish()). hivex_node_get_child scans and recodes every child name per
+// lookup; on keys with tens of thousands of children (COMPONENTS, CLSID) the
+// readback dominated whole package installs. Each node's children are listed
+// once and matched ASCII case-insensitively, as hivex does.
+class ChildIndex {
+    hive_h *h;
+    std::unordered_map<hive_node_h, std::unordered_map<std::string, hive_node_h>> kids;
+    static std::string fold(std::string s) {
+        for (auto &c : s)
+            if (c >= 'A' && c <= 'Z')
+                c = char(c - 'A' + 'a');
+        return s;
+    }
+    const std::unordered_map<std::string, hive_node_h> &children(hive_node_h k) {
+        auto [it, fresh] = kids.try_emplace(k);
+        if (fresh) {
+            errno = 0;
+            std::unique_ptr<hive_node_h, decltype(&free)> list(hivex_node_children(h, k), free);
+            sys(bool(list), "list registry subkeys");
+            for (auto p = list.get(); *p; ++p) {
+                std::unique_ptr<char, decltype(&free)> name(hivex_node_name(h, *p), free);
+                sys(bool(name), "read registry subkey name");
+                it->second.try_emplace(fold(name.get()), *p);
+            }
+        }
+        return it->second;
+    }
+
+  public:
+    explicit ChildIndex(hive_h *hive) : h(hive) {}
+    hive_node_h find(const std::string &path) {
+        auto k = hivex_root(h);
+        need(k, "missing registry root");
+        need(!path.empty() && path.size() <= 8192 && !path.ends_with('\\') && path.find('\0') == path.npos,
+             "invalid registry key path");
+        for (size_t off = 0; off < path.size();) {
+            auto end = path.find('\\', off);
+            auto part = path.substr(off, end - off);
+            need(!part.empty() && part.size() <= 1024, "invalid registry key segment");
+            const auto &map = children(k);
+            auto hit = map.find(fold(part));
+            if (hit == map.end())
+                return 0;
+            k = hit->second;
+            if (end == path.npos)
+                break;
+            off = end + 1;
+        }
+        return k;
+    }
+};
 std::vector<uint8_t> HiveEdit::finish() const {
     MemoryFile f;
     sys(hivex_commit(impl->h.get(), f.path().c_str(), 0) == 0, "serialize registry transaction");
@@ -431,26 +550,27 @@ std::vector<uint8_t> HiveEdit::finish() const {
         p += n;
     }
     header(out);
-    Hive verify(hivex_open(f.path().c_str(), 0), hivex_close);
+    Hive verify(hivex_open(f.path().c_str(), 0), close_hive);
     sys(bool(verify), "reopen registry transaction");
+    ChildIndex index(verify.get());
     for (const auto &[key, id] : impl->moved)
-        need(find(verify.get(), key) == id, "component index subtree changed during relocation");
+        need(index.find(key) == id, "component index subtree changed during relocation");
     for (const auto &key : impl->removed)
-        need(!find(verify.get(), key), "old versioned index still present");
+        need(!index.find(key), "old versioned index still present");
     for (const auto &path : impl->keys)
-        need(find(verify.get(), path), "registry key lost during commit");
+        need(index.find(path), "registry key lost during commit");
     for (const auto &path : impl->disable_recurse) {
-        auto node = find(verify.get(), path);
+        auto node = index.find(path);
         need(node && (wt_hive_virtualization_flags(verify.get(), node) & ~0x4) == 0xa,
              "registry key virtualization policy lost during commit");
     }
     for (const auto &path : impl->disable_virtualization) {
-        auto node = find(verify.get(), path);
+        auto node = index.find(path);
         int flags = node ? wt_hive_virtualization_flags(verify.get(), node) : -1;
         need(flags >= 0 && (flags & 0x2), "registry key virtualization policy lost during commit");
     }
     for (const auto &[loc, value] : impl->wanted)
-        need(get(verify.get(), find(verify.get(), loc.first), loc.second) == value,
+        need(get(verify.get(), index.find(loc.first), loc.second) == value,
              "registry value readback mismatch");
     for (const auto &[path, sd] : impl->descriptors)
         need(same_file_security(key_security(verify.get(), path), sd),

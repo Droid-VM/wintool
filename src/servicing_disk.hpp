@@ -18,6 +18,13 @@ class WmiBaseline;
 class TaskBaseline;
 class HiveEdit;
 struct RegisteredTask;
+// Machine hives kept in memory for a whole install. replace_hive() only
+// updates `current`; flush_hives() writes the changed ones to NTFS once and
+// reads them back. Every ServicingDisk over the same volume may share it, and
+// a caller with rollback (the QA batch) snapshots it with the disk.
+struct HiveCache {
+    std::map<std::string, std::shared_ptr<const std::vector<uint8_t>>> current, on_disk;
+};
 class ServicingDisk {
     struct Impl;
     std::unique_ptr<Impl> impl;
@@ -85,6 +92,9 @@ class ServicingDisk {
                               const std::vector<RegisteredTask> &incoming);
     std::string prove_task_retention(const HiveEdit &software, const RegisteredTask &task) const;
     void use_wmi_baseline(WmiBaseline &baseline);
+    void use_hive_cache(HiveCache *cache); // nullptr detaches
+    // Write hives changed in the attached cache to NTFS and read them back.
+    void flush_hives();
     void prove_wmi_retention(const std::string &mof, std::span<const uint8_t> signed_source) const;
     WmiPage wmi_page(WmiFile file,uint32_t physical,uint32_t minimum_pages) const;
     void replace_hive(const std::string &name, std::span<const uint8_t> before,
