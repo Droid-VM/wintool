@@ -1318,7 +1318,18 @@ class RestorePipeline {
     size_t ready = 0;
     void fill(size_t from) {
         const unsigned threads = std::clamp(std::thread::hardware_concurrency(), 1U, 8U);
-        const size_t end = std::min(items.size(), from + size_t(threads) * 4);
+        // A wide window (product run to package 693: 162 s with 4 files per
+        // thread, 150 s with 64): the slowest file of a window keeps the
+        // other threads idle until it is joined. Bound the delta bytes too.
+        size_t end = from;
+        for (uint64_t bytes = 0; end < items.size() && end - from < size_t(threads) * 64 &&
+                                 (end == from || bytes < (512ULL << 20));
+             ++end)
+            for (auto variant : {"/", "/n/", "/f/"})
+                if (auto r = ranges.find(*items[end].component + variant + *items[end].name); r != ranges.end()) {
+                    bytes += r->second.expanded;
+                    break;
+                }
         std::mutex disk;
         std::atomic<size_t> next{from};
         const BasisReader locked = [&](const S &label, std::span<const uint8_t> hash) {

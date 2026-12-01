@@ -118,8 +118,21 @@ void split(View installed, View basis, std::vector<Run> &copies, std::vector<Run
         memcpy(&v, p, 8);
         return v;
     };
-    for (size_t i = 0; i + smallest_match <= installed.size(); i += stride)
-        anchors.try_emplace(key(installed.data() + i), i);
+    // Most basis positions match no anchor. A bit filter over the anchor keys
+    // (at least 16 bits per anchor) skips nearly all hash map lookups; the
+    // anchors found are the same.
+    const size_t wanted = installed.size() / stride + 1;
+    unsigned bits = 12;
+    while ((size_t(1) << bits) < wanted * 16 && bits < 26)
+        ++bits;
+    std::vector<uint64_t> filter(size_t(1) << (bits - 6));
+    auto slot = [bits](uint64_t v) { return (v * 0x9E3779B97F4A7C15ULL) >> (64 - bits); };
+    for (size_t i = 0; i + smallest_match <= installed.size(); i += stride) {
+        auto v = key(installed.data() + i);
+        anchors.try_emplace(v, i);
+        auto s = slot(v);
+        filter[s >> 6] |= uint64_t(1) << (s & 63);
+    }
     auto literal = [&](size_t start, size_t end) {
         if (end == start)
             return;
@@ -148,9 +161,11 @@ void split(View installed, View basis, std::vector<Run> &copies, std::vector<Run
         };
         probe(int64_t(pos) + shift);
         if (!count && pos + minimum <= basis.size()) {
-            auto k = anchors.find(key(basis.data() + pos));
-            if (k != anchors.end())
-                probe(k->second);
+            auto v = key(basis.data() + pos);
+            auto s = slot(v);
+            if (filter[s >> 6] >> (s & 63) & 1)
+                if (auto k = anchors.find(v); k != anchors.end())
+                    probe(k->second);
         }
         if (!count) {
             ++pos;
