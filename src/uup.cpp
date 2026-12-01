@@ -1386,8 +1386,13 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                                    action ? &action->component_updates : nullptr);
     // Recheck every dependency against this NTFS transaction, including those
     // produced by preceding packages. A remembered name is not proof of content.
-    auto external = verify_registered_components([&](const S &p) { return trial.read(p, 256U << 20); },
-                                                 payload.external_dependencies, dict);
+    // With live hives the open COMPONENTS is checked in place; reading its
+    // bytes would serialize it for every package.
+    const auto read = [&](const S &p) { return trial.read(p, 256U << 20); };
+    const auto live_components = trial.live_hive("COMPONENTS");
+    auto external = live_components
+                        ? verify_registered_components(*live_components, read, payload.external_dependencies, dict)
+                        : verify_registered_components(read, payload.external_dependencies, dict);
     J previous(Json::arrayValue);
     for (const auto &[prefix, identity] : external) {
         if (auto known = prior.find(prefix); known != prior.end()) {

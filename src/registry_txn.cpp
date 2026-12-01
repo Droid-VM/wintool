@@ -461,7 +461,7 @@ std::map<S, bool> RegistryTransaction::prepare_nested_driver(const CbsComponent 
              old_repo.find_first_not_of("0123456789abcdef", prefix.size()) == S::npos,
          "invalid predecessor driver repository");
     const auto stem = old.store_name();
-    verify_registered_components([&](const S &path) { return disk.read(path, 256U << 20); }, {stem},
+    verify_registered_components(impl->state("COMPONENTS").edit, [&](const S &path) { return disk.read(path, 256U << 20); }, {stem},
                                  dictionary);
     auto xml = disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
     if (xml.size() >= 4 && !memcmp(xml.data(), "DCM\1", 4))
