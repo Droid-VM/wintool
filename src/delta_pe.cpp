@@ -456,6 +456,7 @@ struct PE {
     }
     void relocations(const OffsetMap &m, uint64_t oldbase, uint64_t newbase) {
         uint32_t va = get(dirs + 40, 4), size = get(dirs + 44, 4);
+
         if (!size)
             return;
         auto h = offset(va, size);
@@ -475,8 +476,11 @@ struct PE {
                 auto dest = offset(rva, n);
                 mark(dest, n, 3);
                 auto value = get(dest, n) - oldbase;
-                if (n == 4)
-                    value = uint32_t(value);
+                // MSDelta maps a relocated word as a 32-bit RVA, DIR64 included:
+                // the upper half of value - base is dropped (ClipUp.exe .rdata holds
+                // encrypted words under DIR64 relocations; the reference has
+                // base + map(uint32(v - base)) there).
+                value = uint32_t(value);
                 auto mapped = m.map(std::bit_cast<int64_t>(value));
                 put(dest, n, newbase + uint64_t(mapped));
                 entries.emplace_back(uint32_t(m.map(rva)), type);
