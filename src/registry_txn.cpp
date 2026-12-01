@@ -3602,14 +3602,66 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             }
         }
     }
+    // A driver package declares some of its registry as PnP resources: a
+    // Setup\PnpResources owner key naming its INF next to the live value. PnP
+    // writes such a value when it installs a device with the INF. If no device
+    // owns the value yet (no owner list), an offline update writes neither the
+    // value nor its owner list and drops the predecessor's live value
+    // (kscaptur.inf: MediaCategories and CLSID instances in the reference).
+    std::set<S> unowned_owner_keys;           // folded manifest key names
+    std::set<std::pair<S, S>> unowned_values; // folded live manifest key, folded value name
+    if (!c.driver_inf.empty()) {
+        constexpr std::string_view resources =
+            "hkey_local_machine\\software\\microsoft\\windows\\currentversion\\setup\\pnpresources\\registry\\";
+        auto &sw = impl->state("SOFTWARE").edit;
+        auto plan = impl->included_media_claims.find(c.identity);
+        for (const auto &a : c.registry) {
+            auto k = folded(a.name);
+            if (!k.starts_with(resources) || a.entries.size() != 1 || folded(a.entries[0].name) != "owners")
+                continue;
+            auto items = registry_multi_items(driver_registry_data(a.entries[0], {}));
+            if (items.size() != 1 || folded(reg_text({1, items[0]})) != c.driver_inf)
+                continue;
+            auto owner = machine_key_view(a.name, impl->control, c.assembly.arch);
+            if (owner.hive != "SOFTWARE" || sw.read(owner.key, "Owners") ||
+                (plan != impl->included_media_claims.end() && plan->second.contains(folded(owner.key))))
+                continue;
+            auto rel = k.substr(resources.size());
+            auto pos = rel.rfind('\\');
+            if (pos == S::npos)
+                continue;
+            S live = rel.substr(0, pos), value = rel.substr(pos + 1);
+            if (live.starts_with("hklm\\"))
+                live = "hkey_local_machine\\" + live.substr(5);
+            else if (live.starts_with("hkcr\\"))
+                live = "hkey_classes_root\\" + live.substr(5);
+            else
+                continue;
+            if (value == " ")
+                value.clear();
+            unowned_owner_keys.insert(k);
+            unowned_values.emplace(live, value);
+        }
+    }
     const auto foreign = foreign_driver_keys(c, dictionary);
     need(c.assembly.arch == "arm64" || c.assembly.arch == "amd64" || c.assembly.arch == "x86" ||
              c.assembly.arch == "arm64.x86" || c.assembly.arch == "wow64" || c.assembly.arch == "neutral",
          "registry view needs WOW64 redirection");
     for (const auto &a : c.registry) {
-        if (foreign.contains(folded(a.name)) ||
-            (included_media && impl->included_media_live_keys[c.identity].contains(folded(a.name))))
+        if (foreign.contains(folded(a.name)))
             continue;
+        if (unowned_owner_keys.contains(folded(a.name)))
+            continue;
+        // ks.inf's shared media values: the consumers' owner lists (with the
+        // "*" sentinel) are written, and the live values go until PnP
+        // re-applies them (137 MediaCategories in the reference).
+        if (included_media && impl->included_media_live_keys[c.identity].contains(folded(a.name))) {
+            impl->select_control();
+            auto t = machine_key_view(a.name, impl->control, c.assembly.arch);
+            for (const auto &v : a.entries)
+                impl->state(t.hive).edit.retire_value(t.key, v.name);
+            continue;
+        }
         std::string path = a.name;
         for (auto &c : path)
             if (c >= 'A' && c <= 'Z')
@@ -3652,6 +3704,16 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 continue;
         }
         auto &edit = impl->state(target.hive).edit;
+        if (!unowned_values.empty()) {
+            size_t unowned = 0;
+            for (const auto &v : a.entries)
+                if (unowned_values.contains({folded(a.name), folded(v.name)})) {
+                    ++unowned;
+                    edit.retire_value(target.key, v.name);
+                }
+            if (unowned && unowned == a.entries.size())
+                continue;
+        }
         need(++impl->keys <= 200000, "excessive registry keys");
         if (a.disable_recurse)
             edit.require_disable_recurse(target.key);
@@ -3683,6 +3745,8 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                                   registry_security_descriptor(def->second, edit.security(target.key)));
         }
         for (const auto &v : a.entries) {
+            if (unowned_values.contains({folded(a.name), folded(v.name)}))
+                continue;
             if (carried && target.hive == driver_db && folded(target.key) == carried->package + "\\strings" &&
                 !carried->strings.contains(folded(v.name)))
                 continue;

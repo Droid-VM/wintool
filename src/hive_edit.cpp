@@ -181,6 +181,7 @@ struct HiveEdit::Impl {
     size_t changes = 0;
     std::map<std::string, hive_node_h> moved;
     std::set<std::string> removed;
+    std::set<std::pair<std::string, std::string>> removed_values;
     std::set<std::string> disable_recurse, disable_virtualization;
     std::set<std::string> keys;
     std::map<std::string, std::vector<uint8_t>> descriptors;
@@ -387,6 +388,51 @@ void HiveEdit::retire_driver_package(const std::string &repo) {
     impl->removed.insert(path);
     ++impl->changes;
 }
+bool HiveEdit::retire_value(const std::string &path, const std::string &name) {
+    auto h = impl->h.get();
+    auto k = find(h, path);
+    if (!k)
+        return false;
+    auto fold = [](std::string s) {
+        for (auto &c : s)
+            if (c >= 'A' && c <= 'Z')
+                c += 32;
+        return s;
+    };
+    for (const auto &[loc, _] : impl->wanted)
+        need(fold(loc.first) != fold(path) || fold(loc.second) != fold(name),
+             "retiring a registry value this transaction wrote");
+    auto names = values(path);
+    std::vector<std::string> keep;
+    bool found = false;
+    for (const auto &n : names) {
+        if (fold(n) == fold(name))
+            found = true;
+        else
+            keep.push_back(n);
+    }
+    if (!found)
+        return false;
+    if (keep.empty() && hivex_node_nr_children(h, k) == 0 && path.find('\\') != std::string::npos) {
+        sys(hivex_node_delete_child(h, k) == 0, "retire unowned PnP resource key");
+        forget_index(h);
+        impl->removed.insert(path);
+    } else {
+        std::vector<HiveValue> data;
+        for (const auto &n : keep)
+            data.push_back(*get(h, k, n));
+        std::vector<hive_set_value> set;
+        char empty = 0;
+        for (size_t i = 0; i < keep.size(); ++i)
+            set.push_back({const_cast<char *>(keep[i].c_str()), static_cast<hive_type>(data[i].type),
+                           data[i].bytes.size(),
+                           data[i].bytes.empty() ? &empty : reinterpret_cast<char *>(data[i].bytes.data())});
+        sys(hivex_node_set_values(h, k, set.size(), set.data(), 0) == 0, "retire unowned PnP resource value");
+        impl->removed_values.emplace(path, name);
+    }
+    ++impl->changes;
+    return true;
+}
 void HiveEdit::carry_driver_config(const std::string &old_repo, const std::string &new_repo,
                                    const std::string &cfg) {
     auto family = [](const std::string &repo) {
@@ -580,6 +626,8 @@ std::vector<uint8_t> HiveEdit::finish() const {
         need(index.find(key) == id, "component index subtree changed during relocation");
     for (const auto &key : impl->removed)
         need(!index.find(key), "old versioned index still present");
+    for (const auto &[key, name] : impl->removed_values)
+        need(!get(verify.get(), index.find(key), name), "retired registry value still present");
     for (const auto &path : impl->keys)
         need(index.find(path), "registry key lost during commit");
     for (const auto &path : impl->disable_recurse) {

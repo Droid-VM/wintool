@@ -44,6 +44,10 @@ class HiveEdit {
     // Delete DriverDatabase\DriverPackages\<repository> of a package that a
     // newer package of the same INF and architecture replaced.
     void retire_driver_package(const std::string &repository);
+    // Delete a value a driver package declared as a PnP resource that no
+    // installed device owns; an emptied leaf key goes with it. Returns whether
+    // anything was removed.
+    bool retire_value(const std::string &path, const std::string &name);
     size_t changed() const;
     // Reopen the serialized hive and check every requested key and typed value.
     std::vector<uint8_t> finish() const;
