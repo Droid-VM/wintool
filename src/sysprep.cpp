@@ -51,7 +51,7 @@ std::vector<uint8_t> rebind_sysprep_registry(std::span<const uint8_t> before, co
         // A provider with several action groups: the action file holds the
         // order and every group verbatim, in manifest order.
         need(old.name == updated.name && old.arch == updated.arch && old.token == updated.token &&
-             (old.arch == "arm64" || old.arch == "arm64.x86") && declaration.groups.size() <= 8 &&
+             (old.arch == "arm64" || old.arch == "arm64.x86" || old.arch == "x86") && declaration.groups.size() <= 8 &&
              (declaration.stage == "Generalize" || declaration.stage == "Specialize" ||
               declaration.stage == "Cleanup"));
         auto doc = action_document(before);
@@ -117,13 +117,13 @@ std::vector<uint8_t> rebind_sysprep_registry(std::span<const uint8_t> before, co
     need(old.name == updated.name && old.arch == updated.arch && old.token == updated.token &&
          !declaration.entries.empty() &&
          declaration.entries.size() <= 128 &&
-         (((declaration.files || !declaration.rows.empty()) && (old.arch == "arm64" || old.arch == "arm64.x86") &&
+         (((declaration.files || !declaration.rows.empty()) && (old.arch == "arm64" || old.arch == "arm64.x86" || old.arch == "x86") &&
            (declaration.stage == "Generalize" || declaration.stage == "Specialize" ||
             declaration.stage == "Cleanup")) ||
-          (old.name == "Microsoft-Windows-WofUtil" && (old.arch == "arm64" || old.arch == "arm64.x86") &&
+          (old.name == "Microsoft-Windows-WofUtil" && (old.arch == "arm64" || old.arch == "arm64.x86" || old.arch == "x86") &&
            declaration.stage == "Specialize" && declaration.entries.size() == 2) ||
           (old.name == "Microsoft-Windows-TPM-Driver-WMI" &&
-           (old.arch == "arm64" || old.arch == "arm64.x86") && declaration.stage == "Generalize")));
+           (old.arch == "arm64" || old.arch == "arm64.x86" || old.arch == "x86") && declaration.stage == "Generalize")));
     auto doc = action_document(before);
     bool found = false;
     auto fields = [](xmlNode *n, std::initializer_list<std::string_view> allowed) {
@@ -195,8 +195,11 @@ void verify_staged_sysprep(ServicingDisk &disk, const S &assembly,
         return s;
     };
     for (const auto &[stage, modules] : stages) {
-        need(stage == "generalize" || stage == "specialize");
-        const S file = stage == "generalize" ? "Generalize.xml" : "Specialize.xml";
+        need(stage == "generalize" || stage == "specialize" || stage == "respecialize" || stage == "cleanup");
+        const S file = stage == "generalize"     ? "Generalize.xml"
+                       : stage == "respecialize" ? "Respecialize.xml"
+                       : stage == "cleanup"      ? "Cleanup.xml"
+                                                 : "Specialize.xml";
         auto doc = action_document(disk.read("/Windows/System32/Sysprep/ActionFiles/" + file, 4U << 20));
         auto visit = [&](auto &self, xmlNode *n) -> void {
             if (is(n, "assemblyIdentity"))
@@ -318,8 +321,11 @@ std::vector<uint8_t> rebind_sysprep_action(std::span<const uint8_t> before, cons
 void rebind_sysprep_hooks(ServicingDisk &disk, const CsiIdentity &old, const CsiIdentity &updated,
                           const std::map<S, SysprepHook> &hooks) {
     for (const auto &[stage, expected] : hooks) {
-        need(stage == "generalize" || stage == "cleanup" || stage == "specialize");
-        S name = stage == "generalize" ? "Generalize" : stage == "cleanup" ? "Cleanup" : "Specialize";
+        need(stage == "generalize" || stage == "cleanup" || stage == "specialize" || stage == "respecialize");
+        S name = stage == "generalize"     ? "Generalize"
+                 : stage == "cleanup"      ? "Cleanup"
+                 : stage == "respecialize" ? "Respecialize"
+                                           : "Specialize";
         auto before = disk.read("/Windows/System32/Sysprep/ActionFiles/" + name + ".xml", 4U << 20);
         auto next = rebind_sysprep_action(before, old, updated, expected);
         if (next != before)

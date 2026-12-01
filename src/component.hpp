@@ -300,6 +300,8 @@ std::map<std::string, HiveValue> registered_time_zone_values(std::span<const uin
 std::map<std::string, std::pair<std::string, std::string>>
 changed_controlled_publishers(std::span<const uint8_t> previous, std::span<const uint8_t> updated,
                               const CsiIdentity &old, const CbsComponent &next);
+bool only_unreferenced_strings_added(std::span<const uint8_t> previous, std::span<const uint8_t> manifest,
+                                     const CsiIdentity &old, const CbsComponent &updated);
 std::map<uint32_t, std::string> added_event_messages(std::span<const uint8_t> previous,
                                                      std::span<const uint8_t> manifest,
                                                      const CsiIdentity &old,

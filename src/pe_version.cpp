@@ -231,7 +231,12 @@ static void verify_native_arm64_image(View file, bool dll) {
     need(word(opt, 0) == 0x20b && opt.size() >= 112 && count <= (opt.size() - 112) / 8);
     // A task program may be a managed ARM64 executable (tzsync.exe 1591).
     need(!dll || count <= 14 || (!dword(opt, 112 + 14 * 8) && !dword(opt, 116 + 14 * 8)));
-    if (!dll) {
+    // A managed executable has no native entry point: the loader starts it
+    // through its CLR header.
+    const bool managed = count > 14 && dword(opt, 112 + 14 * 8) && dword(opt, 116 + 14 * 8);
+    if (!dll && managed)
+        need(!dword(opt, 16) && (word(opt, 68) == 2 || word(opt, 68) == 3));
+    else if (!dll) {
         const auto entry = dword(opt, 16);
         const auto sections = slice(file, nt + 24 + opt.size(), 40 * word(file, nt + 6));
         need(entry && !(entry % 4) && (word(opt, 68) == 2 || word(opt, 68) == 3));
@@ -280,13 +285,25 @@ void verify_setup_exports(View file, const std::set<S> &wanted, bool wow_x86) {
     need(functions && functions <= 65536 && names && names <= 65536);
     auto func = slice(at(dword(dir, 28)), 0, 4 * functions),
          table = slice(at(dword(dir, 32)), 0, 4 * names), ord = slice(at(dword(dir, 36)), 0, 2 * names);
-    std::set<S> found;
-    for (size_t i = 0; i < names; i++) {
+    auto export_name = [&](size_t i) {
         auto name = at(dword(table, 4 * i));
         name = name.first(std::min<size_t>(name.size(), 4096));
         auto end = std::find(name.begin(), name.end(), 0);
         need(end != name.end());
-        S label(name.begin(), end);
+        return S(name.begin(), end);
+    };
+    std::set<S> exact;
+    for (size_t i = 0; i < names; i++)
+        exact.insert(export_name(i));
+    std::set<S> found;
+    for (size_t i = 0; i < names; i++) {
+        S label = export_name(i);
+        // rundll32 calls the Unicode entry point NameW for "dll,Name" when
+        // there is no plain Name export (mpssvc's "cmifw.dll,unattend" runs
+        // unattendW; SensorsApi.dll exports both spellings).
+        if (!wanted.contains(label) && label.ends_with('W') && wanted.contains(label.substr(0, label.size() - 1)) &&
+            !exact.contains(label.substr(0, label.size() - 1)))
+            label.pop_back();
         if (!wanted.contains(label))
             continue;
         auto index = word(ord, 2 * i);
@@ -295,7 +312,13 @@ void verify_setup_exports(View file, const std::set<S> &wanted, bool wow_x86) {
         need(addr && !(addr >= start && addr - start < size));
         (void)at(addr, true);
     }
-    need(found == wanted);
+    if (found != wanted) {
+        S missing;
+        for (const auto &w : wanted)
+            if (!found.contains(w))
+                missing += (missing.empty() ? "" : ", ") + w;
+        throw std::runtime_error("setup export not found: " + missing);
+    }
 }
 void verify_perf_strings(View file, uint32_t lcid, const std::map<uint32_t, S> &texts,
                          bool compare_text) {

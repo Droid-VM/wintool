@@ -373,6 +373,10 @@ void RegistryTransaction::require_driver_upgrade(const CbsComponent &d) {
     if (!active)
         return;
     auto repo = folded(ascii_sz(active));
+    // The INF's Active entry is shared by every architecture: an x86 print
+    // driver (x86_dual_ntprint.inf) is staged next to the active arm64 one.
+    if (d.assembly.arch != "arm64" && repo.starts_with(d.driver_inf + "_arm64_"))
+        return;
     if (!repo.starts_with(d.driver_inf + "_" + d.assembly.arch + "_") || repo.find_first_of("/\\:") != repo.npos)
         throw std::runtime_error("active driver is not the same INF family: " + d.identity + " active " + repo);
     auto prior = edit.read(packages + repo, "Version"),
@@ -760,7 +764,9 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         S owner;
         for (auto &stem : owners) {
             stem = folded(stem);
-            if (!stem.starts_with(arch + "_") || !impl->disk.member_projects_to(stem, name, dir))
+            // A WOW module may belong to a pure x86 component (x86_...spp-client's slc.dll).
+            if (!(stem.starts_with(arch + "_") || (wow && stem.starts_with("x86_"))) ||
+                !impl->disk.member_projects_to(stem, name, dir))
                 continue;
             need(owner.empty(), "ambiguous installed external resource projection");
             owner = stem;
@@ -772,11 +778,12 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         if (raw.size() >= 4 && !memcmp(raw.data(), "DCM\1", 4))
             raw = decode_manifest(dictionary, raw);
         auto image = impl->disk.read(dir + "/" + name, 128U << 20);
+        const S owner_arch = owner.substr(0, owner.find('_'));
         // A driver's manifest may spell its directory either way (dam.sys:
         // $(runtime.system32)\drivers\).
-        if (!manifest_projects_file(raw, owner, name, dest, image, arch) &&
+        if (!manifest_projects_file(raw, owner, name, dest, image, owner_arch) &&
             !(dest == "$(runtime.drivers)\\" &&
-              manifest_projects_file(raw, owner, name, "$(runtime.system32)\\drivers\\", image, arch)))
+              manifest_projects_file(raw, owner, name, "$(runtime.system32)\\drivers\\", image, owner_arch)))
             throw std::runtime_error("external module does not match its registered manifest: " + owner +
                                      "/" + name);
         return image;
@@ -1174,6 +1181,22 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 // absent from the list in the base and the reference.
                 if (c.assembly.arch == "arm64")
                     verify_registered_mof_path(*list, mof);
+                // A WOW MOF named by neither autorecover list was never
+                // compiled (wmp.mof in the base and the reference): there are
+                // no classes to retain.
+                bool never_compiled = false;
+                if (c.assembly.arch != "arm64") {
+                    auto listed = [&](const HiveValue &l) {
+                        try {
+                            verify_inactive_mofs(l, {mof});
+                            return false;
+                        } catch (const std::runtime_error &) {
+                            return true;
+                        }
+                    };
+                    auto wow_list = sw.read("Wow6432Node\\" + cim, "Autorecover MOFs");
+                    never_compiled = !listed(*list) && !(wow_list && listed(*wow_list));
+                }
                 auto bytes = impl->disk.read(dir_path + "/" + mof, 1U << 20);
                 const bool registered = impl->disk.member_projects_to(stem, mof, dir_path) &&
                                         manifest_projects_file(xml, stem, mof, macro, bytes, c.assembly.arch);
@@ -1246,7 +1269,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                              .second,
                          "duplicate TPM provider module verification");
                     impl->disk.prove_wmi_retention(mof, bytes);
-                } else
+                } else if (!never_compiled)
                     try {
                         verify_etw_mof(bytes, maps, read_page);
                     } catch (const std::runtime_error &) {
@@ -1551,6 +1574,10 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                        memberships_only_add_services(xml, old, current, c.assembly)) {
                 // Only new services or service groups were added; the
                 // service installer creates them from the signed declaration.
+            } else if (inherited_xml_differences(xml, old, c) == std::vector<S>{"localization"} &&
+                       only_unreferenced_strings_added(xml, current, old, c)) {
+                // Only localized strings that nothing references were added
+                // (SPP-Event's grace timer texts): nothing to register.
             } else {
                 if (!(install && c.event_message_table && !c.event_providers.empty())) {
                     S which;
@@ -2053,7 +2080,11 @@ RegistryTransaction::mutable_template_security(const CbsComponent &c, const Comp
             throw std::runtime_error("mutable system template or policy differs from signed predecessor " +
                                      stem + "/" + name + ": " + what);
     };
-    require(inv.read("DerivedData\\Components\\" + stem, csi_file_reference(name)) == reg_dword(1),
+    // A same-version predecessor was staged earlier in this update and may
+    // carry recovery data (0x101, 0x201); a serviced one is plain (1).
+    const auto reference = inv.read("DerivedData\\Components\\" + stem, csi_file_reference(file.name));
+    require(reference == reg_dword(1) || (old.version == c.assembly.version &&
+                                          (reference == reg_dword(0x101) || reference == reg_dword(0x201))),
             "no store file reference");
     require(same_mutable_file(xml, old, file, changed), "declaration differs");
     require(changed || std::ranges::equal(before, bytes), "store copy differs");
@@ -2633,9 +2664,16 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 std::vector<S> names{request.name};
                 if (!folded(request.name).ends_with(".resources"))
                     names.push_back(request.name + ".Resources");
+                // A WOW component's satellites are stored as arm64.x86 or as
+                // pure x86 (JScript9.Resources is x86_ in the base image).
+                std::vector<S> arches{request.arch};
+                if (request.arch == "arm64.x86")
+                    arches.push_back("x86");
+                for (const auto &arch : arches)
                 for (const auto &name : names)
                 for (const auto &scope : scopes) {
                     auto id = request;
+                    id.arch = arch;
                     id.name = name;
                     id.language = culture;
                     id.scope = scope;

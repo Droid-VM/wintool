@@ -41,7 +41,7 @@ bool read_firewall_rule(xmlNode *n, FirewallRegistration &out) {
     static const std::set<S> supported{"action",   "active",       "binary", "desc",  "dir",
                                        "edge",     "edgedefer",    "group",  "internalname",
                                        "lport",    "name",         "profile", "protocol",
-                                       "ra4",      "ra6",          "rport",  "svc",  "ttk"};
+                                       "ra4",      "ra6",          "rport",  "svc",  "ttk",   "luauth"};
     std::map<S, S> fields;
     for (auto a = n->properties; a; a = a->next) {
         auto key = fold(reinterpret_cast<const char *>(a->name)), v = value(n, a->name);
@@ -168,6 +168,13 @@ bool read_firewall_rule(xmlNode *n, FirewallRegistration &out) {
     }
     add("Name", fields["name"]);
     add("Desc", fields["desc"]);
+    // The local user authorization list (an SDDL) follows Desc verbatim.
+    if (fields.contains("luauth")) {
+        const auto &sddl = fields.at("luauth");
+        if (sddl.size() > 1024 || !(sddl.starts_with("O:") || sddl.starts_with("D:")))
+            return false;
+        add("LUAuth", sddl);
+    }
     add("EmbedCtxt", fields["group"]);
     // Edge traversal follows the group: "Edge=TRUE|" and, for edgedefer="App"
     // (PNRP), "Defer=App|". edgedefer="None" stores nothing (DeliveryOptimization).
@@ -185,12 +192,16 @@ bool read_firewall_rule(xmlNode *n, FirewallRegistration &out) {
         else if (defer != "None")
             return false;
     }
-    // A trust tuple keyword (Wi-Fi Direct's kernel driver rules) is a version
-    // 2.27 field: "TTK2_27=WFDKmDriver|".
+    // A trust tuple keyword is stored under the field version that introduced
+    // it, as every rule of the base image shows.
     if (fields.contains("ttk")) {
-        if (!identifier(fields.at("ttk")))
+        static const std::map<S, S> versions{{"ProxSharing", "TTK"},       {"WFDPrint", "TTK2_22"},
+                                             {"WFDDisplay", "TTK2_22"},    {"WFDKmDriver", "TTK2_27"},
+                                             {"UPnP", "TTK2_27"},          {"WFDCDPSvc", "TTK2_28"}};
+        auto version = versions.find(fields.at("ttk"));
+        if (version == versions.end())
             return false;
-        add("TTK2_27", fields.at("ttk"));
+        add(version->second, fields.at("ttk"));
     }
     return out.rules.emplace(fold(fields["internalname"]), std::move(encoded)).second;
 }

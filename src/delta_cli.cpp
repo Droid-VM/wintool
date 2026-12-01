@@ -490,6 +490,13 @@ void CliLayout::normalize_tables(Bytes &image, size_t start, size_t length, cons
                         add(src + 4, dst + 2);
                 }
             }
+            // MSDelta leaves the body of the last MethodDef row untouched: the
+            // final .cctor of Appx.PackageManager.Commands.dll keeps its source
+            // tokens. Skipping the body at the highest RVA instead breaks
+            // vmconnect.exe, whose last row is not the highest.
+            uint64_t last_body = 0;
+            if (c == RVA && t == 6 && before[t])
+                last_body = get(at + (before[t] - 1) * stride + field, bytes);
             if (c != W && c != D)
                 for (size_t row = 0; row < before[t]; ++row) {
                     auto pos = at + row * stride + field;
@@ -498,7 +505,7 @@ void CliLayout::normalize_tables(Bytes &image, size_t start, size_t length, cons
                         continue;
                     int64_t next = v;
                     if (c == RVA) {
-                        if (t == 6 && mapped && visited.insert(v).second)
+                        if (t == 6 && mapped && uint64_t(v) != last_body && visited.insert(v).second)
                             map_il(image, v, locate, indices, il_budget);
                         next = rvas.map(v);
                     } else if (c < W)

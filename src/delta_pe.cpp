@@ -281,6 +281,85 @@ struct PE {
                 mark(start, std::min<uint64_t>(n, b.size() - start), 3);
         }
     }
+    // ARM64EC (machine AMD64 with CHPE metadata): the code map in the load
+    // config tells AMD64 code from ARM64 code. Returns whether it holds AMD64
+    // ranges.
+    std::vector<std::pair<uint32_t, uint32_t>> amd64_ranges;
+    bool read_arm64ec_code_map() {
+        uint32_t lc_rva = get(dirs + 80, 4), lc_size = get(dirs + 84, 4);
+        if (!lc_rva || lc_size < 0xd0)
+            return false;
+        auto lc = offset(lc_rva, 0xd0);
+        if (get(lc, 4) < 0xd0)
+            return false;
+        uint64_t va = get(lc + 0xc8, 8), base = get(opt + 24, 8);
+        if (!va)
+            return false;
+        need(va > base && va - base < get(opt + 56, 4), "invalid CHPE metadata pointer");
+        auto meta = offset(uint32_t(va - base), 12);
+        uint32_t map = get(meta + 4, 4), count = get(meta + 8, 4);
+        need(count <= 4096, "invalid ARM64EC code map");
+        auto e = offset(map, 8 * size_t(count));
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t start = get(e + 8 * i, 4), length = get(e + 8 * i + 4, 4);
+            if ((start & 3) == 2)
+                amd64_ranges.push_back({start & ~3U, (start & ~3U) + length});
+        }
+        return !amd64_ranges.empty();
+    }
+    bool amd64_at(uint32_t rva) const {
+        return std::any_of(amd64_ranges.begin(), amd64_ranges.end(),
+                           [&](const auto &r) { return rva >= r.first && rva < r.second; });
+    }
+    // MSDelta's AMD64 code transform, verified against Microsoft-serviced
+    // ARM64EC targets (mscoree.dll 1150, dpnet.dll 1591): inside AMD64 code
+    // only, REX.W "lea reg, [rip+disp32]" and E8 call displacements follow
+    // the RVA map. E9 jumps (the .hexpthk thunks) and ARM64 code are left
+    // alone.
+    void x64_code(const OffsetMap &m) {
+        uint32_t image_size = get(opt + 56, 4);
+        for (auto &s : sections) {
+            if (!(s.flags & 0x20000000U))
+                continue;
+            auto len = std::min<uint64_t>(s.size, get(s.header + 8, 4));
+            for (size_t p = s.off; len > 7 && p + 7 <= s.off + len; ++p) {
+                uint32_t rva = s.rva + uint32_t(p - s.off);
+                if (!amd64_at(rva) || (b[p] != 0x48 && b[p] != 0x4c) || b[p + 1] != 0x8d ||
+                    (b[p + 2] & 0xc7) != 0x05)
+                    continue;
+                int32_t old = std::bit_cast<int32_t>(uint32_t(get(p + 3, 4)));
+                uint32_t next = rva + 7, target = next + uint32_t(old);
+                if (target >= image_size || !extent(target).second)
+                    continue;
+                put(p + 3, 4, uint32_t(m.map(target) - m.map(next)));
+                p += 6;
+            }
+        }
+        for (auto &s : sections) {
+            if (!(s.flags & 0x20000000U))
+                continue;
+            auto len = std::min<uint64_t>(s.size, get(s.header + 8, 4));
+            if (len <= 5)
+                continue;
+            auto end = s.off + len - 5;
+            for (size_t p = s.off; p < end;) {
+                if (b[p] != 0xe8 || !amd64_at(s.rva + uint32_t(p - s.off)) ||
+                    std::any_of(hint.begin() + p, hint.begin() + p + 5, [](uint8_t x) { return x & 1; })) {
+                    ++p;
+                    continue;
+                }
+                int32_t old = std::bit_cast<int32_t>(uint32_t(get(p + 1, 4)));
+                uint32_t next = s.rva + uint32_t(p - s.off) + 5, target = next + uint32_t(old);
+                auto [pos, remain] = extent(target);
+                if (target >= image_size || !remain || hint[pos] & 1) {
+                    ++p;
+                    continue;
+                }
+                put(p + 1, 4, uint32_t(m.map(target) - m.map(next)));
+                p += 5;
+            }
+        }
+    }
     void x86_code(const OffsetMap &m) {
         uint32_t base = get(opt + 28, 4), image_size = get(opt + 56, 4);
         auto [cfg, z] = extent(get(dirs + 80, 4));
@@ -617,7 +696,9 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
     const bool identity_x64 = type == 32 && pe.wide && pe.get(pe.nt + 4, 2) == 0x8664 &&
                               std::all_of(changes.entries().begin(), changes.entries().end(),
                                           [](const auto &r) { return r.second == 0; });
-    const bool native_tables = arm || x86 || identity_x64;
+    const bool arm64ec = type == 32 && pe.wide && pe.get(pe.nt + 4, 2) == 0x8664 && !identity_x64 &&
+                         pe.read_arm64ec_code_map();
+    const bool native_tables = arm || x86 || identity_x64 || arm64ec;
     OffsetMap from;
     from.add(0, 0);
     for (auto &s : pe.sections) {
@@ -662,11 +743,14 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
             [&](uint32_t va, size_t len) { return pe.offset(va, len); }, cli_window);
     }
     for (unsigned n = 0; n < 16; ++n)
-        if (!(cli && n == 14) && n != 2 && n != 4 && n != 6 && n != 8 &&
+        // Without CLR transforms in the delta the managed metadata is copied
+        // as is (powershell_ise.exe); the target digest still decides.
+        if (n != 14 && n != 2 && n != 4 && n != 6 && n != 8 &&
             !(native_tables && (n == 0 || n == 1 || n == 3 || n == 5 || n == 9 || n == 10 || n == 11 ||
                                n == 12 || n == 13)))
-            need(!pe.get(pe.dirs + n * 8, 4) && !pe.get(pe.dirs + n * 8 + 4, 4),
-                 "PE directory requires additional transforms");
+            if (pe.get(pe.dirs + n * 8, 4) || pe.get(pe.dirs + n * 8 + 4, 4))
+                throw std::runtime_error("PE directory requires additional transforms: " + std::to_string(n) +
+                                         " (type " + std::to_string(type) + ")");
     if (native_tables) {
         pe.mark_data();
         pe.imports(changes);
@@ -680,6 +764,8 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
         pe.arm_unwind(changes);
     if (x86 && !il_only)
         pe.x86_code(changes);
+    if (arm64ec)
+        pe.x64_code(changes);
     pe.put(pe.opt + (pe.wide ? 24 : 28), pe.wide ? 8 : 4, base);
     pe.put(pe.nt + 8, 4, timestamp);
     pe.put(pe.dirs + 8 * 8, 4, gp);

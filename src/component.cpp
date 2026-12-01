@@ -233,8 +233,8 @@ bool read_event_providers(xmlNode *events, CbsComponent &out) {
                 tail.remove_prefix(5);
             else if (tail.starts_with("speech\\engines\\tts\\")) // the TTS engine (MSTTSEngine.dll)
                 tail.remove_prefix(19);
-            else if (tail.starts_with("ime\\shared\\")) // IME candidate UI (mscand20.dll)
-                tail.remove_prefix(11);
+            else if (tail.starts_with("ime\\") && tail.find('\\', 4) != std::string_view::npos) // IME subdirectories: shared, IMEJP
+                tail.remove_prefix(tail.find('\\', 4) + 1);
             else if (tail.starts_with("speech\\speechux\\")) // Speech UX (SpeechUX.dll)
                 tail.remove_prefix(16);
             return safe(S(tail));
@@ -1805,9 +1805,17 @@ bool read_transform(xmlNode *n, std::map<S, uint32_t> &result) {
     for (auto c = n->children; c; c = c->next) {
         if (c->type == XML_TEXT_NODE && xmlIsBlankNode(c))
             continue;
-        if (!is(c, asm3, "TransformInvoke") || !only_attrs(c, {"Plugin"}) || c->children ||
+        if (!is(c, asm3, "TransformInvoke") || !only_attrs(c, {"Plugin", "FromSettingsVersion"}) ||
             !service_name(attr(c, "Plugin")))
             return false;
+        // Plugin parameters (WpnDataTransformer's MMFLocation, RegKey and
+        // RegValue) only matter when the plugin runs.
+        for (auto p = c->children; p; p = p->next) {
+            if (p->type == XML_TEXT_NODE && xmlIsBlankNode(p))
+                continue;
+            if (!is(p, asm3, "Param") || !only_attrs(p, {"Name", "Value"}) || p->children)
+                return false;
+        }
     }
     S name = attr(n, "Id"), ver = attr(n, "SettingsVersion");
     uint32_t num = 0;
@@ -2699,6 +2707,43 @@ std::map<S, std::pair<S, S>> changed_controlled_publishers(std::span<const uint8
                  alias_hash(unique(b, asm3, name.c_str()), updated.assembly),
              "inherited declaration changed beyond the generated publisher identity");
     return changes;
+}
+// The new version only adds localized strings that nothing in the manifest
+// references (SPP-Event 1591: grace timer texts compiled into sppsvc.exe's own
+// message table). Unreferenced strings register nothing; after removing them
+// the localization must equal the signed predecessor's.
+bool only_unreferenced_strings_added(std::span<const uint8_t> previous, std::span<const uint8_t> manifest,
+                                     const CsiIdentity &old, const CbsComponent &updated) {
+    auto before = document(previous, true), after = document(manifest, true);
+    auto a = xmlDocGetRootElement(before.get()), b = xmlDocGetRootElement(after.get());
+    if (reference_identity(unique(a, asm3, "assemblyIdentity")).store_name() != old.store_name() ||
+        reference_identity(unique(b, asm3, "assemblyIdentity")).store_name() != updated.identity)
+        return false;
+    auto table = [&](xmlNode *root) {
+        return unique(unique(unique(root, asm3, "localization"), asm3, "resources"), asm3, "stringTable");
+    };
+    std::set<S> prior;
+    for (auto n = xmlFirstElementChild(table(a)); n; n = xmlNextElementSibling(n))
+        if (is(n, asm3, "string"))
+            prior.insert(attr(n, "id"));
+    const S text(manifest.begin(), manifest.end());
+    std::vector<xmlNode *> added;
+    for (auto n = xmlFirstElementChild(table(b)); n; n = xmlNextElementSibling(n)) {
+        if (!is(n, asm3, "string") || prior.contains(attr(n, "id")))
+            continue;
+        if (attr(n, "id").empty() || text.find("$(string." + attr(n, "id") + ")") != S::npos ||
+            added.size() >= 256)
+            return false;
+        added.push_back(n);
+    }
+    if (added.empty())
+        return false;
+    for (auto n : added) {
+        xmlUnlinkNode(n);
+        xmlFreeNode(n);
+    }
+    return alias_hash(unique(a, asm3, "localization"), old) ==
+           alias_hash(unique(b, asm3, "localization"), updated.assembly);
 }
 std::map<uint32_t, S> added_event_messages(std::span<const uint8_t> previous,
                                            std::span<const uint8_t> manifest, const CsiIdentity &old,
@@ -3636,7 +3681,7 @@ std::optional<WcmContract> installed_wcm_contract(std::span<const uint8_t> manif
 namespace {
 bool read_sysprep_registry(xmlNode *n, CbsComponent &c) {
     if (!is(n, asm3, "imaging") || !only_attrs(n, {}) || xmlChildElementCount(n) != 1 ||
-        (c.assembly.arch != "arm64" && c.assembly.arch != "arm64.x86") ||
+        (c.assembly.arch != "arm64" && c.assembly.arch != "arm64.x86" && c.assembly.arch != "x86") ||
         lower(c.assembly.scope) != "nonsxs" || c.assembly.token != "31bf3856ad364e35" ||
         c.sysprep_registry)
         return false;
@@ -3886,7 +3931,7 @@ bool read_sysprep_hooks(xmlNode *node, CbsComponent &c) {
         // (AppxSysprep: sysprepValidate before its sysprepModule).
         const bool validated = !pair && unique(pr, asm3, "sysprepValidate", false);
         if (!is(pr, asm3, "sysprepProvider") || !only_attrs(pr, {"stage"}) ||
-            (!pair && stage != "generalize" && stage != "cleanup") ||
+            (!pair && stage != "generalize" && stage != "cleanup" && stage != "respecialize") ||
             xmlChildElementCount(pr) != (pair ? 3U : validated ? 3U : 2U))
             return false;
         auto order = unique(pr, asm3, "sysprepOrder", false);
@@ -3914,7 +3959,9 @@ bool read_sysprep_hooks(xmlNode *node, CbsComponent &c) {
                 return false;
             SysprepModule entry{attr(n, "moduleName"), attr(n, "methodName"), attr(n, "moduleType"), validate};
             if (!service_name(entry.method) || (!validate && !modes.insert(entry.mode).second) ||
-                (pair ? entry.mode != "offline" && entry.mode != "online"
+                // A specialize pair: offline and online, or offline next to an
+                // untyped module (PnPSysprep, SysSetup).
+                (pair ? entry.mode != "offline" && entry.mode != "online" && !entry.mode.empty()
                       : xmlHasProp(n, BAD_CAST "moduleType") != nullptr))
                 return false;
             S leaf = lower(entry.module);
@@ -4891,7 +4938,9 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                     (!xmlHasProp(k, BAD_CAST "mapDesiredAccessToMaxAllowedAccess") ||
                      lower(attr(k, "mapDesiredAccessToMaxAllowedAccess")) == "false") &&
                     attr(k, "perUserVirtualization") == "DisableRecurse" &&
-                    lower(attr(k, "keyName")).starts_with("hkey_local_machine\\software\\");
+                    // SYSTEM\CurrentControlSet\Policies carries the flags too (base, reference).
+                    (lower(attr(k, "keyName")).starts_with("hkey_local_machine\\software\\") ||
+                     lower(attr(k, "keyName")).starts_with("hkey_local_machine\\system\\"));
                 bool owned = only_attrs(k, {"keyName", "owner"}) && attr(k, "owner") == "true" &&
                              lower(attr(k, "keyName")).starts_with("hkey_local_machine\\") &&
                              xmlChildElementCount(k) == 1 &&
@@ -5115,7 +5164,7 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                                   out.assembly.arch == "msil") &&
                                  !attr(f, "destinationPath").empty() && plain_leaf(attr(f, "name")) &&
                                  only_attrs(f, {"name", "destinationPath", "sourceName", "sourcePath",
-                                                "importPath", "writeableType"});
+                                                "importPath", "writeableType", "attributes"});
         if ((!system_data && !only_attrs(f, {"name", "destinationPath", "sourceName", "sourcePath",
                                              "importPath", "compress", "attributes"})) ||
             (!attr(f, "compress").empty() && attr(f, "compress") != "false"))
@@ -5667,9 +5716,13 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
             // A service executable too (SPP-Event publishes from sppsvc.exe).
             return service_name(rel) && (rel.ends_with(".dll") || rel.ends_with(".cpl") || rel.ends_with(".exe"));
         }();
+        // Own Analytic channels, possibly next to imported system channels
+        // (SPP-Event: Application imported, Security-SPP/Perf on sppsvc.exe).
         bool native_analytic = external && native_module && !p.channels.empty() &&
                                std::all_of(p.channels.begin(), p.channels.end(),
-                                           [](const auto &ch) { return !ch.imported && ch.type == 2; });
+                                           [](const auto &ch) { return ch.imported || ch.type == 2; }) &&
+                               std::any_of(p.channels.begin(), p.channels.end(),
+                                           [](const auto &ch) { return !ch.imported; });
         auto channel_less_native = external && p.channels.empty() && native_module;
         // A shared message DLL may define an operational channel and import
         // system channels from other publishers. Bind to its actual native
@@ -5702,6 +5755,11 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
             out.inherited_xml["instrumentation"] =
                 alias_hash(unique(root, asm3, "instrumentation"), out.assembly);
         }
+        // A WOW copy that repeats the native publisher (native contract) registers
+        // nothing itself: the native winner's declaration is verified instead
+        // (timezone-sync's tzsyncres.dll).
+        if (out.assembly.arch == "arm64.x86" && out.native_contracts.contains("instrumentation"))
+            continue;
         if (external
                 ? (!external_allowed && !native_analytic && !channel_less_native && !mixed_native && !own_native &&
                    !external_driver)

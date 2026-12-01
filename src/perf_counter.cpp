@@ -141,8 +141,11 @@ bool counter_block(xmlNode *set, PerfSet &s, bool user_mode, std::map<uint32_t, 
             !attrs(n, {"description", "descriptionID", "id", "type", "nameID", "name", "symbol", "uri",
                        "detailLevel", "field", "struct", "baseID", "defaultScale", "aggregate"}) ||
             !label(attr(n, "uri")) ||
-            // Only the default aggregation (PERF_AGGREGATE_UNDEFINED) is written.
-            (xmlHasProp(n, BAD_CAST "aggregate") && attr(n, "aggregate") != "undefined") ||
+            // PERF_AGGREGATE_*: undefined 0, sum 1, avg 2, min 3, max 4
+            // (umpoext.dll's Power Meter counters in the installed block).
+            (xmlHasProp(n, BAD_CAST "aggregate") && attr(n, "aggregate") != "undefined" &&
+             attr(n, "aggregate") != "sum" && attr(n, "aggregate") != "avg" && attr(n, "aggregate") != "min" &&
+             attr(n, "aggregate") != "max") ||
             (attr(n, "detailLevel") != "standard" && attr(n, "detailLevel") != "advanced"))
             return false;
         uint32_t attributes = 0;
@@ -165,7 +168,7 @@ bool counter_block(xmlNode *set, PerfSet &s, bool user_mode, std::map<uint32_t, 
             uint32_t flag =
                 kind == "reference"                                                               ? 1u
                 : kind == "noDisplay"                                                             ? 2u
-                : kind == "displayAsReal" && !user_mode && attr(n, "type") == "perf_average_bulk" ? 8u
+                : kind == "displayAsReal" && attr(n, "type") == "perf_average_bulk" ? 8u
                                                                                                   : 0u;
             if (!tag(a, "counterAttribute") || !attrs(a, {"name"}) || xmlChildElementCount(a) || !flag ||
                 (attributes & flag))
@@ -173,8 +176,10 @@ bool counter_block(xmlNode *set, PerfSet &s, bool user_mode, std::map<uint32_t, 
             attributes |= flag;
         }
         // Kernel providers may mark a counter by reference too (fvevol.sys).
+        // A user-mode bulk average may be displayed as real (umpoext.dll).
         if (list && (user_mode ? (!(attributes & 1) &&
-                                  !(attributes == 2 && attr(n, "type") == "perf_average_base"))
+                                  !(attributes == 2 && attr(n, "type") == "perf_average_base") &&
+                                  !(attributes == 8 && attr(n, "type") == "perf_average_bulk"))
                                : !((attributes == 9 && attr(n, "type") == "perf_average_bulk") ||
                                    (attributes == 2 && attr(n, "type") == "perf_average_base") ||
                                    attributes == 1)))
@@ -211,9 +216,16 @@ bool counter_block(xmlNode *set, PerfSet &s, bool user_mode, std::map<uint32_t, 
             if (ec != std::errc{} || p != value.data() + value.size())
                 return false;
         }
+        const auto aggregate = attr(n, "aggregate");
+        const uint32_t aggregation = !xmlHasProp(n, BAD_CAST "aggregate") ? (s.instance_type == 6 ? 1U : 0U)
+                                     : aggregate == "sum"                 ? 1U
+                                     : aggregate == "avg"                 ? 2U
+                                     : aggregate == "min"                 ? 3U
+                                     : aggregate == "max"                 ? 4U
+                                                                          : 0U;
         for (auto val : {id, type->second, attributes, 0U,
                          attr(n, "detailLevel") == "advanced" ? 200U : 100U, uint32_t(scale), name, desc,
-                         s.instance_type == 6 ? 1U : 0U, base, UINT32_MAX, UINT32_MAX, UINT32_MAX, 0U})
+                         aggregation, base, UINT32_MAX, UINT32_MAX, UINT32_MAX, 0U})
             dw(s.block, val);
     }
     for (auto [base, type] : bases)
@@ -236,7 +248,9 @@ bool read_perf_providers(xmlNode *group, std::vector<PerfProvider> &out) {
     // same _V2Providers form (checked against the installed CounterBlock).
     // Schema 1.1 (smbdirect.sys) numbers its resources the same way as 1.0.
     if (!tag(group, "counters") || !attrs(group, {"schemaVersion"}) ||
+        // Without schemaVersion (azman) the resources are numbered as in 1.0.
         (attr(group, "schemaVersion") != "2.0" && attr(group, "schemaVersion") != "1.0" &&
+         xmlHasProp(group, BAD_CAST "schemaVersion") &&
          attr(group, "schemaVersion") != "1.1") ||
         !out.empty())
         return false;

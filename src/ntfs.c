@@ -1038,7 +1038,8 @@ int wt_replace_sysprep(const char *stage,const void *before, size_t old_size, co
     }
     const char *path = !strcmp(stage,"Specialize")?"/Windows/System32/Sysprep/ActionFiles/Specialize.xml":
                        !strcmp(stage,"Generalize")?"/Windows/System32/Sysprep/ActionFiles/Generalize.xml":
-                       !strcmp(stage,"Cleanup")?"/Windows/System32/Sysprep/ActionFiles/Cleanup.xml":NULL;
+                       !strcmp(stage,"Cleanup")?"/Windows/System32/Sysprep/ActionFiles/Cleanup.xml":
+                       !strcmp(stage,"Respecialize")?"/Windows/System32/Sysprep/ActionFiles/Respecialize.xml":NULL;
     if(!path){errno=EINVAL;return -1;}
     return wt_replace_checked_file(path,before,old_size,after,new_size);
 }

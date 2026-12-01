@@ -361,6 +361,14 @@ static B descriptor(S text, bool registry, std::span<const uint8_t> original, bo
         need(fields.emplace(key, text.substr(start, pos - start)).second, "duplicate SDDL section");
     }
     bool inherit = registry || ((service || directory) && !original.empty());
+    // A protected file DACL without owner and group (IAS dnary.xsd:
+    // "D:P(...)") is written by TrustedInstaller, running as SYSTEM: the
+    // reference stores O:SY G:SY.
+    if (!inherit && !fields.contains('O') && !fields.contains('G') && fields.contains('D') &&
+        fields['D'].starts_with("P")) {
+        fields['O'] = "SY";
+        fields['G'] = "SY";
+    }
     if (!inherit)
         need(fields.contains('O') && fields.contains('G') && fields.contains('D'),
              "file SDDL requires owner, group and DACL");
