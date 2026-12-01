@@ -1,4 +1,5 @@
 #include "cbs.hpp"
+#include "hive_edit.hpp"
 #include "psf.hpp"
 #include "update_metadata.hpp"
 #include <openssl/evp.h>
@@ -309,6 +310,58 @@ std::map<std::string, std::string> verify_registered_components(const CbsReader 
                  !memcmp(digest.data(), hash.get(), 32),
              "installed component manifest differs from COMPONENTS hive");
         parsed.verified.insert(checked);
+    }
+    need(result.size() == identities.size(), "referenced assembly missing from COMPONENTS hive");
+    return result;
+}
+// The same checks against an already parsed COMPONENTS hive: a registry
+// transaction holds one, and re-parsing the hive for every referenced
+// assembly dominated large packages. Manifests verified once are not hashed
+// again (they are immutable store files).
+std::map<std::string, std::string> verify_registered_components(const HiveEdit &components,
+                                                                const CbsReader &read,
+                                                                const std::set<std::string> &identities,
+                                                                std::span<const uint8_t> dictionary) {
+    static std::set<std::string> verified;
+    std::map<std::string, std::string> result;
+    for (const auto &key : identities) {
+        std::string full = key;
+        for (char &c : full)
+            if (c >= 'A' && c <= 'Z')
+                c += 32;
+        if (full.size() < 17 || full[full.size() - 17] != '_' ||
+            full.find_first_not_of("0123456789abcdef", full.size() - 16) != full.npos)
+            continue;
+        const std::string path = "DerivedData\\Components\\" + full;
+        if (!components.has_key(path))
+            continue;
+        result.emplace(key, full);
+        auto names = components.values(path);
+        need(names.size() <= 100000, "excessive component owner table");
+        unsigned owners = 0;
+        for (const auto &name : names) {
+            if (!name.starts_with("c!"))
+                continue;
+            need(bool(components.read("CanonicalData\\Deployments\\" + name.substr(2), "appid")),
+                 "orphaned component deployment owner");
+            ++owners;
+        }
+        need(owners > 0, "component has no canonical deployment owner");
+        auto hash = components.read(path, "S256H");
+        need(bool(hash), "missing installed component manifest hash");
+        need(hash->type == 3 && hash->bytes.size() == 32, "invalid installed component manifest hash");
+        const std::string checked = full + ":" + std::string(hash->bytes.begin(), hash->bytes.end());
+        if (verified.contains(checked))
+            continue;
+        auto data = read("/Windows/WinSxS/Manifests/" + full + ".manifest");
+        if (data.size() > 4 && !memcmp(data.data(), "DCM\1", 4))
+            data = decode_manifest(dictionary, data);
+        std::array<uint8_t, 32> digest;
+        unsigned n = 0;
+        need(EVP_Digest(data.data(), data.size(), digest.data(), &n, EVP_sha256(), nullptr) && n == 32 &&
+                 !memcmp(digest.data(), hash->bytes.data(), 32),
+             "installed component manifest differs from COMPONENTS hive");
+        verified.insert(checked);
     }
     need(result.size() == identities.size(), "referenced assembly missing from COMPONENTS hive");
     return result;

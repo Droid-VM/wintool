@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <linux/fs.h>
@@ -282,6 +283,34 @@ int wt_visit_entries(const char *path, int dirs, int (*visit)(const char *, void
 
 // Materialize the file, then project the *same inode* into the live namespace.
 // Caller owns a private transaction; any failure invalidates the entire layer.
+// WinSxS component directories created through projection_dir, in order.
+// The C++ basis search keeps a cached WinSxS listing and appends these
+// instead of enumerating the whole store again for every file.
+static char **sxs_created;
+static size_t sxs_created_count, sxs_created_cap;
+static int sxs_created_lost;
+static void note_sxs_dir(const char *name) {
+    if (sxs_created_count == sxs_created_cap) {
+        size_t cap = sxs_created_cap ? sxs_created_cap * 2 : 256;
+        char **grown = realloc(sxs_created, cap * sizeof *grown);
+        if (!grown)
+        {
+            sxs_created_lost = 1; // the C++ cache then enumerates the store again
+            return;
+        }
+        sxs_created = grown;
+        sxs_created_cap = cap;
+    }
+    char *copy = strdup(name);
+    if (copy)
+        sxs_created[sxs_created_count++] = copy;
+    else
+        sxs_created_lost = 1;
+}
+size_t wt_sxs_created(const char *const **names) {
+    *names = (const char *const *)sxs_created;
+    return sxs_created_lost ? (size_t)-1 : sxs_created_count;
+}
 static ntfs_inode *projection_dir(ntfs_volume *v, const char *path, int create) {
     ntfs_inode *cur = ntfs_inode_open(v, FILE_root);
     if (!cur || !path || *path != '/') {
@@ -307,6 +336,8 @@ static ntfs_inode *projection_dir(ntfs_volume *v, const char *path, int create) 
             int l = ntfs_mbstoucs(part, &u);
             if (l > 0 && l <= 255)
                 next = ntfs_create(cur, cur->security_id, u, (u8)l, S_IFDIR);
+            if (next && s - path == 16 && !strncasecmp(path, "/Windows/WinSxS/", 16))
+                note_sxs_dir(part);
             free(u);
         }
         if (!next) {

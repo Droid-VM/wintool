@@ -520,6 +520,48 @@ Bytes read_disk_basis(int fd, const std::string &path) {
         throw std::runtime_error("expected absolute path inside Windows partition");
     return on_readonly_disk(fd, [&] { return file_from_windows(path.c_str(), psfx::max_file); });
 }
+extern "C" size_t wt_sxs_created(const char *const **names);
+// The WinSxS directory names of the current target volume. Enumerating the
+// whole store for every basis lookup dominated large packages; the listing is
+// cached per volume and extended with the component directories created
+// since (an extra name after a rolled-back transaction only fails to open).
+static const std::set<std::string> &sxs_listing() {
+    static struct {
+        const Disk *disk = nullptr;
+        uint64_t start = 0;
+        std::array<uint8_t, 16> disk_id{}, os_id{};
+        std::set<std::string> names;
+        size_t consumed = 0;
+    } cache;
+    const char *const *created = nullptr;
+    const size_t count = wt_sxs_created(&created);
+    const bool same = target && cache.disk == &target->windows.disk && cache.start == target->windows.start &&
+                      cache.disk_id == target->disk_id && cache.os_id == target->os_id &&
+                      count != size_t(-1) && count >= cache.consumed;
+    if (!same) {
+        std::set<std::string> names;
+        auto add = +[](const char *name, void *p) {
+            static_cast<std::set<std::string> *>(p)->insert(name);
+            return 0;
+        };
+        if (wt_visit_entries("/Windows/WinSxS", 1, add, &names))
+            throw std::runtime_error("cannot enumerate Windows component store");
+        cache.disk = target ? &target->windows.disk : nullptr;
+        cache.start = target ? target->windows.start : 0;
+        if (target) {
+            cache.disk_id = target->disk_id;
+            cache.os_id = target->os_id;
+        }
+        cache.names = std::move(names);
+        cache.consumed = count == size_t(-1) ? 0 : count;
+        if (count == size_t(-1))
+            cache.disk = nullptr; // names were lost: enumerate again next time
+        return cache.names;
+    }
+    for (; cache.consumed < count; ++cache.consumed)
+        cache.names.insert(created[cache.consumed]);
+    return cache.names;
+}
 static Bytes current_store_basis(const std::string &label, std::span<const uint8_t> hash) {
     auto slash = label.find('/');
     auto identity = label.substr(0, slash), file = label.substr(slash + 3);
@@ -559,11 +601,11 @@ static Bytes current_store_basis(const std::string &label, std::span<const uint8
             return -1;
         }
     };
-    auto rc = wt_visit_entries("/Windows/WinSxS", 1, names, &query);
+    for (const auto &name : sxs_listing())
+        if (names(name.c_str(), &query))
+            break;
     if (query.error)
         std::rethrow_exception(query.error);
-    if (rc)
-        throw std::runtime_error("cannot enumerate Windows component store");
     size_t scanned = 0;
     auto match = [&](const std::string &path, Bytes &result) {
         void *ptr = nullptr;

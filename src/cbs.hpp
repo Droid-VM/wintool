@@ -28,6 +28,10 @@ Json::Value select_package_content(PackageMetadata &metadata, const CbsPackages 
                                    const std::string &root, bool install, const CbsOwners &owners);
 bool verify_cbs_package_metadata(const std::string &identity, const std::vector<uint8_t> &mum,
                                  const std::vector<uint8_t> &catalog);
+class HiveEdit;
+std::map<std::string, std::string> verify_registered_components(const HiveEdit &components, const CbsReader &read,
+                                                                const std::set<std::string> &identities,
+                                                                std::span<const uint8_t> dictionary);
 std::map<std::string, std::string> verify_registered_components(const CbsReader &read,
                                                                 const std::set<std::string> &identities,
                                                                 std::span<const uint8_t> dictionary);

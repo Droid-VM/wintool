@@ -582,7 +582,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             auto dir = (driver ? "/Windows/System32/drivers/" : "/Windows/System32/") + lang;
             need(!stem.empty() && impl->disk.member_projects_to(stem, mui, dir),
                  "missing registered localized module projection");
-            verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); },
+            verify_registered_components(impl->state("COMPONENTS").edit, [&](const S &p) { return impl->disk.read(p, 256U << 20); },
                                          {stem}, dictionary);
             auto raw = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
             if (raw.size() >= 4 && !memcmp(raw.data(), "DCM\1", 4))
@@ -648,7 +648,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             if (prior_stem.empty())
                 throw std::runtime_error("WOW-only component predecessor is not registered: " +
                                          prior.store_name() + " (winner '" + prior.version + "')");
-            verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); },
+            verify_registered_components(impl->state("COMPONENTS").edit, [&](const S &p) { return impl->disk.read(p, 256U << 20); },
                                          {prior_stem}, dictionary);
             auto prior_manifest =
                 impl->disk.read("/Windows/WinSxS/Manifests/" + prior_stem + ".manifest", 32U << 20);
@@ -668,7 +668,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             // the WOW component keeps its predecessor's registration.
             native_peer.version = ascii_sz(sw.read(branch, ""));
             auto stem = native_peer.store_name();
-            verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
+            verify_registered_components(impl->state("COMPONENTS").edit, [&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
                                          dictionary);
             auto manifest = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
             if (manifest.size() >= 4 && !memcmp(manifest.data(), "DCM\1", 4))
@@ -692,7 +692,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                  sw.read(branch, native_peer.version) == HiveValue{3, {1}},
              "missing corresponding native component winner");
         auto stem = native_peer.store_name();
-        verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
+        verify_registered_components(impl->state("COMPONENTS").edit, [&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
                                      dictionary);
         native_manifest = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
         if (native_manifest.size() >= 4 && !memcmp(native_manifest.data(), "DCM\1", 4))
@@ -775,7 +775,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         }
         if (owner.empty())
             throw std::runtime_error("external resource has no installed native projection: " + dir + "/" + name);
-        verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); }, {owner},
+        verify_registered_components(impl->state("COMPONENTS").edit, [&](const S &p) { return impl->disk.read(p, 256U << 20); }, {owner},
                                      dictionary);
         auto raw = impl->disk.read("/Windows/WinSxS/Manifests/" + owner + ".manifest", 32U << 20);
         if (raw.size() >= 4 && !memcmp(raw.data(), "DCM\1", 4))
@@ -812,7 +812,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                (dest == "$(runtime.system32)\\" &&
                 (c.inherited_xml.contains("unattendActions") || !c.sysprep_hooks.empty())))) ||
                  (c.assembly.arch == "arm64.x86" && dest == "$(runtime.system32)\\" &&
-                  c.wow_setup_launchers.contains(name) && !c.sysprep_hooks.empty()),
+                  c.wow_setup_launchers.contains(name) &&
+                  (!c.sysprep_hooks.empty() || c.inherited_xml.contains("unattendActions"))),
              "external Setup callback has the wrong resource location");
         verify_setup_exports(external.at(name), exports, c.assembly.arch == "arm64.x86");
     }
@@ -900,7 +901,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             }
         }
         const auto stem = old.store_name();
-        verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
+        verify_registered_components(impl->state("COMPONENTS").edit, [&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
                                      dictionary);
         auto xml = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
         if (xml.size() >= 4 && !memcmp(xml.data(), "DCM\1", 4))
@@ -1723,7 +1724,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                     }
                 }
             }
-            verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); },
+            verify_registered_components(impl->state("COMPONENTS").edit, [&](const S &p) { return impl->disk.read(p, 256U << 20); },
                                          resources, dictionary);
         }
         if (install && (!c.network_protocols.empty() || !c.network_filters.empty())) {
@@ -1824,7 +1825,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             need(sw.read(root, id.version) == HiveValue{3, {1}}, "unregistered policy winner");
         }
         const auto stem = id.store_name();
-        verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
+        verify_registered_components(impl->state("COMPONENTS").edit, [&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
                                      dictionary);
         auto manifest = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
         if (manifest.size() >= 4 && !memcmp(manifest.data(), "DCM\1", 4))
@@ -1849,7 +1850,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             auto old = c.assembly;
             old.version = it->second;
             auto stem = old.store_name();
-            verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); },
+            verify_registered_components(impl->state("COMPONENTS").edit, [&](const S &p) { return impl->disk.read(p, 256U << 20); },
                                          {stem}, dictionary);
             auto manifest =
                 impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
@@ -2083,7 +2084,7 @@ RegistryTransaction::mutable_template_security(const CbsComponent &c, const Comp
     if (old.version == c.assembly.version)
         changed = false;
     auto stem = old.store_name(), name = folded(file.name);
-    verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
+    verify_registered_components(impl->state("COMPONENTS").edit, [&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
                                  dictionary);
     auto xml = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
     if (xml.size() >= 4 && !memcmp(xml.data(), "DCM\1", 4))
@@ -2139,7 +2140,7 @@ void RegistryTransaction::verify_carried_recovery_file(const CbsComponent &c, co
         throw std::runtime_error("unchanged boot file has no plain predecessor file record: " + stem + "/" +
                                  file.name + " (" + detail + ")");
     }
-    verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
+    verify_registered_components(impl->state("COMPONENTS").edit, [&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
                                  dictionary);
     auto raw = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
     if (raw.size() >= 4 && !memcmp(raw.data(), "DCM\1", 4))
@@ -2295,7 +2296,7 @@ std::set<S> RegistryTransaction::foreign_driver_keys(const CbsComponent &c,
         }
         need(!old.version.empty(), "competing PnP resource has no registered predecessor");
         auto stem = old.store_name();
-        verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
+        verify_registered_components(impl->state("COMPONENTS").edit, [&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
                                      dictionary);
         auto previous = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
         auto decoded = [&](const Bytes &b) {
@@ -2429,7 +2430,7 @@ bool RegistryTransaction::prepare_media_consumer(const CbsComponent &c,
         auto old = c.assembly;
         old.version = known->second;
         const auto stem = old.store_name();
-        verify_registered_components([&](const S &path) { return impl->disk.read(path, 256U << 20); },
+        verify_registered_components(impl->state("COMPONENTS").edit, [&](const S &path) { return impl->disk.read(path, 256U << 20); },
                                      {stem}, dictionary);
         auto xml = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
         auto unpack = [&](const Bytes &b) {
@@ -2480,7 +2481,7 @@ void RegistryTransaction::prepare_included_media(const CbsComponent &c,
     auto id = c.assembly;
     id.version = prior->second;
     const auto stem = id.store_name();
-    verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
+    verify_registered_components(impl->state("COMPONENTS").edit, [&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
                                  dictionary);
     auto xml = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
     if (xml.size() >= 4 && !memcmp(xml.data(), "DCM\1", 4))
@@ -2597,7 +2598,7 @@ void RegistryTransaction::prepare_included_media(const CbsComponent &c,
                          .edit.has_key(index + "\\" + id.family_name() + "\\v!" + id.version),
                  "missing registered localized media winner");
             auto source = id.store_name();
-            verify_registered_components(
+            verify_registered_components(impl->state("COMPONENTS").edit,
                 [&](const S &path) { return impl->disk.read(path, 256U << 20); }, {source}, dictionary);
             auto manifest =
                 impl->disk.read("/Windows/WinSxS/Manifests/" + source + ".manifest", 32U << 20);
@@ -2721,7 +2722,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
         }
     }
     if (!localized.empty())
-        verify_registered_components([&](const S &path) { return impl->disk.read(path, 256U << 20); },
+        verify_registered_components(impl->state("COMPONENTS").edit, [&](const S &path) { return impl->disk.read(path, 256U << 20); },
                                      localized, dictionary);
     if (!c.transform_versions.empty()) {
         auto prior = impl->previous_winners.find(c.identity);
@@ -2730,7 +2731,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
         auto old = c.assembly;
         old.version = prior->second;
         auto stem = old.store_name();
-        verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
+        verify_registered_components(impl->state("COMPONENTS").edit, [&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
                                      dictionary);
         auto manifest = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
         if (manifest.size() >= 4 && !memcmp(manifest.data(), "DCM\1", 4))
@@ -2988,7 +2989,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                     auto prior = c.assembly;
                     prior.version = winner->second;
                     auto stem = prior.store_name();
-                    verify_registered_components(
+                    verify_registered_components(impl->state("COMPONENTS").edit,
                         [&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem}, dictionary);
                     auto old =
                         impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
@@ -3016,7 +3017,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                     auto prior = c.assembly;
                     prior.version = winner->second;
                     auto stem = prior.store_name();
-                    verify_registered_components(
+                    verify_registered_components(impl->state("COMPONENTS").edit,
                         [&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem}, dictionary);
                     auto old = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
                     if (old.size() >= 4 && !memcmp(old.data(), "DCM\1", 4))
@@ -3217,7 +3218,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             auto old = id;
             old.version = version;
             auto stem = old.store_name();
-            verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); },
+            verify_registered_components(impl->state("COMPONENTS").edit, [&](const S &p) { return impl->disk.read(p, 256U << 20); },
                                          {stem}, dictionary);
             auto raw = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
             if (raw.size() >= 4 && !memcmp(raw.data(), "DCM\1", 4))
@@ -3420,7 +3421,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                                         version + "_none_") &&
                          native.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789.-_") == S::npos,
                      "wrong WCM engine identity");
-                verify_registered_components([&](const S &k) { return impl->disk.read(k, 256U << 20); },
+                verify_registered_components(impl->state("COMPONENTS").edit, [&](const S &k) { return impl->disk.read(k, 256U << 20); },
                                              {native}, dictionary);
                 auto man =
                     impl->disk.read("/Windows/WinSxS/Manifests/" + native + ".manifest", 32U << 20);
@@ -3822,7 +3823,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
         old.version = prior->second;
         if (old.version != c.assembly.version) {
             const auto stem = old.store_name();
-            verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
+            verify_registered_components(impl->state("COMPONENTS").edit, [&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
                                          dictionary);
             auto xml = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
             if (xml.size() >= 4 && !memcmp(xml.data(), "DCM\1", 4))
