@@ -21,6 +21,14 @@ S expand(S s, const std::map<S, S> &values) {
         auto end = s.find(')', p);
         need(end != s.npos, "incomplete CBS registry macro");
         auto it = values.find(lower(s.substr(p + 2, end - p - 2)));
+        // A build-time macro left in the data ("@{$(build.PackageMoniker)?ms-
+        // resource://...}", SmartActionPlatform) is stored verbatim, as in the
+        // base and the Microsoft-serviced image.
+        if (it == values.end() && lower(s.substr(p, 8)) == "$(build." &&
+            s.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", p + 8) == end) {
+            p = end + 1;
+            continue;
+        }
         if (it == values.end())
             throw std::runtime_error("unsupported CBS registry macro: " + s.substr(p, end - p + 1));
         need(s.size() + it->second.size() <= 16U << 20, "expanded registry data too large");

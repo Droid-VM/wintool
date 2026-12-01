@@ -1223,6 +1223,7 @@ void encode_trigger(xmlNode *x, JobBlob &o) {
                            : k == "BootTrigger"           ? 0xffff
                            : k == "IdleTrigger"           ? 0xeeee
                            : k == "WnfStateChangeTrigger" ? 0x6666
+                           : k == "RegistrationTrigger"   ? 0x8888
                            : schedule                     ? 0xdddd
                                                           : 0;
     need(magic && is(x, k.c_str()), "unmodelled task trigger");
@@ -1242,14 +1243,36 @@ void encode_trigger(xmlNode *x, JobBlob &o) {
         if (k == "TimeTrigger") {
             o.u32(0, 0);
             o.u32(0, 0);
+            o.u32(0, 0);
+        } else if (auto month = one(x, "ScheduleByMonth", false)) {
+            // By days of month: type 3, a day bitmask, a month bitmask.
+            auto days = one(month, "DaysOfMonth", false), months = one(month, "Months", false);
+            need(days && months && xmlChildElementCount(month) == 2, "unmodelled monthly schedule");
+            uint32_t day_mask = 0;
+            for (auto d = xmlFirstElementChild(days); d; d = xmlNextElementSibling(d)) {
+                need(is(d, "Day"), "unmodelled monthly schedule day");
+                day_mask |= 1u << (numeric(string(xmlNodeGetContent(d)), 31) - 1);
+            }
+            static const char *names[] = {"January", "February", "March",     "April",   "May",      "June",
+                                          "July",    "August",   "September", "October", "November", "December"};
+            unsigned month_mask = 0;
+            for (auto m = xmlFirstElementChild(months); m; m = xmlNextElementSibling(m)) {
+                auto it = std::find_if(std::begin(names), std::end(names), [&](const char *n) { return is(m, n); });
+                need(it != std::end(names) && !xmlFirstElementChild(m), "unmodelled monthly schedule month");
+                month_mask |= 1u << (it - std::begin(names));
+            }
+            o.u32(3, 0);
+            o.u32(day_mask, 0);
+            o.u16(month_mask);
+            o.u16(0);
         } else {
             auto day = one(x, "ScheduleByDay", false);
             need(day && xmlChildElementCount(day) <= 1, "unmodelled calendar schedule");
             o.u32(1, 0);
             auto every = optional_value(day, "DaysInterval");
             o.u32(every ? numeric(*every, 365) : 1, 0);
+            o.u32(0, 0);
         }
-        o.u32(0, 0);
         o.b.push_back(stop ? 1 : 0);
         o.b.push_back(enabled ? 1 : 0);
         o.u16(0);

@@ -1450,7 +1450,8 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
             if (c.inherited_xml.contains("mvid") && c.assembly.arch == "arm64" &&
                 lowercase(name).ends_with(".dll") && lowercase(file.destination) == "$(runtime.system32)\\")
                 verify_native_arm64_dll(data);
-            if (std::ranges::any_of(c.tasks, [&](const auto &t) {
+            // A WOW copy's task runs the native program; its own files are x86.
+            if (c.assembly.arch == "arm64" && std::ranges::any_of(c.tasks, [&](const auto &t) {
                     return t.canonical_task && t.com_class.empty() && t.module == name;
                 }))
                 verify_native_arm64_executable(data);
@@ -1465,9 +1466,14 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                 // record) is proven byte-identical to the signed predecessor
                 // below; this package's catalog need not list its pages.
                 const bool carried = c.boot_recovery && kind == 3 && sidecar.empty();
+                // A win32 Fusion assembly's catalog entry (Common-Controls'
+                // comctl32.dll) carries its image digest but no page hash
+                // table; the image digest is still required.
+                const bool fusion = c.assembly.token == "6595b64144ccf1df";
                 try {
                     (void)verify_pe_catalog_pages(payload.catalog, data,
-                                                  file.pe_trust == PeCatalogTrust::image_and_pages, file.drm_level);
+                                                  file.pe_trust == PeCatalogTrust::image_and_pages && !fusion,
+                                                  file.drm_level);
                     trial.verify_package_catalog(payload.package_identity, payload.catalog);
                 } catch (const std::runtime_error &) {
                     if (!carried)

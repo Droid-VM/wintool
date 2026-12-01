@@ -151,6 +151,9 @@ struct RegistryTransaction::Impl {
     std::map<S, MediaInfContract> included_media_predecessors;
     std::map<S, std::map<S,HiveValue>> included_media_claims;
     std::map<S, std::set<S>> included_media_live_keys;
+    // Mutable defaults a component newly declares in a kept key ("key\\name",
+    // lowercase): written when absent, unlike retained defaults.
+    std::map<S, std::set<S>> new_registry_defaults;
     struct SelectedDriverModel {
         std::set<S> hardware, strings;
     };
@@ -370,9 +373,8 @@ void RegistryTransaction::require_driver_upgrade(const CbsComponent &d) {
     if (!active)
         return;
     auto repo = folded(ascii_sz(active));
-    need(repo.starts_with(d.driver_inf + "_" + d.assembly.arch + "_") &&
-             repo.find_first_of("/\\:") == repo.npos,
-         "active driver is not the same INF family");
+    if (!repo.starts_with(d.driver_inf + "_" + d.assembly.arch + "_") || repo.find_first_of("/\\:") != repo.npos)
+        throw std::runtime_error("active driver is not the same INF family: " + d.identity + " active " + repo);
     auto prior = edit.read(packages + repo, "Version"),
          old_score = edit.read(packages + repo, "SignerScore");
     need(prior && old_score && edit.read(packages + repo, "Provider") == provider,
@@ -795,12 +797,14 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         if (!install && !external.contains(name))
             continue;
         const auto &dest = c.external_modules.at(name);
-        need(c.assembly.arch == "arm64" &&
-                 (dest == "$(runtime.system32)\\setup\\" ||
-                  (dest == "$(runtime.system32)\\" &&
-                   (c.inherited_xml.contains("unattendActions") || !c.sysprep_hooks.empty()))),
+        need((c.assembly.arch == "arm64" &&
+              (dest == "$(runtime.system32)\\setup\\" ||
+               (dest == "$(runtime.system32)\\" &&
+                (c.inherited_xml.contains("unattendActions") || !c.sysprep_hooks.empty())))) ||
+                 (c.assembly.arch == "arm64.x86" && dest == "$(runtime.system32)\\" &&
+                  c.wow_setup_launchers.contains(name) && !c.sysprep_hooks.empty()),
              "external Setup callback has the wrong resource location");
-        verify_setup_exports(external.at(name), exports);
+        verify_setup_exports(external.at(name), exports, c.assembly.arch == "arm64.x86");
     }
     // A new component whose only inherited declaration is its category
     // membership (Content-Filter-genpix, absent from the base): a membership has
@@ -1119,6 +1123,27 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                         }
                     }
                 }
+                if (!matches) {
+                    // Another component registers the counter service (TAPI's
+                    // TAPISRV\Performance comes from the service, the INI from
+                    // tapicore): take its entry points as installed, then verify
+                    // the module and its exports below.
+                    auto library = sys.read(key, "Library");
+                    need(library && (library->type == 1 || library->type == 2), "missing counter library");
+                    auto path = folded(reg_text(*library));
+                    constexpr std::string_view prefix = "%systemroot%\\system32\\";
+                    need(path.starts_with(prefix) && path.ends_with(".dll"), "unsupported counter module");
+                    lib = path.substr(prefix.size());
+                    need(lib.size() <= 255 &&
+                             lib.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-_.") == S::npos,
+                         "invalid counter DLL");
+                    for (const char *entry : {"Open", "Collect", "Close"}) {
+                        auto v = sys.read(key, entry);
+                        need(v && v->type == 1, "missing counter entry point");
+                        exports.insert(reg_text(*v));
+                    }
+                    matches = 1;
+                }
                 need(matches == 1 && !lib.empty() && exports.size() == 3,
                      "incomplete counter service entry points");
                 verify_setup_exports(registered_module(lib, "$(runtime.system32)\\", false), exports);
@@ -1145,7 +1170,10 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 incoming = decode_manifest(dictionary, incoming);
             auto maps = impl->disk.wmi_mappings();
             for (const auto &mof : c.registered_mofs) {
-                verify_registered_mof_path(*list, mof);
+                // Only native sources are autorecovered: the WOW wmp.mof is
+                // absent from the list in the base and the reference.
+                if (c.assembly.arch == "arm64")
+                    verify_registered_mof_path(*list, mof);
                 auto bytes = impl->disk.read(dir_path + "/" + mof, 1U << 20);
                 const bool registered = impl->disk.member_projects_to(stem, mof, dir_path) &&
                                         manifest_projects_file(xml, stem, mof, macro, bytes, c.assembly.arch);
@@ -1507,7 +1535,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             if (current.size() >= 4 && !memcmp(current.data(), "DCM\1", 4))
                 current = decode_manifest(dictionary, current);
             if (install && c.inherited_xml.contains("registryKeys") && c.event_providers.empty()) {
-                for (const auto &key : added_machine_keys(xml, current, old, c)) {
+                for (const auto &key : added_machine_keys(xml, current, old, c, &impl->new_registry_defaults[c.identity])) {
                     auto target = machine_key_view(key, impl->control, c.assembly.arch);
                     need(target.hive == "SOFTWARE" && !impl->state("SOFTWARE").edit.has_key(target.key),
                          "new machine key already exists on the target");
@@ -1519,6 +1547,10 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             } else if (std::any_of(c.event_providers.begin(), c.event_providers.end(),
                             [](const auto &p) { return !p.control_guid.empty(); })) {
                 publisher_changes = changed_controlled_publishers(xml, current, old, c);
+            } else if (install && inherited_xml_differences(xml, old, c) == std::vector<S>{"memberships"} &&
+                       memberships_only_add_services(xml, old, current, c.assembly)) {
+                // Only new services or service groups were added; the
+                // service installer creates them from the signed declaration.
             } else {
                 if (!(install && c.event_message_table && !c.event_providers.empty())) {
                     S which;
@@ -3469,7 +3501,10 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             auto def = c.file_sddl.find(a.security);
             need(def != c.file_sddl.end() && !def->second.empty(),
                  "unresolved registry security descriptor");
-            if (a.retain_offline_dacl)
+            if (a.retain_offline_dacl && def->second.find("D:P(") == S::npos)
+                need(matches_unprotected_registry_dacl(def->second, edit.security(target.key)),
+                     "unprotected offline registry DACL differs from its signed declaration");
+            else if (a.retain_offline_dacl)
                 need(matches_protected_registry_dacl(def->second.substr(def->second.find("D:P(")),
                                                      edit.security(target.key)),
                      "protected offline registry DACL differs from its signed declaration");
@@ -3533,6 +3568,14 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 auto declared = registry_data(v, impl->runtime);
                 need(!installed || installed->type == declared.type,
                      "incompatible configured registry value type");
+                // A default this version adds to a kept key is written when
+                // absent (Device Metadata\PreventNetworkSearch in the reference).
+                if (!installed) {
+                    auto fresh = impl->new_registry_defaults.find(c.identity);
+                    if (fresh != impl->new_registry_defaults.end() &&
+                        fresh->second.contains(folded(a.name) + "\\" + folded(v.name)))
+                        edit.set(target.key, v.name, declared);
+                }
                 continue;
             }
             if (!c.driver_inf.empty()) {
@@ -4132,8 +4175,18 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
                          "ambiguous shared driver primary family");
                     primary_family = std::move(role);
                 }
-                if (primary_family == family(payload.package_identity))
+                // The previous primary may no longer own the deployment: its
+                // package was renamed in this update (Package0312 became
+                // Package0412 for vdrvroot). The reference then takes the
+                // greater package name of the new owners, as the base did
+                // (0312 over 0010).
+                const bool renamed = !primary_family.empty() && primary_family != family(witness_package) &&
+                                     primary_family != family(payload.package_identity);
+                if (primary_family == family(payload.package_identity) ||
+                    (renamed && family(payload.package_identity) > family(witness_package)))
                     edit.set(key, "CatalogThumbprint", reg_string(thumb));
+                else if (renamed)
+                    ; // the witness's catalog stays primary
                 else if (primary_family.empty() || primary_family != family(witness_package))
                     throw std::runtime_error(
                         "shared driver primary family is not among the verified catalogs: " + old.deployment_name() +

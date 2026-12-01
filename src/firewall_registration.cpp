@@ -41,7 +41,7 @@ bool read_firewall_rule(xmlNode *n, FirewallRegistration &out) {
     static const std::set<S> supported{"action",   "active",       "binary", "desc",  "dir",
                                        "edge",     "edgedefer",    "group",  "internalname",
                                        "lport",    "name",         "profile", "protocol",
-                                       "ra4",      "ra6",          "rport",  "svc"};
+                                       "ra4",      "ra6",          "rport",  "svc",  "ttk"};
     std::map<S, S> fields;
     for (auto a = n->properties; a; a = a->next) {
         auto key = fold(reinterpret_cast<const char *>(a->name)), v = value(n, a->name);
@@ -129,8 +129,8 @@ bool read_firewall_rule(xmlNode *n, FirewallRegistration &out) {
     for (auto k : {"RA4", "RA6"})
         if (fields.contains(fold(k))) {
             auto v = fields.at(fold(k));
-            if (v == "LocalSubnet")
-                add(k, v);
+            if (fold(v) == "localsubnet") // stored in canonical case (wlansvc declares "localsubnet")
+                add(k, "LocalSubnet");
             else if (v == "Ply2Renders")
                 add(S(k) + "2", v);
             else
@@ -184,6 +184,13 @@ bool read_firewall_rule(xmlNode *n, FirewallRegistration &out) {
             add("Defer", defer);
         else if (defer != "None")
             return false;
+    }
+    // A trust tuple keyword (Wi-Fi Direct's kernel driver rules) is a version
+    // 2.27 field: "TTK2_27=WFDKmDriver|".
+    if (fields.contains("ttk")) {
+        if (!identifier(fields.at("ttk")))
+            return false;
+        add("TTK2_27", fields.at("ttk"));
     }
     return out.rules.emplace(fold(fields["internalname"]), std::move(encoded)).second;
 }

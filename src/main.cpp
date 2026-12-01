@@ -1181,7 +1181,8 @@ void ServicingDisk::check_mutable_template(const std::string &component, const s
                                           std::span<const uint8_t> sd,
                                           const std::string &working_dir) const {
     if (!template_leaf(component) || component.find(' ') != component.npos ||
-        !(component.starts_with("arm64_") || component.starts_with("arm64.x86_")) || !template_leaf(file) ||
+        !(component.starts_with("arm64_") || component.starts_with("arm64.x86_") || component.starts_with("msil_")) ||
+        !template_leaf(file) ||
         sd.empty() || !working_dir.starts_with("/") || working_dir.find_first_of(":\\") != working_dir.npos)
         throw std::runtime_error("invalid writable system template");
     for (auto &p : fs::path(working_dir))

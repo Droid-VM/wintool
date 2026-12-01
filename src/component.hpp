@@ -253,7 +253,8 @@ bool same_profile_declarations(std::span<const uint8_t> manifest,const CsiIdenti
                                const CbsComponent &updated);
 std::set<std::string> added_machine_keys(std::span<const uint8_t> previous,
                                         std::span<const uint8_t> incoming,
-                                        const CsiIdentity &old,const CbsComponent &updated);
+                                        const CsiIdentity &old,const CbsComponent &updated,
+                                        std::set<std::string> *new_defaults = nullptr); // "key\\name", lowercase
 bool same_firewall_registration(std::span<const uint8_t> manifest, const CsiIdentity &expected,
                                 const FirewallRegistration &updated);
 std::vector<PerfProvider> registered_perf_declarations(std::span<const uint8_t> manifest);
@@ -285,6 +286,10 @@ bool same_driver_resource_keys(std::span<const uint8_t> previous, std::span<cons
 bool same_inherited_xml(std::span<const uint8_t> manifest, const CsiIdentity &expected,
                         const CbsComponent &updated);
 // The inherited sections (names) whose predecessor declaration differs.
+// The new memberships only add category instances that define services or
+// service groups; every previous instance is unchanged.
+bool memberships_only_add_services(std::span<const uint8_t> previous, const CsiIdentity &old,
+                                   std::span<const uint8_t> manifest, const CsiIdentity &next);
 std::vector<std::string> inherited_xml_differences(std::span<const uint8_t> manifest, const CsiIdentity &expected,
                                                    const CbsComponent &updated);
 bool same_native_contracts(std::span<const uint8_t> manifest, const CsiIdentity &expected,

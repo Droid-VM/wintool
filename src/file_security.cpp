@@ -433,6 +433,32 @@ bool matches_protected_registry_dacl(S sddl, std::span<const uint8_t> actual) {
     auto expected = acl(sddl.substr(2), false, flags, true, false, false);
     return (flags & 0x1000) && std::ranges::equal(sd_piece(actual, 16), expected);
 }
+bool matches_unprotected_registry_dacl(S sddl, std::span<const uint8_t> actual) {
+    // An offline, unprotected declaration (mpssvc's "D:AI(...)" on the
+    // FirewallPolicy keys): the existing key holds the declared ACEs first,
+    // split like a protected container's (concrete rights, then the generic
+    // inherit-only half), followed only by ACEs inherited from its parent.
+    const auto open = sddl.find('(');
+    if (!(sddl.starts_with("D:AI(") || sddl.starts_with("D:(")) || sddl.find(':', 2) != sddl.npos ||
+        actual.size() < 20 || actual[0] != 1 || !(actual[2] & 4) || (actual[3] & 0x90) != 0x80)
+        return false;
+    uint16_t flags = 0;
+    const std::string declared = "PAI" + std::string(sddl.substr(open));
+    auto expected = acl(declared, false, flags, true, false, false);
+    auto list = sd_piece(actual, 16);
+    if (list.size() < 8 || expected.size() < 8 || list.size() < expected.size() ||
+        !std::equal(expected.begin() + 8, expected.end(), list.begin() + 8))
+        return false;
+    for (size_t pos = expected.size(); pos < list.size();) {
+        if (list.size() - pos < 8)
+            return false;
+        size_t len = list[pos + 2] | (size_t(list[pos + 3]) << 8);
+        if (len < 8 || len > list.size() - pos || !(list[pos + 1] & 0x10))
+            return false;
+        pos += len;
+    }
+    return true;
+}
 bool same_file_security(std::span<const uint8_t> a, std::span<const uint8_t> b) {
     // Relative offsets (and therefore byte order of the four pieces) are
     // not part of access semantics. Preserve control flags and ACE order.

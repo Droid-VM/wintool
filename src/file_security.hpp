@@ -19,6 +19,7 @@ bool same_file_security(std::span<const uint8_t> a, std::span<const uint8_t> b);
 // stored, and NTFS appends inherited ACEs to an unprotected DACL.
 bool stored_directory_security(std::span<const uint8_t> written, std::span<const uint8_t> stored);
 bool matches_protected_registry_dacl(std::string_view sddl, std::span<const uint8_t> actual);
+bool matches_unprotected_registry_dacl(std::string_view sddl, std::span<const uint8_t> actual);
 bool matches_existing_local_admin_dacl(std::string_view declaration, std::span<const uint8_t> actual);
 bool matches_task_dacl(std::string_view sddl, std::span<const uint8_t> descriptor,
                        std::span<const uint8_t> parent = {});

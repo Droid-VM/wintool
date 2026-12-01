@@ -229,7 +229,8 @@ static void verify_native_arm64_image(View file, bool dll) {
     auto opt = slice(file, nt + 24, word(file, nt + 20));
     auto count = dword(opt, 108);
     need(word(opt, 0) == 0x20b && opt.size() >= 112 && count <= (opt.size() - 112) / 8);
-    need(count <= 14 || (!dword(opt, 112 + 14 * 8) && !dword(opt, 116 + 14 * 8)));
+    // A task program may be a managed ARM64 executable (tzsync.exe 1591).
+    need(!dll || count <= 14 || (!dword(opt, 112 + 14 * 8) && !dword(opt, 116 + 14 * 8)));
     if (!dll) {
         const auto entry = dword(opt, 16);
         const auto sections = slice(file, nt + 24 + opt.size(), 40 * word(file, nt + 6));
