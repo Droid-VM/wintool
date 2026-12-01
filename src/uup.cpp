@@ -47,6 +47,9 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <thread>
+#include <mutex>
+#include <atomic>
+#include <unordered_map>
 #include <utility>
 #include <unistd.h>
 
@@ -1259,7 +1262,8 @@ struct RestoredLcuFile {
     unsigned kind;
     std::vector<uint8_t> data, sidecar;
 };
-RestoredLcuFile restore_lcu_file(LcuSource &source, ServicingDisk &trial,
+using BasisReader = std::function<std::vector<uint8_t>(const S &, std::span<const uint8_t>)>;
+RestoredLcuFile restore_lcu_file(LcuSource &source, const BasisReader &basis,
                                  const std::map<S, PatchRange> &ranges, const S &component,
                                  const S &name, const ComponentFile &file) {
     S label;
@@ -1273,7 +1277,7 @@ RestoredLcuFile restore_lcu_file(LcuSource &source, ServicingDisk &trial,
     std::vector<uint8_t> data, sidecar;
     try {
         if (kind == 3)
-            data = trial.basis(component + "/f/" + name, file.digest);
+            data = basis(component + "/f/" + name, file.digest);
         else {
             auto delta = express_bytes(source.fd, source.express, ranges.at(label));
             if (!kind)
@@ -1283,7 +1287,7 @@ RestoredLcuFile restore_lcu_file(LcuSource &source, ServicingDisk &trial,
                 sidecar = std::move(delta);
             } else
                 data = psfx::apply_from_store(
-                    delta, [&](auto hash) { return trial.basis(label, hash); }, &sidecar);
+                    delta, [&](auto hash) { return basis(label, hash); }, &sidecar);
         }
     } catch (const std::exception &e) {
         throw std::runtime_error("restore " + component + "/" + name + ": " + e.what());
@@ -1294,6 +1298,75 @@ RestoredLcuFile restore_lcu_file(LcuSource &source, ServicingDisk &trial,
             "file does not match owning CBS manifest: " + name);
     return {kind, std::move(data), std::move(sidecar)};
 }
+// Restores a package's payload files ahead of their projection on several
+// threads. Decoding PA30/PA31 deltas and building reverse deltas is pure
+// computation and was the largest share of an install. Basis lookups touch the
+// disk and are serialized. A file that could not be restored ahead, because its
+// basis is written earlier in this package, is restored again in order, so
+// results and errors are those of the sequential path.
+class RestorePipeline {
+    struct Item {
+        const S *component, *name;
+        const ComponentFile *file;
+        std::optional<RestoredLcuFile> result;
+    };
+    LcuSource &source;
+    ServicingDisk &trial;
+    const std::map<S, PatchRange> &ranges;
+    std::vector<Item> items;
+    std::unordered_map<const ComponentFile *, size_t> position;
+    size_t ready = 0;
+    void fill(size_t from) {
+        const unsigned threads = std::clamp(std::thread::hardware_concurrency(), 1U, 8U);
+        const size_t end = std::min(items.size(), from + size_t(threads) * 4);
+        std::mutex disk;
+        std::atomic<size_t> next{from};
+        const BasisReader locked = [&](const S &label, std::span<const uint8_t> hash) {
+            std::lock_guard guard(disk);
+            return trial.basis(label, hash);
+        };
+        auto work = [&] {
+            for (size_t i; (i = next.fetch_add(1)) < end;) {
+                try {
+                    items[i].result =
+                        restore_lcu_file(source, locked, ranges, *items[i].component, *items[i].name, *items[i].file);
+                } catch (...) {
+                    items[i].result.reset();
+                }
+            }
+        };
+        std::vector<std::thread> pool;
+        for (unsigned t = 1; t < threads && from + t < end; ++t)
+            pool.emplace_back(work);
+        work();
+        for (auto &t : pool)
+            t.join();
+        ready = end;
+    }
+
+  public:
+    RestorePipeline(LcuSource &s, ServicingDisk &t, const std::map<S, PatchRange> &r)
+        : source(s), trial(t), ranges(r) {}
+    void add(const S &component, const S &name, const ComponentFile &file) {
+        position.emplace(&file, items.size());
+        items.push_back({&component, &name, &file, {}});
+    }
+    RestoredLcuFile take(const ComponentFile &file) {
+        auto it = position.find(&file);
+        require(it != position.end(), "payload file was not queued for restoration");
+        auto i = it->second;
+        if (i >= ready)
+            fill(i);
+        if (items[i].result) {
+            auto out = std::move(*items[i].result);
+            items[i].result.reset();
+            return out;
+        }
+        return restore_lcu_file(
+            source, [&](const S &label, std::span<const uint8_t> hash) { return trial.basis(label, hash); },
+            ranges, *items[i].component, *items[i].name, *items[i].file);
+    }
+};
 J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S, S> &prior,
              UupProgress progress, CbsIntent intent, const S &native,
              const CbsPackageAction *action = nullptr) {
@@ -1439,6 +1512,10 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
     uint64_t sidecar_bytes = 0;
     uint64_t bytes = 0;
     std::set<S> projected;
+    RestorePipeline pipeline(source, trial, ranges);
+    for (auto &c : payload.components)
+        for (auto &[name, file] : c.files)
+            pipeline.add(c.identity, name, file);
     for (auto &c : payload.components) {
         try {
         std::map<S, uint32_t> file_flags;
@@ -1446,7 +1523,7 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
             const bool new_attributed =
                 file.dos_attributes &&
                 !trial.file_attributes(c.identity, file.name, file.dos_attributes, false);
-            auto [kind, data, sidecar] = restore_lcu_file(source, trial, ranges, c.identity, name, file);
+            auto [kind, data, sidecar] = pipeline.take(file);
             if (c.inherited_xml.contains("mvid") && c.assembly.arch == "arm64" &&
                 lowercase(name).ends_with(".dll") && lowercase(file.destination) == "$(runtime.system32)\\")
                 verify_native_arm64_dll(data);
@@ -1480,7 +1557,10 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                         throw;
                 }
             }
-            auto dest = file.destination.empty() || !active.contains(c.identity)
+            // An x86 driver staged for x86 clients lives only in the DriverStore
+            // (ntprint.inf_x86_...\\I386) and WinSxS, never in a live directory.
+            auto dest = file.destination.empty() || !active.contains(c.identity) ||
+                                (c.assembly.arch == "x86" && !c.driver_inf.empty())
                             ? S{}
                             : trial.destination(file.destination, c.assembly.arch);
             const bool nested = name.find('/') != S::npos;
@@ -1555,7 +1635,8 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
             }
             if (!c.driver_inf.empty() && active.contains(c.identity)) {
                 auto repository = "/Windows/System32/DriverStore/FileRepository/" + c.driver_repository;
-                auto alias = file.inf_file ? S("/Windows/INF") : repository;
+                // The x86 INF stays in its repository: /Windows/INF holds the native one.
+                auto alias = file.inf_file && c.assembly.arch != "x86" ? S("/Windows/INF") : repository;
                 if (nested)
                     alias += c.assembly.arch == "x86" ? "/I386" : "/arm64";
                 if (lowercase(alias) != lowercase(dest)) {
