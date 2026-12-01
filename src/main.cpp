@@ -753,6 +753,9 @@ struct ServicingDisk::Impl {
     std::unique_ptr<CatalogDatabase> trust;
     Bytes db_before, map_before;
     std::map<std::string, std::pair<uint64_t, uint64_t>> catalogs;
+    // Catalogs whose registration was verified, with the bytes checked: a
+    // package verifies its catalog once per signed file otherwise.
+    std::map<std::string, std::vector<uint8_t>> verified_catalogs;
     CatalogBindings bindings;
     explicit Impl(int fd)
         : base(open_disk(fd)), overlay(std::make_unique<ChangedSectors>(*base)),
@@ -1169,6 +1172,7 @@ void ServicingDisk::package_catalog(const std::string &package, std::span<const 
         throw std::runtime_error(file + ": " + e.what());
     }
     impl->catalogs[file] = {created, modified};
+    impl->verified_catalogs.erase(file);
     impl->bindings[file].digest = file_digest(bytes);
 }
 const CatalogBindings &ServicingDisk::catalog_bindings() const {
@@ -1199,7 +1203,11 @@ void ServicingDisk::verify_package_catalog(const std::string &package,
     auto it = impl->catalogs.find(file);
     if (!impl->trust || it == impl->catalogs.end())
         throw std::runtime_error("catalog not enrolled: " + file);
+    if (auto done = impl->verified_catalogs.find(file);
+        done != impl->verified_catalogs.end() && std::ranges::equal(done->second, bytes))
+        return;
     impl->trust->verify(file, bytes, it->second.first, it->second.second);
+    impl->verified_catalogs[file].assign(bytes.begin(), bytes.end());
 }
 static void service_existing_boot_files();
 void ServicingDisk::service_boot_files() {
