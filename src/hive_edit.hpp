@@ -41,6 +41,9 @@ class HiveEdit {
     // its immutable descendants. Only a one-child, value-free sibling is valid.
     void move_version_index(const std::string &old_name, const std::string &new_name);
     void move_wcm_schema(const std::string &old_key, const std::string &new_key);
+    // Delete DriverDatabase\DriverPackages\<repository> of a package that a
+    // newer package of the same INF and architecture replaced.
+    void retire_driver_package(const std::string &repository);
     size_t changed() const;
     // Reopen the serialized hive and check every requested key and typed value.
     std::vector<uint8_t> finish() const;

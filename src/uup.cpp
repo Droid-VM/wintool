@@ -2847,48 +2847,56 @@ J image_drivers(const std::vector<S> &a) {
     require(a.size() == 2 || (a.size() == 3 && a[2] == "--all"), "expected image-drivers DISK [--all]");
     Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
     ServicingDisk image(disk.n);
-    HiveEdit drivers(image.hive("DRIVERS"));
-    const S db = "DriverDatabase";
-    std::map<S, S> published; // driver store package -> oemN.inf
-    for (const auto &inf : drivers.children(db + "\\DriverInfFiles"))
-        if (lowercase(inf).starts_with("oem"))
-            if (auto active = drivers.read(db + "\\DriverInfFiles\\" + inf, "Active");
-                active && (active->type == 1 || active->type == 2))
-                published[lowercase(reg_text(*active))] = inf;
     J out;
     out["drivers"] = J(Json::arrayValue);
-    for (const auto &name : drivers.children(db + "\\DriverPackages")) {
-        auto oem = published.find(lowercase(name));
-        if (a.size() == 2 && oem == published.end())
+    // Boot-critical packages are registered in SYSTEM\DriverDatabase, the
+    // others in the DRIVERS hive; the two sets are disjoint.
+    for (const char *hive : {"SYSTEM", "DRIVERS"}) {
+        HiveEdit drivers(image.hive(hive));
+        const S db = "DriverDatabase";
+        if (!drivers.has_key(db + "\\DriverPackages"))
             continue;
-        const S key = db + "\\DriverPackages\\" + name;
-        J d;
-        d["driver_store_name"] = name;
-        d["inbox"] = oem == published.end();
-        if (oem != published.end())
-            d["published_name"] = oem->second;
-        if (auto v = drivers.read(key, ""); v && (v->type == 1 || v->type == 2))
-            d["original_file_name"] = reg_text(*v);
-        if (auto v = drivers.read(key, "Provider"); v && (v->type == 1 || v->type == 2))
-            d["provider"] = reg_text(*v);
-        // Version: 0xffff, u16 length, u32, class GUID, FILETIME date, 4 x u16 version (low word first).
-        if (auto v = drivers.read(key, "Version"); v && v->type == 3 && v->bytes.size() >= 40) {
-            const auto &b = v->bytes;
-            auto u16 = [&](size_t p) { return unsigned(b[p] | b[p + 1] << 8); };
-            char guid[40];
-            snprintf(guid, sizeof guid, "{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
-                     unsigned(b[8] | b[9] << 8 | b[10] << 16 | unsigned(b[11]) << 24), u16(12), u16(14), b[16],
-                     b[17], b[18], b[19], b[20], b[21], b[22], b[23]);
-            d["class_guid"] = guid;
-            uint64_t ft = 0;
-            for (unsigned i = 0; i < 8; ++i)
-                ft |= uint64_t(b[24 + i]) << (8 * i);
-            if (ft >= 116444736000000000ULL)
-                d["date_unix"] = Json::UInt64((ft - 116444736000000000ULL) / 10000000ULL);
-            d["version"] = std::to_string(u16(38)) + "." + std::to_string(u16(36)) + "." +
-                           std::to_string(u16(34)) + "." + std::to_string(u16(32));
+        std::map<S, S> published; // driver store package -> oemN.inf
+        for (const auto &inf : drivers.children(db + "\\DriverInfFiles"))
+            if (lowercase(inf).starts_with("oem"))
+                if (auto active = drivers.read(db + "\\DriverInfFiles\\" + inf, "Active");
+                    active && (active->type == 1 || active->type == 2))
+                    published[lowercase(reg_text(*active))] = inf;
+        for (const auto &name : drivers.children(db + "\\DriverPackages")) {
+            auto oem = published.find(lowercase(name));
+            if (a.size() == 2 && oem == published.end())
+                continue;
+            const S key = db + "\\DriverPackages\\" + name;
+            J d;
+            d["driver_store_name"] = name;
+            d["inbox"] = oem == published.end();
+            d["boot_critical"] = S(hive) == "SYSTEM";
+            if (oem != published.end())
+                d["published_name"] = oem->second;
+            if (auto v = drivers.read(key, ""); v && (v->type == 1 || v->type == 2))
+                d["original_file_name"] = reg_text(*v);
+            if (auto v = drivers.read(key, "Provider"); v && (v->type == 1 || v->type == 2))
+                d["provider"] = reg_text(*v);
+            // Version: 0xffff, u16 length, u32, class GUID, FILETIME date, 4 x u16 version (low word
+            // first).
+            if (auto v = drivers.read(key, "Version"); v && v->type == 3 && v->bytes.size() >= 40) {
+                const auto &b = v->bytes;
+                auto u16 = [&](size_t p) { return unsigned(b[p] | b[p + 1] << 8); };
+                char guid[40];
+                snprintf(guid, sizeof guid, "{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
+                         unsigned(b[8] | b[9] << 8 | b[10] << 16 | unsigned(b[11]) << 24), u16(12),
+                         u16(14), b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]);
+                d["class_guid"] = guid;
+                uint64_t ft = 0;
+                for (unsigned i = 0; i < 8; ++i)
+                    ft |= uint64_t(b[24 + i]) << (8 * i);
+                if (ft >= 116444736000000000ULL)
+                    d["date_unix"] = Json::UInt64((ft - 116444736000000000ULL) / 10000000ULL);
+                d["version"] = std::to_string(u16(38)) + "." + std::to_string(u16(36)) + "." +
+                               std::to_string(u16(34)) + "." + std::to_string(u16(32));
+            }
+            out["drivers"].append(std::move(d));
         }
-        out["drivers"].append(std::move(d));
     }
     out["count"] = out["drivers"].size();
     return out;

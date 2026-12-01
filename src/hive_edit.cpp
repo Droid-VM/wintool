@@ -364,6 +364,29 @@ void HiveEdit::retire_versioned_key(const std::string &path, const std::set<std:
     impl->removed.insert(path);
     ++impl->changes;
 }
+void HiveEdit::retire_driver_package(const std::string &repo) {
+    auto pos = repo.find(".inf_");
+    auto tail = pos == std::string::npos ? std::string::npos : repo.find('_', pos + 5);
+    need(pos != std::string::npos && pos > 0 && tail != std::string::npos && repo.size() == tail + 17 &&
+             repo.size() <= 255 &&
+             repo.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789._-") == std::string::npos &&
+             repo.find_first_not_of("0123456789abcdef", tail + 1) == std::string::npos,
+         "invalid superseded driver repository");
+    const std::string path = "DriverDatabase\\DriverPackages\\" + repo;
+    need(has_key(path), "missing superseded driver package");
+    auto inf = read(path, "");
+    auto text = inf && (inf->type == 1 || inf->type == 2) ? reg_text(*inf) : std::string();
+    for (auto &c : text)
+        if (c >= 'A' && c <= 'Z')
+            c += 32;
+    need(text == repo.substr(0, pos + 4),
+         "superseded driver package belongs to another INF");
+    auto h = impl->h.get();
+    sys(hivex_node_delete_child(h, find(h, path)) == 0, "retire superseded driver package");
+    forget_index(h);
+    impl->removed.insert(path);
+    ++impl->changes;
+}
 void HiveEdit::carry_driver_config(const std::string &old_repo, const std::string &new_repo,
                                    const std::string &cfg) {
     auto family = [](const std::string &repo) {

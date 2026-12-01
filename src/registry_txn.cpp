@@ -3751,6 +3751,20 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             if (!c.driver_inf.empty()) {
                 auto value = driver_registry_data(v, impl->runtime);
                 auto path = folded(target.key);
+                // The INF's Configurations list names the same carried models
+                // (monitor.inf: NonPnPMonitor.Install, PnPMonitor.Install).
+                if (carried && target.hive == driver_db && value.type == 7 &&
+                    path == "driverdatabase\\driverinffiles\\" + c.driver_inf &&
+                    folded(v.name) == "configurations") {
+                    HiveValue kept{7, {}};
+                    for (const auto &item : registry_multi_items(value))
+                        if (carried->configurations.contains(folded(reg_text({1, item}))))
+                            kept.bytes.insert(kept.bytes.end(), item.begin(), item.end());
+                    if (kept.bytes.empty())
+                        kept.bytes.resize(2);
+                    kept.bytes.resize(kept.bytes.size() + 2);
+                    value = std::move(kept);
+                }
                 if (target.hive == "SOFTWARE" && folded(v.name) == "owners" &&
                     path.starts_with(
                         "microsoft\\windows\\currentversion\\setup\\pnpresources\\registry\\hklm\\")) {
@@ -3780,6 +3794,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                     if (auto active = edit.read(target.key, "Active");
                         active && folded(ascii_sz(*active)).starts_with(c.driver_inf + "_arm64_"))
                         continue;
+                const auto declared_value = value; // before merging the installed list
                 if (value.type == 7 &&
                     ((target.hive == driver_db && v.name.empty() &&
                       path == "driverdatabase\\driverinffiles\\" + c.driver_inf) ||
@@ -3793,7 +3808,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 // ntprint.inf_arm64_5083... in the reference).
                 if (target.hive == driver_db && v.name.empty() &&
                     path == "driverdatabase\\driverinffiles\\" + c.driver_inf) {
-                    auto incoming = registry_multi_items(value);
+                    auto incoming = registry_multi_items(declared_value);
                     std::set<S> families, fresh;
                     for (const auto &item : incoming) {
                         auto name = folded(reg_text({1, item}));
@@ -3802,11 +3817,15 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                             families.insert(name.substr(0, name.size() - 16));
                     }
                     HiveValue pruned{7, {}};
+                    std::vector<S> retired;
                     for (const auto &item : registry_multi_items(value)) {
                         auto name = folded(reg_text({1, item}));
                         bool superseded = !fresh.contains(name) &&
                                           std::any_of(families.begin(), families.end(),
                                                       [&](const S &f) { return name.starts_with(f); });
+                        if (superseded && name != c.driver_repository &&
+                            edit.has_key("DriverDatabase\\DriverPackages\\" + name))
+                            retired.push_back(name);
                         if (!superseded)
                             pruned.bytes.insert(pruned.bytes.end(), item.begin(), item.end());
                     }
@@ -3814,6 +3833,9 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                         pruned.bytes.resize(2);
                     pruned.bytes.resize(pruned.bytes.size() + 2);
                     value = std::move(pruned);
+                    // The reference drops the replaced package's registration too.
+                    for (const auto &name : retired)
+                        edit.retire_driver_package(name);
                 }
                 edit.set(target.key, v.name, value);
                 continue;
