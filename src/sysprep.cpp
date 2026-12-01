@@ -51,7 +51,7 @@ std::vector<uint8_t> rebind_sysprep_registry(std::span<const uint8_t> before, co
     need(old.name == updated.name && old.arch == updated.arch && old.token == updated.token &&
          !declaration.entries.empty() &&
          declaration.entries.size() <= 128 &&
-         ((declaration.files && (old.arch == "arm64" || old.arch == "arm64.x86") &&
+         (((declaration.files || !declaration.rows.empty()) && (old.arch == "arm64" || old.arch == "arm64.x86") &&
            (declaration.stage == "Generalize" || declaration.stage == "Specialize" ||
             declaration.stage == "Cleanup")) ||
           (old.name == "Microsoft-Windows-WofUtil" && (old.arch == "arm64" || old.arch == "arm64.x86") &&
@@ -91,7 +91,16 @@ std::vector<uint8_t> rebind_sysprep_registry(std::span<const uint8_t> before, co
         size_t i = 0;
         for (auto row = xmlFirstElementChild(actions); row; row = xmlNextElementSibling(row), ++i) {
             const auto &[path, name] = declaration.entries.at(i);
-            if (declaration.files)
+            if (!declaration.rows.empty()) {
+                // The action file holds the manifest's row verbatim.
+                const auto &[tag, attrs] = declaration.rows.at(i);
+                size_t count = 0;
+                for (auto a = row->properties; a; a = a->next)
+                    ++count;
+                need(is(row, tag.c_str()) && !xmlChildElementCount(row) && count == attrs.size() &&
+                     std::all_of(attrs.begin(), attrs.end(),
+                                 [&](const auto &kv) { return prop(row, kv.first.c_str()) == kv.second; }));
+            } else if (declaration.files)
                 need(is(row, "deleteFile") && fields(row, {"path"}) && !xmlChildElementCount(row) &&
                      prop(row, "path") == path);
             else
@@ -194,7 +203,7 @@ std::vector<uint8_t> rebind_sysprep_action(std::span<const uint8_t> before, cons
     };
     need(old.name == updated.name && old.token == updated.token && old.arch == updated.arch &&
          old.family_name() == updated.family_name() && !expected.modules.empty() &&
-         expected.modules.size() <= 2);
+         expected.modules.size() <= 3);
     auto doc = action_document(before);
     bool found = false, changed = false;
     for (auto op = xmlFirstElementChild(xmlDocGetRootElement(doc.get())); op;
@@ -216,7 +225,7 @@ std::vector<uint8_t> rebind_sysprep_action(std::span<const uint8_t> before, cons
             if (item == id || item == order)
                 continue;
             auto &module = expected.modules.at(i++);
-            need(is(item, "sysprepModule") && !xmlChildElementCount(item) &&
+            need(is(item, module.validate ? "sysprepValidate" : "sysprepModule") && !xmlChildElementCount(item) &&
                  attrs(item, {"moduleName", "methodName", "moduleType"}) &&
                  prop(item, "moduleName") == module.module &&
                  prop(item, "methodName") == module.method && prop(item, "moduleType") == module.mode &&

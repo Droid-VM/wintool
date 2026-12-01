@@ -17,6 +17,8 @@ struct CompiledChannel {
 };
 using EventTemplateIndex = std::map<std::pair<uint32_t,uint32_t>,std::set<std::string>>;
 EventTemplateIndex event_template_index(std::span<const uint8_t> file);
+// Whether the module carries a compiled WEVT_TEMPLATE resource at all.
+bool has_event_template(std::span<const uint8_t> file);
 struct EventMessageBindings {
     std::map<uint32_t, std::map<std::string, uint32_t>> sites;
     std::map<std::pair<uint32_t, uint32_t>, std::vector<uint8_t>> embedded;

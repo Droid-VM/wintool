@@ -2,6 +2,7 @@
 #include <array>
 #include <algorithm>
 #include <charconv>
+#include <functional>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -144,8 +145,29 @@ B acl(S s, bool audit, uint16_t &control, bool registry, bool service, bool dire
     result[0] = 2;
     unsigned count = 0;
     while (!s.empty()) {
-        auto end = s.find(')');
-        need(s[0] == '(' && end != s.npos, "invalid SDDL ACE");
+        // An ACE ends at its matching parenthesis; a conditional ACE nests a
+        // parenthesized expression that may quote any character.
+        size_t end = 0;
+        {
+            int depth = 0;
+            bool quoted = false;
+            for (size_t i = 0; i < s.size(); ++i) {
+                char ch = s[i];
+                if (quoted) {
+                    quoted = ch != '"';
+                    continue;
+                }
+                if (ch == '"')
+                    quoted = true;
+                else if (ch == '(')
+                    ++depth;
+                else if (ch == ')' && --depth == 0) {
+                    end = i;
+                    break;
+                }
+            }
+        }
+        need(s[0] == '(' && end, "invalid SDDL ACE");
         auto a = s.substr(1, end - 1);
         s.remove_prefix(end + 1);
         std::array<S, 6> f;
@@ -155,11 +177,76 @@ B acl(S s, bool audit, uint16_t &control, bool registry, bool service, bool dire
             f[i] = a.substr(0, p);
             a.remove_prefix(p + 1);
         }
+        B condition;
+        if (f[0] == "XA" && !audit) {
+            // ACCESS_ALLOWED_CALLBACK: SID;(ATTRIBUTE Contains "literal") only,
+            // encoded as MS-DTYP conditional ACE application data ("artx",
+            // local attribute 0xF8, Unicode literal 0x10, Contains 0x86).
+            auto semi = a.find(';');
+            need(semi != a.npos, "conditional ACE without a condition");
+            S cond = a.substr(semi + 1);
+            a = a.substr(0, semi);
+            need(cond.size() >= 2 && cond.front() == '(' && cond.back() == ')', "invalid ACE condition");
+            // Grammar (verified encodings): E := "(" E ")" | "!" E | ATTR | ATTR Contains "literal".
+            // Postfix tokens: local attribute 0xF8, Unicode literal 0x10,
+            // Contains 0x86, logical NOT 0xA2 (MS-DTYP 2.4.4.17).
+            auto utf16 = [&](uint8_t token, S text) {
+                append(condition, token, 1);
+                append(condition, uint32_t(text.size() * 2), 4);
+                for (char ch : text)
+                    append(condition, uint8_t(ch), 2);
+            };
+            condition = {'a', 'r', 't', 'x'};
+            unsigned depth = 0;
+            std::function<void(S)> expr = [&](S e) {
+                need(++depth <= 16 && !e.empty(), "unsupported object or conditional ACE");
+                if (e.front() == '(' && e.back() == ')')
+                    expr(e.substr(1, e.size() - 2));
+                else if (e.front() == '!') {
+                    expr(e.substr(1));
+                    append(condition, 0xa2, 1);
+                } else if (e.starts_with("exists ") || e.starts_with("Exists ")) {
+                    // Unary Exists 0x87 on a local attribute.
+                    S attribute = e.substr(7);
+                    need(!attribute.empty() &&
+                             attribute.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                                                         "0123456789:/._") == S::npos,
+                         "unsupported object or conditional ACE");
+                    utf16(0xf8, attribute);
+                    append(condition, 0x87, 1);
+                } else {
+                    constexpr std::string_view op = " Contains \"";
+                    auto at = e.find(op);
+                    S attribute = at == S::npos ? e : e.substr(0, at);
+                    need(!attribute.empty() &&
+                             attribute.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                                                         "0123456789:/._") == S::npos,
+                         "unsupported object or conditional ACE");
+                    utf16(0xf8, attribute);
+                    if (at != S::npos) {
+                        S literal = e.substr(at + op.size());
+                        need(literal.ends_with('"'), "unsupported object or conditional ACE");
+                        literal.remove_suffix(1);
+                        need(!literal.empty() && literal.size() <= 1024 && literal.find('"') == S::npos &&
+                                 std::all_of(literal.begin(), literal.end(),
+                                             [](char ch) { return ch >= 0x20 && ch < 0x7f; }),
+                             "unsupported object or conditional ACE");
+                        utf16(0x10, literal);
+                        append(condition, 0x86, 1);
+                    }
+                }
+                --depth;
+            };
+            expr(cond);
+            condition.resize((condition.size() + 3) & ~size_t(3));
+        }
         f[5] = a;
         need(f[3].empty() && f[4].empty() && a.find_first_of("();") == a.npos,
              "unsupported object or conditional ACE");
         unsigned type;
-        if (!audit && f[0] == "A")
+        if (!condition.empty())
+            type = 9;
+        else if (!audit && f[0] == "A")
             type = 0;
         else if (!audit && f[0] == "D")
             type = 1;
@@ -173,18 +260,28 @@ B acl(S s, bool audit, uint16_t &control, bool registry, bool service, bool dire
         auto ace = [&](unsigned flags, uint32_t mask) {
             append(result, type, 1);
             append(result, flags, 1);
-            append(result, 8 + trustee.size(), 2);
+            append(result, 8 + trustee.size() + condition.size(), 2);
             append(result, mask, 4);
             result.insert(result.end(), trustee.begin(), trustee.end());
+            result.insert(result.end(), condition.begin(), condition.end());
             need(result.size() <= 65535 && ++count <= 4096, "excessive SDDL ACL");
         };
         auto flags = values(f[1], aceflags), mask = rights(f[2], registry, service),
              generic = rights(f[2], registry, service, true);
-        if ((directory || (registry && !audit && (control & 0x1000))) && (flags & 3) && mask != generic) {
+        need(condition.empty() || mask == generic, "unsupported conditional ACE with generic rights");
+        if ((directory || (registry && !audit && (control & 0x1000))) && (flags & 3) && (flags & 8) &&
+            mask != generic && (type == 0 || type == 1) && !audit &&
+            (!(control & 0x1000) || (flags & ~(1 | 2 | 8)))) {
+            // Already inherit-only (e.g. a copied "(A;CIIOID;GA;;;SY)"): it never
+            // applies to this container, so it keeps the generic rights, exactly
+            // like the inherit-only half of a split ACE.
+            ace(flags, generic);
+        } else if ((directory || (registry && !audit && (control & 0x1000))) && (flags & 3) && mask != generic) {
             // Windows splits a protected container's generic ACE: concrete
             // rights apply to this key/directory, while child objects inherit
             // the original generic rights through an inherit-only ACE.
-            need(!audit && (control & 0x1000) && !(flags & ~(1 | 2 | 8)) && (type == 0 || type == 1),
+            need(!audit && (directory || (control & 0x1000)) && !(flags & ~(1 | 2 | 8)) &&
+                     (type == 0 || type == 1),
                  "unsupported directory ACL inheritance form");
             if (!(flags & 8))
                 ace(0, mask);
@@ -208,6 +305,37 @@ static auto sd_piece(std::span<const uint8_t> v, int field) {
     size_t size = field < 12 ? 8U + 4U * v[off + 1] : v[off + 2] + (unsigned(v[off + 3]) << 8);
     need(size >= 8 && size <= v.size() - off, "invalid self-relative descriptor length");
     return v.subspan(off, size);
+}
+// explicit_acl: an encoded ACL; existing: the directory's current DACL. Returns the
+// non-inherited ACEs of explicit_acl followed by the INHERITED_ACE entries of existing.
+static B inherit_existing_aces(const B &explicit_acl, std::span<const uint8_t> existing) {
+    auto each = [](std::span<const uint8_t> list, auto &&visit) {
+        need(list.size() >= 8, "invalid ACL");
+        const unsigned count = list[4] | (unsigned(list[5]) << 8);
+        size_t pos = 8;
+        for (unsigned i = 0; i < count; ++i) {
+            need(list.size() - pos >= 4, "truncated ACE");
+            const size_t size = list[pos + 2] | (size_t(list[pos + 3]) << 8);
+            need(size >= 8 && size <= list.size() - pos, "invalid ACE size");
+            visit(list.subspan(pos, size));
+            pos += size;
+        }
+    };
+    B out(explicit_acl.begin(), explicit_acl.begin() + 8);
+    unsigned count = 0;
+    auto keep = [&](std::span<const uint8_t> ace, bool inherited) {
+        if (bool(ace[1] & 0x10) != inherited)
+            return;
+        out.insert(out.end(), ace.begin(), ace.end());
+        ++count;
+    };
+    each(std::span<const uint8_t>(explicit_acl), [&](auto ace) { keep(ace, false); });
+    if (!existing.empty())
+        each(existing, [&](auto ace) { keep(ace, true); });
+    need(out.size() <= 65535, "excessive SDDL ACL");
+    put(out, 2, out.size(), 2);
+    put(out, 4, count, 2);
+    return out;
 }
 static B descriptor(S text, bool registry, std::span<const uint8_t> original, bool service = false,
                     bool directory = false) {
@@ -246,6 +374,13 @@ static B descriptor(S text, bool registry, std::span<const uint8_t> original, bo
             encoded = (key == 'O' || key == 'G')
                           ? sid(it->second)
                           : acl(it->second, key == 'S', control, registry, service, directory);
+            if (directory && inherit && key == 'D' && !(control & 0x1000)) {
+                // An unprotected directory DACL: Windows stores the explicit
+                // ACEs followed by what the parent actually propagates. The
+                // (ID) entries a manifest copied from some build are not
+                // written; the existing directory's inherited ACEs stay.
+                encoded = inherit_existing_aces(encoded, sd_piece(original, 16));
+            }
             part = encoded;
             if (directory && inherit && (key == 'D' || key == 'S')) {
                 // Windows records AUTO_INHERITED after applying inheritance,
@@ -299,6 +434,65 @@ bool same_file_security(std::span<const uint8_t> a, std::span<const uint8_t> b) 
     for (int f : {4, 8, 12, 16})
         if (!std::ranges::equal(sd_piece(a, f), sd_piece(b, f)))
             return false;
+    return true;
+}
+bool stored_directory_security(std::span<const uint8_t> written, std::span<const uint8_t> stored) {
+    const auto &a = written;
+    const auto &b = stored;
+    if (a.size() < 20 || b.size() < 20 || a[0] != 1 || b[0] != 1)
+        return false;
+    // The *_AUTO_INHERIT_REQ bits (0x0100, 0x0200) only request propagation
+    // and are never stored, so they are not compared. An empty SACL ("S:AIAR",
+    // "S:PAI") is not stored either: the base spool directory has none.
+    auto sacl_a = sd_piece(a, 12), sacl_b = sd_piece(b, 12);
+    auto empty_acl = [](std::span<const uint8_t> acl) { return acl.size() >= 8 && !acl[4] && !acl[5]; };
+    uint16_t control_a = a[2] | (a[3] << 8), control_b = b[2] | (b[3] << 8);
+    control_a &= ~0x0300;
+    control_b &= ~0x0300;
+    if (empty_acl(sacl_a) && sacl_b.empty()) {
+        control_a &= ~(0x0010 | 0x0800 | 0x2000);
+        sacl_a = {};
+    }
+    if (control_a != control_b)
+        return false;
+    for (int f : {4, 8})
+        if (!std::ranges::equal(sd_piece(a, f), sd_piece(b, f)))
+            return false;
+    if (!std::ranges::equal(sacl_a, sacl_b))
+        return false;
+    auto da = sd_piece(a, 16), db = sd_piece(b, 16);
+    if (std::ranges::equal(da, db))
+        return true;
+    // An unprotected DACL inherits from its parent: the stored list is the
+    // written ACEs followed by inherited (ID) ACEs that NTFS appends.
+    const bool is_protected = a[3] & 0x10;
+    if (is_protected || da.size() < 8 || db.size() < 8 || da[0] != db[0])
+        return false;
+    auto aces = [](std::span<const uint8_t> acl) {
+        std::vector<std::span<const uint8_t>> out;
+        const unsigned count = acl[4] | (unsigned(acl[5]) << 8);
+        size_t pos = 8;
+        for (unsigned i = 0; i < count; ++i) {
+            if (acl.size() - pos < 4)
+                return std::vector<std::span<const uint8_t>>{};
+            const size_t size = acl[pos + 2] | (size_t(acl[pos + 3]) << 8);
+            if (size < 4 || size > acl.size() - pos)
+                return std::vector<std::span<const uint8_t>>{};
+            out.push_back(acl.subspan(pos, size));
+            pos += size;
+        }
+        return out;
+    };
+    auto written_aces = aces(da), stored_aces = aces(db);
+    if (written_aces.empty() || stored_aces.size() < written_aces.size())
+        return false;
+    for (size_t i = 0; i < stored_aces.size(); ++i) {
+        if (i < written_aces.size()) {
+            if (!std::ranges::equal(written_aces[i], stored_aces[i]))
+                return false;
+        } else if (!(stored_aces[i][1] & 0x10)) // INHERITED_ACE
+            return false;
+    }
     return true;
 }
 bool matches_existing_local_admin_dacl(S text, std::span<const uint8_t> actual) {

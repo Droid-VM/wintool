@@ -111,7 +111,10 @@ bool resource_label(xmlNode *n, const char *field, uint32_t id, std::map<uint32_
     auto [it, fresh] = texts.emplace(id, text);
     return fresh || it->second == text;
 }
-bool counter_block(xmlNode *set, PerfSet &s, bool user_mode, std::map<uint32_t, S> &texts, bool &exact) {
+// implicit: schema 1.0 assigns name/description resource IDs in declaration
+// order (set 1/3, counters 5/7, 9/11, ...), as the installed CounterBlock shows.
+bool counter_block(xmlNode *set, PerfSet &s, bool user_mode, std::map<uint32_t, S> &texts, bool &exact,
+                   uint32_t *implicit = nullptr) {
     static const std::map<S, uint32_t> types = {
         {"perf_counter_bulk_count", 0x10410500},  {"perf_counter_counter", 0x10410400},
         {"perf_average_bulk", 0x40020500},        {"perf_average_base", 0x40030402},
@@ -179,7 +182,17 @@ bool counter_block(xmlNode *set, PerfSet &s, bool user_mode, std::map<uint32_t, 
         auto type = types.find(attr(n, "type"));
         uint32_t id, name, desc, base;
         if (type == types.end() || !number(n, "id", id) || !number(n, "nameID", name, true) ||
-            !number(n, "descriptionID", desc, true) || !number(n, "baseID", base, true) ||
+            !number(n, "descriptionID", desc, true) || !number(n, "baseID", base, true))
+            return false;
+        if (implicit) {
+            if (xmlHasProp(n, BAD_CAST "nameID") || xmlHasProp(n, BAD_CAST "descriptionID") ||
+                attr(n, "name").empty() || attr(n, "description").empty())
+                return false;
+            name = *implicit;
+            desc = *implicit + 2;
+            *implicit += 4;
+        }
+        if (
             (name == UINT32_MAX) != attr(n, "name").empty() ||
             (desc == UINT32_MAX) != attr(n, "description").empty() ||
             !counters.emplace(id, type->second).second || counters.size() > 4096)
@@ -219,9 +232,16 @@ uint32_t word(const std::optional<HiveValue> &v) {
 }
 } // namespace
 bool read_perf_providers(xmlNode *group, std::vector<PerfProvider> &out) {
+    // WinRM's provider still declares schema 1.0; Perflib registers it in the
+    // same _V2Providers form (checked against the installed CounterBlock).
+    // Schema 1.1 (smbdirect.sys) numbers its resources the same way as 1.0.
     if (!tag(group, "counters") || !attrs(group, {"schemaVersion"}) ||
-        attr(group, "schemaVersion") != "2.0" || !out.empty())
+        (attr(group, "schemaVersion") != "2.0" && attr(group, "schemaVersion") != "1.0" &&
+         attr(group, "schemaVersion") != "1.1") ||
+        !out.empty())
         return false;
+    const bool schema1 = attr(group, "schemaVersion") != "2.0";
+    uint32_t next_id = 1;
     std::vector<PerfProvider> parsed;
     std::set<S> providers, sets;
     for (auto p = xmlFirstElementChild(group); p; p = xmlNextElementSibling(p)) {
@@ -273,10 +293,17 @@ bool read_perf_providers(xmlNode *group, std::vector<PerfProvider> &out) {
                 s.instance_type = 2;
             else
                 return false;
+            bool ids = schema1 ? !xmlHasProp(n, BAD_CAST "nameID") && !xmlHasProp(n, BAD_CAST "descriptionID")
+                               : number(n, "nameID", s.name_id) && number(n, "descriptionID", s.description_id);
+            if (schema1 && ids) {
+                s.name_id = next_id;
+                s.description_id = next_id + 2;
+                next_id += 4;
+            }
             if (!guid(s.guid) || !sets.insert(s.guid).second || !label(s.name) ||
-                !label(attr(n, "uri")) || !number(n, "nameID", s.name_id) ||
-                !number(n, "descriptionID", s.description_id) ||
-                !counter_block(n, s, item.user_mode, item.resource_texts, item.exact_texts))
+                !label(attr(n, "uri")) || !ids ||
+                !counter_block(n, s, item.user_mode, item.resource_texts, item.exact_texts,
+                               schema1 ? &next_id : nullptr))
                 return false;
             item.exact_texts &= resource_label(n, "name", s.name_id, item.resource_texts) &&
                                 resource_label(n, "description", s.description_id, item.resource_texts);

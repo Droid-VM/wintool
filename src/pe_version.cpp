@@ -342,6 +342,11 @@ static bool event_resource_name(View tree, uint32_t id) {
             return false;
     return true;
 }
+bool has_event_template(View file) {
+    bool found = false;
+    visit_resources(file, event_resource_name, [&](uint32_t, uint32_t, View) { found = true; }, false);
+    return found;
+}
 static S event_guid(const uint8_t *g) {
     char name[40]{};
     std::snprintf(name, sizeof name,

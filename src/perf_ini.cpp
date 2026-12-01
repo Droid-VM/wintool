@@ -131,8 +131,11 @@ ClassicCounters parse_classic_counters(View ini, View header) {
         need(token(key) && !offsets.contains(key) && offsets.size() < 4096, "ambiguous counter symbol");
         if (!v.empty() && v.find_first_not_of("0123456789") == S::npos) {
             auto offset = number(v);
-            need(offset <= 65534 && !(offset & 1) && ids.insert(offset).second,
-                 "invalid or duplicate counter offset");
+            // A repeated value is an alias (ReadyBoost: SM_FIRST_COUNTER_INDEX
+            // and SM_PERF_COUNTER_MAX); only symbols with [text] are loaded, and
+            // two texts for one offset are rejected below.
+            need(offset <= 65534 && !(offset & 1), "invalid or duplicate counter offset");
+            ids.insert(offset);
             offsets[key] = offset;
         } else {
             need(key.starts_with("LAST_") && offsets.contains(v), "unsupported counter symbol alias");
@@ -151,12 +154,21 @@ ClassicCounters parse_classic_counters(View ini, View header) {
                  lang.find_first_not_of("0123456789abcdefABCDEF") == S::npos && !language.empty(),
              "invalid language identifier");
         auto &rows = out.localized[lang];
+        // [objects] lists only the performance objects (lodctr reads its keys;
+        // a value, as rasctrs.ini repeats the object name, is ignored). Every
+        // object and counter has its name and help in [text].
         for (auto &[key, unused] : objects) {
+            (void)unused;
+            if (key.ends_with("_" + lang + "_NAME"))
+                need(texts.contains(key), "object without text");
+        }
+        for (auto &[key, unused] : texts) {
             auto tail = "_" + lang + "_NAME";
             if (!key.ends_with(tail))
                 continue;
             auto symbol = key.substr(0, key.size() - tail.size()), help = symbol + "_" + lang + "_HELP";
-            need(unused.empty() && offsets.contains(symbol) && !symbol.starts_with("LAST_") &&
+            (void)unused;
+            need(offsets.contains(symbol) && !symbol.starts_with("LAST_") &&
                      texts.contains(key) && texts.contains(help) && !texts.at(key).empty() &&
                      !texts.at(help).empty() &&
                      rows.emplace(offsets.at(symbol), std::make_pair(texts.at(key), texts.at(help)))
@@ -166,7 +178,7 @@ ClassicCounters parse_classic_counters(View ini, View header) {
         need(rows.size() == ids.size(), "not all declared symbols have localized strings");
         text_count += rows.size();
     }
-    need(objects.size() == text_count && texts.size() == 2 * text_count,
+    need(!objects.empty() && objects.size() <= text_count && texts.size() == 2 * text_count,
          "unexpected Perflib text assignments");
     return out;
 }
@@ -221,8 +233,18 @@ void verify_classic_registration(const ClassicCounters &c, const S &ini_name, co
              system.read(perf, "InstallType") == reg_dword(1),
          "installed counter ranges or INI differ");
     for (const auto &[lang, rows] : c.localized) {
+        // 000 (Neutral) has no perfc000.dat table: the Windows Search INIs
+        // repeat their English text as 000, which only the 009 table holds.
+        if (lang == "000") {
+            auto english = c.localized.find("009");
+            need(english != c.localized.end() && english->second == rows,
+                 "neutral counter text differs from English");
+            continue;
+        }
+        // The highest symbol ends the registered range; a header may leave
+        // unused offsets inside it (each present text is still compared).
         need(!rows.empty() && rows.rbegin()->first == last - first &&
-                 rows.size() == size_t(last - first) / 2 + 1,
+                 rows.size() <= size_t(last - first) / 2 + 1,
              "signed symbols do not cover registered range");
         std::map<uint32_t, S> names, help;
         for (const auto &[offset, pair] : rows) {

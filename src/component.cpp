@@ -76,8 +76,17 @@ S event_system_path(const S &raw) {
 }
 bool read_event_providers(xmlNode *events, CbsComponent &out) {
     constexpr auto evt = "http://schemas.microsoft.com/win/2004/08/events";
+    // xsi:schemaLocation only names the schema used to author the manifest.
+    auto schema_location_only = [](xmlNode *n) {
+        for (auto a = n->properties; a; a = a->next)
+            if (!a->ns ||
+                !xmlStrEqual(a->ns->href, BAD_CAST "http://www.w3.org/2001/XMLSchema-instance") ||
+                !xmlStrEqual(a->name, BAD_CAST "schemaLocation"))
+                return false;
+        return true;
+    };
     if ((out.assembly.arch != "arm64" && out.assembly.arch != "arm64.x86") ||
-        !is(events, evt, "events") || !only_attrs(events, {}))
+        !is(events, evt, "events") || !schema_location_only(events))
         return false;
     auto safe = [](const S &s) {
         return !s.empty() && s.size() <= 200 && s != "." && s != ".." &&
@@ -90,10 +99,18 @@ bool read_event_providers(xmlNode *events, CbsComponent &out) {
         std::replace(name.begin(), name.end(), ' ', '_');
         return safe(name);
     };
+    // Channel paths may nest ("Microsoft-Windows-Application-Experience/
+    // Program-Compatibility-Assistant/Analytic"); each segment is a label.
     auto channel_name = [&](const S &name) {
-        auto pos = name.find('/');
-        return pos == name.npos ? label(name)
-                                : label(name.substr(0, pos)) && label(name.substr(pos + 1));
+        if (name.empty() || name.size() > 255)
+            return false;
+        for (size_t p = 0; p <= name.size();) {
+            auto q = std::min(name.find('/', p), name.size());
+            if (!label(name.substr(p, q - p)))
+                return false;
+            p = q + 1;
+        }
+        return true;
     };
     auto message = [&](const S &ref) {
         if (ref.empty())
@@ -132,7 +149,9 @@ bool read_event_providers(xmlNode *events, CbsComponent &out) {
                 auto value = attr(m, "value"), ref = attr(m, "message"), symbol = attr(m, "symbol");
                 bool hex = value.starts_with("0x");
                 if (!is(m, evt, "message") || !only_attrs(m, {"value", "message", "symbol", "mid"}) ||
-                    (xmlHasProp(m, BAD_CAST "mid") && (symbol.empty() || attr(m, "mid") != symbol)) ||
+                    // mid is the message compiler's own symbol for the message
+                    // (w32time: MID_ERROR_PACKETTEST1 next to its W32TIMEMSG_ symbol).
+                    (xmlHasProp(m, BAD_CAST "mid") && (symbol.empty() || !safe(attr(m, "mid")))) ||
                     xmlChildElementCount(m) || value.empty() || value.size() > 10 || ref.empty() ||
                     !message(ref) || (!symbol.empty() && !safe(symbol)))
                     return false;
@@ -212,6 +231,10 @@ bool read_event_providers(xmlNode *events, CbsComponent &out) {
                 tail.remove_prefix(5);
             else if (tail.starts_with("oobe\\")) // e.g. setup-component's winlgdep.dll
                 tail.remove_prefix(5);
+            else if (tail.starts_with("speech\\engines\\tts\\")) // the TTS engine (MSTTSEngine.dll)
+                tail.remove_prefix(19);
+            else if (tail.starts_with("speech\\speechux\\")) // Speech UX (SpeechUX.dll)
+                tail.remove_prefix(16);
             return safe(S(tail));
         };
         // WINEVT stores ParameterFileName as a semicolon-separated search
@@ -271,7 +294,12 @@ bool read_event_providers(xmlNode *events, CbsComponent &out) {
             if (is(ch, evt, "importChannel") && !xmlChildElementCount(ch) &&
                 only_attrs(ch, {"chid", "name", "symbol"}) &&
                 (attr(ch, "symbol").empty() || safe(attr(ch, "symbol"))) && channel_name(name)) {
-                const auto id = name == "System" ? 8U : name == "Application" ? 9U : UINT32_MAX;
+                // Well-known channel ids (WINEVT ChannelReferences on the base image):
+                // System 8, Application 9, Security 10.
+                const auto id = name == "System"        ? 8U
+                                : name == "Application" ? 9U
+                                : name == "Security"    ? 10U
+                                                        : UINT32_MAX;
                 provider.channels.push_back({name, id, 0, true, {}});
                 continue;
             }
@@ -391,6 +419,12 @@ bool read_event_providers(xmlNode *events, CbsComponent &out) {
                             std::from_chars(s.data(), s.data() + s.size(), setting, hex ? 16 : 10);
                         if (ec != std::errc{} || end != s.data() + s.size() || setting > 255)
                             return false;
+                    } else if (!logging && is(opt, evt, "maxBuffers")) {
+                        // WINEVT Channels\<name>\MaxBuffers (WinRM Analytic: 60).
+                        key = "MaxBuffers";
+                        auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), setting);
+                        if (ec != std::errc{} || end != value.data() + value.size() || !setting)
+                            return false;
                     } else if ((logging && is(opt, evt, "maxSize")) ||
                                (!logging && is(opt, evt, "bufferSize"))) {
                         key = logging ? "MaxSize" : "BufferSize";
@@ -423,8 +457,11 @@ bool read_event_providers(xmlNode *events, CbsComponent &out) {
         constexpr std::string_view sys = "%systemroot%\\system32\\";
         if (message_table || !std::all_of(parsed.begin(), parsed.end(), [&](const auto &p) {
                 auto m = event_system_path(p.module);
-                return m.starts_with(sys) && (m.ends_with(".dll") || m.ends_with(".exe")) &&
-                       safe(m.substr(sys.size())) &&
+                // Or the native kernel driver's resources (dam.sys).
+                const bool driver = m.starts_with(S(sys) + "drivers\\") && m.ends_with(".sys") &&
+                                    safe(m.substr(sys.size() + 8));
+                return m.starts_with(sys) &&
+                       (driver || ((m.ends_with(".dll") || m.ends_with(".exe")) && safe(m.substr(sys.size())))) &&
                        p.control_guid.empty() && p.parameters.empty();
             }))
             return false;
@@ -2052,6 +2089,23 @@ std::array<uint8_t, 32> alias_hash(xmlNode *dependency, const CsiIdentity &owner
     append_declaration(text, dependency, &owner);
     return digest({reinterpret_cast<const uint8_t *>(text.data()), text.size()});
 }
+// The declaration of a file without its asmv2:hash child.
+std::array<uint8_t, 32> shape_hash(xmlNode *file, const CsiIdentity &owner) {
+    auto h = unique(file, asm2, "hash", false);
+    if (!h)
+        return alias_hash(file, owner);
+    auto next = h->next;
+    xmlUnlinkNode(h);
+    std::array<uint8_t, 32> out{};
+    try {
+        out = alias_hash(file, owner);
+    } catch (...) {
+        next ? (void)xmlAddPrevSibling(next, h) : (void)xmlAddChild(file, h);
+        throw;
+    }
+    next ? (void)xmlAddPrevSibling(next, h) : (void)xmlAddChild(file, h);
+    return out;
+}
 } // namespace
 namespace {
 constexpr auto cmf_ns = "urn:schemas-microsoft-com:rescache.v1";
@@ -2083,7 +2137,9 @@ std::optional<MuiCachePolicy> mui_cache_policy(xmlNode *root, const CsiIdentity 
         }
         const S dir = lower(attr(file, "destinationPath"));
         const S localized = lang + "\\";
-        const bool system = dir == "$(runtime.system32)\\" + localized;
+        // System32\<lang>\, or \Windows\<lang>\ for a Windows-directory
+        // program (hh.exe.mui).
+        const bool system = dir == "$(runtime.system32)\\" + localized || dir == "$(runtime.windows)\\" + localized;
         const bool driver = id.arch == "arm64" && name.ends_with(".sys.mui") &&
                             (dir == "$(runtime.system32)\\drivers\\" + localized ||
                              dir == "$(runtime.drivers)\\" + localized);
@@ -2442,6 +2498,33 @@ std::set<S> added_machine_keys(std::span<const uint8_t> previous, std::span<cons
          "registry security authorization changed");
     return added;
 }
+// A WCM configuration schema without its setting defaults. A changed default
+// does not rewrite the value already in the registry (SecureBoot
+// AvailableUpdates stays 0x8002 in the Microsoft-serviced 1742 image although
+// the schema default became 32771), so only the rest must stay unchanged.
+std::array<uint8_t, 32> configuration_shape_hash(xmlNode *configuration, const CsiIdentity &owner) {
+    std::unique_ptr<xmlNode, decltype(&xmlFreeNode)> copy(xmlDocCopyNode(configuration, configuration->doc, 1),
+                                                          xmlFreeNode);
+    need(copy != nullptr, "cannot copy configuration schema");
+    // wcm:description and wcm:displayName are UI text only; builds even leave
+    // temp-path placeholders there (RCM's "...missingResource.config_description1").
+    std::function<void(xmlNode *)> strip = [&](xmlNode *n) {
+        for (auto c = xmlFirstElementChild(n); c; c = xmlNextElementSibling(c)) {
+            if (auto d = xmlHasProp(c, BAD_CAST "default"); d && !d->ns)
+                xmlRemoveProp(d);
+            for (const char *ui : {"description", "displayName"})
+                for (auto a = c->properties; a; a = a->next)
+                    if (a->ns && xmlStrEqual(a->name, BAD_CAST ui) &&
+                        xmlStrEqual(a->ns->href, BAD_CAST "http://schemas.microsoft.com/WMIConfig/2002/State")) {
+                        xmlRemoveProp(a);
+                        break;
+                    }
+            strip(c);
+        }
+    };
+    strip(copy.get());
+    return alias_hash(copy.get(), owner);
+}
 bool same_inherited_xml(std::span<const uint8_t> raw, const CsiIdentity &expected,
                         const CbsComponent &updated) {
     auto doc = document(raw, true);
@@ -2457,7 +2540,8 @@ bool same_inherited_xml(std::span<const uint8_t> raw, const CsiIdentity &expecte
             continue;
         }
         auto entry = unique(root, asm3, name.c_str(), false);
-        if (!entry || alias_hash(entry, expected) != hash)
+        if (!entry || (name == "configuration" ? configuration_shape_hash(entry, expected)
+                                                : alias_hash(entry, expected)) != hash)
             return false;
     }
     return true;
@@ -2476,7 +2560,8 @@ std::vector<S> inherited_xml_differences(std::span<const uint8_t> raw, const Csi
             continue;
         }
         auto entry = unique(root, asm3, name.c_str(), false);
-        if (!entry || alias_hash(entry, expected) != hash)
+        if (!entry || (name == "configuration" ? configuration_shape_hash(entry, expected)
+                                                : alias_hash(entry, expected)) != hash)
             out.push_back(entry ? name : name + " (absent)");
     }
     return out;
@@ -2610,15 +2695,32 @@ bool same_native_contracts(std::span<const uint8_t> raw, const CsiIdentity &expe
                            const CbsComponent &wow) {
     auto doc = document(raw, true);
     auto root = xmlDocGetRootElement(doc.get());
-    if (expected.arch != "arm64" || wow.assembly.arch != "arm64.x86" ||
-        expected.name != wow.assembly.name || expected.token != wow.assembly.token ||
-        reference_identity(unique(root, asm3, "assemblyIdentity")).store_name() != expected.store_name())
+    // expected is the native winner, or the WOW component's own predecessor
+    // when no native peer is installed.
+    auto stem = [](const S &store) { return lower(store.substr(0, store.rfind('_'))); };
+    const auto declared = reference_identity(unique(root, asm3, "assemblyIdentity")).store_name();
+    // The predecessor's identity hash may differ (versionScope); compare the
+    // store name without it there.
+    const bool same_identity = expected.arch == "arm64.x86" ? stem(declared) == stem(expected.store_name())
+                                                            : declared == expected.store_name();
+    if ((expected.arch != "arm64" && expected.arch != "arm64.x86" && expected.arch != "x86") ||
+        (wow.assembly.arch != "arm64.x86" && wow.assembly.arch != "x86") ||
+        expected.name != wow.assembly.name || expected.token != wow.assembly.token || !same_identity)
         return false;
     for (const auto &name : wow.native_contracts) {
         auto found = wow.inherited_xml.find(name);
         if (name == "mof") {
-            if (found == wow.inherited_xml.end() ||
-                installer_groups_hash(root, "mof", expected) != found->second)
+            if (found == wow.inherited_xml.end())
+                return false;
+            if (installer_groups_hash(root, "mof", expected) == found->second)
+                continue;
+            // The WOW build may register a subset of the native MOFs
+            // (WinRM: x86 WsmAuto.mof; native WsmAuto.mof and WsmAgent.mof).
+            std::set<std::pair<S, S>> native;
+            for (auto m = xmlFirstElementChild(root); m; m = xmlNextElementSibling(m))
+                if (is(m, asm3, "mof"))
+                    native.emplace(lower(attr(m, "name")), lower(attr(m, "uninstallmof")));
+            if (wow.mof_entries.empty() || !std::ranges::includes(native, wow.mof_entries))
                 return false;
             continue;
         }
@@ -3186,11 +3288,14 @@ bool same_firewall_registration(std::span<const uint8_t> raw, const CsiIdentity 
     }
     return prior == updated;
 }
-bool same_mutable_file(std::span<const uint8_t> raw, const CsiIdentity &old, const ComponentFile &file) {
-    return file.mutable_system_data && same_registered_file(raw,old,file.name,file.mutable_declaration);
+bool same_mutable_file(std::span<const uint8_t> raw, const CsiIdentity &old, const ComponentFile &file,
+                       bool changed) {
+    return file.mutable_system_data &&
+           same_registered_file(raw, old, file.name,
+                                changed ? file.mutable_shape : file.mutable_declaration, changed);
 }
 bool same_registered_file(std::span<const uint8_t> raw, const CsiIdentity &old, const S &leaf,
-                          const std::array<uint8_t, 32> &signature) {
+                          const std::array<uint8_t, 32> &signature, bool shape) {
     auto doc = document(raw, true);
     auto root = xmlDocGetRootElement(doc.get());
     if (reference_identity(unique(root, asm3, "assemblyIdentity")).store_name() != old.store_name())
@@ -3198,18 +3303,26 @@ bool same_registered_file(std::span<const uint8_t> raw, const CsiIdentity &old, 
     unsigned matches = 0;
     for (auto n = xmlFirstElementChild(root); n; n = xmlNextElementSibling(n))
         if (is(n, asm3, "file") && lower(attr(n, "name")) == lower(leaf)) {
-            if (alias_hash(n, old) != signature)
+            if ((shape ? shape_hash(n, old) : alias_hash(n, old)) != signature)
                 return false;
             ++matches;
         }
     return matches == 1;
+}
+bool manifest_owns_file(std::span<const uint8_t> raw, const S &leaf) {
+    auto doc = document(raw, true);
+    auto root = xmlDocGetRootElement(doc.get());
+    for (auto f = xmlFirstElementChild(root); f; f = xmlNextElementSibling(f))
+        if (is(f, asm3, "file") && lower(attr(f, "name")) == lower(leaf))
+            return true;
+    return false;
 }
 bool manifest_projects_file(std::span<const uint8_t> raw, const S &store, const S &file, const S &dest,
                             std::span<const uint8_t> bytes, const S &arch) {
     auto doc = document(raw, true);
     auto root = xmlDocGetRootElement(doc.get());
     auto id = reference_identity(unique(root, asm3, "assemblyIdentity"));
-    if ((arch!="arm64" && arch!="arm64.x86") || id.arch!=arch || id.token != "31bf3856ad364e35" || id.store_name() != store)
+    if ((arch!="arm64" && arch!="arm64.x86" && arch!="x86") || id.arch!=arch || id.token != "31bf3856ad364e35" || id.store_name() != store)
         return false;
     xmlNode *member = nullptr;
     for (auto n = xmlFirstElementChild(root); n; n = xmlNextElementSibling(n))
@@ -3306,8 +3419,10 @@ std::optional<S> inbox_package_family(const S &full, const S &version) {
     if (fields.size() != 5 || fields[0].empty() || fields[4].empty())
         return {};
     auto a = parts(fields[1]), b = parts(version);
+    // A 1000.<build>.<n>.0 system app numbers its own revisions (Client.Core
+    // 1000.26100.2.0 -> 1000.26100.19.0 in the Microsoft-serviced image).
     if (a.size() != 4 || b.size() != 4 ||
-        !(fields[1] == version || (a[1] == b[2] && a[2] == b[3])))
+        !(fields[1] == version || (a[1] == b[2] && a[2] == b[3]) || (a[0] == "1000" && a[1] == b[2])))
         return {};
     fields[1] = "*";
     return fields[0] + "_" + fields[1] + "_" + fields[2] + "_" + fields[3] + "_" + fields[4];
@@ -3476,8 +3591,52 @@ bool read_sysprep_registry(xmlNode *n, CbsComponent &c) {
             }
         }
     }
-    if (!wof && !tpm)
-        return false;
+    if (!wof && !tpm) {
+        // The servicing stack keeps its dedicated declaration (it is installed
+        // without the manifest dictionary that predecessor verification needs).
+        if (c.assembly.name == "Microsoft-Windows-ServicingStack")
+            return false;
+        // Any component: one provider with only registry actions. Sysprep
+        // copies them verbatim into ActionFiles\<Stage>.xml; the entry is
+        // verified row by row and rebound to the new version.
+        auto info = xmlFirstElementChild(n), provider = info ? xmlFirstElementChild(info) : nullptr;
+        auto stage = attr(provider, "stage");
+        auto order = provider ? unique(provider, asm3, "sysprepOrder", false) : nullptr,
+             list = provider ? unique(provider, asm3, "registryActions", false) : nullptr;
+        if (!is(info, asm3, "sysprepInformation") || !only_attrs(info, {}) || xmlChildElementCount(info) != 1 ||
+            !is(provider, asm3, "sysprepProvider") || !only_attrs(provider, {"stage"}) ||
+            (stage != "generalize" && stage != "specialize" && stage != "cleanup") ||
+            xmlChildElementCount(provider) != 2 || !order || !only_attrs(order, {"order"}) ||
+            xmlChildElementCount(order) || !list || !only_attrs(list, {}) || !xmlChildElementCount(list) ||
+            xmlChildElementCount(list) > 128)
+            return false;
+        static const std::map<S, std::set<S>> kinds{{"setValue", {"name", "path", "type", "value"}},
+                                                    {"deleteValue", {"name", "path"}},
+                                                    {"deleteKey", {"path"}}};
+        S cap = stage;
+        cap[0] = char(cap[0] - 32);
+        SysprepRegistryActions decl{cap, attr(order, "order"), {}};
+        for (auto row = xmlFirstElementChild(list); row; row = xmlNextElementSibling(row)) {
+            S tag = reinterpret_cast<const char *>(row->name);
+            auto kind = kinds.find(tag);
+            if (!row->ns || !is(row, asm3, tag.c_str()) || kind == kinds.end() || xmlChildElementCount(row))
+                return false;
+            std::map<S, S> attrs;
+            for (auto a = row->properties; a; a = a->next) {
+                S key = reinterpret_cast<const char *>(a->name);
+                if (a->ns || !kind->second.contains(key))
+                    return false;
+                attrs[key] = attr(row, key.c_str());
+            }
+            if (!attrs.contains("path") || attrs["path"].size() > 1024)
+                return false;
+            decl.entries.emplace_back(attrs["path"], attrs.contains("name") ? attrs["name"] : S{});
+            decl.rows.emplace_back(std::move(tag), std::move(attrs));
+        }
+        c.sysprep_registry = std::move(decl);
+        c.inherited_xml["imaging"] = alias_hash(n, c.assembly);
+        return true;
+    }
     auto info = xmlFirstElementChild(n), provider = xmlFirstElementChild(info);
     if (!is(info, asm3, "sysprepInformation") || !only_attrs(info, {}) ||
         xmlChildElementCount(info) != 1 || !is(provider, asm3, "sysprepProvider") ||
@@ -3535,12 +3694,38 @@ bool read_sysprep_hooks(xmlNode *node, CbsComponent &c) {
         return false;
     std::map<S, SysprepHook> hooks;
     std::map<S, std::set<S>> owned, external;
-    for (auto pr = xmlFirstElementChild(info); pr; pr = xmlNextElementSibling(pr)) {
+    unsigned provider_index = 0;
+    for (auto pr = xmlFirstElementChild(info); pr; pr = xmlNextElementSibling(pr), ++provider_index) {
         const auto stage = attr(pr, "stage");
+        // A provider with only registry actions next to module providers (RCM:
+        // generalize tssysprep.dll, specialize deletes RCM\Secrets). Verify it
+        // as its own single-provider declaration.
+        if (is(pr, asm3, "sysprepProvider") && xmlChildElementCount(pr) == 2 &&
+            unique(pr, asm3, "registryActions", false) && xmlChildElementCount(info) > 1) {
+            std::unique_ptr<xmlNode, decltype(&xmlFreeNode)> copy(xmlDocCopyNode(node, node->doc, 1),
+                                                                  xmlFreeNode);
+            need(copy != nullptr, "cannot copy imaging declaration");
+            auto copied_info = xmlFirstElementChild(copy.get());
+            unsigned i = 0;
+            for (auto other = xmlFirstElementChild(copied_info); other;) {
+                auto next = xmlNextElementSibling(other);
+                if (i++ != provider_index) {
+                    xmlUnlinkNode(other);
+                    xmlFreeNode(other);
+                }
+                other = next;
+            }
+            if (!read_sysprep_registry(copy.get(), c))
+                return false;
+            continue;
+        }
         const bool pair = stage == "specialize";
+        // A generalize provider may also name its validation entry point
+        // (AppxSysprep: sysprepValidate before its sysprepModule).
+        const bool validated = !pair && unique(pr, asm3, "sysprepValidate", false);
         if (!is(pr, asm3, "sysprepProvider") || !only_attrs(pr, {"stage"}) ||
             (!pair && stage != "generalize" && stage != "cleanup") ||
-            xmlChildElementCount(pr) != (pair ? 3U : 2U))
+            xmlChildElementCount(pr) != (pair ? 3U : validated ? 3U : 2U))
             return false;
         auto order = unique(pr, asm3, "sysprepOrder", false);
         if (!order || !only_attrs(order, {"order"}) || xmlChildElementCount(order))
@@ -3557,11 +3742,16 @@ bool read_sysprep_hooks(xmlNode *node, CbsComponent &c) {
         for (auto n = xmlFirstElementChild(pr); n; n = xmlNextElementSibling(n)) {
             if (n == order)
                 continue;
-            if (!is(n, asm3, "sysprepModule") ||
-                !only_attrs(n, {"moduleName", "methodName", "moduleType"}) || xmlChildElementCount(n))
+            const bool validate = validated && is(n, asm3, "sysprepValidate");
+            if (validate) {
+                if (!only_attrs(n, {"moduleName", "methodName"}) || xmlChildElementCount(n) ||
+                    xmlNextElementSibling(n) == nullptr)
+                    return false;
+            } else if (!is(n, asm3, "sysprepModule") ||
+                       !only_attrs(n, {"moduleName", "methodName", "moduleType"}) || xmlChildElementCount(n))
                 return false;
-            SysprepModule entry{attr(n, "moduleName"), attr(n, "methodName"), attr(n, "moduleType")};
-            if (!service_name(entry.method) || !modes.insert(entry.mode).second ||
+            SysprepModule entry{attr(n, "moduleName"), attr(n, "methodName"), attr(n, "moduleType"), validate};
+            if (!service_name(entry.method) || (!validate && !modes.insert(entry.mode).second) ||
                 (pair ? entry.mode != "offline" && entry.mode != "online"
                       : xmlHasProp(n, BAD_CAST "moduleType") != nullptr))
                 return false;
@@ -3638,7 +3828,21 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
         auto security = unique(t, asm3, "security", false);
         auto access = unique(security, asm3, "accessControl", false);
         auto defs = unique(access, asm3, "securityDescriptorDefinitions", false);
-        if (!only_children(t, asm3, {"security"}) || !only_children(security, asm3, {"accessControl"}) ||
+        // requestedPrivileges is the executable's run-level declaration (as in an
+        // application manifest); component installation does nothing with it.
+        bool privileges_ok = true;
+        if (auto privileges = unique(security, asm3, "requestedPrivileges", false)) {
+            auto level = unique(privileges, asm3, "requestedExecutionLevel", false);
+            static const std::set<S> levels{"asInvoker", "highestAvailable", "requireAdministrator"};
+            privileges_ok = only_children(privileges, asm3, {"requestedExecutionLevel"}) && level &&
+                            only_attrs(level, {"level", "uiAccess", "uiAutomation"}) &&
+                            !xmlChildElementCount(level) && levels.contains(attr(level, "level"));
+            for (const char *flag : {"uiAccess", "uiAutomation"})
+                privileges_ok = privileges_ok && (attr(level, flag).empty() || attr(level, flag) == "false" ||
+                                                  attr(level, flag) == "true");
+        }
+        if (!only_children(t, asm3, {"security"}) ||
+            !only_children(security, asm3, {"accessControl", "requestedPrivileges"}) || !privileges_ok ||
             !only_children(access, asm3, {"securityDescriptorDefinitions"}) ||
             !only_children(defs, asm3, {"securityDescriptorDefinition"}))
             out.other_actions.insert("trust_policy");
@@ -3649,6 +3853,10 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                      "duplicate component security descriptor");
             }
     }
+    // The GAC directory of a native component's msil module. Fusion installs
+    // the whole component file set there (the Microsoft-serviced image has every
+    // ConfigCI policy file next to Microsoft.ConfigCI.Commands.dll).
+    S native_gac_dir;
     for (auto f = root->children; f; f = f->next) {
         if (f->type != XML_ELEMENT_NODE)
             continue;
@@ -3669,19 +3877,38 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                 continue;
             }
         }
+        // BitLocker's boot-manager refresh runs online against a protected
+        // volume; offline it must equal the predecessor's declaration.
+        if (is(f, asm3, "fveUpdateAI") && only_attrs(f, {"fveCommand"}) && !xmlChildElementCount(f) &&
+            attr(f, "fveCommand") == "bootmgr" && unique(root, asm3, "fveUpdateAI") == f &&
+            (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86" || out.assembly.arch == "x86")) {
+            out.inherited_xml["fveUpdateAI"] = alias_hash(f, out.assembly);
+            continue;
+        }
         if (is(f, asm3, "mvid") && only_attrs(f, {"value"}) && !xmlChildElementCount(f) &&
-            out.assembly.arch == "arm64" && lower(out.assembly.scope) == "nonsxs" &&
+            (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86") &&
+            lower(out.assembly.scope) == "nonsxs" &&
             attr(f, "value") == "00112233445566778899aabbccddeeff" &&
             unique(root, asm3, "mvid") == f) {
             out.inherited_xml["mvid"] = alias_hash(f, out.assembly);
             continue;
         }
-        if (out.assembly.arch=="arm64" &&
+        // Firewall rules live in the SYSTEM hive (no WOW view); the x86 build
+        // declares its own rules (WMP-In-UDP-x86) for the SysWOW64 binary.
+        if ((out.assembly.arch == "arm64" || (out.assembly.arch == "arm64.x86" && is(f, asm3, "firewallRule"))) &&
             ((is(f,asm3,"firewallRule") && read_firewall_rule(f,out.firewall)) ||
              (is(f,asm3,"HTTPAI") && read_http_reservation(f,out.firewall))))
             continue;
         if (is(f, asm3, "imaging") && (read_sysprep_hooks(f, out) || read_sysprep_registry(f,out)))
             continue;
+        // The x86 build repeats the native Sysprep provider (enrollengine,
+        // syssetup); ActionFiles registers it once for the native winner.
+        if (is(f, asm3, "imaging") && out.assembly.arch == "arm64.x86" && unique(root, asm3, "imaging") == f &&
+            out.sysprep_hooks.empty() && !out.sysprep_registry) {
+            out.inherited_xml["imaging"] = alias_hash(f, out.assembly);
+            out.native_contracts.insert("imaging");
+            continue;
+        }
         if (is(f, asm3, "configuration") && (out.wcm = schema_contract(root)))
             continue;
         if (is(f, asm3, "configuration") && staged_service_schema(root, f, out.assembly)) {
@@ -3694,7 +3921,7 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
             (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86") &&
             unique(root, asm3, "configuration") == f) {
             out.opaque_wcm = true;
-            out.inherited_xml["configuration"] = alias_hash(f, out.assembly);
+            out.inherited_xml["configuration"] = configuration_shape_hash(f, out.assembly);
             continue;
         }
         if (is(f, asm3, "languageCategory") && only_attrs(f, {"discoverable"}) &&
@@ -3785,16 +4012,72 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
         if (is(f, internal_v1, "languagePack") &&
             (out.language_pack = read_language_pack(root, out.assembly)))
             continue;
+        // A push-button reset plugin. Reset consumes it online; offline the
+        // declaration must equal the predecessor's and its own module must
+        // export the method.
+        if (is(f, asm3, "pbr") && out.assembly.arch == "arm64" && only_attrs(f, {}) &&
+            xmlChildElementCount(f) == 1 && unique(root, asm3, "pbr") == f) {
+            auto info = xmlFirstElementChild(f);
+            bool ok = is(info, asm3, "pluginInformation") && only_attrs(info, {}) && xmlChildElementCount(info) >= 1 &&
+                      xmlChildElementCount(info) <= 8;
+            std::vector<std::pair<S, S>> plugins;
+            for (auto p = ok ? xmlFirstElementChild(info) : nullptr; p && ok; p = xmlNextElementSibling(p)) {
+                auto module = lower(attr(p, "moduleName")), method = attr(p, "methodName");
+                constexpr std::string_view sys = "$(runtime.system32)\\";
+                ok = is(p, asm3, "plugin") && only_attrs(p, {"methodName", "moduleName"}) && !xmlChildElementCount(p) &&
+                     module.starts_with(sys) && service_name(module.substr(sys.size())) &&
+                     module.ends_with(".dll") && service_name(method);
+                if (ok)
+                    plugins.emplace_back(module.substr(sys.size()), method);
+            }
+            if (ok) {
+                for (const auto &[leaf, method] : plugins)
+                    out.setup_exports[leaf].insert(method);
+                out.inherited_xml["pbr"] = alias_hash(f, out.assembly);
+                continue;
+            }
+        }
+        // An empty UpgradeAI marker invokes its advanced installer only during
+        // an OS upgrade; offline it must equal the predecessor's marker.
+        if (is(f, asm3, "UpgradeAI") && out.assembly.arch == "arm64" && only_attrs(f, {}) &&
+            !xmlChildElementCount(f) && !f->children && unique(root, asm3, "UpgradeAI") == f) {
+            out.inherited_xml["UpgradeAI"] = alias_hash(f, out.assembly);
+            continue;
+        }
+        // A Disk Cleanup cache declaration (Defender definition updates). Online
+        // cleanup consumes it; offline it must stay unchanged from the predecessor.
+        if (is(f, asm3, "cleanupCache") && out.assembly.arch == "arm64" &&
+            only_attrs(f, {"CacheType", "Location", "LocationType"}) && !xmlChildElementCount(f) &&
+            unique(root, asm3, "cleanupCache") == f) {
+            out.inherited_xml["cleanupCache"] = alias_hash(f, out.assembly);
+            continue;
+        }
         if (is(f, asm3, "WinsockTransportOnlineInstall") && out.assembly.arch == "arm64") {
             if (auto t = winsock_transport(f)) {
                 out.transports.push_back(std::move(*t));
                 continue;
             }
         }
+        // The x86 build repeats the native transport declaration: it must be
+        // unchanged from its predecessor and equal the native one.
+        if (is(f, asm3, "WinsockTransportOnlineInstall") && out.assembly.arch == "arm64.x86" &&
+            unique(root, asm3, "WinsockTransportOnlineInstall") == f && winsock_transport(f)) {
+            out.inherited_xml["WinsockTransportOnlineInstall"] = alias_hash(f, out.assembly);
+            out.native_contracts.insert("WinsockTransportOnlineInstall");
+            continue;
+        }
         if (out.assembly.arch == "arm64" && !out.namespace_service &&
             is(f, asm3, "WinsockNameSpaceOnlineInstall") &&
             (out.namespace_service = winsock_namespace(f))) {
             out.inherited_xml["WinsockNameSpaceOnlineInstall"] = alias_hash(f, out.assembly);
+            continue;
+        }
+        // The x86 build repeats the native namespace provider: it must equal the
+        // native winner's declaration (like WinsockTransportOnlineInstall).
+        if (out.assembly.arch == "arm64.x86" && is(f, asm3, "WinsockNameSpaceOnlineInstall") &&
+            unique(root, asm3, "WinsockNameSpaceOnlineInstall") == f && winsock_namespace(f)) {
+            out.inherited_xml["WinsockNameSpaceOnlineInstall"] = alias_hash(f, out.assembly);
+            out.native_contracts.insert("WinsockNameSpaceOnlineInstall");
             continue;
         }
         if ((out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86") &&
@@ -3829,14 +4112,34 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                     // An empty counters declaration registers no provider.
                     if (!g->children && only_attrs(g, {"schemaVersion"}))
                         continue;
+                    // The x86 build repeats the native provider (Task Manager's
+                    // WorkUnit counters); Perflib has one 64-bit registration.
+                    if (out.assembly.arch == "arm64.x86" && xmlChildElementCount(f) == 1) {
+                        std::vector<PerfProvider> probe;
+                        if (read_perf_providers(g, probe)) {
+                            out.native_contracts.insert("instrumentation");
+                            out.inherited_xml["instrumentation"] = alias_hash(f, out.assembly);
+                            continue;
+                        }
+                    }
                     if (out.assembly.arch != "arm64" || !read_perf_providers(g, out.performance))
                         out.other_actions.insert("performance counter registration");
+                } else if (is(g, asm3, "counters") && only_attrs(g, {}) && xmlChildElementCount(g) &&
+                           out.assembly.arch == "arm64") {
+                    // A counters block in the assembly namespace (w32time) is
+                    // not compiled by the Perflib installer from the manifest; the
+                    // provider is registered already. Keep the whole section
+                    // equal to the predecessor's.
+                    out.inherited_xml["instrumentation"] = alias_hash(f, out.assembly);
                 } else
                     out.other_actions.insert("instrumentation");
             }
             continue;
         }
-        if (is(f, asm3, "mof") && (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86") &&
+        // A pure x86 build (ie-feedsbs, msmq-runtime in the WOW64 packages)
+        // repeats the native MOF like an arm64.x86 one.
+        if (is(f, asm3, "mof") &&
+            (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86" || out.assembly.arch == "x86") &&
             only_attrs(f, {"name"}) && !xmlChildElementCount(f) && out.staged_mofs.empty()) {
             constexpr std::string_view wbem = "$(runtime.wbem)\\";
             auto path = lower(attr(f, "name"));
@@ -3845,20 +4148,24 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                 need(out.registered_mofs.size() < 64 &&
                          out.registered_mofs.insert(path.substr(wbem.size())).second,
                      "ambiguous or excessive registered MOF sources");
+                out.mof_entries.emplace(path, lower(attr(f, "uninstallmof")));
                 if (!out.inherited_xml.contains("mof")) {
                     auto h = installer_groups_hash(root, "mof", out.assembly);
                     need(h.has_value(), "missing signed MOF declarations");
                     out.inherited_xml.emplace("mof", *h);
                 }
-                if (out.assembly.arch == "arm64.x86")
+                if (out.assembly.arch == "arm64.x86" || out.assembly.arch == "x86")
                     out.native_contracts.insert("mof");
                 continue;
             }
         }
-        if (is(f, asm3, "mof") && out.assembly.arch == "arm64" &&
+        if (is(f, asm3, "mof") && (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86" || out.assembly.arch == "x86") &&
             only_attrs(f, {"name", "uninstallmof"}) && !xmlChildElementCount(f) &&
             out.staged_mofs.empty() && out.registered_mofs.empty()) {
-            constexpr std::string_view wbem = "$(runtime.wbem)\\";
+            // WBEM, or System32 (DeliveryOptimizationMIProv.mof).
+            const S wbem = lower(attr(f, "name")).starts_with("$(runtime.system32)\\")
+                               ? S("$(runtime.system32)\\")
+                               : S("$(runtime.wbem)\\");
             std::set<S> files;
             for (auto field : {"name", "uninstallmof"}) {
                 auto path = lower(attr(f, field));
@@ -3876,7 +4183,7 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                 for (auto n = xmlFirstElementChild(root); n; n = xmlNextElementSibling(n))
                     owned |= is(n, asm3, "file") && lower(attr(n, "name")) == source &&
                              wbem_path(attr(n, "destinationPath")) == S(wbem);
-                if (owned) {
+                if (owned && (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86")) {
                     out.retained_mofs.emplace_back(S(wbem), source);
                     if (!out.inherited_xml.contains("mof")) {
                         auto h = installer_groups_hash(root, "mof", out.assembly);
@@ -3905,7 +4212,9 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
             for (auto n = xmlFirstElementChild(root); n; n = xmlNextElementSibling(n))
                 owned |= is(n, asm3, "file") && lower(attr(n, "name")) == leaf &&
                          wbem_path(attr(n, "destinationPath")) == dir;
-            if (path.starts_with(wbem) && locale && service_name(leaf) &&
+            // Or directly in System32 (psmodulediscoveryprovider.mof).
+            const bool system32 = dir == "$(runtime.system32)\\";
+            if ((path.starts_with(wbem) ? locale : system32) && service_name(leaf) &&
                 (leaf.ends_with(".mof") || leaf.ends_with(".mfl")) && owned &&
                 out.retained_mofs.size() < 64) {
                 out.retained_mofs.emplace_back(dir, leaf);
@@ -4087,8 +4396,8 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
             bool attrs = true;
             for (auto a = f->properties; a; a = a->next) {
                 S n = reinterpret_cast<const char *>(a->name);
-                attrs &= (!a->ns && n == "optional") ||
-                         (a->ns && xmlStrEqual(a->ns->href, BAD_CAST asm3) && n == "discoverable");
+                // cmiv2:discoverable (the asm.v3 prefix of an asm.v1 manifest).
+                attrs &= (!a->ns && n == "optional") || n == "discoverable";
             }
             auto dep = xmlFirstElementChild(f);
             auto id = dep ? xmlFirstElementChild(dep) : nullptr;
@@ -4104,8 +4413,12 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
         }
         if (is(f, asm3, "dependency")) {
             // offlineInstall="true" only says the edge also applies offline.
-            if (!only_attrs(f, {"discoverable", "resourceType", "offlineInstall"}) ||
+            // optional="true" marks a resource satellite that may be absent.
+            // name= only labels the edge (Policy-System-Management-Automation-Dependency).
+            if (!only_attrs(f, {"discoverable", "resourceType", "offlineInstall", "optional", "name"}) ||
                 (xmlHasProp(f, BAD_CAST "offlineInstall") && attr(f, "offlineInstall") != "true") ||
+                (xmlHasProp(f, BAD_CAST "optional") &&
+                 (attr(f, "optional") != "true" || lower(attr(f, "resourceType")) != "resources")) ||
                 !only_children(f, asm3, {"dependentAssembly"}))
                 out.other_actions.insert("conditional_dependency");
             auto dep = unique(f, asm3, "dependentAssembly");
@@ -4123,7 +4436,13 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                                kind == "prerequisite" && attr(i, "language") == "*" &&
                                    attr(f, "resourceType") == "Resources",
                                {}};
-            if (kind == "prerequisite" && attr(f, "offlineInstall") == "true" && attr(i, "language") == "*" &&
+            // Also a plain prerequisite on a neutral component (IIS
+            // ProcessModelLibraries -> SharedLibraries-ServerCommon): it must be
+            // present, but this deployment does not own it.
+            const auto prerequisite_language = attr(i, "language");
+            if (kind == "prerequisite" &&
+                ((attr(f, "offlineInstall") == "true" && prerequisite_language == "*") ||
+                 (!xmlHasProp(f, BAD_CAST "offlineInstall") && prerequisite_language == "neutral")) &&
                 !xmlHasProp(f, BAD_CAST "resourceType") &&
                 attr(i, "processorArchitecture") == out.assembly.arch &&
                 attr(i, "publicKeyToken") == out.assembly.token && !xmlChildElementCount(i)) {
@@ -4132,17 +4451,30 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                 required.language = "neutral";
                 edge.identity = required.store_name();
                 edge.payload_prerequisite = true;
+                edge.prerequisite = required;
             }
             bool winhttp_resource = attr(i, "name") == "Microsoft.Windows.WinHTTP.Resources" &&
                                     winhttp_version(out.assembly, attr(i, "version"), "6.0.");
-            if (discover == "no" && (kind.empty() || lower(kind) == "prerequisite") &&
+            // Discoverability only affects enumeration of the resource family.
+            if ((discover == "no" || discover == "yes") && (kind.empty() || lower(kind) == "prerequisite") &&
                 lower(attr(f, "resourceType")) == "resources" && attr(i, "language") == "*" &&
                 out.assembly.language == "neutral" &&
                 (attr(i, "version") == out.assembly.version || winhttp_resource) &&
-                attr(i, "processorArchitecture") == out.assembly.arch &&
+                // Managed satellites of a native component are msil (Microsoft.Ink.Resources).
+                (attr(i, "processorArchitecture") == out.assembly.arch ||
+                 (attr(i, "processorArchitecture") == "msil" && out.assembly.arch == "arm64")) &&
                 attr(i, "publicKeyToken") == out.assembly.token &&
                 (lower(attr(i, "name")) == lower(out.assembly.name) + ".resources" ||
-                 (service_name(attr(i, "name")) && lower(attr(i, "name")).ends_with(".resources"))) &&
+                 // Assembly names may contain parentheses ("...-(MDAC)-SQLXML-Rll.Resources"),
+                 // and a family may localize under its own name (TerminalServices-
+                 // RemoteApplications). Such aliases are checked against the
+                 // predecessor's declaration (resource_aliases).
+                 [&] {
+                     auto n = attr(i, "name");
+                     return !n.empty() && n.size() <= 255 &&
+                            n.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                                                "0123456789-._()") == S::npos;
+                 }()) &&
                 !xmlChildElementCount(i) &&
                 only_attrs(i, {"name", "language", "processorArchitecture", "publicKeyToken", "version",
                                "versionScope", "buildType"}) &&
@@ -4151,7 +4483,7 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                                                     "*",
                                                     attr(i, "version"),
                                                     out.assembly.token,
-                                                    out.assembly.arch,
+                                                    attr(i, "processorArchitecture"),
                                                     attr(i, "versionScope"),
                                                     {},
                                                     {}};
@@ -4276,9 +4608,12 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                 if (d->type != XML_ELEMENT_NODE)
                     continue;
                 auto ownership = lower(attr(d, "owner"));
-                // An unqualified MSIL directory is only supported for a
-                // staged assembly; do not infer ownership or project an ACL.
+                // An unqualified MSIL directory outside Program Files is only
+                // supported for a staged assembly. Program Files directories
+                // (PSReadLine's module tree) resolve in the native view like any
+                // other component's, and are applied only when it is live.
                 if (out.assembly.arch == "msil" && !xmlHasProp(d, BAD_CAST "owner") &&
+                    !lower(attr(d, "destinationPath")).starts_with("$(runtime.programfiles)\\") &&
                     is(d, asm3, "directory") && only_attrs(d, {"destinationPath"}) &&
                     !attr(d, "destinationPath").empty() &&
                     only_children(d, asm3, {"securityDescriptor"})) {
@@ -4379,8 +4714,11 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                         continue;
                     }
                 }
+                // mapDesiredAccessToMaxAllowedAccess="False" restates the default.
                 bool disable_recurse =
-                    only_attrs(k, {"keyName", "perUserVirtualization"}) &&
+                    only_attrs(k, {"keyName", "perUserVirtualization", "mapDesiredAccessToMaxAllowedAccess"}) &&
+                    (!xmlHasProp(k, BAD_CAST "mapDesiredAccessToMaxAllowedAccess") ||
+                     lower(attr(k, "mapDesiredAccessToMaxAllowedAccess")) == "false") &&
                     attr(k, "perUserVirtualization") == "DisableRecurse" &&
                     lower(attr(k, "keyName")).starts_with("hkey_local_machine\\software\\");
                 bool owned = only_attrs(k, {"keyName", "owner"}) && attr(k, "owner") == "true" &&
@@ -4460,6 +4798,14 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                         need(!action.security.empty(), "unnamed registry security descriptor");
                         continue;
                     }
+                    // Legacy WRP marker: this key is not resource-protected and
+                    // keeps default virtualization. Nothing is stored offline.
+                    if (is(v, asm3, "systemProtection") &&
+                        only_attrs(v, {"behavior", "perUserVirtualization"}) && !xmlFirstElementChild(v) &&
+                        attr(v, "behavior") == "notProtected" &&
+                        (!xmlHasProp(v, BAD_CAST "perUserVirtualization") ||
+                         attr(v, "perUserVirtualization") == "Default"))
+                        continue;
                     bool mutable_default = is(v, asm3, "registryValue") &&
                                            attr(v, "mutable") == "true" &&
                                            only_attrs(v, {"name", "value", "valueType", "mutable"});
@@ -4470,6 +4816,12 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                         out.other_actions.insert("registry_key_security_or_operation");
                         continue;
                     }
+                    // A REG_MULTI_SZ whose only item is the empty string ("")
+                    // is not stored: the Microsoft-serviced 1742 image has no
+                    // RasMan\Parameters\CustomDLL although rasmanservice declares it.
+                    if (attr(v, "valueType") == "REG_MULTI_SZ" && attr(v, "value") == "\"\"" &&
+                        attr(v, "operationHint").empty() && !mutable_default)
+                        continue;
                     staged_mutable |= mutable_default;
                     action.entries.push_back({attr(v, "name"), attr(v, "valueType"), attr(v, "value"),
                                               attr(v, "operationHint"), mutable_default});
@@ -4478,7 +4830,10 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                     only_attrs(k, {"keyName"}) && !action.disable_recurse &&
                     !action.require_existing_owner && !action.retain_offline_dacl &&
                     std::all_of(action.entries.begin(), action.entries.end(), [](const auto &e) {
-                        return e.hint.empty() && e.value.find("$(") == S::npos &&
+                        // A string may name a runtime path (AppEvents DispFileName
+                        // "@$(runtime.system32)\..."); it is compared expanded.
+                        return e.hint.empty() &&
+                               (e.value.find("$(") == S::npos || e.type == "REG_SZ" || e.type == "REG_EXPAND_SZ") &&
                                (e.type == "REG_SZ" || e.type == "REG_EXPAND_SZ" || e.type == "REG_BINARY" ||
                                 e.type == "REG_DWORD");
                     })) {
@@ -4514,6 +4869,23 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                 out.appx_inbox = true;
                 continue;
             }
+        }
+        // An application compatibility section (supportedOS GUIDs, as in an
+        // application manifest) is read by the loader, not by an installer.
+        if (f->ns && xmlStrEqual(f->ns->href, BAD_CAST "urn:schemas-microsoft-com:compatibility.v1") &&
+            xmlStrEqual(f->name, BAD_CAST "compatibility") && !f->properties) {
+            bool ok = xmlChildElementCount(f) == 1;
+            auto app = xmlFirstElementChild(f);
+            ok = ok && xmlStrEqual(app->name, BAD_CAST "application") && !app->properties &&
+                 app->ns == f->ns && xmlChildElementCount(app) <= 16;
+            for (auto os = ok ? xmlFirstElementChild(app) : nullptr; ok && os; os = xmlNextElementSibling(os)) {
+                std::array<uint8_t, 16> g{};
+                ok = os->ns == f->ns && xmlStrEqual(os->name, BAD_CAST "supportedOS") &&
+                     only_attrs(os, {"Id"}) && !xmlChildElementCount(os) &&
+                     parse_windows_guid(attr(os, "Id"), g);
+            }
+            if (ok)
+                continue;
         }
         // Licensing: the component projects its XrML licenses into
         // spp\tokens. Neither the factory nor the base image has a token
@@ -4566,7 +4938,8 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
         };
         const bool system_data = attr(f, "writeableType") == "systemData" &&
                                  !xmlHasProp(f, BAD_CAST "compress") &&
-                                 (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86") &&
+                                 (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86" ||
+                                  out.assembly.arch == "msil") &&
                                  !attr(f, "destinationPath").empty() && plain_leaf(attr(f, "name")) &&
                                  only_attrs(f, {"name", "destinationPath", "sourceName", "sourcePath",
                                                 "importPath", "writeableType"});
@@ -4575,6 +4948,9 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
             (!attr(f, "compress").empty() && attr(f, "compress") != "false"))
             out.other_actions.insert("file_attributes");
         ComponentFile file;
+        S gac_version; // managedversion of a .NET 4 GAC installation
+        bool gac_msil = false; // a native component's msil module (GAC_MSIL)
+        S legacy_gac_version;  // managedversion of a CLR 2 GAC installation
         if (xmlHasProp(f, BAD_CAST "attributes")) {
             const S flags = attr(f, "attributes");
             size_t pos = 0;
@@ -4594,13 +4970,17 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
         }
         bool deferred_clr = staged_clr_file(f, out);
         for (auto child = f->children; child; child = child->next) {
+            // Perflib base counter template marker; checked with the mutable
+            // template metadata below.
+            if (is(child, asm3, "lodctrDat") && attr(f, "writeableType") == "systemData")
+                continue;
             if (is(child, asm3, "lodctr") && only_attrs(child, {}) && !xmlChildElementCount(child) &&
-                out.assembly.arch == "arm64" && out.classic_counter_ini.empty()) {
+                out.assembly.arch == "arm64" && out.classic_counter_inis.size() < 8) {
                 auto leaf = lower(attr(f, "name")), dest = lower(attr(f, "destinationPath"));
                 if (service_name(leaf) && leaf.ends_with(".ini") &&
                     dest.starts_with("$(runtime.inf)\\") && dest.ends_with("\\0000\\")) {
-                    out.classic_counter_ini = leaf;
-                    out.classic_counter_declaration = alias_hash(f, out.assembly);
+                    need(out.classic_counter_inis.emplace(leaf, alias_hash(f, out.assembly)).second,
+                         "duplicate classic counter INI");
                     continue;
                 }
             }
@@ -4627,7 +5007,13 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
             // installer. Keep non-empty or extended lists unsupported.
             if (is(child, asm3, "dependencies") && only_attrs(child, {}) && !child->children)
                 continue;
-            if (deferred_clr && (is(child, asm3, "gac") || is(child, asm3, "ngen")))
+            // A .NET 4 GAC member of an msil component is also projected into
+            // the GAC below (a live install); NGEN stays deferred.
+            const bool projected_gac = is(child, asm3, "gac") && out.assembly.arch == "msil" &&
+                                       only_attrs(child, {"clrversion", "managedversion"}) &&
+                                       attr(child, "clrversion") == "4.0" &&
+                                       lower(out.assembly.language) == "neutral";
+            if (deferred_clr && (is(child, asm3, "ngen") || (is(child, asm3, "gac") && !projected_gac)))
                 continue;
             if (child->type != XML_ELEMENT_NODE || is(child, asm2, "hash") ||
                 is(child, asm3, "securityDescriptor"))
@@ -4702,6 +5088,45 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
             if (is(child, asm3, "systemProtection") && only_attrs(child, {"behavior", "perUserVirtualization"}) &&
                 !xmlChildElementCount(child))
                 continue;
+            // .NET 4 GAC installation projects the assembly into the GAC
+            // directory (set below). NGEN only queues native image generation,
+            // which the .NET optimization service performs after boot; stale
+            // native images are ignored by the runtime meanwhile.
+            // A native component can install a managed module with clrarch
+            // "msil" (Microsoft.ConfigCI.Commands); it lands in GAC_MSIL.
+            const bool msil_module = is(child, asm3, "gac") && attr(child, "clrarch") == "msil" &&
+                                     out.assembly.arch == "arm64";
+            // A CLR 2 GAC member of a native component (Microsoft.Ink: no
+            // clrversion): \Windows\assembly\GAC_Arm64\<name>\<ver>__<token>\.
+            if (is(child, asm3, "gac") && out.assembly.arch == "arm64" && only_attrs(child, {"managedversion"}) &&
+                !xmlChildElementCount(child) && lower(out.assembly.language) == "neutral" &&
+                gac_version.empty() && legacy_gac_version.empty()) {
+                legacy_gac_version = attr(child, "managedversion");
+                need(!legacy_gac_version.empty() && legacy_gac_version.size() <= 32 &&
+                         legacy_gac_version.find_first_not_of("0123456789.") == S::npos,
+                     "invalid GAC managed version");
+                continue;
+            }
+            if (is(child, asm3, "ngen") && !legacy_gac_version.empty() &&
+                only_attrs(child, {"managedversion", "parameter"}) && !xmlChildElementCount(child))
+                continue;
+            const bool gac_arch = out.assembly.arch == "msil" || out.assembly.arch == "arm64.x86" ||
+                                  msil_module || (gac_msil && is(child, asm3, "ngen"));
+            if (is(child, asm3, "gac") &&
+                (msil_module ? only_attrs(child, {"clrversion", "managedversion", "clrarch"})
+                             : only_attrs(child, {"clrversion", "managedversion"})) &&
+                !xmlChildElementCount(child) && attr(child, "clrversion") == "4.0" && gac_arch &&
+                lower(out.assembly.language) == "neutral" && gac_version.empty()) {
+                gac_msil = msil_module;
+                gac_version = attr(child, "managedversion");
+                need(!gac_version.empty() && gac_version.size() <= 32 &&
+                         gac_version.find_first_not_of("0123456789.") == S::npos,
+                     "invalid GAC managed version");
+                continue;
+            }
+            if (is(child, asm3, "ngen") && only_attrs(child, {"managedversion", "parameter"}) &&
+                !xmlChildElementCount(child) && gac_arch)
+                continue;
             if (is(child, asm3, "infFile") && !xmlChildElementCount(child) && only_attrs(child, {}) &&
                 out.assembly.type == "dualModeDriver") {
                 need(!file.inf_file, "duplicate driver INF marker");
@@ -4726,6 +5151,32 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
             start = slash + 1;
         }
         file.destination = attr(f, "destinationPath");
+        if (!legacy_gac_version.empty()) {
+            auto stem = file.name.substr(0, file.name.rfind('.'));
+            need(lower(file.name).ends_with(".dll") && service_name(stem) && file.name.find('\\') == S::npos &&
+                     !file.destination.empty(),
+                 "unsupported GAC file name");
+            file.links.push_back("$(runtime.windows)\\assembly\\GAC_Arm64\\" + stem + "\\" + legacy_gac_version +
+                                 "__" + out.assembly.token + "\\" + file.name);
+        }
+        if (!gac_version.empty()) {
+            // Microsoft.NET\assembly\GAC_MSIL\<name>\v4.0_<version>__<token>\<file>
+            // (GAC_32 for the x86 build), as in the Microsoft-serviced image.
+            auto stem = file.name.substr(0, file.name.rfind('.'));
+            need(lower(file.name).ends_with(".dll") && service_name(stem) && file.name.find('\\') == S::npos,
+                 "unsupported GAC file name");
+            const S dir = "$(runtime.windows)\\Microsoft.NET\\assembly\\" +
+                          S(out.assembly.arch == "msil" || gac_msil ? "GAC_MSIL" : "GAC_32") + "\\" + stem +
+                          "\\v4.0_" + gac_version + "__" + out.assembly.token + "\\";
+            if (gac_msil) {
+                need(native_gac_dir.empty(), "several GAC modules in a native component");
+                native_gac_dir = dir;
+            }
+            if (file.destination.empty())
+                file.destination = dir;
+            else
+                file.links.push_back(dir + file.name);
+        }
         if (out.assembly.arch == "arm64" && out.assembly.type == "dualModeDriver" &&
             out.assembly.token == "31bf3856ad364e35" && key.starts_with("arm64/") &&
             lower(file.name) == "arm64\\" + lower(attr(f, "sourceName")) && !file.inf_file &&
@@ -4737,12 +5188,20 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
         }
         file.descriptor = attr(unique(f, asm3, "securityDescriptor", false), "name");
         if (system_data) {
-            if (file.descriptor.empty() || !file.links.empty() || xmlChildElementCount(f) != 2)
+            // securityDescriptor and hash, plus signatureInfo for a signed PE
+            // template, plus lodctrDat for a Perflib base counter template.
+            if (auto marker = unique(f, asm3, "lodctrDat", false);
+                marker && only_attrs(marker, {}) && !xmlChildElementCount(marker) && !marker->children)
+                file.lodctr_dat = true;
+            if (file.descriptor.empty() || !file.links.empty() ||
+                xmlChildElementCount(f) !=
+                    (file.pe_trust != PeCatalogTrust::none ? 3U : 2U) + (file.lodctr_dat ? 1U : 0U))
                 throw std::runtime_error("unsupported mutable template metadata: " + out.assembly.name + "/" +
                                          file.name + " (" + std::to_string(xmlChildElementCount(f)) +
                                          " children, " + std::to_string(file.links.size()) + " links)");
             file.mutable_system_data = true;
             file.mutable_declaration = alias_hash(f, out.assembly);
+            file.mutable_shape = shape_hash(f, out.assembly);
         }
         auto h = unique(f, asm2, "hash");
         auto tr = unique(unique(h, sig, "Transforms"), sig, "Transform");
@@ -4760,6 +5219,13 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
         std::copy_n(data.begin(), 32, file.digest.begin());
         need(out.files.emplace(key, std::move(file)).second, "ambiguous component filename");
     }
+    if (!native_gac_dir.empty())
+        for (auto &[key, file] : out.files)
+            if (lower(file.destination) != lower(native_gac_dir)) {
+                need(key.find('/') == S::npos && !file.mutable_system_data,
+                     "unsupported file in a native GAC component");
+                file.links.push_back(native_gac_dir + file.name);
+            }
     // Fully parsed component, SHA-256/identity file hashes, all file streams
     // staged. Only read_component's supported hash/projection forms reach here.
     for (const auto &[name, dir] : out.staged_shortcut_files) {
@@ -4779,7 +5245,8 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
     }
     for (const auto &mof : out.staged_mofs) {
         auto f = out.files.find(mof);
-        need(f != out.files.end() && lower(f->second.destination) == "$(runtime.wbem)\\",
+        need(f != out.files.end() && (wbem_path(f->second.destination) == "$(runtime.wbem)\\" ||
+                                      lower(f->second.destination) == "$(runtime.system32)\\"),
              "MOF not owned at the declared WBEM path");
     }
     for (const auto &[_, modules] : out.staged_sysprep)
@@ -4788,15 +5255,25 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
             if (f == out.files.end() || lower(f->second.destination) != "$(runtime.system32)\\")
                 out.other_actions.insert("external Sysprep module");
         }
+    // The placeholder MVID marks a component with one native System32 DLL; it
+    // may ship other files next to it (PNPXAssoc.mof in WBEM).
     if (out.inherited_xml.contains("mvid") &&
-        (out.files.size() != 1 || !out.files.begin()->first.ends_with(".dll") ||
-         lower(out.files.begin()->second.destination) != "$(runtime.system32)\\")) {
+        std::count_if(out.files.begin(), out.files.end(), [](const auto &e) {
+            return e.first.ends_with(".dll") && lower(e.second.destination) == "$(runtime.system32)\\";
+        }) != 1) {
         out.inherited_xml.erase("mvid");
         out.other_actions.insert("mvid");
     }
     for (const auto &task : out.tasks) {
         if(task.canonical_task) {
-            if(out.assembly.arch!="arm64")out.other_actions.insert("retained task needs a native owner");
+            // The WOW build repeats the native task declaration; TaskCache holds
+            // the native registration. Bind the x86 copy to the native winner.
+            if (out.assembly.arch == "arm64.x86") {
+                out.native_contracts.insert("taskScheduler");
+                out.inherited_xml["taskScheduler"] =
+                    alias_hash(unique(root, asm3, "taskScheduler"), out.assembly);
+            } else if (out.assembly.arch != "arm64")
+                out.other_actions.insert("retained task needs a native owner");
             continue;
         }
         if (task.boot_repair) {
@@ -4890,23 +5367,38 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
     }
     if (std::any_of(out.network_filters.begin(), out.network_filters.end(), [&](const auto &filter) {
             auto mod = out.files.find(filter.module), inf = out.files.find(lower(filter.inf));
+            // The INF may belong to another component (netpacer.inf for
+            // ms_pacer); NetSetup records only its name.
             return mod == out.files.end() || lower(mod->second.destination) != "$(runtime.drivers)\\" ||
-                   inf == out.files.end() || lower(inf->second.destination) != "$(runtime.inf)\\";
+                   (inf != out.files.end() && lower(inf->second.destination) != "$(runtime.inf)\\");
         })) {
         out.network_filters.clear();
         out.inherited_xml.erase("networkComponents");
     }
+    for (auto &filter : out.network_filters)
+        filter.inf_owned = out.files.contains(lower(filter.inf));
     if (!out.retained_network_provider.empty() &&
         std::none_of(out.network_protocols.begin(), out.network_protocols.end(), [&](const auto &p) {
             return p.kind == NetworkProtocol::Kind::client &&
                    lower(p.bind_name) == lower(out.retained_network_provider);
         }))
         out.other_actions.insert("network provider without an owned client");
-    for (const auto &[module, methods] : out.setup_exports) {
+    for (auto it = out.setup_exports.begin(); it != out.setup_exports.end();) {
+        const auto &[module, methods] = *it;
         auto file = out.files.find(module);
+        // A Sysprep hook may call into a System32 DLL of another component
+        // (eventlog's wevtapi.dll): verify it as an installed external module.
+        if (file == out.files.end() && out.assembly.arch == "arm64" && !methods.empty() &&
+            out.inherited_xml.contains("imaging") && !out.sysprep_hooks.empty()) {
+            out.external_modules[module] = "$(runtime.system32)\\";
+            out.external_setup_exports[module].insert(methods.begin(), methods.end());
+            it = out.setup_exports.erase(it);
+            continue;
+        }
         if (file == out.files.end() || lower(file->second.destination) != "$(runtime.system32)\\" ||
             methods.empty())
             out.other_actions.insert("setup callback outside the native component");
+        ++it;
     }
     if (out.event_message_table) {
         out.inherited_xml["instrumentation"] =
@@ -4980,14 +5472,23 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
             }
         }
         constexpr std::string_view native_dir = "%systemroot%\\system32\\";
-        bool native_analytic = external && path.starts_with(native_dir) &&
-                               service_name(path.substr(native_dir.size())) && path.ends_with(".dll") &&
-                               !p.channels.empty() &&
+        // A native module of another component: System32 or System32\oobe,
+        // a DLL or a control panel applet (wscui.cpl).
+        S native_sub;
+        const bool native_module = [&] {
+            if (!path.starts_with(native_dir))
+                return false;
+            auto rel = path.substr(native_dir.size());
+            if (rel.starts_with("oobe\\")) {
+                native_sub = "oobe\\";
+                rel = rel.substr(5);
+            }
+            return service_name(rel) && (rel.ends_with(".dll") || rel.ends_with(".cpl"));
+        }();
+        bool native_analytic = external && native_module && !p.channels.empty() &&
                                std::all_of(p.channels.begin(), p.channels.end(),
                                            [](const auto &ch) { return !ch.imported && ch.type == 2; });
-        auto channel_less_native = external && p.channels.empty() && path.starts_with(native_dir) &&
-                                   service_name(path.substr(native_dir.size())) &&
-                                   path.ends_with(".dll");
+        auto channel_less_native = external && p.channels.empty() && native_module;
         // A shared message DLL may define an operational channel and import
         // system channels from other publishers. Bind to its actual native
         // WinSxS owner and verify the PE template and the imported channel IDs.
@@ -5001,17 +5502,27 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                         [](const auto &ch) { return !ch.imported; }) &&
             std::all_of(p.channels.begin(), p.channels.end(),
                         [](const auto &ch) { return ch.imported || ch.type == 1; });
+        // Own channels of any type (printing spooler: Admin, Operational, Debug)
+        // on another component's native module: the unchanged declaration
+        // (inherited_xml) means the channels are already registered; the
+        // transaction verifies them and binds the module to its native owner.
+        const bool own_native = external && !external_allowed && out.assembly.arch == "arm64" && native_module &&
+                                p.control_guid.empty() && p.inherited_message_refs.empty() &&
+                                !p.channels.empty() &&
+                                std::none_of(p.channels.begin(), p.channels.end(),
+                                             [](const auto &ch) { return ch.imported; });
         constexpr std::string_view driver_dir = "%systemroot%\\system32\\drivers\\";
         bool external_driver = external && path.starts_with(driver_dir) &&
                                service_name(path.substr(driver_dir.size())) && path.ends_with(".sys");
-        if (native_analytic || channel_less_native || mixed_native || external_driver) {
+        if (native_analytic || channel_less_native || mixed_native || own_native || external_driver) {
             out.external_modules[path.substr(path.rfind('\\') + 1)] =
-                external_driver ? "$(runtime.drivers)\\" : "$(runtime.system32)\\";
+                external_driver ? S("$(runtime.drivers)\\") : "$(runtime.system32)\\" + native_sub;
             out.inherited_xml["instrumentation"] =
                 alias_hash(unique(root, asm3, "instrumentation"), out.assembly);
         }
         if (external
-                ? (!external_allowed && !native_analytic && !channel_less_native && !mixed_native && !external_driver)
+                ? (!external_allowed && !native_analytic && !channel_less_native && !mixed_native && !own_native &&
+                   !external_driver)
                 : !correct_path)
             out.other_actions.insert("event_publisher_resource");
     }
@@ -5040,7 +5551,11 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
     for (auto &key : out.registry) {
         auto sd = out.file_sddl.find(key.security);
         if (key.retain_offline_dacl) {
-            if (sd == out.file_sddl.end() || !sd->second.starts_with("D:P(")) {
+            // D:P(...), or with owner and group in front (SPP's
+            // WRP_KEY_DEFAULT_PLUS_SPPSVC_*_SDDL); the protected DACL is compared.
+            auto dacl = sd == out.file_sddl.end() ? S::npos : sd->second.find("D:P(");
+            if (dacl == S::npos || (dacl && !sd->second.starts_with("O:")) ||
+                sd->second.find("S:", dacl) != S::npos) {
                 out.other_actions.insert("registry_key_security_or_operation");
                 continue;
             }
@@ -5091,7 +5606,19 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                 owned = f != out.files.end() && lower(f->second.destination) == "$(runtime.system32)\\";
                 retain_memberships();
             }
-            if (!owned)
+            // The service of a driver binary that another component ships (tcpip
+            // registers System32\drivers\tcpip.sys): bind it to the installed,
+            // manifest-verified native projection instead.
+            // The x86 build of a kernel driver component repeats the service of
+            // the one native driver (dam.sys); bind it the same way.
+            const bool external_driver =
+                !owned && f == out.files.end() &&
+                (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86") && !svc.paired_display_driver &&
+                !svc.default_driver_path && lower(svc.command) == "system32\\drivers\\" + name &&
+                name.ends_with(".sys") && service_name(name);
+            if (external_driver)
+                out.external_modules[name] = "$(runtime.drivers)\\";
+            else if (!owned)
                 out.other_actions.insert("driver service module");
         }
     // A boot recovery declaration of a component without files (e.g. an empty
@@ -5295,10 +5822,56 @@ CbsPayload resolve_payload(const PackageMetadata &meta, std::span<const uint8_t>
     std::map<S, const CbsComponent *> by_identity;
     for (const auto &c : result.components)
         by_identity.emplace(c.identity, &c);
+    // A prerequisite names a minimum version: a later build of the same
+    // component in the payload satisfies it.
+    auto version_parts = [](const S &v) {
+        std::array<uint64_t, 4> out{};
+        size_t i = 0;
+        for (size_t p = 0; i < 4 && p <= v.size(); ++i) {
+            auto q = std::min(v.find('.', p), v.size());
+            std::from_chars(v.data() + p, v.data() + q, out[i]);
+            p = q + 1;
+        }
+        return out;
+    };
+    // The dependency identity omits versionScope, so its hash (the store name's
+    // last field) may differ from the component's: compare the stem before it.
+    std::set<S> lcu_stems;
+    for (const auto &name : meta.names(".manifest")) {
+        auto stem = lower(name.substr(0, name.size() - 9));
+        auto cut = stem.rfind('_');
+        if (cut != S::npos)
+            lcu_stems.insert(stem.substr(0, cut));
+    }
+    auto satisfied = [&](const CbsDependency &dep) {
+        if (by_identity.contains(dep.identity))
+            return true;
+        // CBS applies the whole update in one transaction: a prerequisite this
+        // update ships in another of its packages is satisfied as well.
+        if (auto cut = dep.identity.rfind('_'); cut != S::npos && lcu_stems.contains(lower(dep.identity.substr(0, cut))))
+            return true;
+        if (!dep.prerequisite)
+            return false;
+        const auto &want = *dep.prerequisite;
+        return std::any_of(result.components.begin(), result.components.end(), [&](const auto &other) {
+            const auto &a = other.assembly;
+            return lower(a.name) == lower(want.name) && a.arch == want.arch && a.token == want.token &&
+                   lower(a.language) == "neutral" && version_parts(a.version) >= version_parts(want.version);
+        });
+    };
+    // Otherwise the prerequisite must already be installed in the image; the
+    // transaction checks its family (the update does not ship it). Offline
+    // CBS does not enforce the minimum version: the Microsoft-serviced 1742
+    // image has wmi-core 1150 while its prerequisites (wbemess-dll and others,
+    // declared at 1150) stay at 26100.1.
     for (auto &c : result.components)
-        for (const auto &dep : c.dependencies)
-            if (dep.payload_prerequisite && !by_identity.contains(dep.identity))
-                c.other_actions.insert("conditional_dependency");
+        for (auto &dep : c.dependencies)
+            if (dep.payload_prerequisite && !satisfied(dep)) {
+                if (dep.prerequisite)
+                    dep.installed_prerequisite = true;
+                else
+                    c.other_actions.insert("conditional_dependency (payload prerequisite " + dep.identity + ")");
+            }
     std::vector<S> live;
     for (const auto &root : result.deployment_roots)
         if (root.live)

@@ -122,6 +122,10 @@ struct HiveEdit::Impl {
     std::set<std::string> disable_recurse, disable_virtualization;
     std::set<std::string> keys;
     std::map<std::string, std::vector<uint8_t>> descriptors;
+    // Security before this transaction first touched the key, and every
+    // descriptor components declared for it.
+    std::map<std::string, std::vector<uint8_t>> original_descriptors;
+    std::map<std::string, std::vector<std::vector<uint8_t>>> declared_descriptors;
     std::map<std::pair<std::string, std::string>, HiveValue> wanted;
     explicit Impl(std::span<const uint8_t> bytes) {
         header(bytes);
@@ -185,8 +189,24 @@ std::vector<uint8_t> HiveEdit::security(const std::string &path) const {
 }
 void HiveEdit::set_security(const std::string &path, std::span<const uint8_t> sd) {
     ensure(path);
+    const auto &original = impl->original_descriptors.try_emplace(path, security(path)).first->second;
     auto [it, inserted] = impl->descriptors.try_emplace(path, sd.begin(), sd.end());
-    need(inserted || same_file_security(it->second, sd), "conflicting registry security in transaction");
+    if (!inserted && !same_file_security(it->second, sd)) {
+        // Two components declare different security for one key (wlidcli's
+        // ADMIN__FULL_ACCESS and wlidsvc's IdentityCRL_SDDL on
+        // Microsoft\IdentityCRL). CBS keeps the existing descriptor when it
+        // is one of the declarations, as the base and the Microsoft-serviced
+        // image show; any other conflict is rejected.
+        auto &declared = impl->declared_descriptors[path];
+        if (declared.empty())
+            declared.push_back(it->second);
+        declared.emplace_back(sd.begin(), sd.end());
+        if (std::none_of(declared.begin(), declared.end(),
+                         [&](const auto &d) { return same_file_security(original, d); }))
+            throw std::runtime_error("conflicting registry security in transaction: " + path);
+        it->second = original;
+        sd = it->second;
+    }
     if (same_file_security(security(path), sd))
         return;
     sys(wt_hive_set_security(impl->h.get(), find(impl->h.get(), path), sd.data(), sd.size()) == 0,
@@ -196,7 +216,9 @@ void HiveEdit::set_security(const std::string &path, std::span<const uint8_t> sd
 void HiveEdit::require_disable_recurse(const std::string &path) {
     auto h = impl->h.get();
     auto node = find(h, path);
-    need(node && wt_hive_virtualization_flags(h, node) == 0xa,
+    // DONT_VIRTUALIZE | RECURSE; DONT_SILENT_FAIL (0x4) may also be set (the
+    // ODBC keys are 0xe in the base and in the Microsoft-serviced image).
+    need(node && (wt_hive_virtualization_flags(h, node) & ~0x4) == 0xa,
          "existing registry key lacks the recursive no-virtualization policy");
     impl->disable_recurse.insert(path);
 }
@@ -406,7 +428,7 @@ std::vector<uint8_t> HiveEdit::finish() const {
         need(find(verify.get(), path), "registry key lost during commit");
     for (const auto &path : impl->disable_recurse) {
         auto node = find(verify.get(), path);
-        need(node && wt_hive_virtualization_flags(verify.get(), node) == 0xa,
+        need(node && (wt_hive_virtualization_flags(verify.get(), node) & ~0x4) == 0xa,
              "registry key virtualization policy lost during commit");
     }
     for (const auto &path : impl->disable_virtualization) {

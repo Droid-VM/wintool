@@ -1334,6 +1334,11 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
         }
         const bool requested =
             intent == CbsIntent::install && payload.live_components.contains(c.identity);
+        if (may_install)
+            for (const auto &dep : c.dependencies)
+                if (dep.installed_prerequisite)
+                    require(registry.installed_family(*dep.prerequisite),
+                            "conditional_dependency (prerequisite not installed: " + dep.identity + ")");
         if (requested && !c.driver_inf.empty())
             registry.require_driver_upgrade(c);
         auto winning = requested && registry.select_winner(c.assembly, native);
@@ -1342,13 +1347,36 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
         if (winning)
             for (auto &[dir, descriptor] : c.directories) {
                 auto dest = trial.destination(dir, c.assembly.arch);
+                // A partial descriptor (a DACL only, no owner) only amends an
+                // existing directory; offline CSI does not create it. The
+                // Microsoft-serviced 1742 image has no \PerfLogs\Admin although
+                // PLA declares it (D:P only); prefetch\ReadyBoot is the same form.
+                if (!descriptor.empty()) {
+                    auto partial = c.file_sddl.find(descriptor);
+                    if (partial != c.file_sddl.end() && partial->second.starts_with("D:") &&
+                        partial->second.find(':', 2) == S::npos && !trial.has_directory(dest))
+                        continue;
+                }
                 std::vector<uint8_t> sd;
                 if (!descriptor.empty()) {
                     auto def = c.file_sddl.find(descriptor);
                     require(def != c.file_sddl.end(), "missing CSI directory security");
                     if (def->second != "(inherit)") {
                         try {
-                            if(c.borrowed_directories.contains(dir) || (def->second.starts_with("D:") && def->second.find(':',2)==S::npos))
+                            // A partial SDDL (only D:, or O: and D: without a group, as
+                            // mobsync declares for an existing Tasks folder) keeps the
+                            // missing parts of the existing directory's descriptor.
+                            const bool groupless = def->second.starts_with("O:") &&
+                                                   def->second.find("G:") == S::npos;
+                            // An unprotected DACL on an existing directory keeps the
+                            // inherited ACEs NTFS already holds (Vss\Writers).
+                            const auto dacl = def->second.find("D:");
+                            const bool unprotected =
+                                dacl != S::npos &&
+                                def->second.substr(dacl + 2, def->second.find('(', dacl) - dacl - 2)
+                                        .find('P') == S::npos &&
+                                trial.has_directory(dest);
+                            if(c.borrowed_directories.contains(dir) || groupless || unprotected || (def->second.starts_with("D:") && def->second.find(':',2)==S::npos))
                                 sd=existing_directory_security_descriptor(def->second,trial.directory_security(dest));
                             else sd=file_security_descriptor(def->second);
                         } catch (const std::runtime_error &e) {
@@ -1365,8 +1393,18 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
             if (std::any_of(c.files.begin(), c.files.end(), [](const auto &entry) {
                     return entry.first.find('/') != S::npos;
                 })) {
-                require(winning, "nested driver has no live predecessor");
-                nested_driver_files.emplace(c.identity, registry.prepare_nested_driver(c, dict));
+                if (!c.driver_inf.empty()) {
+                    require(winning, "nested driver has no live predecessor");
+                    nested_driver_files.emplace(c.identity, registry.prepare_nested_driver(c, dict));
+                } else {
+                    // Other components keep subdirectories in their WinSxS store
+                    // ("LKG.AccountsService\Assets\x.png"); destinationPath names
+                    // the full target directory, so every such file is projected.
+                    auto &projected_nested = nested_driver_files[c.identity];
+                    for (const auto &[member, _] : c.files)
+                        if (member.find('/') != S::npos)
+                            projected_nested[member] = true;
+                }
             }
             if (winning)
                 registry.apply(c, dict);
@@ -1408,7 +1446,8 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                 file.dos_attributes &&
                 !trial.file_attributes(c.identity, file.name, file.dos_attributes, false);
             auto [kind, data, sidecar] = restore_lcu_file(source, trial, ranges, c.identity, name, file);
-            if (c.inherited_xml.contains("mvid"))
+            if (c.inherited_xml.contains("mvid") && c.assembly.arch == "arm64" &&
+                lowercase(name).ends_with(".dll") && lowercase(file.destination) == "$(runtime.system32)\\")
                 verify_native_arm64_dll(data);
             if (std::ranges::any_of(c.tasks, [&](const auto &t) {
                     return t.canonical_task && t.com_class.empty() && t.module == name;
@@ -1429,20 +1468,30 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                             ? S{}
                             : trial.destination(file.destination, c.assembly.arch);
             const bool nested = name.find('/') != S::npos;
-            const S leaf = nested ? file.name.substr(file.name.find('\\') + 1) : file.name;
+            // The projected name is the last path segment (a driver's
+            // "arm64\x.dll" or an app's "Pkg\Assets\x.png" under its full
+            // destination directory).
+            const S leaf = nested ? file.name.substr(file.name.rfind('\\') + 1) : file.name;
             if (nested && !nested_driver_files.at(c.identity).at(name))
                 dest.clear(); // The driver is staged in FileRepository, not in a live spooler.
             if (!dest.empty() && active.contains(c.identity))
                 require(projected.insert(lowercase(dest + "/" + leaf)).second,
                         "conflicting package projections");
             std::vector<uint8_t> sd;
-            if (file.mutable_system_data) {
-                require(kind == 3 && sidecar.empty() && file.links.empty() && c.driver_inf.empty(),
+            // A staged (not projected) component only keeps the new template and
+            // its recovery data in WinSxS; the live copy is not touched.
+            const bool staged_template = file.mutable_system_data && !active.contains(c.identity) &&
+                                         file.links.empty() && c.driver_inf.empty();
+            if (file.mutable_system_data && !staged_template) {
+                // Unchanged (kind 3), or a changed template with its PSFX
+                // recovery delta (kind 1/2): only the store copy changes.
+                require(((kind == 3 && sidecar.empty()) || (!file.lodctr_dat && (kind == 1 || kind == 2) && !sidecar.empty())) &&
+                            file.links.empty() && c.driver_inf.empty(),
                         "changed mutable system template requires an explicit update policy: " + c.identity +
                             "/" + file.name + " (payload kind " + std::to_string(kind) + ", sidecar " +
                             std::to_string(sidecar.size()) + ", links " + std::to_string(file.links.size()) +
                             (c.driver_inf.empty() ? S{} : ", driver " + c.driver_inf) + ")");
-                sd = registry.mutable_template_security(c, file, data, dict);
+                sd = registry.mutable_template_security(c, file, data, dict, kind != 3);
             } else if (!file.descriptor.empty()) {
                 auto def = c.file_sddl.find(file.descriptor);
                 require(def != c.file_sddl.end() && !def->second.empty(),
@@ -1450,13 +1499,17 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                 if (def->second != "(inherit)")
                     sd = file_security_descriptor(def->second);
             }
-            if (file.mutable_system_data) {
+            if (staged_template) {
+                trial.versioned_file(c.identity, file.name, data, sd);
+            } else if (file.mutable_system_data) {
                 trial.versioned_file(c.identity, file.name, data, sd);
                 trial.check_mutable_template(c.identity, lowercase(file.name), sd,
                                              trial.destination(file.destination, c.assembly.arch));
             } else if (nested) {
                 if (!dest.empty())
                     trial.put(c.identity, file.name, dest, data, sd);
+                else if (c.driver_inf.empty()) // staged: only the WinSxS copy
+                    trial.versioned_file(c.identity, file.name, data, sd);
             } else if (dest.empty() || !active.contains(c.identity)) {
                 trial.versioned_file(c.identity, file.name, data, sd);
             } else
@@ -2554,9 +2607,342 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
     return write_uup_disk(image.handle(), index, o.output, o.size_mib, std::move(report));
 }
 } // namespace
+namespace {
+// DISM /Get-Packages for an offline image: the visible CBS packages of the
+// image's SOFTWARE hive with their state and install time (read-only).
+J image_packages(const std::vector<S> &a) {
+    require(a.size() == 2, "expected image-packages DISK");
+    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    ServicingDisk image(disk.n);
+    HiveEdit software(image.hive("SOFTWARE"));
+    const S root = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\Packages";
+    auto dword = [&](const S &key, const char *name) -> std::optional<uint32_t> {
+        auto v = software.read(key, name);
+        if (!v || v->type != 4 || v->bytes.size() != 4)
+            return std::nullopt;
+        return uint32_t(v->bytes[0]) | uint32_t(v->bytes[1]) << 8 | uint32_t(v->bytes[2]) << 16 |
+               uint32_t(v->bytes[3]) << 24;
+    };
+    static const std::map<uint32_t, const char *> states{
+        {0x00, "Absent"},          {0x05, "Uninstall Pending"},   {0x10, "Resolving"},
+        {0x20, "Resolved"},        {0x30, "Staging"},             {0x40, "Staged"},
+        {0x50, "Superseded"},      {0x60, "Install Pending"},     {0x65, "Partially Installed"},
+        {0x70, "Installed"},       {0x80, "Permanent"},           {0xffffffe0, "Cancelled"}};
+    J out;
+    out["packages"] = J(Json::arrayValue);
+    for (const auto &name : software.children(root)) {
+        const S key = root + "\\" + name;
+        if (dword(key, "Visibility").value_or(0) != 1)
+            continue;
+        J p;
+        p["identity"] = name;
+        auto state = dword(key, "CurrentState");
+        p["state"] = state && states.contains(*state) ? states.at(*state) : "Unknown";
+        if (state)
+            p["state_code"] = Json::UInt(*state);
+        auto high = dword(key, "InstallTimeHigh"), low = dword(key, "InstallTimeLow");
+        if (high && low) {
+            // FILETIME (100 ns since 1601) to Unix seconds.
+            uint64_t ft = uint64_t(*high) << 32 | *low;
+            if (ft >= 116444736000000000ULL)
+                p["install_time_unix"] = Json::UInt64((ft - 116444736000000000ULL) / 10000000ULL);
+        }
+        if (auto client = software.read(key, "InstallClient"); client && (client->type == 1 || client->type == 2))
+            p["install_client"] = reg_text(*client);
+        out["packages"].append(std::move(p));
+    }
+    out["count"] = out["packages"].size();
+    return out;
+}
+// DISM /Get-CurrentEdition and the version summary of /Get-ImageInfo for an
+// offline image (read-only).
+J image_info(const std::vector<S> &a) {
+    require(a.size() == 2, "expected image-info DISK");
+    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    ServicingDisk image(disk.n);
+    HiveEdit software(image.hive("SOFTWARE"));
+    const S key = "Microsoft\\Windows NT\\CurrentVersion";
+    J out;
+    for (auto name : {"EditionID", "ProductName", "CompositionEditionID", "InstallationType", "CurrentBuild",
+                      "DisplayVersion", "BuildLabEx", "ReleaseId"})
+        if (auto v = software.read(key, name); v && (v->type == 1 || v->type == 2))
+            out[name] = reg_text(*v);
+    for (auto name : {"UBR", "CurrentMajorVersionNumber", "CurrentMinorVersionNumber"})
+        if (auto v = software.read(key, name); v && v->type == 4 && v->bytes.size() == 4)
+            out[name] = Json::UInt(uint32_t(v->bytes[0]) | uint32_t(v->bytes[1]) << 8 |
+                                   uint32_t(v->bytes[2]) << 16 | uint32_t(v->bytes[3]) << 24);
+    if (out.isMember("CurrentBuild") && out.isMember("UBR"))
+        out["version"] = "10.0." + out["CurrentBuild"].asString() + "." + std::to_string(out["UBR"].asUInt());
+    return out;
+}
+// DISM /Get-PackageInfo for an offline image: the package's .mum attributes
+// (servicing\Packages) and its recorded CBS state (read-only).
+J image_package_info(const std::vector<S> &a) {
+    require(a.size() == 3 && !a[2].empty() && a[2].size() <= 256 &&
+                a[2].find_first_of("/\\") == S::npos && a[2].find("..") == S::npos,
+            "expected image-package-info DISK PACKAGE_IDENTITY");
+    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    ServicingDisk image(disk.n);
+    auto mum = image.read("/Windows/servicing/Packages/" + a[2] + ".mum", 16U << 20);
+    std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)> doc(
+        xmlReadMemory(reinterpret_cast<const char *>(mum.data()), int(mum.size()), nullptr, nullptr,
+                      XML_PARSE_NONET | XML_PARSE_NOBLANKS),
+        xmlFreeDoc);
+    require(doc != nullptr, "unreadable package manifest");
+    auto root = xmlDocGetRootElement(doc.get());
+    J out;
+    out["identity"] = a[2];
+    auto text = [](xmlNode *n, const char *name) {
+        S s;
+        if (auto v = xmlGetProp(n, BAD_CAST name)) {
+            s = reinterpret_cast<const char *>(v);
+            xmlFree(v);
+        }
+        return s;
+    };
+    for (auto name : {"displayName", "description", "company", "copyright", "supportInformation",
+                      "creationTimeStamp", "lastUpdateTimeStamp"})
+        if (auto v = text(root, name); !v.empty())
+            out[name] = v;
+    for (auto n = xmlFirstElementChild(root); n; n = xmlNextElementSibling(n))
+        if (xmlStrEqual(n->name, BAD_CAST "package")) {
+            for (auto name : {"releaseType", "restart", "targetPartition", "binaryPartition"})
+                if (auto v = text(n, name); !v.empty())
+                    out[name] = v;
+            break;
+        }
+    HiveEdit software(image.hive("SOFTWARE"));
+    const S key = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\Packages\\" + a[2];
+    if (auto v = software.read(key, "CurrentState"); v && v->type == 4 && v->bytes.size() == 4)
+        out["state_code"] = Json::UInt(uint32_t(v->bytes[0]) | uint32_t(v->bytes[1]) << 8 |
+                                       uint32_t(v->bytes[2]) << 16 | uint32_t(v->bytes[3]) << 24);
+    return out;
+}
+// DISM /Get-Drivers [/All] for an offline image: the driver store packages of
+// the DRIVERS hive. Third-party packages are the ones published as oemN.inf.
+J image_drivers(const std::vector<S> &a) {
+    require(a.size() == 2 || (a.size() == 3 && a[2] == "--all"), "expected image-drivers DISK [--all]");
+    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    ServicingDisk image(disk.n);
+    HiveEdit drivers(image.hive("DRIVERS"));
+    const S db = "DriverDatabase";
+    std::map<S, S> published; // driver store package -> oemN.inf
+    for (const auto &inf : drivers.children(db + "\\DriverInfFiles"))
+        if (lowercase(inf).starts_with("oem"))
+            if (auto active = drivers.read(db + "\\DriverInfFiles\\" + inf, "Active");
+                active && (active->type == 1 || active->type == 2))
+                published[lowercase(reg_text(*active))] = inf;
+    J out;
+    out["drivers"] = J(Json::arrayValue);
+    for (const auto &name : drivers.children(db + "\\DriverPackages")) {
+        auto oem = published.find(lowercase(name));
+        if (a.size() == 2 && oem == published.end())
+            continue;
+        const S key = db + "\\DriverPackages\\" + name;
+        J d;
+        d["driver_store_name"] = name;
+        d["inbox"] = oem == published.end();
+        if (oem != published.end())
+            d["published_name"] = oem->second;
+        if (auto v = drivers.read(key, ""); v && (v->type == 1 || v->type == 2))
+            d["original_file_name"] = reg_text(*v);
+        if (auto v = drivers.read(key, "Provider"); v && (v->type == 1 || v->type == 2))
+            d["provider"] = reg_text(*v);
+        // Version: 0xffff, u16 length, u32, class GUID, FILETIME date, 4 x u16 version (low word first).
+        if (auto v = drivers.read(key, "Version"); v && v->type == 3 && v->bytes.size() >= 40) {
+            const auto &b = v->bytes;
+            auto u16 = [&](size_t p) { return unsigned(b[p] | b[p + 1] << 8); };
+            char guid[40];
+            snprintf(guid, sizeof guid, "{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
+                     unsigned(b[8] | b[9] << 8 | b[10] << 16 | unsigned(b[11]) << 24), u16(12), u16(14), b[16],
+                     b[17], b[18], b[19], b[20], b[21], b[22], b[23]);
+            d["class_guid"] = guid;
+            uint64_t ft = 0;
+            for (unsigned i = 0; i < 8; ++i)
+                ft |= uint64_t(b[24 + i]) << (8 * i);
+            if (ft >= 116444736000000000ULL)
+                d["date_unix"] = Json::UInt64((ft - 116444736000000000ULL) / 10000000ULL);
+            d["version"] = std::to_string(u16(38)) + "." + std::to_string(u16(36)) + "." +
+                           std::to_string(u16(34)) + "." + std::to_string(u16(32));
+        }
+        out["drivers"].append(std::move(d));
+    }
+    out["count"] = out["drivers"].size();
+    return out;
+}
+// DISM /Get-ProvisionedAppxPackages for an offline image: the all-user
+// provisioned packages (AppxAllUserStore\Applications), plus the inbox system
+// apps that AppX registers for every user (InboxApplications).
+J image_appx(const std::vector<S> &a) {
+    require(a.size() == 2, "expected image-appx DISK");
+    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    ServicingDisk image(disk.n);
+    HiveEdit software(image.hive("SOFTWARE"));
+    const S store = "Microsoft\\Windows\\CurrentVersion\\Appx\\AppxAllUserStore";
+    J out;
+    for (const auto &[label, sub] : {std::pair{"provisioned", "Applications"}, {"inbox", "InboxApplications"}}) {
+        out[label] = J(Json::arrayValue);
+        for (const auto &name : software.children(store + "\\" + sub)) {
+            J p;
+            p["package_full_name"] = name;
+            // PackageFullName: Name_Version_Architecture_ResourceId_PublisherId
+            std::vector<S> fields;
+            for (size_t i = 0;;) {
+                auto j = name.find('_', i);
+                fields.push_back(name.substr(i, j == S::npos ? S::npos : j - i));
+                if (j == S::npos)
+                    break;
+                i = j + 1;
+            }
+            if (fields.size() == 5) {
+                p["display_name"] = fields[0];
+                p["version"] = fields[1];
+                p["architecture"] = fields[2];
+                p["publisher_id"] = fields[4];
+            }
+            if (auto v = software.read(store + "\\" + sub + "\\" + name, "Path"); v && (v->type == 1 || v->type == 2))
+                p["path"] = reg_text(*v);
+            out[label].append(std::move(p));
+        }
+    }
+    return out;
+}
+// DISM /Get-Intl for an offline image: default UI language and its fallback,
+// installed UI languages, system locale and time zone (SYSTEM), and the
+// default user's locale and keyboard layouts (DEFAULT).
+J image_intl(const std::vector<S> &a) {
+    require(a.size() == 2, "expected image-intl DISK");
+    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    ServicingDisk image(disk.n);
+    HiveEdit system(image.hive("SYSTEM"));
+    auto text = [](const HiveEdit &h, const S &key, const char *name) -> S {
+        auto v = h.read(key, name);
+        return v && (v->type == 1 || v->type == 2) ? reg_text(*v) : S{};
+    };
+    auto current = system.read("Select", "Current");
+    require(current && current->type == 4 && current->bytes.size() == 4, "missing current control set");
+    char cs[32];
+    snprintf(cs, sizeof cs, "ControlSet%03u", unsigned(current->bytes[0] | current->bytes[1] << 8));
+    const S control = S(cs) + "\\Control";
+    J out;
+    out["default_ui_language_id"] = text(system, control + "\\Nls\\Language", "Default");
+    out["install_language_id"] = text(system, control + "\\Nls\\Language", "InstallLanguage");
+    if (auto v = system.read(control + "\\Nls\\Language", "InstallLanguageFallback"); v && v->type == 7) {
+        out["ui_language_fallback"] = J(Json::arrayValue);
+        for (const auto &item : registry_multi_items(*v))
+            if (auto s = reg_text({1, item}); !s.empty())
+                out["ui_language_fallback"].append(s);
+    }
+    out["system_locale_id"] = text(system, control + "\\Nls\\Locale", "");
+    out["installed_ui_languages"] = J(Json::arrayValue);
+    for (const auto &lang : system.children(control + "\\MUI\\UILanguages"))
+        out["installed_ui_languages"].append(lang);
+    out["time_zone"] = text(system, control + "\\TimeZoneInformation", "TimeZoneKeyName");
+    HiveEdit user(image.read("/Windows/System32/config/DEFAULT", 64U << 20));
+    out["user_locale"] = text(user, "Control Panel\\International", "LocaleName");
+    out["keyboard_layouts"] = J(Json::arrayValue);
+    for (const auto &name : user.values("Keyboard Layout\\Preload"))
+        if (auto s = text(user, "Keyboard Layout\\Preload", name.c_str()); !s.empty())
+            out["keyboard_layouts"].append(s);
+    return out;
+}
+// DISM /Get-TargetEditions: the edition packages staged in the image
+// (\Windows\servicing\Editions\<ID>Edition.xml) other than the current one.
+J image_target_editions(const std::vector<S> &a) {
+    require(a.size() == 2, "expected image-target-editions DISK");
+    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    ServicingDisk image(disk.n);
+    HiveEdit software(image.hive("SOFTWARE"));
+    auto current = software.read("Microsoft\\Windows NT\\CurrentVersion", "EditionID");
+    require(current && current->type == 1, "missing current edition");
+    const S edition = reg_text(*current);
+    J out;
+    out["current_edition"] = edition;
+    out["target_editions"] = J(Json::arrayValue);
+    // The directory listing comes back case-folded and the <ID>Edition.xml
+    // files are unattend answers without the ID. Spell IDs from the standard
+    // edition names and the image's EditionMatrix.xml.
+    std::map<S, S> spelled;
+    for (const char *known :
+         {"CloudEdition", "CloudEditionN", "Core", "CoreCountrySpecific", "CoreN", "CoreSingleLanguage",
+          "Education", "EducationN", "Enterprise", "EnterpriseG", "EnterpriseGN", "EnterpriseN", "EnterpriseS",
+          "EnterpriseSN", "IoTEnterprise", "IoTEnterpriseK", "IoTEnterpriseS", "IoTEnterpriseSK",
+          "Professional", "ProfessionalCountrySpecific", "ProfessionalEducation", "ProfessionalEducationN",
+          "ProfessionalN", "ProfessionalSingleLanguage", "ProfessionalWorkstation",
+          "ProfessionalWorkstationN", "ServerRdsh", "Starter", "StarterN", "WNC"})
+        spelled.emplace(lowercase(known), known);
+    {
+        auto matrix = image.read("/Windows/servicing/Editions/EditionMatrix.xml", 4U << 20);
+        S text(matrix.begin(), matrix.end());
+        constexpr std::string_view tag = "<Edition ID=\"";
+        for (size_t pos = text.find(tag); pos != S::npos; pos = text.find(tag, pos)) {
+            pos += tag.size();
+            auto end = text.find('"', pos);
+            if (end == S::npos || end - pos > 64)
+                break;
+            spelled.emplace(lowercase(text.substr(pos, end - pos)), text.substr(pos, end - pos));
+        }
+    }
+    std::set<S> ids;
+    for (const auto &name : image.list_files("/Windows/servicing/Editions")) {
+        constexpr std::string_view suffix = "edition.xml";
+        auto folded_name = lowercase(name);
+        if (folded_name.size() <= suffix.size() || !folded_name.ends_with(suffix))
+            continue;
+        auto id = folded_name.substr(0, folded_name.size() - suffix.size());
+        if (id == lowercase(edition))
+            continue;
+        auto it = spelled.find(id);
+        ids.insert(it != spelled.end() ? it->second : id);
+    }
+    for (const auto &id : ids)
+        out["target_editions"].append(id);
+    return out;
+}
+// DISM /Get-ReservedStorageState: ReserveManager's ShippedWithReserves flag
+// (absent on the UUP-built base and on the Microsoft-serviced image) plus the
+// reserve sizing policy (REG_QWORD byte counts).
+J image_reserved_storage(const std::vector<S> &a) {
+    require(a.size() == 2, "expected image-reserved-storage DISK");
+    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    ServicingDisk image(disk.n);
+    HiveEdit software(image.hive("SOFTWARE"));
+    const S key = "Microsoft\\Windows\\CurrentVersion\\ReserveManager";
+    J out;
+    auto shipped = software.read(key, "ShippedWithReserves");
+    const bool enabled = shipped && shipped->type == 4 && shipped->bytes.size() == 4 &&
+                         (shipped->bytes[0] | shipped->bytes[1] | shipped->bytes[2] | shipped->bytes[3]);
+    out["reserved_storage_enabled"] = enabled;
+    out["shipped_with_reserves"] = shipped ? J(enabled ? 1 : 0) : J();
+    for (const char *name : {"BaseHardReserveSize", "BaseSoftReserveSize", "MinDiskSize", "HardReserveAdjustment"})
+        if (auto v = software.read(key, name); v && v->type == 11 && v->bytes.size() == 8) {
+            uint64_t n = 0;
+            for (unsigned i = 0; i < 8; ++i)
+                n |= uint64_t(v->bytes[i]) << (8 * i);
+            out[name] = Json::UInt64(n);
+        }
+    return out;
+}
+} // namespace
 Json::Value run_uup(const std::vector<std::string> &args, UupProgress progress) {
     auto a = args;
     require(!a.empty(), "missing UUP command");
+    if (a[0] == "image-packages")
+        return image_packages(a);
+    if (a[0] == "image-intl")
+        return image_intl(a);
+    if (a[0] == "image-target-editions")
+        return image_target_editions(a);
+    if (a[0] == "image-reserved-storage")
+        return image_reserved_storage(a);
+    if (a[0] == "image-appx")
+        return image_appx(a);
+    if (a[0] == "image-drivers")
+        return image_drivers(a);
+    if (a[0] == "image-package-info")
+        return image_package_info(a);
+    if (a[0] == "image-info")
+        return image_info(a);
     if (a[0] == "verify-stack")
         return verify_stack_projection(a, progress);
     if (a[0] == "verify-package")

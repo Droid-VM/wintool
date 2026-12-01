@@ -650,6 +650,33 @@ static std::pair<std::string, std::string> store_member(const std::string &compo
     if (sep == member.npos)
         return {"", member};
     auto dir = member.substr(0, sep), leaf = member.substr(sep + 1);
+    auto plain = [](const std::string &s) {
+        return !s.empty() && s.size() <= 255 && !s.ends_with('.') && s != "." && s != ".." &&
+               s.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") ==
+                   s.npos;
+    };
+    // A system app keeps its package tree in the store (UserExperience-Core:
+    // "Core\AdaptiveCards.ObjectModel.Uwp.dll", "Core\Assets\x.png").
+    if (!component.starts_with("arm64_dual_") && component.size() <= 255 &&
+        component.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789._-") == component.npos) {
+        std::string sub;
+        size_t pos = 0;
+        unsigned depth = 0;
+        for (auto next = member.find('\\'); next != member.npos; next = member.find('\\', pos)) {
+            auto part = member.substr(pos, next - pos);
+            // A manifest naming its file "$(build.nttree)\x.dll" (Application-
+            // TargetedFeatureDatabase): CSI keeps that literal directory in the
+            // store, as the 26100.1742 reference image shows.
+            if ((!plain(part) && part != "$(build.nttree)") || ++depth > 8)
+                throw std::runtime_error("unsupported nested store member: " + member);
+            sub += "/" + part;
+            pos = next + 1;
+        }
+        auto tail = member.substr(pos);
+        if (!plain(tail))
+            throw std::runtime_error("unsupported nested store member: " + member);
+        return {sub, tail};
+    }
     std::string arch = dir;
     for (char &c : arch)
         if (c >= 'A' && c <= 'Z')
@@ -835,9 +862,37 @@ bool ServicingDisk::empty_system_mui_cache() const {
     return !wt_visit_boot_dir("/Windows/rescache",only_merged,&count) && count==1 &&
            !wt_visit_boot_dir("/Windows/rescache/_merged",reject,nullptr);
 }
+std::vector<std::string> ServicingDisk::list_files(const std::string &dir) const {
+    if (!dir.starts_with("/Windows/") || dir.find_first_of(":\\") != dir.npos)
+        throw std::runtime_error("invalid offline Windows directory");
+    for (const auto &part : fs::path(dir))
+        if (part == "." || part == "..")
+            throw std::runtime_error("invalid offline Windows path");
+    TargetScope scope(impl->layout, true);
+    std::vector<std::string> names;
+    auto collect = [](const char *name, void *p) {
+        auto &out = *static_cast<std::vector<std::string> *>(p);
+        if (out.size() >= 65536)
+            return -1;
+        out.emplace_back(name);
+        return 0;
+    };
+    if (wt_visit_entries(dir.c_str(), 0, collect, &names))
+        throw std::runtime_error("cannot list offline directory " + dir);
+    return names;
+}
+bool ServicingDisk::has_directory(const std::string &dir) const {
+    TargetScope scope(impl->layout, true);
+    return !wt_check_csi_dir(dir.c_str(), false, false);
+}
 std::vector<uint8_t> ServicingDisk::directory_security(const std::string &dir) const {
-    if ((!dir.starts_with("/Windows/") && (!impl->paths || !impl->paths->permits(dir))) ||
-        dir.find_first_of(":$\\") != dir.npos)
+    // /PerfLogs is the one top-level system-drive directory an inbox component
+    // owns (CsiPaths::destination accepts it the same way).
+    const bool perflogs = dir == "/PerfLogs" || dir.starts_with("/PerfLogs/");
+    const bool recycle = dir == "/$Recycle.Bin"; // Explorer's boot-drive Recycle Bin root
+    if ((!dir.starts_with("/Windows/") && !perflogs && !recycle &&
+         (!impl->paths || !impl->paths->permits(dir))) ||
+        dir.find_first_of(recycle ? ":\\" : ":$\\") != dir.npos)
         throw std::runtime_error("invalid CSI directory security path: " + dir);
     for (const auto &part : fs::path(dir))
         if (part == "." || part == "..")
@@ -854,9 +909,12 @@ std::vector<uint8_t> ServicingDisk::directory_security(const std::string &dir) c
 }
 void ServicingDisk::directory(const std::string &dir, std::span<const uint8_t> security, bool owned,
                               bool uncompressed, uint32_t attributes) {
-    if ((!dir.starts_with("/Windows/") && (!impl->paths || !impl->paths->permits(dir))) ||
-        dir.find_first_of(":$\\") != dir.npos)
-        throw std::runtime_error("invalid CSI directory path");
+    const bool perflogs = dir == "/PerfLogs" || dir.starts_with("/PerfLogs/");
+    const bool recycle = dir == "/$Recycle.Bin"; // Explorer's boot-drive Recycle Bin root
+    if ((!dir.starts_with("/Windows/") && !perflogs && !recycle &&
+         (!impl->paths || !impl->paths->permits(dir))) ||
+        dir.find_first_of(recycle ? ":\\" : ":$\\") != dir.npos)
+        throw std::runtime_error("invalid CSI directory path: " + dir);
     for (const auto &part : fs::path(dir))
         if (part == "." || part == "..")
             throw std::runtime_error("invalid CSI directory traversal");
@@ -880,12 +938,27 @@ void ServicingDisk::directory(const std::string &dir, std::span<const uint8_t> s
             throw std::system_error(errno, std::generic_category(),
                                     "verify CSI directory attributes: " + dir);
     }
-    if (!security.empty()) {
+    // CSI applies a directory's security only for its owner. A borrower's
+    // declaration can lag the owner's (SystemApps\StartMenuExperienceHost: the
+    // owner moved to a conditional-ACE DACL); the owner's write is verified.
+    if (!security.empty() && owned) {
         readonly = true;
         std::vector<uint8_t> actual(65536);
         int n = wt_file_descriptor(dir.c_str(), actual.data(), actual.size());
-        if (n <= 0 || !same_file_security(std::span(actual).first(n), security))
-            throw std::runtime_error("CSI directory security readback mismatch: " + dir);
+        if (n <= 0 || !stored_directory_security(security, std::span(actual).first(n))) {
+            auto hex = [](std::span<const uint8_t> b) {
+                std::string s;
+                char buf[3];
+                for (size_t i = 0; i < b.size() && i < 160; ++i) {
+                    snprintf(buf, sizeof buf, "%02x", b[i]);
+                    s += buf;
+                }
+                return s;
+            };
+            throw std::runtime_error("CSI directory security readback mismatch: " + dir + " (wrote " +
+                                     hex(security) + ", read " +
+                                     (n > 0 ? hex(std::span(actual).first(n)) : std::string("nothing")) + ")");
+        }
     }
 }
 void ServicingDisk::metadata(const std::string &dir, const std::string &name,
@@ -1073,12 +1146,15 @@ bool ServicingDisk::member_projects_to(const std::string &component, const std::
         } else if (file.ends_with(".h"))
             perf_inf = simple(sub);
     }
-    const bool wow = component.starts_with("arm64.x86_") &&
+    const bool wow = (component.starts_with("arm64.x86_") || component.starts_with("x86_")) &&
                      (destination == "/Windows/SysWOW64" ||
                       (destination == "/Windows/SysWOW64/wbem" && file.ends_with(".mof")));
+    // Windows Defender's task programs (MpCmdRun.exe) live in Program Files.
+    const bool defender = component.starts_with("arm64_") && impl->paths &&
+                          destination == impl->paths->destination("$(runtime.programFiles)\\Windows Defender", "arm64");
     if (!simple(component) || !simple(file) ||
         (destination != "/Windows/System32" && destination != "/Windows/System32/drivers" &&
-         !localized && !inf && !wow && !perf_inf))
+         !localized && !inf && !wow && !perf_inf && !defender))
         throw std::runtime_error("invalid external component file reference");
     TargetScope scope(impl->layout, true);
     return !wt_same_ntfs_inode(("/Windows/WinSxS/" + component + "/" + file).c_str(),
@@ -1200,7 +1276,9 @@ std::vector<uint8_t> ServicingDisk::default_user_hive() const {
     return file_from_windows((profile + "/NTUSER.DAT").c_str(), 128U << 20);
 }
 std::vector<uint8_t> ServicingDisk::read(const std::string &path, size_t limit) const {
-    if (!path.starts_with("/Windows/") || path.find_first_of(":\\") != path.npos || limit > (256U << 20))
+    // \Windows, or another CSI destination root (Program Files\Windows Defender).
+    if ((!path.starts_with("/Windows/") && (!impl->paths || !impl->paths->permits(path))) ||
+        path.find_first_of(":\\") != path.npos || limit > (256U << 20))
         throw std::runtime_error("invalid offline Windows read");
     for (auto &p : fs::path(path))
         if (p == "." || p == "..")

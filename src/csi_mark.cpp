@@ -16,14 +16,20 @@ S token(const S &s) {
     if (s.size() <= 60)
         throw std::runtime_error("short CSI provider mark not supported");
     S out;
+    // A run of separators becomes one '_' ("Product-onecore__Microsoft-..."
+    // is keyed "product-onecore_microsoft-..."; all 2455 base marks agree).
+    bool separator = false;
     for (const unsigned char c : lower(s)) {
         if (out.size() == 60)
             break;
-        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '~')
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '~') {
             out += char(c);
-        else if (c == '/' || c == '\\' || c == '_')
-            out += '_';
-        else
+            separator = false;
+        } else if (c == '/' || c == '\\' || c == '_') {
+            if (!separator)
+                out += '_';
+            separator = true;
+        } else
             throw std::runtime_error("unsupported CSI provider key character");
     }
     return out;

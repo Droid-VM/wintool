@@ -84,13 +84,19 @@ bool read_firewall_rule(xmlNode *n, FirewallRegistration &out) {
             pos = end + 1;
         }
     };
+    // All three profiles mean "any profile": no Profile= entry is stored
+    // (FPSSMBD-iWARP-In-TCP in the base image).
+    std::vector<S> profiles;
     if (!split("profile", [&](const S &v) {
             if (v != "Domain" && v != "Private" && v != "Public")
                 return false;
-            add("Profile", v);
+            profiles.push_back(v);
             return true;
         }))
         return false;
+    if (profiles.size() != 3)
+        for (const auto &v : profiles)
+            add("Profile", v);
     for (auto k : {"LPort", "RPort"})
         if (!split(fold(k).c_str(), [&](const S &v) {
                 if (v == "Ply2Disc" && S(k) == "LPort")
@@ -103,6 +109,12 @@ bool read_firewall_rule(xmlNode *n, FirewallRegistration &out) {
                     add(k, "RPC-EPMap");
                 else if (port(v))
                     add(k, v);
+                // A port range is stored as a version 2.10 field
+                // (deviceenroller: LPort2_10=49152-65535).
+                else if (auto dash = v.find('-'); dash != S::npos && port(v.substr(0, dash)) &&
+                                                  port(v.substr(dash + 1)) &&
+                                                  std::stoul(v.substr(0, dash)) < std::stoul(v.substr(dash + 1)))
+                    add(S(k) + "2_10", v);
                 else
                     return false;
                 return true;

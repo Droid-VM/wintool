@@ -734,7 +734,12 @@ RegisteredTask canonical_task(xmlNode *n) {
     t.principal = attr(principal, "id");
     // Principal ids may be Task Scheduler variables such as "$creator".
     const bool variable = t.principal.size() > 1 && t.principal[0] == '$' && name(t.principal.substr(1));
-    need((name(t.principal) || variable) && attr(actions, "Context") == t.principal &&
+    // Or words separated by single spaces ("Interactive Users").
+    auto spaced = t.principal;
+    std::replace(spaced.begin(), spaced.end(), ' ', '_');
+    const bool words = !t.principal.starts_with(' ') && !t.principal.ends_with(' ') &&
+                       t.principal.find("  ") == S::npos && name(spaced);
+    need((name(t.principal) || variable || words) && attr(actions, "Context") == t.principal &&
              (one(principal, "UserId", false) || one(principal, "GroupId", false)),
          "retained task is not bound to its declared principal");
     for (auto k = xmlFirstElementChild(reg); k; k = xmlNextElementSibling(k)) {
@@ -756,7 +761,12 @@ RegisteredTask canonical_task(xmlNode *n) {
     for (auto &ch : folded_uri)
         if (ch >= 'A' && ch <= 'Z')
             ch = char(ch + 32);
-    need(folded_uri.starts_with("\\microsoft\\windows\\") && t.uri.size() <= 512,
+    // Inbox tasks also live under \Microsoft\ outside \Windows\
+    // (\Microsoft\XblGameSave\XblGameSaveTask); each is retained only when it
+    // matches the canonical registration exactly.
+    need((folded_uri.starts_with("\\microsoft\\windows\\") ||
+          folded_uri.starts_with("\\microsoft\\xblgamesave\\")) &&
+             t.uri.size() <= 512,
          "not a Windows system task");
     for (size_t p = 1; p < t.uri.size();) {
         auto end = t.uri.find('\\', p);
@@ -797,8 +807,25 @@ RegisteredTask canonical_task(xmlNode *n) {
                 if (c >= 'A' && c <= 'Z')
                     c = char(c + 32);
             for (std::string_view prefix : {"%windir%\\system32\\", "%systemroot%\\system32\\"})
-                if (path.starts_with(prefix))
+                if (path.starts_with(prefix)) {
                     a.module = path.substr(prefix.size());
+                    // One System32 subdirectory (Wat\WatAdminSvc.exe).
+                    if (auto slash = a.module.find('\\'); slash != S::npos && name(a.module.substr(0, slash)) &&
+                                                           a.module.find('\\', slash + 1) == S::npos) {
+                        S sub = a.command.substr(prefix.size(), slash);
+                        t.module_dir = "$(runtime.system32)\\" + sub + "\\";
+                        a.module = a.module.substr(slash + 1);
+                    }
+                }
+            // A bare program name ("cmd", "sc.exe") resolves through the
+            // System32 search path.
+            if (a.module.empty() && path.find_first_of("\\/%:") == S::npos)
+                a.module = path.ends_with(".exe") ? path : path + ".exe";
+            if (constexpr std::string_view defender = "%programfiles%\\windows defender\\";
+                a.module.empty() && path.starts_with(defender)) {
+                a.module = path.substr(defender.size());
+                t.module_dir = "$(runtime.programFiles)\\Windows Defender\\";
+            }
             need(name(a.module) && a.module.ends_with(".exe"),
                  "task command is not a direct System32 executable");
             return a;
@@ -813,7 +840,16 @@ RegisteredTask canonical_task(xmlNode *n) {
                      xmlChildElementCount(more) <= 3,
                  "unrecognized retained task action");
             auto a = exec(more);
-            need(a.module == t.module, "multi-action task runs different executables");
+            auto folder = [](S command) {
+                for (auto &c : command)
+                    if (c >= 'A' && c <= 'Z')
+                        c = char(c + 32);
+                if (command.starts_with("%systemroot%\\"))
+                    command.replace(0, 12, "%windir%");
+                return command.substr(0, command.rfind('\\') + 1);
+            };
+            need(a.module == t.module && folder(a.command) == folder(t.command),
+                 "multi-action task runs different executables");
             t.more_actions.push_back(std::move(a));
         }
     }
@@ -1182,7 +1218,11 @@ S task_server(const HiveEdit &h, const S &k) {
          "task handler is not a native System32 DLL");
     return path.substr(system.size());
 }
-S check_canonical_task(const HiveEdit &h, const HiveEdit &base, const RegisteredTask &t) {
+// retained: the task XML equals its registered predecessor's, so CBS keeps
+// the canonical registration (whose Hash may come from another build of the
+// XML, as ValidationTaskDeadline's does in both 26100.1 and 26100.1742).
+S check_canonical_task(const HiveEdit &h, const HiveEdit &base, const RegisteredTask &t,
+                       bool retained = false) {
     const S root = "Microsoft\\Windows NT\\CurrentVersion\\Schedule\\TaskCache\\",
             tree = root + "Tree" + t.uri;
     need(t.canonical_task && base.has_key(tree), "task has no canonical system registration");
@@ -1198,8 +1238,10 @@ S check_canonical_task(const HiveEdit &h, const HiveEdit &base, const Registered
     need(guid(g), "invalid retained task GUID");
     auto task = root + "Tasks\\" + g;
     same_task_subtree(base, h, task);
+    auto hash = binary(h, task, "Hash");
     need(h.read(task, "Path") == reg_string(t.uri) &&
-             binary(h, task, "Hash") == B(t.digest.begin(), t.digest.end()),
+             (hash == B(t.digest.begin(), t.digest.end()) ||
+              (retained && hash.size() == 32 && binary(base, task, "Hash") == hash)),
          "signed task XML hash or URI differs from the installed task");
     if (t.schema_version)
         need(h.read(task, "Schema") == reg_dword(t.schema_version), "wrong canonical task schema");
@@ -1233,6 +1275,18 @@ S check_canonical_task(const HiveEdit &h, const HiveEdit &base, const Registered
         // A handler hosted by a service through its AppID (no in-process
         // server). Retained only with the whole class and AppID registration
         // unchanged from the canonical image; there is no module to bind.
+        // A class registered nowhere (SettingSync's {5F074BDF-...}, absent from
+        // the base and from the Microsoft-serviced image) leaves a dangling
+        // retained task; nothing binds to it either.
+        if (!base.has_key(clsid) && !h.has_key(clsid))
+            return {};
+        // An out-of-process server (CloudExperienceHost's CreateObjectTask:
+        // LocalServer32 CloudExperienceHostBroker.exe, the same in the
+        // Microsoft-serviced image) is retained with its unchanged class.
+        if (base.has_key(clsid + "\\LocalServer32") && !base.read(clsid, "AppID")) {
+            same_task_subtree(base, h, clsid);
+            return {};
+        }
         auto app = base.read(clsid, "AppID");
         need(app && app->type == 1 && guid(reg_text(*app)) && h.read(clsid, "AppID") == app,
              "task handler has neither an in-process server nor an AppID");
@@ -1259,14 +1313,14 @@ std::string TaskBaseline::verify(const HiveEdit &installed, const RegisteredTask
         need(prior->second.task.digest == t.digest, "changed a task that was previously registered");
         return verify_update(installed, prior->second);
     }
-    auto module = check_canonical_task(installed, *original, t);
+    auto module = check_canonical_task(installed, *original, t, true);
     auto [it, fresh] = retained.emplace(t.uri, t);
     need(fresh || it->second.digest == t.digest, "retained task changed within servicing chain");
     return module;
 }
 void TaskBaseline::verify_reopened(const HiveEdit &installed) {
     for (const auto &[uri, t] : retained)
-        (void)check_canonical_task(installed, *original, t);
+        (void)check_canonical_task(installed, *original, t, true);
     for (const auto &[uri, e] : modified)
         (void)verify_update(installed, e);
 }

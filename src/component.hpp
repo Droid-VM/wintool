@@ -22,7 +22,13 @@ struct ComponentFile {
     bool nested_print_file = false;
     uint32_t dos_attributes = 0;
     bool mutable_system_data = false;
+    // A Perflib base counter template (<lodctrDat/>, perfc.dat/perfh.dat): an
+    // unchanged one needs no reload; a changed one would need lodctr.
+    bool lodctr_dat = false;
     std::array<uint8_t, 32> mutable_declaration{};
+    // The declaration without its asmv2:hash (a changed template keeps the
+    // rest of its declaration).
+    std::array<uint8_t, 32> mutable_shape{};
     PeCatalogTrust pe_trust = PeCatalogTrust::none;
     std::optional<uint32_t> drm_level;
     std::array<uint8_t, 32> digest{};
@@ -33,8 +39,13 @@ struct CbsDependency {
     bool resource_satellite = false;
     std::optional<CsiIdentity> localized_family;
     // An offline prerequisite on a language-neutral component (declared with
-    // language "*"): satisfied when that exact component is in the payload.
+    // language "*"): satisfied when that component, at this version or a later
+    // one, is in the payload.
     bool payload_prerequisite = false;
+    std::optional<CsiIdentity> prerequisite; // the minimum identity (language neutral)
+    // Not in this payload: must bind to the installed family (checked by the
+    // transaction).
+    bool installed_prerequisite = false;
 };
 struct EventReference {
     std::string name;
@@ -126,6 +137,8 @@ struct CbsComponent {
     CsiIdentity assembly;
     std::string driver_inf, driver_repository;
     std::vector<uint8_t> stored_manifest;
+    // (name, uninstallmof) of each <mof>, lower case (a WOW subset check).
+    std::set<std::pair<std::string, std::string>> mof_entries;
     std::vector<RegisteredTask> tasks;
     std::vector<CbsDependency> dependencies;
     std::vector<EventProvider> event_providers;
@@ -145,8 +158,9 @@ struct CbsComponent {
     // (lowercase destination, leaf) of localized lodctr INIs; lodctr has
     // nothing to do when the source equals the registered predecessor's.
     std::vector<std::pair<std::string, std::string>> retained_counter_inis;
-    std::string classic_counter_ini;
-    std::array<uint8_t,32> classic_counter_declaration{};
+    // Classic (lodctr) counter INIs, each with its signed declaration hash.
+    // Windows Search ships three (gsrvctr, gthrctr, idxcntrs).
+    std::map<std::string, std::array<uint8_t, 32>> classic_counter_inis;
     std::optional<WcmContract> wcm;
     // A WCM configuration the native compiler does not model. It is retained
     // only when equal to the registered predecessor's: the compiled schema
@@ -207,6 +221,8 @@ struct CbsComponent {
 };
 bool same_active_time_zone(std::span<const uint8_t> previous, std::span<const uint8_t> updated,
                            const CsiIdentity &old, const CsiIdentity &next, const std::string &name);
+// Whether the manifest declares a <file> named `leaf` (case-insensitive).
+bool manifest_owns_file(std::span<const uint8_t> manifest, const std::string &leaf);
 bool manifest_projects_file(std::span<const uint8_t> manifest, const std::string &store,
                             const std::string &file, const std::string &destination,
                             std::span<const uint8_t> image,const std::string &arch="arm64");
@@ -224,9 +240,10 @@ std::map<std::string, std::set<std::string>> inbox_app_keys(std::span<const uint
 // version replaced by "*", or nullopt.
 std::optional<std::string> inbox_package_family(const std::string &full_name, const std::string &component_version);
 bool same_mutable_file(std::span<const uint8_t> manifest, const CsiIdentity &owner,
-                       const ComponentFile &updated);
+                       const ComponentFile &updated, bool changed = false);
 bool same_registered_file(std::span<const uint8_t> manifest,const CsiIdentity &owner,
-                          const std::string &leaf,const std::array<uint8_t,32>&signature);
+                          const std::string &leaf,const std::array<uint8_t,32>&signature,
+                          bool shape = false);
 bool same_profile_keys(std::span<const uint8_t> manifest, const CsiIdentity &owner,
                        const std::set<std::string> &keys);
 bool same_profile_declarations(std::span<const uint8_t> manifest,const CsiIdentity &owner,

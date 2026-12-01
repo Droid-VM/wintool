@@ -44,6 +44,9 @@ class ServicingDisk {
     void directory(const std::string &dir, std::span<const uint8_t> security, bool owned = true,
                    bool uncompressed = false, uint32_t attributes = 0);
     std::vector<uint8_t> directory_security(const std::string &dir) const;
+    bool has_directory(const std::string &dir) const;
+    // Regular file names in a \Windows directory (read-only).
+    std::vector<std::string> list_files(const std::string &dir) const;
     bool empty_system_mui_cache() const;
     bool has_pending_servicing_xml() const;
     // Returns false only for an absent member during preflight. Existing

@@ -10,6 +10,9 @@ struct RegisteredTask {
     enum class SystemTrigger { none, boot_states, logon_state, expired_time } system_trigger{};
     std::string uri, principal, command, module, arguments, working_directory, sddl;
     std::string action_id; // the Exec element's optional id attribute
+    // The component destination holding `module` (Windows Defender runs
+    // MpCmdRun.exe from Program Files).
+    std::string module_dir = "$(runtime.system32)\\";
     // Further Exec actions of a multi-action task (MareBackup), in order.
     struct ExecAction {
         std::string id, command, arguments, working_directory, module;

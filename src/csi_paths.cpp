@@ -18,7 +18,8 @@ bool wow_view(const S &arch) {
     // wow64_ components (e.g. the x86 .NET ClickOnce shim) live in the x86 view.
     if (arch == "x86" || arch == "arm64.x86" || arch == "wow64")
         return true;
-    need(arch == "arm64" || arch == "amd64" || arch == "neutral",
+    // An msil (managed, architecture-neutral) component resolves in the native view.
+    need(arch == "arm64" || arch == "amd64" || arch == "neutral" || arch == "msil",
          "unsupported CSI architecture: " + arch);
     return false;
 }
@@ -27,11 +28,15 @@ void validate(const S &path) {
     for (size_t pos = 1; pos < path.size();) {
         auto end = path.find('/', pos);
         auto part = path.substr(pos, end - pos);
+        // The one '$' name an inbox component owns: Explorer's
+        // $(runtime.bootDrive)\$Recycle.Bin.
+        if (pos == 1 && fold(part) == "$recycle.bin")
+            part = "Recycle.Bin";
         need(!part.empty() && part != "." && part != ".." && part.size() <= 255 &&
                  !part.ends_with(' ') && !part.ends_with('.') &&
                  part.find_first_of(":$\\*?\"<>|") == S::npos &&
                  std::none_of(part.begin(), part.end(), [](unsigned char c) { return c < 32; }),
-             "invalid CSI path segment");
+             "invalid CSI path segment: " + path);
         if (end == S::npos)
             break;
         pos = end + 1;
@@ -53,6 +58,7 @@ CsiPaths CsiPaths::canonical() {
                   {"runtime.inf", "/Windows/INF"},
                   {"runtime.fonts", "/Windows/Fonts"},
                   {"runtime.help", "/Windows/Help"},
+                  {"runtime.apppatch", "/Windows/apppatch"},
                   {"runtime.programfiles", "/Program Files"},
                   {"runtime.programfilesx86", "/Program Files (x86)"},
                   {"runtime.commonfiles", "/Program Files/Common Files"},
@@ -181,7 +187,8 @@ S CsiPaths::destination(const S &raw, const S &arch) const {
         dest.pop_back();
     validate(dest);
     // Top-level system-drive directories that inbox components own.
-    const bool boot_root = macro == "runtime.bootdrive" && below(fold(dest), fold(S("/PerfLogs")));
+    const bool boot_root = macro == "runtime.bootdrive" &&
+                           (below(fold(dest), fold(S("/PerfLogs"))) || fold(dest) == "/$recycle.bin");
     need(boot_root || permits(dest), "destination outside configured Windows roots: " + raw);
     return dest;
 }

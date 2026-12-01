@@ -166,6 +166,19 @@ Bytes decode(View source, View delta, bool baseless, bool envelope,
             pos += 5;
         }
     }
+    // Diagnostics: WINTOOL_PA31_DUMP=PATH keeps the reconstructed bytes of a
+    // failed target for comparison with the reference file. Nothing else reads it.
+    if (const char *dump = getenv("WINTOOL_PA31_DUMP"); dump && *dump) {
+        try {
+            verify(result, target_hash, "PA31 target SHA-256 mismatch");
+        } catch (const std::runtime_error &) {
+            if (FILE *out = fopen(dump, "wbx")) {
+                fwrite(result.data(), 1, result.size(), out);
+                fclose(out);
+            }
+            throw;
+        }
+    }
     verify(result, target_hash, "PA31 target SHA-256 mismatch");
     if (reversal)
         *reversal = make_reverse(result, basis, types, type, flags);

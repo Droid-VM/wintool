@@ -36,9 +36,12 @@ class RegistryTransaction {
                                                       std::span<const uint8_t> dictionary);
     void verify_driver(const CbsComponent &driver) const;
     bool select_winner(const CsiIdentity &component, const std::string &native_arch);
+    // A nonSxS prerequisite binds to its installed family: some member of the
+    // same build at or below the required version is staged or installed.
+    bool installed_family(const CsiIdentity &component);
     std::vector<uint8_t> mutable_template_security(const CbsComponent &, const ComponentFile &,
                                                   std::span<const uint8_t> bytes,
-                                                  std::span<const uint8_t> dictionary);
+                                                  std::span<const uint8_t> dictionary, bool changed = false);
     void verify_carried_recovery_file(const CbsComponent &component, const ComponentFile &file,
                                       std::span<const uint8_t> bytes,
                                       std::span<const uint8_t> dictionary);

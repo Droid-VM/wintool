@@ -25,6 +25,12 @@ struct NetworkFilter {
     std::vector<std::string> bottom, lower;
     uint32_t characteristics{};
     bool mux = false, critical = false;
+    // The mandatory, hidden, non-removable, unbind-on-attach form (wfplwfs);
+    // false for an optional visible filter (ms_pacer: Kernel\Optional = 1).
+    bool mandatory = true;
+    // The component ships the INF itself (else a DriverStore package owns it:
+    // netpacer.inf for ms_pacer).
+    bool inf_owned = true;
 };
 std::optional<std::vector<NetworkFilter>> read_network_filters(xmlNode *group);
 void verify_network_provider_order(const HiveEdit &system, const std::string &control,

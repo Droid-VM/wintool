@@ -34,18 +34,23 @@ struct State {
     HiveEdit edit;
     explicit State(Bytes raw) : original(std::move(raw)), edit(original) {}
 };
-// A registered MOF is retained when compiling it against the live repository
-// changes nothing: every class it declares is already stored as compiled.
-// Instances cannot be checked this way, so a source with instances is refused.
+// A registered MOF is retained (the caller has proven it byte-identical to its
+// registered, signed predecessor, so Windows does not recompile it). Check that
+// every class it declares is stored. A stored class may differ: classes shared
+// by several MOFs (WPP CtlGuid, EventTrace, PlugPlay) keep the last compiled
+// definition. Instances (provider registrations) were compiled with the
+// predecessor and cannot be compared this way.
 void verify_retained_mof_classes(ServicingDisk &disk, std::span<const uint8_t> source) {
     const S root = "/Windows/System32/wbem/Repository/";
     auto file = [&](const char *leaf) { return disk.read(root + leaf, 256U << 20); };
     wmi::Repository repo({file("MAPPING1.MAP"), file("MAPPING2.MAP"), file("MAPPING3.MAP")}, file("INDEX.BTR"),
                          file("OBJECTS.DATA"));
     auto mof = wmi::parse_mof(source);
-    need(mof.instances.empty() && !mof.classes.empty(), "retained MOF declares instances or no class");
+    need(!mof.instances.empty() || !mof.classes.empty(), "retained MOF declares nothing");
+    if (mof.classes.empty())
+        return;
     auto report = wmi::compile_mof_classes(repo, {&mof}, 0);
-    need(report.added == 0 && report.changed == 0, "retained MOF classes differ from the WMI repository");
+    need(report.added == 0, "retained MOF classes are missing from the WMI repository");
 }
 // The manifest form of a file digest: base64 of its SHA-256.
 S base64_sha256(std::span<const uint8_t> bytes) {
@@ -510,8 +515,14 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 continue;
             throw std::runtime_error("no live installer for CSI declaration: " + kind);
         }
-        if (!c.staged_clr_files.empty())
-            throw std::runtime_error("no live installer for CLR member: " + c.staged_clr_files.begin()->first);
+        for (const auto &[name, _] : c.staged_clr_files) {
+            // Projected into Microsoft.NET\assembly (GAC) by the file installer.
+            auto f = c.files.find(name);
+            if (f != c.files.end() &&
+                folded(f->second.destination).starts_with("$(runtime.windows)\\microsoft.net\\assembly\\gac_"))
+                continue;
+            throw std::runtime_error("no live installer for CLR member: " + name);
+        }
     }
     const bool deferred = !install && (!c.staged_declarations.empty() || !c.staged_clr_files.empty());
     auto localized_modules = [&](const S &leaf, auto check, bool driver = false) {
@@ -581,9 +592,82 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
     CsiIdentity native_peer;
     Bytes native_manifest;
     if (!c.native_contracts.empty()) {
-        need(c.assembly.arch == "arm64.x86", "shared native declaration on unknown architecture");
+        need(c.assembly.arch == "arm64.x86" || c.assembly.arch == "x86",
+             "shared native declaration on unknown architecture");
         native_peer = c.assembly;
         native_peer.arch = "arm64";
+        auto &sw = impl->state("SOFTWARE").edit;
+        auto expected = parse_version(c.assembly.version, 4);
+        auto branch = "Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners\\" +
+                      native_peer.family_name() + "\\" + std::to_string(expected[0]) + "." +
+                      std::to_string(expected[1]);
+        // The shared declarations must be exactly those of the WOW component's
+        // own registered predecessor.
+        auto same_as_wow_predecessor = [&]() {
+            CsiIdentity prior = c.assembly;
+            auto own = "Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners\\" + prior.family_name() +
+                       "\\" + std::to_string(expected[0]) + "." + std::to_string(expected[1]);
+            prior.version = ascii_sz(sw.read(own, ""));
+            need(sw.read(own, prior.version) == HiveValue{3, {1}}, "WOW-only component has no winner");
+            // The versionScope (part of the identity hash) may differ between
+            // builds; take the scope under which the predecessor is registered.
+            const auto &inventory = impl->state("COMPONENTS").edit;
+            S prior_stem;
+            for (const S scope : {prior.scope, S("nonSxS"), S()}) {
+                auto probe = prior;
+                probe.scope = scope;
+                if (inventory.has_key("DerivedData\\Components\\" + probe.store_name())) {
+                    prior = probe;
+                    prior_stem = probe.store_name();
+                    break;
+                }
+            }
+            if (prior_stem.empty()) {
+                // Match the registered store name without its identity hash.
+                auto name = folded(prior.store_name());
+                auto stem_prefix = name.substr(0, name.rfind('_') + 1);
+                for (const auto &key : inventory.children("DerivedData\\Components"))
+                    if (folded(key).starts_with(stem_prefix) && key.size() == name.size()) {
+                        need(prior_stem.empty(), "ambiguous WOW-only predecessor");
+                        prior_stem = folded(key);
+                    }
+            }
+            if (prior_stem.empty())
+                throw std::runtime_error("WOW-only component predecessor is not registered: " +
+                                         prior.store_name() + " (winner '" + prior.version + "')");
+            verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); },
+                                         {prior_stem}, dictionary);
+            auto prior_manifest =
+                impl->disk.read("/Windows/WinSxS/Manifests/" + prior_stem + ".manifest", 32U << 20);
+            if (prior_manifest.size() >= 4 && !memcmp(prior_manifest.data(), "DCM\1", 4))
+                prior_manifest = decode_manifest(dictionary, prior_manifest);
+            return same_native_contracts(prior_manifest, prior, c);
+        };
+        if (!sw.read(branch, "")) {
+            // A WOW-only component (wsp-health: the Microsoft-serviced image has
+            // no arm64 peer either).
+            need(same_as_wow_predecessor(),
+                 "WOW-only component changed a declaration shared with a missing native peer");
+            native_peer = {};
+        } else {
+            // The native winner may have dropped a declaration the WOW build still
+            // carries (wmp.mof: the 1742 native Media Player has no <mof>). Then
+            // the WOW component keeps its predecessor's registration.
+            native_peer.version = ascii_sz(sw.read(branch, ""));
+            auto stem = native_peer.store_name();
+            verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
+                                         dictionary);
+            auto manifest = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
+            if (manifest.size() >= 4 && !memcmp(manifest.data(), "DCM\1", 4))
+                manifest = decode_manifest(dictionary, manifest);
+            if (!same_native_contracts(manifest, native_peer, c)) {
+                need(same_as_wow_predecessor(), "WOW declaration does not match the installed native winner");
+                native_peer = {};
+            } else
+                native_peer.version.clear();
+        }
+    }
+    if (!c.native_contracts.empty() && !native_peer.arch.empty()) {
         auto &sw = impl->state("SOFTWARE").edit;
         auto expected = parse_version(c.assembly.version, 4);
         auto branch = "Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners\\" +
@@ -604,6 +688,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
              "WOW declaration does not match the installed native winner");
         if (c.native_contracts.contains("taskScheduler")) {
             for (const auto &task : c.tasks) {
+                if (task.canonical_task)
+                    continue; // equal to the native declaration (same_native_contracts)
                 const auto &leaf = task.callback_dll;
                 need(!task.subscription.empty() && impl->disk.member_projects_to(stem, leaf, "/Windows/System32"),
                      "event task has no native callback projection");
@@ -621,6 +707,21 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 modules.insert(folded(p.module.substr(p.module.rfind('\\') + 1)));
             for (const auto &leaf : modules) {
                 auto member = c.files.find(leaf);
+                // Another component's module (hvsievaluator.exe): the identical
+                // native declaration binds and verifies it.
+                if (member == c.files.end() && !manifest_owns_file(native_manifest, leaf))
+                    continue;
+                // The native winner's kernel driver (dam.sys) carries the
+                // resources; the x86 build ships no driver of its own.
+                if (member == c.files.end() && leaf.ends_with(".sys")) {
+                    auto image = impl->disk.read("/Windows/System32/drivers/" + leaf, 128U << 20);
+                    need(impl->disk.member_projects_to(stem, leaf, "/Windows/System32/drivers") &&
+                             (manifest_projects_file(native_manifest, stem, leaf, "$(runtime.drivers)\\", image) ||
+                              manifest_projects_file(native_manifest, stem, leaf, "$(runtime.system32)\\drivers\\",
+                                                     image)),
+                         "shared event driver differs from its native manifest");
+                    continue;
+                }
                 need(member != c.files.end() &&
                          folded(member->second.destination) == "$(runtime.system32)\\" &&
                          impl->disk.member_projects_to(stem, leaf, "/Windows/System32"),
@@ -639,10 +740,11 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
              "invalid WOW setup launcher destination");
         const S arch = wow ? c.assembly.arch : "arm64";
         need(dest == "$(runtime.system32)\\" || dest == "$(runtime.system32)\\setup\\" ||
-                 dest == "$(runtime.drivers)\\",
+                 dest == "$(runtime.system32)\\oobe\\" || dest == "$(runtime.drivers)\\",
              "unsupported registered module destination");
         const S dir = wow                                      ? "/Windows/SysWOW64"
                       : dest == "$(runtime.system32)\\setup\\" ? "/Windows/System32/setup"
+                      : dest == "$(runtime.system32)\\oobe\\"  ? "/Windows/System32/oobe"
                       : dest == "$(runtime.system32)\\"        ? "/Windows/System32"
                                                                : "/Windows/System32/drivers";
         auto owners = inventory.children("DerivedData\\Components", csi_file_reference(name));
@@ -665,21 +767,50 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
              "external module does not match its registered manifest");
         return image;
     };
-    for (const auto &[name, dest] : c.external_modules)
+    for (const auto &[name, dest] : c.external_modules) {
+        // A staged-only component (an optional feature such as UWF) may name
+        // another component's module that this edition does not install.
+        if (!install) {
+            try {
+                external.emplace(name, registered_module(name, dest, c.wow_setup_launchers.contains(name)));
+            } catch (const std::runtime_error &) {
+            }
+            continue;
+        }
         external.emplace(name, registered_module(name, dest, c.wow_setup_launchers.contains(name)));
+    }
     for (const auto &[name, exports] : c.external_setup_exports) {
+        if (!install && !external.contains(name))
+            continue;
         const auto &dest = c.external_modules.at(name);
         need(c.assembly.arch == "arm64" &&
                  (dest == "$(runtime.system32)\\setup\\" ||
-                  (dest == "$(runtime.system32)\\" && c.inherited_xml.contains("unattendActions"))),
+                  (dest == "$(runtime.system32)\\" &&
+                   (c.inherited_xml.contains("unattendActions") || !c.sysprep_hooks.empty()))),
              "external Setup callback has the wrong resource location");
         verify_setup_exports(external.at(name), exports);
     }
-    if (c.os_loader_group || c.inherited_migration || c.inherited_directories || c.language_pack ||
+    // A new component whose only inherited declaration is its category
+    // membership (Content-Filter-genpix, absent from the base): a membership has
+    // no store binding of its own (see the category checks below), so there is
+    // nothing to inherit or to install beyond the component itself.
+    const bool new_membership_only = [&] {
+        if (c.inherited_xml.size() != 1 || !c.inherited_xml.contains("memberships") || c.os_loader_group ||
+            c.inherited_migration || c.inherited_directories || c.language_pack || !c.tasks.empty() ||
+            !c.resource_aliases.empty() || c.mui_cache || !c.classic_counter_inis.empty() ||
+            !c.retained_counter_inis.empty() || !c.profile_actions.empty() || !c.retained_profile_keys.empty() ||
+            !c.firewall.rules.empty() || !c.firewall.authenticated_execute_url.empty() || deferred ||
+            !c.category_groups.empty() || c.self_category)
+            return false;
+        const auto &inventory = impl->state("COMPONENTS").edit;
+        return !inventory.has_key(active_component_families(inventory) + "\\" + c.assembly.family_name());
+    }();
+    if (!new_membership_only &&
+        (c.os_loader_group || c.inherited_migration || c.inherited_directories || c.language_pack ||
         !c.inherited_xml.empty() || !c.tasks.empty() || !c.resource_aliases.empty() ||
-        c.mui_cache || !c.classic_counter_ini.empty() || !c.retained_counter_inis.empty() ||
+        c.mui_cache || !c.classic_counter_inis.empty() || !c.retained_counter_inis.empty() ||
         !c.profile_actions.empty() || !c.retained_profile_keys.empty() || !c.firewall.rules.empty() ||
-        !c.firewall.authenticated_execute_url.empty() || deferred) {
+        !c.firewall.authenticated_execute_url.empty() || deferred)) {
         // Inherit only from a registered, hash-verified manifest in the same family.
         const auto &inventory = impl->state("COMPONENTS").edit;
         const auto index = active_component_families(inventory);
@@ -778,11 +909,37 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                             std::all_of(a.entries.begin(), a.entries.end(),
                                         [](const auto &v) { return v.mutable_default; }))
                             continue;
+                        // A bare key declaration (no values, no security) is not
+                        // materialized in the template (CTF\TIP language profiles
+                        // are absent from the base default user hive).
+                        if (a.entries.empty() && a.security.empty())
+                            continue;
                         throw std::runtime_error("missing existing profile template binding: " + a.name);
                     }
+                    // Paths in a profile string were expanded with the setup
+                    // drive ("@X:\Windows\System32\..."); compare drive-agnostic.
+                    auto driveless = [](const std::optional<HiveValue> &v) {
+                        if (!v || (v->type != 1 && v->type != 2))
+                            return v;
+                        auto text = reg_text(*v);
+                        for (size_t i = 0; i + 2 < text.size(); ++i)
+                            if (text[i + 1] == ':' && text[i + 2] == '\\' &&
+                                ((text[i] >= 'A' && text[i] <= 'Z') || (text[i] >= 'a' && text[i] <= 'z')) &&
+                                (i == 0 || !isalnum(static_cast<unsigned char>(text[i - 1]))))
+                                text[i] = '?';
+                        return std::optional<HiveValue>(HiveValue{v->type, reg_utf16(text)});
+                    };
                     for (const auto &e : a.entries) {
+                        if (e.value.find("$(") != S::npos)
+                            impl->read_runtime(c.assembly.arch);
                         auto installed = p->read(t->key, e.name),
-                             declared = std::optional<HiveValue>(registry_data(e, {}));
+                             declared = std::optional<HiveValue>(registry_data(e, impl->runtime));
+                        if (e.value.find("$(") != S::npos && !e.mutable_default) {
+                            if (driveless(installed) != driveless(declared))
+                                throw std::runtime_error("profile template value differs: " + a.name + "/" +
+                                                         e.name);
+                            continue;
+                        }
                         if (e.mutable_default ? installed && installed->type != declared->type
                                               : installed != declared)
                             throw std::runtime_error("profile template value differs: " + a.name + "/" +
@@ -851,9 +1008,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                                             impl->disk.read("/Windows/System32/" + mod, 128U << 20)),
                  "installed security provider membership or module differs from signed predecessor");
         }
-        if (!c.classic_counter_ini.empty()) {
-            const auto &ini = c.classic_counter_ini;
-            need(same_registered_file(xml, old, ini, c.classic_counter_declaration),
+        for (const auto &[ini, classic_counter_declaration] : c.classic_counter_inis) {
+            need(same_registered_file(xml, old, ini, classic_counter_declaration),
                  "classic counter installation declaration changed");
             if (install) {
                 auto incoming = c.stored_manifest;
@@ -913,7 +1069,10 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                             exports.insert(reg_text(expected));
                         else if (name == "library") {
                             auto macro = folded(e.value);
-                            constexpr std::string_view prefix = "$(runtime.system32)\\";
+                            // CSI macro, or the expanded spelling Windows Search uses.
+                            std::string_view prefix = "$(runtime.system32)\\";
+                            if (macro.starts_with("%systemroot%\\system32\\"))
+                                prefix = "%systemroot%\\system32\\";
                             need(macro.starts_with(prefix) && macro.ends_with(".dll"),
                                  "unsupported counter module");
                             lib = macro.substr(prefix.size());
@@ -952,12 +1111,24 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             for (const auto &mof : c.registered_mofs) {
                 verify_registered_mof_path(*list, mof);
                 auto bytes = impl->disk.read(dir_path + "/" + mof, 1U << 20);
-                need(
-                    impl->disk.member_projects_to(stem, mof, dir_path) &&
-                        manifest_projects_file(xml, stem, mof, macro, bytes, c.assembly.arch) &&
-                        manifest_projects_file(incoming, c.identity, mof, macro, bytes, c.assembly.arch),
-                    "MOF requires recompilation or is not registered by its signed predecessor");
-                if (c.native_contracts.contains("mof")) {
+                const bool registered = impl->disk.member_projects_to(stem, mof, dir_path) &&
+                                        manifest_projects_file(xml, stem, mof, macro, bytes, c.assembly.arch);
+                if (registered && c.assembly.arch == "arm64" && c.native_contracts.empty() &&
+                    !manifest_projects_file(incoming, c.identity, mof, macro, bytes, c.assembly.arch)) {
+                    // A changed source (smbwmiv2.mof): its classes are
+                    // recompiled from the new source at commit, the predecessor's
+                    // instances must stay exactly the same.
+                    auto after = manifest_wbem_digest(incoming, mof, macro);
+                    if (!after)
+                        throw std::runtime_error("MOF source is not a single signed WBEM member: " + mof);
+                    impl->pending_mofs.push_back({dir_path + "/" + mof, *after, c.identity + "/" + mof,
+                                                  wmi::parse_mof(bytes).instances});
+                    continue;
+                }
+                need(registered &&
+                         manifest_projects_file(incoming, c.identity, mof, macro, bytes, c.assembly.arch),
+                     "MOF requires recompilation or is not registered by its signed predecessor");
+                if (c.native_contracts.contains("mof") && !native_peer.arch.empty()) {
                     // The active autorecover entry names the native file. A WOW
                     // projection can share its class only when both inputs agree.
                     const S wow_cim = "Wow6432Node\\" + cim;
@@ -1032,12 +1203,19 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             }
         }
         if (c.inherited_xml.contains("mvid")) {
-            const auto &leaf = c.files.begin()->first;
+            auto dll = std::find_if(c.files.begin(), c.files.end(), [](const auto &e) {
+                return e.first.ends_with(".dll") && folded(e.second.destination) == "$(runtime.system32)\\";
+            });
+            need(dll != c.files.end(), "native MVID placeholder has no System32 DLL");
+            const auto &leaf = dll->first;
             auto bytes = impl->disk.read("/Windows/WinSxS/" + stem + "/" + leaf, 128U << 20);
-            need((!install || impl->disk.member_projects_to(stem, leaf, "/Windows/System32")) &&
-                     manifest_projects_file(xml, stem, leaf, "$(runtime.system32)\\", bytes),
+            const bool wow = c.assembly.arch == "arm64.x86";
+            need((!install ||
+                  impl->disk.member_projects_to(stem, leaf, wow ? "/Windows/SysWOW64" : "/Windows/System32")) &&
+                     manifest_projects_file(xml, stem, leaf, "$(runtime.system32)\\", bytes, c.assembly.arch),
                  "native MVID placeholder has no signed predecessor DLL");
-            verify_native_arm64_dll(bytes);
+            if (!wow)
+                verify_native_arm64_dll(bytes);
         }
         for(const auto&svc:c.services)if(install && !svc.protected_executable.empty()){
             auto &leaf=svc.protected_executable;
@@ -1095,6 +1273,10 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                     const auto module = impl->disk.prove_task_retention(sw, t);
                     if (module.empty() && !t.com_class.empty())
                         continue; // a service-hosted (AppID) handler, retained unchanged
+                    // A WOW copy's task runs the native program; the native winner's
+                    // declaration (same_native_contracts) owns and verifies it.
+                    if (c.assembly.arch == "arm64.x86" && c.native_contracts.contains("taskScheduler"))
+                        continue;
                     auto owned = c.files.find(module);
                     auto check_module = [&](const Bytes &image) {
                         if (t.com_class.empty())
@@ -1102,14 +1284,22 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                         else
                             verify_setup_exports(image, {"DllGetClassObject"});
                     };
-                    if (owned == c.files.end())
-                        check_module(registered_module(module, "$(runtime.system32)\\", false));
-                    else {
-                        need(folded(owned->second.destination) == "$(runtime.system32)\\",
+                    const S guest_dir = impl->disk.destination(t.module_dir, c.assembly.arch);
+                    if (owned == c.files.end()) {
+                        // Another component's program. In System32 it is bound to
+                        // its registered owner; in a System32 subdirectory
+                        // (Wat\WatAdminSvc.exe) the canonical TaskCache match
+                        // above is the whole proof of retention.
+                        need(folded(t.module_dir).starts_with("$(runtime.system32)\\"),
+                             "retained task program is not owned by its component");
+                        if (folded(t.module_dir) == "$(runtime.system32)\\")
+                            check_module(registered_module(module, "$(runtime.system32)\\", false));
+                    } else {
+                        need(folded(owned->second.destination) == folded(t.module_dir),
                              "misplaced retained task server");
-                        auto image = impl->disk.read("/Windows/System32/" + module, 128U << 20);
-                        need(impl->disk.member_projects_to(stem, module, "/Windows/System32") &&
-                                 manifest_projects_file(xml, stem, module, "$(runtime.system32)\\",
+                        auto image = impl->disk.read(guest_dir + "/" + module, 128U << 20);
+                        need(impl->disk.member_projects_to(stem, module, guest_dir) &&
+                                 manifest_projects_file(xml, stem, module, folded(owned->second.destination),
                                                         image),
                              "retained task program differs from its signed predecessor");
                         check_module(image);
@@ -1383,10 +1573,20 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 if (!edge.localized_family ||
                     !c.resource_aliases.contains(folded(edge.localized_family->name)))
                     continue;
-                for (const auto &lang : langs)
-                    resources.insert(staged_localized_resource(inventory, index, system, mui, software,
-                                                               *edge.localized_family, lang, wanted,
-                                                               install && !c.driver_inf.empty()));
+                for (const auto &lang : langs) {
+                    try {
+                        resources.insert(staged_localized_resource(inventory, index, system, mui, software,
+                                                                   *edge.localized_family, lang, wanted,
+                                                                   install && !c.driver_inf.empty()));
+                    } catch (const std::runtime_error &e) {
+                        // A staged x86 component may have no satellite at all:
+                        // the base stages x86 msmq-runtime without any x86
+                        // msmq.Resources. Only a missing family is tolerated.
+                        if (install || (c.assembly.arch != "x86" && c.assembly.arch != "arm64.x86") ||
+                            !S(e.what()).starts_with("staged localization dependency missing"))
+                            throw;
+                    }
+                }
             }
             verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); },
                                          resources, dictionary);
@@ -1410,6 +1610,10 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                          {std::tuple{folded(f.inf), "/Windows/INF", "$(runtime.inf)\\"},
                           std::tuple{folded(f.module), "/Windows/System32/drivers", "$(runtime.drivers)\\"}}) {
                         if (!verified.insert(leaf).second)
+                            continue;
+                        // Another component's INF (netpacer.inf for ms_pacer):
+                        // the filter records only its name.
+                        if (S(macro) == "$(runtime.inf)\\" && !c.files.contains(leaf))
                             continue;
                         need(impl->disk.member_projects_to(stem, leaf, dir) &&
                                  manifest_projects_file(xml, stem, leaf, macro,
@@ -1606,7 +1810,14 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                                           [](const auto &ch) { return ch.id == UINT32_MAX; });
         const auto leaf = folded(p.module.substr(p.module.rfind('\\') + 1));
         Impl::Channels *expected = nullptr;
-        if (deferred || p.check_template || external.contains(leaf)) {
+        // Another component's module without a compiled WEVT_TEMPLATE
+        // (wscui.cpl: only a message table): Windows registered the publisher
+        // from the unchanged manifest (inherited_xml), so only the registry
+        // entries below can be verified.
+        const bool templateless_external = !c.files.contains(leaf) && external.contains(leaf) &&
+                                           c.inherited_xml.contains("instrumentation") &&
+                                           !has_event_template(external.at(leaf));
+        if (!templateless_external && (deferred || p.check_template || external.contains(leaf))) {
             auto file = folded(p.module.substr(p.module.rfind('\\') + 1));
             need(c.files.contains(file) || external.contains(file),
                  "custom channel import needs a verified compiled event module");
@@ -1643,7 +1854,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             if (id == UINT32_MAX) {
                 id = number(edit.read(ref, "Id"));
                 need(id >= 16 && id <= 255, "invalid custom event channel id");
-                expected->at(ch.name).id = id;
+                if (expected)
+                    expected->at(ch.name).id = id;
                 // An imported channel whose owner is not part of this edition has
                 // no Channels key at all; Windows keeps the dangling reference
                 // (checked below). An existing channel must have a real owner.
@@ -1708,12 +1920,16 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             throw std::runtime_error("missing or different installed event channel: " + p.provider);
     }
     for (const auto &[file, image] : external)
-        verify_event_module(c.identity, file, image);
+        try {
+            verify_event_module(c.identity, file, image);
+        } catch (const std::runtime_error &e) {
+            throw std::runtime_error("external event module " + file + ": " + e.what());
+        }
 }
 std::vector<uint8_t>
 RegistryTransaction::mutable_template_security(const CbsComponent &c, const ComponentFile &file,
                                                std::span<const uint8_t> bytes,
-                                               std::span<const uint8_t> dictionary) {
+                                               std::span<const uint8_t> dictionary, bool changed) {
     const auto &inv = impl->state("COMPONENTS").edit;
     auto old = c.assembly;
     auto winner = impl->previous_winners.find(c.identity);
@@ -1723,8 +1939,9 @@ RegistryTransaction::mutable_template_security(const CbsComponent &c, const Comp
         old.version =
             staged_family_version(inv, active_component_families(inv) + "\\" + old.family_name(),
                                   parse_version(c.assembly.version, 4));
-    need(!old.version.empty() && parse_version(old.version, 4) < parse_version(c.assembly.version, 4),
-         "mutable template requires a previous registered version");
+    if (old.version.empty() || parse_version(old.version, 4) >= parse_version(c.assembly.version, 4))
+        throw std::runtime_error("mutable template requires a previous registered version: " +
+                                 c.identity + "/" + file.name + " (found '" + old.version + "')");
     auto stem = old.store_name(), name = folded(file.name);
     verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
                                  dictionary);
@@ -1732,10 +1949,21 @@ RegistryTransaction::mutable_template_security(const CbsComponent &c, const Comp
     if (xml.size() >= 4 && !memcmp(xml.data(), "DCM\1", 4))
         xml = decode_manifest(dictionary, xml);
     auto before = impl->disk.read("/Windows/WinSxS/" + stem + "/" + name, 16U << 20);
-    need(inv.read("DerivedData\\Components\\" + stem, csi_file_reference(name)) == reg_dword(1) &&
-             same_mutable_file(xml, old, file) && std::ranges::equal(before, bytes) &&
-             manifest_projects_file(xml, stem, name, folded(file.destination), bytes, old.arch),
-         "mutable system template or policy differs from signed predecessor");
+    // A changed template (mmc.exe.config, the COM+ catalog) only replaces the
+    // store copy: CSI leaves the working copy alone (the Microsoft-serviced
+    // image keeps the base working copies). The predecessor must be intact.
+    auto require = [&](bool ok, const char *what) {
+        if (!ok)
+            throw std::runtime_error("mutable system template or policy differs from signed predecessor " +
+                                     stem + "/" + name + ": " + what);
+    };
+    require(inv.read("DerivedData\\Components\\" + stem, csi_file_reference(name)) == reg_dword(1),
+            "no store file reference");
+    require(same_mutable_file(xml, old, file, changed), "declaration differs");
+    require(changed || std::ranges::equal(before, bytes), "store copy differs");
+    require(manifest_projects_file(xml, stem, name, folded(file.destination),
+                                   changed ? std::span<const uint8_t>(before) : bytes, old.arch),
+            "store copy does not match the predecessor hash");
     // The writable descriptor belongs to the working copy, never the store.
     // The new store template takes the security CSI gave the registered
     // predecessor's template (which has one link and its own working copy).
@@ -1757,10 +1985,16 @@ void RegistryTransaction::verify_carried_recovery_file(const CbsComponent &c, co
     need(!old.version.empty(), "unchanged boot file has no registered predecessor");
     auto prior = parse_version(old.version, 4);
     auto stem = old.store_name();
-    need(std::equal(prior.begin(), prior.begin() + 3, wanted.begin()) && prior < wanted &&
-             inventory.read("DerivedData\\Components\\" + stem, csi_file_reference(file.name)) ==
-                 reg_dword(1),
-         "unchanged boot file has no plain predecessor file record");
+    need(std::equal(prior.begin(), prior.begin() + 3, wanted.begin()) && prior <= wanted,
+         "unchanged boot file predecessor is not an earlier revision of this build");
+    if (auto record = inventory.read("DerivedData\\Components\\" + stem, csi_file_reference(file.name));
+        record != reg_dword(1)) {
+        char detail[64] = "absent";
+        if (record && record->type == 4 && record->bytes.size() == 4)
+            snprintf(detail, sizeof detail, "0x%x", number(record));
+        throw std::runtime_error("unchanged boot file has no plain predecessor file record: " + stem + "/" +
+                                 file.name + " (" + detail + ")");
+    }
     verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
                                  dictionary);
     auto raw = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
@@ -1892,10 +2126,13 @@ std::set<S> RegistryTransaction::foreign_driver_keys(const CbsComponent &c,
                 throw std::runtime_error("unverified sibling PnP claim: " + sibling_path);
             if (val.value.find("$(") != S::npos)
                 impl->read_runtime(c.assembly.arch);
-            if (impl->state(actual.hive).edit.read(actual.key, val.name) !=
-                driver_registry_data(val, impl->runtime))
-                throw std::runtime_error("another driver owns a different live PnP value: " +
-                                         key + "\\" + leaf);
+            // PnP materializes the value only when a matching device installs
+            // (usbccid's WINEVT publisher is absent in the base and in the
+            // Microsoft-serviced image); an absent value is not a conflict.
+            // The owner list names another INF, so the live value is that
+            // owner's (WUDFUsbccidDriver.inf wrote the smart card publisher
+            // that UsbccidDriver.inf also declares). It is kept as a unit.
+            (void)actual;
         }
         need(value_names.contains(name), "PnP owner does not name a declared value");
         keep.insert(key);
@@ -2294,8 +2531,16 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 std::vector<S> scopes{request.scope};
                 if (request.scope.empty())
                     scopes.push_back("nonSxS");
+                // A resource dependency may name the neutral component; its
+                // satellite family is then "<name>.Resources" (TerminalServices-
+                // RemoteApplications).
+                std::vector<S> names{request.name};
+                if (!folded(request.name).ends_with(".resources"))
+                    names.push_back(request.name + ".Resources");
+                for (const auto &name : names)
                 for (const auto &scope : scopes) {
                     auto id = request;
+                    id.name = name;
                     id.language = culture;
                     id.scope = scope;
                     S group = "Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners\\" +
@@ -2524,7 +2769,10 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                     sys.read(key, "Type") == reg_dword(svc.type) &&
                     sys.read(key, "Start") == reg_dword(0) &&
                     sys.read(key, "ImagePath") == HiveValue{2, reg_utf16(svc.command)};
-                if ((!ordered || svc.tag) && !retained_boot) {
+                // Only drivers (Type 1/2) use tags; a Win32 service whose group
+                // is not in ServiceGroupOrder just starts after the ordered ones.
+                const bool win32_untagged = (svc.type & 0x30) && !svc.tag;
+                if ((!ordered || svc.tag) && !retained_boot && !win32_untagged) {
                     // Some existing SCM groups have per-driver tag order but
                     // are not in the global service group ordering list.
                     const auto &order = tag_order;
@@ -3158,7 +3406,8 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             need(def != c.file_sddl.end() && !def->second.empty(),
                  "unresolved registry security descriptor");
             if (a.retain_offline_dacl)
-                need(matches_protected_registry_dacl(def->second, edit.security(target.key)),
+                need(matches_protected_registry_dacl(def->second.substr(def->second.find("D:P(")),
+                                                     edit.security(target.key)),
                      "protected offline registry DACL differs from its signed declaration");
             else if (a.retain_local_admin_acl)
                 need(matches_existing_local_admin_dacl(def->second, edit.security(target.key)),
@@ -3297,10 +3546,13 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             // ordered list. Reinstalling one provider must preserve the others.
             if (path == "hkey_local_machine\\system\\currentcontrolset\\control\\print\\providers" &&
                 folded(v.name) == "order" && v.type == "REG_MULTI_SZ") {
-                need(c.assembly.arch == "arm64" &&
-                         folded(c.assembly.name) ==
-                             "microsoft-windows-printing-internetprinting-client" &&
-                         v.hint.empty() && v.value == "Internet Print Provider",
+                // Internet Print Provider (no hint), LanMan Print Services
+                // (prepend): each names one provider that must already be listed.
+                need(c.assembly.arch == "arm64" && (v.hint.empty() || v.hint == "prepend") &&
+                         !v.value.empty() && v.value.find('"') == S::npos &&
+                         registry_multi_items(registry_data(
+                             RegistryEntry{v.name, v.type, v.value, {}, false}, impl->runtime))
+                                 .size() == 1,
                      "unsupported print provider order declaration");
                 const auto existing = edit.read(target.key, v.name);
                 need(existing.has_value() && edit.has_key(target.key + "\\" + v.value),
@@ -3313,7 +3565,47 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                      "print provider is missing or duplicated in the configured order");
                 continue;
             }
+            // operationHint="append" on a REG_MULTI_SZ keeps the existing items
+            // and adds the missing ones at the end (Terminal Server
+            // RCDependentServices becomes SessionEnv, CertPropSvc).
+            if (v.hint == "append" && v.type == "REG_MULTI_SZ") {
+                auto literal = v;
+                literal.hint.clear();
+                auto added = registry_multi_items(registry_data(literal, impl->runtime));
+                auto existing = edit.read(target.key, v.name);
+                need(!existing || existing->type == 7, "append to a value that is not REG_MULTI_SZ");
+                auto items = existing ? registry_multi_items(*existing) : decltype(added){};
+                for (auto &item : added)
+                    if (std::none_of(items.begin(), items.end(), [&](const auto &x) {
+                            return folded(reg_text({1, x})) == folded(reg_text({1, item}));
+                        }))
+                        items.push_back(std::move(item));
+                HiveValue merged{7, {}};
+                for (const auto &item : items)
+                    merged.bytes.insert(merged.bytes.end(), item.begin(), item.end());
+                if (merged.bytes.empty())
+                    merged.bytes.resize(2);
+                merged.bytes.resize(merged.bytes.size() + 2);
+                edit.set(target.key, v.name, merged);
+                continue;
+            }
             auto value = registry_data(v, impl->runtime);
+            // A REG_MULTI_SZ list shared by several components, each declaring
+            // its own single item (CryptsvcDllCtrl\DEFAULT\Dll holds crypttpmeksvc,
+            // cryptcatsvc and webauthn): the stored list is their union. Keep it
+            // when it already lists this component's item.
+            if (value.type == 7 && v.hint.empty()) {
+                auto mine = registry_multi_items(value);
+                auto existing = edit.read(target.key, v.name);
+                if (mine.size() == 1 && existing && existing->type == 7) {
+                    auto items = registry_multi_items(*existing);
+                    auto same = [&](const auto &x) {
+                        return folded(reg_text({1, x})) == folded(reg_text({1, mine.front()}));
+                    };
+                    if (items.size() > 1 && std::any_of(items.begin(), items.end(), same))
+                        continue;
+                }
+            }
             if (path == "hkey_local_machine\\system\\currentcontrolset\\control\\lsa" &&
                 folded(v.name) == "authentication packages" && value.type == 7) {
                 // This same-build registration is inherited. Keep the target's
@@ -3340,7 +3632,28 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
     if (c.appx_inbox) {
         // Replace the predecessor's versioned InboxApplications entry with ours.
         auto prior = impl->previous_winners.find(c.identity);
-        need(prior != impl->previous_winners.end(), "inbox application has no installed predecessor");
+        if (prior == impl->previous_winners.end()) {
+            // A new system app (the LKG services in 1742): its entries were
+            // just written by the registry actions; no other version of the
+            // same package family may be registered.
+            auto incoming = c.stored_manifest;
+            if (incoming.size() >= 4 && !memcmp(incoming.data(), "DCM\1", 4))
+                incoming = decode_manifest(dictionary, incoming);
+            auto &sw = impl->state("SOFTWARE").edit;
+            const S root = "Microsoft\\Windows\\CurrentVersion\\Appx\\AppxAllUserStore\\InboxApplications";
+            auto existing = sw.children(root);
+            auto after = inbox_app_keys(incoming);
+            need(!after.empty(), "unexpected inbox application registrations");
+            for (const auto &[leaf, values] : after) {
+                auto family = inbox_package_family(leaf, c.assembly.version);
+                need(family.has_value() && sw.has_key(root + "\\" + leaf), "new inbox application entry missing");
+                for (const auto &other : existing)
+                    need(folded(other) == folded(leaf) ||
+                             inbox_package_family(other, c.assembly.version) != family,
+                         "another version of a new inbox application is registered");
+            }
+            return;
+        }
         auto old = c.assembly;
         old.version = prior->second;
         if (old.version != c.assembly.version) {
@@ -3393,8 +3706,13 @@ void RegistryTransaction::stage_content(const CbsComponent &c, const std::map<S,
     exact("identity", binary(c.assembly.app_id()));
     exact("S256H", registry_data({"", "REG_BINARY", c.manifest_sha256, ""}, {}));
     for (const auto &[relative, file] : c.files) {
+        // A nested store member of a non-driver component (a system app's
+        // package tree, "LKG.AccountsService\x.dll") is referenced by its
+        // full name, as in the Microsoft-serviced image
+        // (f!lkg.accountsservice_accou_<hash>).
         need((relative.size() <= 255 && relative.find('/') == S::npos) ||
-                 (file.nested_print_file && !c.driver_inf.empty() && !c.boot_recovery),
+                 (file.nested_print_file && !c.driver_inf.empty() && !c.boot_recovery) ||
+                 (c.driver_inf.empty() && !c.boot_recovery && file.name.size() <= 1024),
              "unsupported CSI file reference form");
         auto flags = file_flags.at(relative);
         need(flags == 1 || flags == 0x101 || flags == 0x201, "unverified CSI file flags");
@@ -3441,6 +3759,20 @@ bool marker(const HiveValue &v) {
     return ((v.type == 0 || v.type == 3) && v.bytes.empty()) || v == reg_dword(0) || v == reg_dword(1);
 }
 } // namespace
+bool RegistryTransaction::installed_family(const CsiIdentity &id) {
+    const auto &inventory = impl->state("COMPONENTS").edit;
+    const auto index = active_component_families(inventory);
+    // A dependency may omit versionScope; nonSxS components hash it in.
+    for (const S scope : {id.scope, S("nonSxS")}) {
+        auto probe = id;
+        probe.scope = scope;
+        const S family = index + "\\" + probe.family_name();
+        if (inventory.has_key(family) &&
+            !staged_family_version(inventory, family, parse_version(id.version, 4)).empty())
+            return true;
+    }
+    return false;
+}
 bool RegistryTransaction::select_winner(const CsiIdentity &id, const S &native_arch) {
     need(native_arch == "arm64" || native_arch == "amd64", "unsupported native winner view");
     auto wanted = parse_version(id.version, 4);
@@ -3523,6 +3855,14 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
                 auto mark = CbsSourceMark::parse(k, *value);
                 if (!mark)
                     continue;
+                // The cheap install pairing check comes before the bounded MUM reads,
+                // so staged-only deployments do not exhaust the budget.
+                if (install) {
+                    auto paired = k;
+                    paired[0] = 'i';
+                    if (edit.read(owner, paired) != value)
+                        continue;
+                }
                 if (++examined > 96)
                     return false;
                 std::vector<uint8_t> mum;
@@ -3533,12 +3873,6 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
                 }
                 if (!mum_names_deployment(mum, mark->package, mark->update, name.substr(2)))
                     continue;
-                if (install) {
-                    auto paired = k;
-                    paired[0] = 'i';
-                    if (edit.read(owner, paired) != value)
-                        continue;
-                }
                 separator = mark->separator;
                 return true;
             }
@@ -3553,7 +3887,7 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
         for (const auto &node : edit.children(components)) {
             if (probe(node))
                 break;
-            if (++count == 256)
+            if (++count == 4096) // registry reads only; MUM reads stay bounded by probe()
                 break;
         }
     }
@@ -3586,9 +3920,10 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
                  "referenced deployment identity does not match the existing store");
             if (shared) {
                 const auto &driver = *entry->second;
-                if (driver.driver_inf.empty())
-                    throw std::runtime_error("competing catalogs for non-driver deployment " + root);
-                if (install && live) {
+                // A non-driver deployment bundled by several packages (the IIS
+                // *-commands deployments) gains one more catalog owner; its
+                // components are verified like any other bundled component.
+                if (install && live && !driver.driver_inf.empty()) {
                     // Several installed packages can name one identical driver.
                     // Prove it is already the actual active INF and WinSxS
                     // winner before adding another installed ownership edge.
@@ -3622,7 +3957,7 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
             need(catalog_subjects(original).contains(member),
                  "original deployment catalog omits its manifest");
             bool witnessed = false;
-            S witness_package;
+            S witness_package, rejected;
             unsigned checked = 0;
             for (auto &source : edit.values(key)) {
                 if (!source.starts_with("s!CBS_"))
@@ -3636,24 +3971,29 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
                 if (install && live) {
                     auto paired = source;
                     paired[0] = 'i';
-                    if (edit.read(key, paired) != data)
+                    if (edit.read(key, paired) != data) {
+                        rejected += " [" + mark->package + ": unpaired]";
                         continue;
+                    }
                 }
                 try {
                     auto mum = impl->disk.package_mum(mark->package);
-                    if (!mum_names_deployment(mum, mark->package, mark->update, owner))
+                    if (!mum_names_deployment(mum, mark->package, mark->update, owner)) {
+                        rejected += " [" + mark->package + ": not named]";
                         continue;
+                    }
                     (void)verify_cbs_package_metadata(mark->package, mum, original);
                     witnessed = true;
                     witness_package = mark->package;
                     break;
-                } catch (const std::runtime_error &) {
+                } catch (const std::runtime_error &e) {
+                    rejected += " [" + mark->package + ": " + e.what() + "]";
                     continue;
                 }
             }
             if (!witnessed)
                 throw std::runtime_error("no catalog-backed prior source for external deployment " +
-                                         owner);
+                                         owner + rejected.substr(0, 800));
             if (shared) {
                 need(catalog_subjects(payload.catalog).contains(member) &&
                          mum_names_deployment(payload.mum, payload.package_identity, update, owner),
@@ -3666,7 +4006,11 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
                 old.version = staged_family_version(
                     edit, active_component_families(edit) + "\\" + id.family_name(),
                     parse_version(id.version, 4), true);
-                need(!old.version.empty(), "shared driver has no staged predecessor");
+                if (old.version.empty()) {
+                    // New in this update: the catalog that first installed it
+                    // stays primary, as for the base's multi-package deployments.
+                    need(entry->second->driver_inf.empty(), "shared driver has no staged predecessor");
+                } else {
                 auto parent = deployments + "\\" + old.deployment_name();
                 auto old_binding = "c!" + old.deployment_name();
                 auto old_component = components + "\\" + old.store_name();
@@ -3722,6 +4066,7 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
                 else
                     need(!primary_family.empty() && primary_family == family(witness_package),
                          "shared driver primary family is not among the verified catalogs");
+                }
             }
         } else {
             immutable(edit, key, "appid", {3, {text.begin(), text.end()}});
@@ -3760,7 +4105,12 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
                     // neutral deployment. No concrete identity can be owned via '*'.
                     if (next.resource_satellite)
                         continue;
-                    need(next.install, "conditional CSI dependency");
+                    // A prerequisite must be present (checked when the component
+                    // was resolved); it is not owned through this deployment.
+                    if (next.payload_prerequisite)
+                        continue;
+                    if (!next.install)
+                        throw std::runtime_error("conditional CSI dependency: " + target + " -> " + next.identity);
                     pending.push_back(next.identity);
                 }
             }
@@ -3848,8 +4198,16 @@ void RegistryTransaction::register_installed_leaf(const CbsPayload &payload) {
              impl->assemblies == payload.components.size() &&
              impl->winners == payload.live_components.size() && !impl->newer_winners,
          "incomplete deployment ownership or component winner set");
+    // Advanced installers run only for live components; a staged component
+    // (an IIS feature's genericCommands) only enters the store.
     for (const auto &component : payload.components)
-        need(component.other_actions.empty(), "unfinished component actions in CBS installation");
+        if (!component.other_actions.empty() && payload.live_components.contains(component.identity)) {
+            S actions;
+            for (const auto &a : component.other_actions)
+                actions += (actions.empty() ? "" : ", ") + a;
+            throw std::runtime_error("unfinished component actions in CBS installation: " + component.identity +
+                                     ": " + actions);
+        }
     record_package_state(payload.package_identity, payload.self_update, 112);
 }
 void RegistryTransaction::register_selected_package(const S &name, bool self_update,

@@ -227,15 +227,23 @@ std::optional<std::vector<NetworkFilter>> read_network_filters(xmlNode *group) {
     std::set<S> ids, guids;
     std::vector<NetworkFilter> filters;
     for (auto f = xmlFirstElementChild(group); f; f = xmlNextElementSibling(f)) {
-        if (!is(f, "filterDriver") ||
-            !attrs(f, {"bindGuid", "displayDescription", "displayName", "filterClass", "hidden",
-                       "identifier", "mandatory", "nonUserRemovable", "type", "unbindOnAttach",
-                       "unbindOnDetach"}) ||
-            attr(f, "mandatory") != "true" || attr(f, "hidden") != "true" ||
-            attr(f, "nonUserRemovable") != "true" || attr(f, "type") != "modifying" ||
-            attr(f, "unbindOnAttach") != "true" || attr(f, "unbindOnDetach") != "false")
+        const bool mandatory_form =
+            is(f, "filterDriver") &&
+            attrs(f, {"bindGuid", "displayDescription", "displayName", "filterClass", "hidden",
+                      "identifier", "mandatory", "nonUserRemovable", "type", "unbindOnAttach",
+                      "unbindOnDetach"}) &&
+            attr(f, "mandatory") == "true" && attr(f, "hidden") == "true" &&
+            attr(f, "nonUserRemovable") == "true" && attr(f, "type") == "modifying" &&
+            attr(f, "unbindOnAttach") == "true" && attr(f, "unbindOnDetach") == "false";
+        const bool optional_form =
+            is(f, "filterDriver") &&
+            attrs(f, {"bindGuid", "displayDescription", "displayName", "filterClass", "hidden",
+                      "identifier", "mandatory", "type"}) &&
+            attr(f, "mandatory") == "false" && attr(f, "hidden") == "false" && attr(f, "type") == "modifying";
+        if (!mandatory_form && !optional_form)
             return {};
         NetworkFilter t;
+        t.mandatory = mandatory_form;
         t.guid = attr(f, "bindGuid");
         t.identifier = attr(f, "identifier");
         t.filter_class = attr(f, "filterClass");
@@ -282,7 +290,7 @@ std::optional<std::vector<NetworkFilter>> read_network_filters(xmlNode *group) {
                 return {};
         }
         if (t.service.empty() || t.inf.empty() || t.section.empty() || !t.characteristics ||
-            t.bottom.empty() || t.lower.empty() ||
+            t.bottom.empty() || (t.mandatory && t.lower.empty()) ||
             !props.contains("NETSETUPPKEY_FilterDriver_SkipNdisAdaptersKeyGeneration"))
             return {};
         filters.push_back(std::move(t));
@@ -430,7 +438,7 @@ void verify_network_filters(const HiveEdit &sys, const HiveEdit &drivers, const 
                  string_is(sys, ndi, "HelpText", t.description) &&
                  string_is(sys, ndi, "Service", t.service) &&
                  string_is(sys, iface, "UpperRange", "noupper") &&
-                 string_is(sys, iface, "LowerRange", join(t.lower)) &&
+                 string_is(sys, iface, "LowerRange", t.lower.empty() ? S("nolower") : join(t.lower)) &&
                  string_is(sys, iface, "FilterMediaTypes", join(t.bottom)),
              "compiled NetService filter differs: " + t.identifier);
         const auto instance = normalized + "\\" + t.guid, kernel = instance + "\\Kernel";
@@ -438,7 +446,10 @@ void verify_network_filters(const HiveEdit &sys, const HiveEdit &drivers, const 
         auto image = sys.read(svc, "ImagePath");
         need(sys.read(svc, "Type") == reg_dword(1) && image && image->type == 2 &&
                  fold(reg_text(*image)) == "system32\\drivers\\" + fold(t.module) &&
-                 sys.read(kernel, "UnbindOnAttach") == reg_dword(1) &&
+                 (t.mandatory ? sys.read(kernel, "UnbindOnAttach") == reg_dword(1) &&
+                                    !sys.read(kernel, "Optional")
+                              : sys.read(kernel, "Optional") == reg_dword(1) &&
+                                    !sys.read(kernel, "UnbindOnAttach")) &&
                  !sys.read(kernel, "UnbindOnDetach") &&
                  string_is(sys, kernel, "FilterClass", t.filter_class),
              "compiled filter driver differs");
@@ -450,15 +461,16 @@ void verify_network_filters(const HiveEdit &sys, const HiveEdit &drivers, const 
         prop("a111f1f0", "0006", str(t.display, 0xffff0019));
         prop("a111f1f0", "0008", str(t.description, 0xffff0019));
         prop("a111f1f0", "000a", str(t.service));
-        prop("a111f1f0", "0014", flag(true));
-        prop("a111f1f0", "0016", flag(true));
+        prop("a111f1f0", "0014", flag(t.mandatory)); // hidden
+        prop("a111f1f0", "0016", flag(t.mandatory)); // not user-removable
         prop("a111f1f0", "005a", flag(true));
         prop("a111f1f0", "001e", t.critical ? std::optional<HiveValue>(dw(1)) : std::nullopt);
         prop("a111f1f1", "0004", list(t.lower));
         prop("a111f1f1", "0006", list(t.bottom));
         prop("a111f1f7", "0002", HiveValue{0xffff000d, {guid.begin(), guid.end()}});
         prop("a111f1f7", "0004", str(t.filter_class));
-        prop("a111f1f7", "0014", flag(true));
+        prop("a111f1f7", "0006", flag(!t.mandatory)); // optional
+        prop("a111f1f7", "0014", flag(t.mandatory));
         prop("a111f1f7", "001a", flag(true));
         prop("a111f1f8", "0020", flag(t.mux));
         prop("a111f200", "0002", str(t.inf));
@@ -469,7 +481,7 @@ void verify_network_filters(const HiveEdit &sys, const HiveEdit &drivers, const 
         prop("a111f200", "0028", HiveValue{0xffff1003, stamp->bytes});
         // The verified WinSxS projection is the owner of this inbox INF.
         // A separate PnP owner would require updating its driver package too.
-        need(!drivers.has_key("DriverDatabase\\DriverInfFiles\\" + t.inf),
+        need(!t.inf_owned || !drivers.has_key("DriverDatabase\\DriverInfFiles\\" + t.inf),
              "filter INF also owned by the DriverStore");
     }
 }

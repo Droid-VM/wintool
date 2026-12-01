@@ -153,10 +153,14 @@ std::optional<RegistryTarget> user_template_key(const S &path) {
     if (!user && !k.starts_with(sys))
         return {};
     auto sub = path.substr(user ? hkcu.size() : sys.size());
+    // Manifests may end a key with one separator (CTF\TIP\{GUID}\).
+    if (sub.ends_with('\\'))
+        sub.pop_back();
     auto low = lower(sub);
-    if (!(low.starts_with("control panel\\") || low.starts_with("software\\microsoft\\")) ||
-        sub.size() > 1024 || sub.ends_with('\\') || sub.find("\\\\") != S::npos ||
-        low.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789 _-.\\") != S::npos)
+    if (!(low.starts_with("control panel\\") || low.starts_with("software\\microsoft\\") ||
+          low.starts_with("appevents\\")) ||
+        sub.empty() || sub.size() > 1024 || sub.ends_with('\\') || sub.find("\\\\") != S::npos ||
+        low.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789 _-.\\{}") != S::npos)
         return {};
     return RegistryTarget{user ? "USER_TEMPLATE" : "DEFAULT", std::move(sub)};
 }
@@ -220,11 +224,15 @@ RegistryTarget machine_key_view(const S &path, unsigned control, const S &arch) 
         return key == prefix ||
                (key.size() > prefix.size() && key.starts_with(prefix) && key[prefix.size()] == '\\');
     };
+    // An x86 manifest may name the 32-bit view itself (explorerframe:
+    // HKCR\Wow6432Node\CLSID\{...}). The redirector does not nest it again: the
+    // base image has Classes\Wow6432Node\CLSID\{ceff45ee-...} and no
+    // Classes\Wow6432Node\Wow6432Node.
+    if (under("wow6432node") || under("classes\\wow6432node"))
+        return result;
     // Microsoft documented win32/WinProg64/shared-registry-keys: HKCR is
-    // shared except these COM subtrees. Physical Wow6432Node is not input.
-    need(!under("wow6432node") && !under("classes\\wow6432node") && !under("wowaa32node") &&
-             !under("classes\\wowaa32node"),
-         "explicit nested WOW64 registry view");
+    // shared except these COM subtrees. WowAA32Node is not input.
+    need(!under("wowaa32node") && !under("classes\\wowaa32node"), "explicit nested WOW64 registry view");
     if (under("classes")) {
         for (auto p : {"classes\\clsid", "classes\\directshow", "classes\\interface",
                        "classes\\media type", "classes\\mediafoundation"})
