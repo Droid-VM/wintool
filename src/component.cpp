@@ -462,7 +462,9 @@ bool read_event_providers(xmlNode *events, CbsComponent &out) {
         return false;
     if (out.assembly.arch == "arm64.x86") {
         constexpr std::string_view sys = "%systemroot%\\system32\\";
-        if (message_table || !std::all_of(parsed.begin(), parsed.end(), [&](const auto &p) {
+        // A message table is the native winner's too (wlansvc): the WOW copy must
+        // equal its declaration (native contract) and registers nothing itself.
+        if (!std::all_of(parsed.begin(), parsed.end(), [&](const auto &p) {
                 auto m = event_system_path(p.module);
                 // Or the native kernel driver's resources (dam.sys).
                 const bool driver = m.starts_with(S(sys) + "drivers\\") && m.ends_with(".sys") &&
@@ -476,7 +478,7 @@ bool read_event_providers(xmlNode *events, CbsComponent &out) {
         out.native_contracts.insert("instrumentation");
     }
     out.event_providers = std::move(parsed);
-    out.event_message_table = message_table;
+    out.event_message_table = message_table && out.assembly.arch != "arm64.x86";
     return true;
 }
 bool service_name(const S &s) {
