@@ -3540,7 +3540,13 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
     // wnetvsc, bth and wdmaudio).
     struct CarriedSelection {
         S package;
-        std::set<S> configurations, strings;
+        std::set<S> configurations, strings, descriptors; // kept hardware ids (folded)
+        bool keeps(const S &hw) const {
+            if (descriptors.contains(hw))
+                return true;
+            auto it = descriptors.lower_bound(hw + "\\");
+            return it != descriptors.end() && it->starts_with(hw + "\\");
+        }
     };
     std::optional<CarriedSelection> carried;
     if (!c.driver_inf.empty() && !c.driver_repository.empty() && !retained_configuration &&
@@ -3568,6 +3574,20 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             if (drv.has_key(old_key + "\\Strings"))
                 for (const auto &name : drv.values(old_key + "\\Strings"))
                     carried->strings.insert(folded(name));
+            // Hardware ids whose descriptor selects a kept model; DeviceIds
+            // entries of this INF follow them.
+            const S desc = carried->package + "\\descriptors\\";
+            for (const auto &a : c.registry) {
+                if (folded(a.name).find("\\driverdatabase\\") == S::npos)
+                    continue;
+                auto t = machine_key_view(a.name, impl->control, c.assembly.arch);
+                auto key = folded(t.key);
+                if (t.hive != "DRIVERS" || !key.starts_with(desc))
+                    continue;
+                for (const auto &v : a.entries)
+                    if (folded(v.name) == "configuration" && carried->configurations.contains(folded(v.value)))
+                        carried->descriptors.insert(key.substr(desc.size()));
+            }
         }
     }
     const auto foreign = foreign_driver_keys(c, dictionary);
@@ -3593,6 +3613,14 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 if (!carried->configurations.contains(name.substr(0, name.find('\\'))))
                     continue;
             }
+            const S descriptors = carried->package + "\\descriptors\\", ids = "driverdatabase\\deviceids\\";
+            if (key.starts_with(descriptors) && !carried->keeps(key.substr(descriptors.size())))
+                continue;
+            // A DeviceIds key that only names this INF for a dropped model.
+            if (key.starts_with(ids) && !carried->keeps(key.substr(ids.size())) && !a.entries.empty() &&
+                std::all_of(a.entries.begin(), a.entries.end(),
+                            [&](const auto &v) { return folded(v.name) == c.driver_inf; }))
+                continue;
         }
         if (retained_configuration && target.hive == "DRIVERS" &&
             (folded(target.key) == driver_configs || folded(target.key).starts_with(driver_configs + "\\")))
