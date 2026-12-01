@@ -21,8 +21,7 @@ void need(bool ok, const char *why) {
     if (!ok)
         throw std::runtime_error(why);
 }
-Hive hive(const CbsReader &read, const char *name) {
-    auto raw = read(std::string("/Windows/System32/config/") + name);
+Hive hive_from(const std::vector<uint8_t> &raw) {
     need(raw.size() >= 4096 && !memcmp(raw.data(), "regf", 4) &&
              !memcmp(raw.data() + 4, raw.data() + 8, 4),
          "dirty or invalid offline registry hive (log replay is not supported)");
@@ -44,6 +43,9 @@ Hive hive(const CbsReader &read, const char *name) {
     Hive h(hivex_open(("/proc/self/fd/" + std::to_string(tmp.fd)).c_str(), 0), hivex_close);
     need(bool(h), "invalid offline registry hive");
     return h;
+}
+Hive hive(const CbsReader &read, const char *name) {
+    return hive_from(read(std::string("/Windows/System32/config/") + name));
 }
 Key path(hive_h *h, std::initializer_list<const char *> names) {
     auto node = hivex_root(h);
@@ -213,15 +215,28 @@ Json::Value read_cbs_identity(int fd, const std::string &language, CbsPackages *
     return read_cbs_identity([fd](const std::string &p) { return read_disk_basis(fd, p); }, language,
                              packages, features, owners);
 }
-std::map<std::string, std::string> verify_registered_components(const CbsReader &read,
-                                                                const std::set<std::string> &identities,
-                                                                std::span<const uint8_t> dictionary) {
-    std::map<std::string, std::string> result;
-    if (identities.empty())
-        return result;
-    auto h = hive(read, "COMPONENTS");
+namespace {
+// The parsed COMPONENTS hive of the last call, reused while its bytes are
+// unchanged: a batch install verifies registered components many times per
+// package, and parsing the hive and recoding every component name each time
+// dominated large packages. Components whose S256H was already checked
+// against their manifest under this snapshot are not hashed again.
+struct ParsedComponents {
+    std::vector<uint8_t> bytes;
+    Hive h{nullptr, hivex_close};
+    Key deployments = 0;
+    std::map<std::string, Key> by_name; // folded store name; 0 when ambiguous
+    std::set<std::string> verified;
+};
+ParsedComponents &parsed_components(const CbsReader &read) {
+    static ParsedComponents cache;
+    auto raw = read("/Windows/System32/config/COMPONENTS");
+    if (cache.h && raw == cache.bytes)
+        return cache;
+    cache = ParsedComponents{};
+    auto h = hive_from(raw);
     auto components = path(h.get(), {"DerivedData", "Components"});
-    auto deployments = path(h.get(), {"CanonicalData", "Deployments"});
+    cache.deployments = path(h.get(), {"CanonicalData", "Deployments"});
     need(hivex_node_nr_children(h.get(), components) <= 200000, "excessive COMPONENTS inventory");
     std::unique_ptr<hive_node_h, decltype(&free)> keys(hivex_node_children(h.get(), components), free);
     need(bool(keys), "cannot enumerate COMPONENTS");
@@ -235,33 +250,56 @@ std::map<std::string, std::string> verify_registered_components(const CbsReader 
         if (full.size() < 17 || full[full.size() - 17] != '_' ||
             full.find_first_not_of("0123456789abcdef", full.size() - 16) != full.npos)
             continue;
-        const auto &key = full;
-        if (!identities.contains(key))
+        auto [it, fresh] = cache.by_name.emplace(full, *entry);
+        if (!fresh)
+            it->second = 0;
+    }
+    cache.h = std::move(h);
+    cache.bytes = std::move(raw);
+    return cache;
+}
+} // namespace
+std::map<std::string, std::string> verify_registered_components(const CbsReader &read,
+                                                                const std::set<std::string> &identities,
+                                                                std::span<const uint8_t> dictionary) {
+    std::map<std::string, std::string> result;
+    if (identities.empty())
+        return result;
+    auto &parsed = parsed_components(read);
+    auto *h = parsed.h.get();
+    for (const auto &key : identities) {
+        auto found = parsed.by_name.find(key);
+        if (found == parsed.by_name.end())
             continue;
-        need(result.emplace(key, full).second, "ambiguous installed component identity");
-        need(hivex_node_nr_values(h.get(), *entry) <= 100000, "excessive component owner table");
-        std::unique_ptr<hive_value_h, decltype(&free)> vals(hivex_node_values(h.get(), *entry), free);
+        need(found->second != 0, "ambiguous installed component identity");
+        const auto entry = found->second;
+        const auto &full = found->first;
+        result.emplace(key, full);
+        need(hivex_node_nr_values(h, entry) <= 100000, "excessive component owner table");
+        std::unique_ptr<hive_value_h, decltype(&free)> vals(hivex_node_values(h, entry), free);
         need(bool(vals), "cannot enumerate component owners");
         unsigned owners = 0;
         for (auto it = vals.get(); *it; ++it) {
-            std::unique_ptr<char, decltype(&free)> key(hivex_value_key(h.get(), *it), free);
-            need(bool(key), "invalid component owner value");
-            std::string_view k(key.get());
+            std::unique_ptr<char, decltype(&free)> owner(hivex_value_key(h, *it), free);
+            need(bool(owner), "invalid component owner value");
+            std::string_view k(owner.get());
             if (!k.starts_with("c!"))
                 continue;
-            auto deployment = hivex_node_get_child(h.get(), deployments, key.get() + 2);
-            need(deployment && hivex_node_get_value(h.get(), deployment, "appid"),
+            auto deployment = hivex_node_get_child(h, parsed.deployments, owner.get() + 2);
+            need(deployment && hivex_node_get_value(h, deployment, "appid"),
                  "orphaned component deployment owner");
             ++owners;
         }
         need(owners > 0, "component has no canonical deployment owner");
-        auto hv = hivex_node_get_value(h.get(), *entry, "S256H");
+        auto hv = hivex_node_get_value(h, entry, "S256H");
         need(hv, "missing installed component manifest hash");
         hive_type type;
         size_t length = 0;
-        std::unique_ptr<char, decltype(&free)> hash(hivex_value_value(h.get(), hv, &type, &length),
-                                                    free);
+        std::unique_ptr<char, decltype(&free)> hash(hivex_value_value(h, hv, &type, &length), free);
         need(hash && type == hive_t_binary && length == 32, "invalid installed component manifest hash");
+        const std::string checked = full + ":" + std::string(hash.get(), 32);
+        if (parsed.verified.contains(checked))
+            continue;
         auto data = read("/Windows/WinSxS/Manifests/" + full + ".manifest");
         if (data.size() > 4 && !memcmp(data.data(), "DCM\1", 4))
             data = decode_manifest(dictionary, data);
@@ -270,6 +308,7 @@ std::map<std::string, std::string> verify_registered_components(const CbsReader 
         need(EVP_Digest(data.data(), data.size(), digest.data(), &n, EVP_sha256(), nullptr) && n == 32 &&
                  !memcmp(digest.data(), hash.get(), 32),
              "installed component manifest differs from COMPONENTS hive");
+        parsed.verified.insert(checked);
     }
     need(result.size() == identities.size(), "referenced assembly missing from COMPONENTS hive");
     return result;

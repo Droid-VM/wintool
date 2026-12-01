@@ -4213,11 +4213,16 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                     bool owned = false;
                     for (auto n = xmlFirstElementChild(f->parent); n; n = xmlNextElementSibling(n))
                         owned |= is(n, asm3, "file") && lower(attr(n, "name")) == dll;
-                    if (owned || out.assembly.arch != "arm64")
+                    // Not owned: another component's module, verified as installed.
+                    // A WOW copy runs the x86 one in SysWOW64 (mpssvc-svc's
+                    // cmifw.dll belongs to the x86 firewall config installer).
+                    if (owned || (out.assembly.arch != "arm64" && out.assembly.arch != "arm64.x86"))
                         out.setup_exports[dll].insert(args.substr(sep + 1));
                     else {
                         out.external_modules[dll] = S(root);
                         out.external_setup_exports[dll].insert(args.substr(sep + 1));
+                        if (out.assembly.arch == "arm64.x86")
+                            out.wow_setup_launchers.insert(dll);
                     }
                     continue;
                 }

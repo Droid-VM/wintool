@@ -2764,7 +2764,9 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             if (svc.type == 0x60) {
                 need(existed && previous_type == reg_dword(0x60) && svc.account.empty() &&
                          c.inherited_xml.contains("memberships") && !sys.read(key,"ObjectName") &&
-                         !sys.read(key,"UserServiceFlags"),
+                         // UdkUserSvc carries UserServiceFlags=3 in the base and the
+                         // reference; the manifest does not declare it, so it stays.
+                         (!sys.read(key, "UserServiceFlags") || sys.read(key, "UserServiceFlags")->type == 4),
                      "unsupported existing per-user service template");
                 auto prefix = folded(svc.name) + "_";
                 for (const auto &name : sys.children(S(control)+"\\Services"))
