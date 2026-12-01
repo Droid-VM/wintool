@@ -39,6 +39,7 @@
 #include <filesystem>
 #include <vector>
 #include <tuple>
+#include <unordered_map>
 #include <memory>
 #include <poll.h>
 #include <sys/resource.h>
@@ -525,12 +526,21 @@ extern "C" size_t wt_sxs_created(const char *const **names);
 // whole store for every basis lookup dominated large packages; the listing is
 // cached per volume and extended with the component directories created
 // since (an extra name after a rolled-back transaction only fails to open).
-static const std::set<std::string> &sxs_listing() {
+// Lowercase name -> name as stored, so a lookup visits only one prefix.
+using SxsListing = std::map<std::string, std::string>;
+static std::string sxs_fold(std::string s) {
+    for (auto &c : s)
+        if (c >= 'A' && c <= 'Z')
+            c = char(c - 'A' + 'a');
+    return s;
+}
+static uint64_t sxs_generation = 0; // bumped whenever the listing is rebuilt
+static const SxsListing &sxs_listing() {
     static struct {
         const Disk *disk = nullptr;
         uint64_t start = 0;
         std::array<uint8_t, 16> disk_id{}, os_id{};
-        std::set<std::string> names;
+        SxsListing names;
         size_t consumed = 0;
     } cache;
     const char *const *created = nullptr;
@@ -539,9 +549,9 @@ static const std::set<std::string> &sxs_listing() {
                       cache.disk_id == target->disk_id && cache.os_id == target->os_id &&
                       count != size_t(-1) && count >= cache.consumed;
     if (!same) {
-        std::set<std::string> names;
+        SxsListing names;
         auto add = +[](const char *name, void *p) {
-            static_cast<std::set<std::string> *>(p)->insert(name);
+            static_cast<SxsListing *>(p)->emplace(sxs_fold(name), name);
             return 0;
         };
         if (wt_visit_entries("/Windows/WinSxS", 1, add, &names))
@@ -553,13 +563,14 @@ static const std::set<std::string> &sxs_listing() {
             cache.os_id = target->os_id;
         }
         cache.names = std::move(names);
+        ++sxs_generation;
         cache.consumed = count == size_t(-1) ? 0 : count;
         if (count == size_t(-1))
             cache.disk = nullptr; // names were lost: enumerate again next time
         return cache.names;
     }
     for (; cache.consumed < count; ++cache.consumed)
-        cache.names.insert(created[cache.consumed]);
+        cache.names.emplace(sxs_fold(created[cache.consumed]), created[cache.consumed]);
     return cache.names;
 }
 static Bytes current_store_basis(const std::string &label, std::span<const uint8_t> hash) {
@@ -601,13 +612,28 @@ static Bytes current_store_basis(const std::string &label, std::span<const uint8
             return -1;
         }
     };
-    for (const auto &name : sxs_listing())
-        if (names(name.c_str(), &query))
+    // Only names that start with the identity prefix can match.
+    const auto &listing = sxs_listing();
+    const auto folded_prefix = sxs_fold(query.prefix);
+    for (auto it = listing.lower_bound(folded_prefix); it != listing.end() && it->first.starts_with(folded_prefix); ++it)
+        if (names(it->second.c_str(), &query))
             break;
     if (query.error)
         std::rethrow_exception(query.error);
     size_t scanned = 0;
+    // Store files are immutable once projected: remember their digests (per
+    // listing generation) so a lookup skips candidates known not to match.
+    static struct {
+        uint64_t generation = UINT64_MAX;
+        std::unordered_map<std::string, std::array<unsigned char, 32>> digests;
+    } known;
+    if (known.generation != sxs_generation) {
+        known.digests.clear();
+        known.generation = sxs_generation;
+    }
     auto match = [&](const std::string &path, Bytes &result) {
+        if (auto seen = known.digests.find(path); seen != known.digests.end() && !std::ranges::equal(hash, seen->second))
+            return false;
         void *ptr = nullptr;
         size_t n = 0;
         if (wt_get_ntfs_file(path.c_str(), &ptr, &n, psfx::max_file)) {
@@ -622,6 +648,7 @@ static Bytes current_store_basis(const std::string &label, std::span<const uint8
         unsigned len = 0;
         if (!EVP_Digest(ptr, n, d.data(), &len, EVP_sha256(), nullptr) || len != d.size())
             throw std::runtime_error("cannot hash WinSxS basis");
+        known.digests[path] = d;
         if (!std::ranges::equal(hash, d))
             return false;
         auto *begin = static_cast<uint8_t *>(ptr);
