@@ -1,0 +1,24 @@
+diff --git a/lib/node.c b/lib/node.c
+--- a/lib/node.c
++++ b/lib/node.c
+@@ -90,6 +90,20 @@
+   }
+   size_t flags = le16toh (nk->flags);
+   if (flags & 0x20) {
++    /* An ASCII name needs no conversion (it is most of every Windows
++     * hive). Converting it through iconv dominated key lookups and the
++     * linear insertion scan of hivex_node_add_child. */
++    size_t i;
++    for (i = 0; i < len && (unsigned char) nk->name[i] < 0x80; ++i)
++      ;
++    if (i == len) {
++      char *ret = malloc (len + 1);
++      if (ret == NULL)
++        return NULL;
++      memcpy (ret, nk->name, len);
++      ret[len] = '\0';
++      return ret;
++    }
+     return _hivex_recode (h, latin1_to_utf8, nk->name, len, NULL);
+   } else {
+     return _hivex_recode (h, utf16le_to_utf8, nk->name, len, NULL);
