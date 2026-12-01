@@ -616,3 +616,229 @@ std::string reg_text(const HiveValue &value) {
     result.resize(result.size() - room);
     return result;
 }
+namespace {
+// Rebuild a registry hive with only the cells reachable from its root key.
+// hivex never reuses freed cells: after a large update the DRIVERS hive grew
+// from 1 MiB to 184 MiB. Cells keep their sizes; every offset is translated.
+class HiveCompactor {
+    std::span<const uint8_t> in;
+    std::vector<uint8_t> out;
+    enum Role : uint8_t { NK, SK, VALUE_LIST, VK, DATA, DB, DB_LIST, LEAF_LIST, INDEX_ROOT, CLASS };
+    struct Cell {
+        uint32_t old_off, new_off, size;
+        Role role;
+    };
+    std::vector<Cell> cells;
+    std::unordered_map<uint32_t, size_t> seen; // old offset -> cells index
+    std::vector<uint32_t> sk_order;            // old sk offsets, first-use order
+    std::unordered_map<uint32_t, uint32_t> sk_refs;
+    uint32_t cursor = 0, bin_start = 0, bin_end = 0;
+    std::vector<std::pair<uint32_t, uint32_t>> bins; // offset, size
+    static constexpr uint32_t none = 0xffffffffU;
+
+    uint32_t rd32(size_t p) const {
+        need(p + 4 <= in.size(), "truncated registry hive");
+        return uint32_t(in[p]) | uint32_t(in[p + 1]) << 8 | uint32_t(in[p + 2]) << 16 | uint32_t(in[p + 3]) << 24;
+    }
+    uint16_t rd16(size_t p) const {
+        need(p + 2 <= in.size(), "truncated registry hive");
+        return uint16_t(in[p] | in[p + 1] << 8);
+    }
+    static void wr32(std::vector<uint8_t> &b, size_t p, uint32_t v) {
+        for (unsigned i = 0; i < 4; ++i)
+            b[p + i] = uint8_t(v >> (8 * i));
+    }
+    // File position of a cell's data (after its 4-byte size).
+    size_t data(uint32_t off) const {
+        return 4096 + size_t(off) + 4;
+    }
+    uint32_t cell_size(uint32_t off) const {
+        int32_t s = int32_t(rd32(4096 + size_t(off)));
+        need(s < 0 && uint32_t(-s) >= 8 && uint32_t(-s) % 8 == 0 && 4096 + size_t(off) + uint32_t(-s) <= in.size(),
+             "invalid registry cell");
+        return uint32_t(-s);
+    }
+    // Reserve a new position for a cell, packing 4 KiB hbins.
+    size_t take(uint32_t off, Role role) {
+        if (auto it = seen.find(off); it != seen.end()) {
+            need(cells[it->second].role == role, "registry cell reused in another role");
+            return it->second;
+        }
+        uint32_t size = cell_size(off);
+        if (cursor + size > bin_end) {
+            if (bin_end > bin_start)
+                bins.push_back({bin_start, bin_end - bin_start});
+            uint32_t span = std::max<uint32_t>(4096, (size + 32 + 4095) & ~4095U);
+            bin_start = bin_end;
+            bin_end = bin_start + span;
+            cursor = bin_start + 32;
+        }
+        cells.push_back({off, cursor, size, role});
+        cursor += size;
+        seen.emplace(off, cells.size() - 1);
+        return cells.size() - 1;
+    }
+    void list(uint32_t off) {
+        auto d = data(off);
+        auto sig = rd16(d);
+        uint16_t n = rd16(d + 2);
+        if (sig == 0x6972) { // "ri"
+            take(off, INDEX_ROOT);
+            for (unsigned i = 0; i < n; ++i)
+                list(rd32(d + 4 + 4 * i));
+            return;
+        }
+        need(sig == 0x666c || sig == 0x686c || sig == 0x696c, "unknown registry subkey list");
+        take(off, LEAF_LIST);
+        const unsigned stride = sig == 0x696c ? 4 : 8;
+        for (unsigned i = 0; i < n; ++i)
+            key(rd32(d + 4 + stride * i));
+    }
+    void key(uint32_t off) {
+        need(rd16(data(off)) == 0x6b6e, "invalid registry key cell");
+        take(off, NK);
+        auto d = data(off);
+        if (auto cls = rd32(d + 48); cls != none && rd16(d + 74))
+            take(cls, CLASS);
+        auto sk = rd32(d + 44);
+        need(sk != none && rd16(data(sk)) == 0x6b73, "invalid registry security cell");
+        if (!seen.contains(sk)) {
+            take(sk, SK);
+            sk_order.push_back(sk);
+        }
+        ++sk_refs[sk];
+        if (uint32_t count = rd32(d + 36); count) {
+            auto values = rd32(d + 40);
+            take(values, VALUE_LIST);
+            for (uint32_t i = 0; i < count; ++i) {
+                auto vk = rd32(data(values) + 4 * i);
+                need(rd16(data(vk)) == 0x6b76, "invalid registry value cell");
+                take(vk, VK);
+                uint32_t len = rd32(data(vk) + 4), where = rd32(data(vk) + 8);
+                if ((len & 0x80000000U) || !len || where == none)
+                    continue;
+                if (len > 16344 && rd16(data(where)) == 0x6264) { // "db"
+                    take(where, DB);
+                    uint16_t segments = rd16(data(where) + 2);
+                    auto seglist = rd32(data(where) + 4);
+                    take(seglist, DB_LIST);
+                    for (unsigned s = 0; s < segments; ++s)
+                        take(rd32(data(seglist) + 4 * s), DATA);
+                } else
+                    take(where, DATA);
+            }
+        }
+        if (rd32(d + 20))
+            list(rd32(d + 28));
+    }
+    uint32_t map(uint32_t off) const {
+        if (off == none)
+            return none;
+        auto it = seen.find(off);
+        need(it != seen.end(), "dangling registry cell reference");
+        return cells[it->second].new_off;
+    }
+
+  public:
+    explicit HiveCompactor(std::span<const uint8_t> image) : in(image) {}
+    std::vector<uint8_t> run() {
+        need(in.size() >= 8192 && !memcmp(in.data(), "regf", 4), "invalid registry hive");
+        key(rd32(0x24));
+        if (cursor > bin_start)
+            bins.push_back({bin_start, bin_end - bin_start});
+        const uint32_t total = bin_end;
+        out.assign(4096 + size_t(total), 0);
+        std::copy_n(in.begin(), 4096, out.begin());
+        for (auto [start, size] : bins) {
+            auto p = 4096 + size_t(start);
+            memcpy(&out[p], "hbin", 4);
+            wr32(out, p + 4, start);
+            wr32(out, p + 8, size);
+            // A single free cell fills every bin first; allocated cells split it below.
+            wr32(out, p + 32, size - 32);
+        }
+        for (const auto &c : cells) {
+            auto src = 4096 + size_t(c.old_off), dst = 4096 + size_t(c.new_off);
+            std::copy_n(in.begin() + src, c.size, out.begin() + dst);
+            auto d = dst + 4;
+            switch (c.role) {
+            case NK: {
+                auto s = src + 4;
+                auto parent = rd32(s + 16);
+                wr32(out, d + 16, seen.contains(parent) ? map(parent) : parent);
+                if (rd32(s + 20))
+                    wr32(out, d + 28, map(rd32(s + 28)));
+                wr32(out, d + 32, none);
+                if (rd32(s + 36))
+                    wr32(out, d + 40, map(rd32(s + 40)));
+                wr32(out, d + 44, map(rd32(s + 44)));
+                if (auto cls = rd32(s + 48); cls != none && rd16(s + 74))
+                    wr32(out, d + 48, map(cls));
+                break;
+            }
+            case VALUE_LIST:
+            case DB_LIST:
+                for (size_t i = 4; i + 4 <= c.size; i += 4) {
+                    auto v = rd32(src + i);
+                    if (seen.contains(v))
+                        wr32(out, dst + i, map(v));
+                }
+                break;
+            case VK: {
+                uint32_t len = rd32(src + 8), where = rd32(src + 12);
+                if (!(len & 0x80000000U) && len && where != none)
+                    wr32(out, d + 8, map(where));
+                break;
+            }
+            case DB:
+                wr32(out, d + 4, map(rd32(src + 8)));
+                break;
+            case LEAF_LIST:
+            case INDEX_ROOT: {
+                uint16_t sig = rd16(src + 4), n = rd16(src + 6);
+                const unsigned stride = sig == 0x696c || sig == 0x6972 ? 4 : 8;
+                for (unsigned i = 0; i < n; ++i)
+                    wr32(out, d + 4 + stride * i, map(rd32(src + 8 + stride * i)));
+                break;
+            }
+            default:
+                break;
+            }
+        }
+        // Free space after the last cell of each bin.
+        std::map<uint32_t, uint32_t> ends; // bin start -> end of its last cell
+        for (const auto &c : cells) {
+            auto bin = std::upper_bound(bins.begin(), bins.end(), std::pair{c.new_off, UINT32_MAX}) - 1;
+            auto &e = ends[bin->first];
+            e = std::max(e, c.new_off + c.size);
+        }
+        for (auto [start, size] : bins) {
+            auto end = ends.contains(start) ? ends[start] : start + 32;
+            if (end < start + size)
+                wr32(out, 4096 + size_t(end), start + size - end);
+        }
+        // The security descriptors form one circular list in first-use order.
+        for (size_t i = 0; i < sk_order.size(); ++i) {
+            auto d = 4096 + size_t(map(sk_order[i])) + 4;
+            wr32(out, d + 4, map(sk_order[(i + 1) % sk_order.size()]));
+            wr32(out, d + 8, map(sk_order[(i + sk_order.size() - 1) % sk_order.size()]));
+            wr32(out, d + 12, sk_refs[sk_order[i]]);
+        }
+        wr32(out, 0x24, map(rd32(0x24)));
+        wr32(out, 0x28, total);
+        uint32_t sum = 0;
+        for (size_t i = 0; i < 508; i += 4)
+            sum ^= uint32_t(out[i]) | uint32_t(out[i + 1]) << 8 | uint32_t(out[i + 2]) << 16 |
+                   uint32_t(out[i + 3]) << 24;
+        if (sum == 0)
+            sum = 1;
+        else if (sum == UINT32_MAX)
+            sum = UINT32_MAX - 1;
+        wr32(out, 0x1fc, sum);
+        return std::move(out);
+    }
+};
+} // namespace
+std::vector<uint8_t> compact_hive(std::span<const uint8_t> image) {
+    return HiveCompactor(image).run();
+}

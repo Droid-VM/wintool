@@ -24,6 +24,7 @@ struct RegisteredTask;
 // a caller with rollback (the QA batch) snapshots it with the disk.
 struct HiveCache {
     std::map<std::string, std::shared_ptr<const std::vector<uint8_t>>> current, on_disk;
+    std::map<std::string, size_t> compacted; // size after the last compaction
 };
 class ServicingDisk {
     struct Impl;

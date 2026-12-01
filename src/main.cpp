@@ -1503,7 +1503,17 @@ void ServicingDisk::replace_hive(const std::string &name, std::span<const uint8_
             throw std::runtime_error("cached " + name + " hive changed underneath the transaction");
         if (after.size() < 4096 || after.size() > (256U << 20))
             throw std::runtime_error("invalid offline " + name + " hive size");
-        it->second = std::make_shared<const std::vector<uint8_t>>(after.begin(), after.end());
+        // hivex only appends: compact once the hive grew by half since the last
+        // compaction, so later transactions parse and copy a small image.
+        std::vector<uint8_t> next(after.begin(), after.end());
+        auto &floor = impl->hives->compacted[name];
+        if (!floor)
+            floor = before.size();
+        if (next.size() > floor + floor / 2) {
+            next = compact_hive(next);
+            floor = next.size();
+        }
+        it->second = std::make_shared<const std::vector<uint8_t>>(std::move(next));
         return;
     }
     TargetScope scope(impl->layout, false);
@@ -1520,6 +1530,11 @@ void ServicingDisk::flush_hives() {
         if (stored == current || *stored == *current) {
             stored = current;
             continue;
+        }
+        // Write the compact form: only the cells reachable from the root.
+        if (current->size() != impl->hives->compacted[name]) {
+            current = std::make_shared<const std::vector<uint8_t>>(compact_hive(*current));
+            impl->hives->compacted[name] = current->size();
         }
         {
             TargetScope scope(impl->layout, false);

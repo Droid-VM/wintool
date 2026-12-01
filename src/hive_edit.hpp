@@ -45,6 +45,9 @@ class HiveEdit {
     // Reopen the serialized hive and check every requested key and typed value.
     std::vector<uint8_t> finish() const;
 };
+// The same hive with only the cells reachable from its root (hivex never reuses
+// freed cells).
+std::vector<uint8_t> compact_hive(std::span<const uint8_t> image);
 std::vector<uint8_t> reg_utf16(const std::string &s);
 HiveValue reg_dword(uint32_t n);
 std::string reg_text(const HiveValue &value);

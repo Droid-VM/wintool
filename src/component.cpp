@@ -469,7 +469,8 @@ bool read_event_providers(xmlNode *events, CbsComponent &out) {
                                     safe(m.substr(sys.size() + 8));
                 return m.starts_with(sys) &&
                        (driver || ((m.ends_with(".dll") || m.ends_with(".exe")) && safe(m.substr(sys.size())))) &&
-                       p.control_guid.empty() && p.parameters.empty();
+                       // parameterFileName may name the message module itself (TtlsAuth.dll).
+                       p.control_guid.empty() && (p.parameters.empty() || lower(p.parameters) == lower(p.module));
             }))
             return false;
         out.native_contracts.insert("instrumentation");
