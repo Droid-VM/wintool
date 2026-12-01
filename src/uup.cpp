@@ -2289,6 +2289,7 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
     // Hives stay in memory across the payload packages (HiveCache) and are
     // written to NTFS once, before the catalogs.
     HiveCache hive_cache;
+    hive_cache.live_edits = true; // one open HiveEdit per hive across the packages
     disk.use_hive_cache(&hive_cache);
     struct DetachHives {
         ServicingDisk &d;

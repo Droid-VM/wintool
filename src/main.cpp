@@ -1486,6 +1486,50 @@ std::string cached_hive_name(const std::string &path) {
     return {};
 }
 } // namespace
+namespace {
+// Serialize a live hive committed since its last read. hivex only appends:
+// once the hive grew by half since the last compaction, compact it and drop
+// the live HiveEdit so the next transaction opens the compact image.
+void materialize_live(HiveCache &cache, const std::string &name) {
+    if (cache.poisoned)
+        throw std::runtime_error("offline hive cache abandoned after a failed registry transaction");
+    if (!cache.dirty.erase(name))
+        return;
+    auto bytes = cache.live.at(name)->finish();
+    auto &floor = cache.compacted[name];
+    if (!floor)
+        floor = cache.current.at(name)->size();
+    if (bytes.size() > floor + floor / 2) {
+        bytes = compact_hive(bytes);
+        floor = bytes.size();
+        cache.live.erase(name);
+    }
+    cache.current[name] = std::make_shared<const std::vector<uint8_t>>(std::move(bytes));
+}
+} // namespace
+std::shared_ptr<HiveEdit> ServicingDisk::live_hive(const std::string &name) {
+    if (!impl->hives || !impl->hives->live_edits ||
+        (name != "COMPONENTS" && name != "SOFTWARE" && name != "SYSTEM" && name != "DRIVERS"))
+        return nullptr;
+    if (impl->hives->poisoned)
+        throw std::runtime_error("offline hive cache abandoned after a failed registry transaction");
+    auto &slot = impl->hives->live[name];
+    if (!slot)
+        slot = std::make_shared<HiveEdit>(hive(name));
+    return slot;
+}
+void ServicingDisk::live_hive_committed(const std::string &name) {
+    if (name == "SOFTWARE")
+        impl->paths.reset();
+    impl->hives->dirty.insert(name);
+}
+void ServicingDisk::poison_live_hives() {
+    if (!impl->hives)
+        return;
+    impl->hives->poisoned = true;
+    impl->hives->live.clear();
+    impl->hives->dirty.clear();
+}
 std::vector<uint8_t> ServicingDisk::read(const std::string &path, size_t limit) const {
     // \Windows, or another CSI destination root (Program Files\Windows Defender).
     if ((!path.starts_with("/Windows/") && (!impl->paths || !impl->paths->permits(path))) ||
@@ -1496,12 +1540,14 @@ std::vector<uint8_t> ServicingDisk::read(const std::string &path, size_t limit) 
             throw std::runtime_error("invalid offline Windows path");
     // A hive changed in the cache is not on NTFS until flush_hives().
     if (impl->hives)
-        if (auto name = cached_hive_name(path); !name.empty())
+        if (auto name = cached_hive_name(path); !name.empty()) {
+            materialize_live(*impl->hives, name);
             if (auto it = impl->hives->current.find(name); it != impl->hives->current.end()) {
                 if (it->second->size() > limit)
                     throw std::runtime_error("oversized offline Windows file");
                 return *it->second;
             }
+        }
     TargetScope scope(impl->layout, true);
     return file_from_windows(path.c_str(), limit);
 }
@@ -1509,9 +1555,11 @@ std::vector<uint8_t> ServicingDisk::hive(const std::string &name) const {
     if(name=="SCHEMA")return read("/Windows/System32/SMI/Store/Machine/SCHEMA.DAT",256U<<20);
     if (name != "COMPONENTS" && name != "SOFTWARE" && name != "SYSTEM" && name != "DRIVERS")
         throw std::runtime_error("unsupported offline machine hive");
-    if (impl->hives)
+    if (impl->hives) {
+        materialize_live(*impl->hives, name);
         if (auto it = impl->hives->current.find(name); it != impl->hives->current.end())
             return *it->second;
+    }
     std::vector<uint8_t> bytes;
     {
         TargetScope scope(impl->layout, true);
@@ -1560,6 +1608,10 @@ void ServicingDisk::replace_hive(const std::string &name, std::span<const uint8_
 void ServicingDisk::flush_hives() {
     if (!impl->hives)
         return;
+    if (impl->hives->poisoned)
+        throw std::runtime_error("offline hive cache abandoned after a failed registry transaction");
+    for (const auto &name : std::set<std::string>(impl->hives->dirty))
+        materialize_live(*impl->hives, name);
     for (auto &[name, current] : impl->hives->current) {
         auto &stored = impl->hives->on_disk.at(name);
         if (stored == current || *stored == *current) {

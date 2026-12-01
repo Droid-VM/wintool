@@ -179,6 +179,7 @@ std::vector<uint8_t> key_security(hive_h *h, const std::string &path) {
 struct HiveEdit::Impl {
     Hive h{nullptr, close_hive};
     size_t changes = 0;
+    bool open_transaction = false; // begin_transaction() .. end_transaction()
     std::map<std::string, hive_node_h> moved;
     std::set<std::string> removed;
     std::set<std::pair<std::string, std::string>> removed_values;
@@ -604,6 +605,49 @@ class ChildIndex {
         return k;
     }
 };
+void HiveEdit::begin_transaction() {
+    need(!impl->open_transaction, "nested live registry transaction");
+    impl->open_transaction = true;
+    impl->changes = 0;
+    impl->moved.clear();
+    impl->removed.clear();
+    impl->removed_values.clear();
+    impl->disable_recurse.clear();
+    impl->disable_virtualization.clear();
+    impl->keys.clear();
+    impl->descriptors.clear();
+    impl->original_descriptors.clear();
+    impl->declared_descriptors.clear();
+    impl->wanted.clear();
+}
+void HiveEdit::end_transaction() {
+    impl->open_transaction = false;
+}
+void HiveEdit::verify_open() const {
+    auto h = impl->h.get();
+    for (const auto &[key, id] : impl->moved)
+        need(find(h, key) == id, "component index subtree changed during relocation");
+    for (const auto &key : impl->removed)
+        need(!find(h, key), "old versioned index still present");
+    for (const auto &[key, name] : impl->removed_values)
+        need(!get(h, find(h, key), name), "retired registry value still present");
+    for (const auto &path : impl->keys)
+        need(find(h, path), "registry key lost during commit");
+    for (const auto &path : impl->disable_recurse) {
+        auto node = find(h, path);
+        need(node && (wt_hive_virtualization_flags(h, node) & ~0x4) == 0xa,
+             "registry key virtualization policy lost during commit");
+    }
+    for (const auto &path : impl->disable_virtualization) {
+        auto node = find(h, path);
+        int flags = node ? wt_hive_virtualization_flags(h, node) : -1;
+        need(flags >= 0 && (flags & 0x2), "registry key virtualization policy lost during commit");
+    }
+    for (const auto &[loc, value] : impl->wanted)
+        need(get(h, find(h, loc.first), loc.second) == value, "registry value readback mismatch");
+    for (const auto &[path, sd] : impl->descriptors)
+        need(same_file_security(key_security(h, path), sd), "registry security readback mismatch");
+}
 std::vector<uint8_t> HiveEdit::finish() const {
     MemoryFile f;
     sys(hivex_commit(impl->h.get(), f.path().c_str(), 0) == 0, "serialize registry transaction");

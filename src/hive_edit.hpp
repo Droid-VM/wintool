@@ -51,6 +51,13 @@ class HiveEdit {
     size_t changed() const;
     // Reopen the serialized hive and check every requested key and typed value.
     std::vector<uint8_t> finish() const;
+    // Live use across transactions (install_checkpoint keeps one HiveEdit per
+    // hive open): begin_transaction() starts a new set of requested keys and
+    // values, verify_open() checks them on the open hive at commit, and
+    // end_transaction() closes the transaction.
+    void begin_transaction();
+    void end_transaction();
+    void verify_open() const;
 };
 // The same hive with only the cells reachable from its root (hivex never reuses
 // freed cells).

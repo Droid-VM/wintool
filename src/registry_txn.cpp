@@ -30,9 +30,22 @@ void need(bool v, const char *m) {
         throw std::runtime_error(m);
 }
 struct State {
-    Bytes original;
-    HiveEdit edit;
-    explicit State(Bytes raw) : original(std::move(raw)), edit(original) {}
+    Bytes original; // empty for a live hive
+    std::shared_ptr<HiveEdit> owned;
+    HiveEdit &edit;
+    bool live = false;
+    explicit State(Bytes raw)
+        : original(std::move(raw)), owned(std::make_shared<HiveEdit>(original)), edit(*owned) {}
+    // The hive install_checkpoint keeps open across transactions.
+    explicit State(std::shared_ptr<HiveEdit> shared) : owned(std::move(shared)), edit(*owned), live(true) {
+        edit.begin_transaction();
+    }
+    ~State() {
+        if (live)
+            edit.end_transaction();
+    }
+    State(const State &) = delete;
+    State &operator=(const State &) = delete;
 };
 // A registered MOF is retained (the caller has proven it byte-identical to its
 // registered, signed predecessor, so Windows does not recompile it). Check that
@@ -165,10 +178,23 @@ struct RegistryTransaction::Impl {
     std::optional<uint32_t> package_state;
     S staged_identity;
     explicit Impl(ServicingDisk &d) : disk(d) {}
+    bool committed = false;
+    // A live hive changed by a transaction that did not commit cannot be
+    // rolled back: poison the cache so the checkpoint fails as a whole.
+    ~Impl() {
+        if (!committed)
+            for (auto &[name, s] : states)
+                if (s && s->live && s->edit.changed()) {
+                    disk.poison_live_hives();
+                    break;
+                }
+    }
     State &state(const S &name) {
         auto &p = states[name];
-        if (!p)
-            p = std::make_unique<State>(disk.hive(name));
+        if (!p) {
+            auto live = disk.live_hive(name);
+            p = live ? std::make_unique<State>(std::move(live)) : std::make_unique<State>(disk.hive(name));
+        }
         return *p;
     }
     // Boot-critical driver packages (pci, usbport, stornvme, BasicRender, ...)
@@ -4896,12 +4922,24 @@ Json::Value RegistryTransaction::commit() {
     // Verify every serialized buffer before the first write. The outer
     // unpublished disk transaction also covers failures during NTFS readback.
     std::map<S, Bytes> edits;
+    std::vector<S> live;
     for (auto &[name, state] : impl->states)
-        if (state->edit.changed())
-            edits.emplace(name, state->edit.finish());
+        if (state->edit.changed()) {
+            if (state->live) {
+                // Checked on the open hive; serialized when read or flushed.
+                state->edit.verify_open();
+                live.push_back(name);
+            } else
+                edits.emplace(name, state->edit.finish());
+        }
     for (auto &[name, image] : edits) {
         impl->disk.replace_hive(name, impl->states.at(name)->original, image);
         r["changed_hives"].append(name);
     }
+    for (const auto &name : live) {
+        impl->disk.live_hive_committed(name);
+        r["changed_hives"].append(name);
+    }
+    impl->committed = true;
     return r;
 }

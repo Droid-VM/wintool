@@ -22,9 +22,17 @@ struct RegisteredTask;
 // updates `current`; flush_hives() writes the changed ones to NTFS once and
 // reads them back. Every ServicingDisk over the same volume may share it, and
 // a caller with rollback (the QA batch) snapshots it with the disk.
+class HiveEdit;
 struct HiveCache {
     std::map<std::string, std::shared_ptr<const std::vector<uint8_t>>> current, on_disk;
     std::map<std::string, size_t> compacted; // size after the last compaction
+    // install_checkpoint: one HiveEdit per hive stays open across registry
+    // transactions. A commit only marks the hive dirty; its bytes are
+    // serialized when the hive is read or flushed. A failed transaction that
+    // changed a live hive poisons the cache (the whole checkpoint fails).
+    bool live_edits = false, poisoned = false;
+    std::map<std::string, std::shared_ptr<HiveEdit>> live;
+    std::set<std::string> dirty;
 };
 class ServicingDisk {
     struct Impl;
@@ -96,6 +104,10 @@ class ServicingDisk {
     void use_hive_cache(HiveCache *cache); // nullptr detaches
     // Write hives changed in the attached cache to NTFS and read them back.
     void flush_hives();
+    // The live HiveEdit of a machine hive, or nullptr without live_edits.
+    std::shared_ptr<HiveEdit> live_hive(const std::string &name);
+    void live_hive_committed(const std::string &name);
+    void poison_live_hives();
     void prove_wmi_retention(const std::string &mof, std::span<const uint8_t> signed_source) const;
     WmiPage wmi_page(WmiFile file,uint32_t physical,uint32_t minimum_pages) const;
     void replace_hive(const std::string &name, std::span<const uint8_t> before,
