@@ -867,12 +867,23 @@ bool ServicingDisk::driver_projection(const std::string &component, const std::s
     const auto [subdir, leaf] = store_member(component, member);
     if (subdir.empty())
         throw std::runtime_error("expected a nested driver member");
-    constexpr std::string_view dual = "arm64_dual_";
+    // arm64_dual_<inf> projects into System32 and spool\drivers\arm64\3; an
+    // x86_dual_<inf> staged for x86 clients uses the x86 mappings of the same
+    // destinations (spool\drivers\w32x86\3).
+    const bool x86 = component.starts_with("x86_dual_");
+    const std::string_view dual = x86 ? "x86_dual_" : "arm64_dual_";
+    const std::string arch = x86 ? "x86" : "arm64";
+    if (!component.starts_with(dual))
+        throw std::runtime_error("invalid nested driver projection");
     const auto inf_end = component.find(".inf_31bf3856ad364e35_") + 4;
-    const auto prefix = component.substr(dual.size(), inf_end - dual.size()) + "_arm64_";
+    const auto prefix = component.substr(dual.size(), inf_end - dual.size()) + "_" + arch + "_";
+    const auto system32 = destination("$(runtime.system32)\\", arch),
+               spool = destination(std::string("$(runtime.system32)\\spool\\drivers\\") + (x86 ? "w32x86" : "arm64") +
+                                       "\\3\\",
+                                   arch);
     if (!repository.starts_with(prefix) || repository.size() != prefix.size() + 16 ||
         repository.find_first_not_of("0123456789abcdef", prefix.size()) != repository.npos ||
-        (live != "/Windows/System32" && live != "/Windows/System32/spool/drivers/arm64/3"))
+        (live != system32 && live != spool))
         throw std::runtime_error("invalid nested driver projection");
     const auto store = "/Windows/WinSxS/" + component + subdir;
     const auto repo = "/Windows/System32/DriverStore/FileRepository/" + repository + subdir;
