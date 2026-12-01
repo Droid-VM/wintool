@@ -5080,7 +5080,10 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                     action.entries.push_back({attr(v, "name"), attr(v, "valueType"), attr(v, "value"),
                                               attr(v, "operationHint"), mutable_default});
                 }
-                if (out.assembly.arch == "arm64" && user_template_key(action.name) &&
+                // HKCU\Software\Microsoft is not redirected for x86 code on ARM64:
+                // a WOW component declares the same user template keys.
+                if ((out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86") &&
+                    user_template_key(action.name) &&
                     only_attrs(k, {"keyName"}) && !action.disable_recurse &&
                     !action.require_existing_owner && !action.retain_offline_dacl &&
                     std::all_of(action.entries.begin(), action.entries.end(), [](const auto &e) {
