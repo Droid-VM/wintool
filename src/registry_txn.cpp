@@ -3534,6 +3534,42 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             strings_key = "driverdatabase\\driverpackages\\" + c.driver_repository + "\\strings";
     const auto model_it = impl->selected_driver_models.find(c.identity);
     const auto *model = model_it == impl->selected_driver_models.end() ? nullptr : &model_it->second;
+    // An updated inbox driver package keeps the models and strings of the
+    // package it replaces, not every model its manifest declares (monitor.inf:
+    // 2 of 1657 configurations in the base and the reference; the same for
+    // wnetvsc, bth and wdmaudio).
+    struct CarriedSelection {
+        S package;
+        std::set<S> configurations, strings;
+    };
+    std::optional<CarriedSelection> carried;
+    if (!c.driver_inf.empty() && !c.driver_repository.empty() && !retained_configuration &&
+        (c.assembly.arch == "arm64" || c.assembly.arch == "x86")) {
+        auto &drv = impl->state("DRIVERS").edit;
+        const S inf_key = "DriverDatabase\\DriverInfFiles\\" + c.driver_inf,
+                prefix = c.driver_inf + "_" + c.assembly.arch + "_";
+        S old;
+        auto consider = [&](const S &name) {
+            auto f = folded(name);
+            if (f.starts_with(prefix) && f != c.driver_repository && old.empty())
+                old = f;
+        };
+        if (auto active = drv.read(inf_key, "Active"); active && (active->type == 1 || active->type == 2))
+            consider(ascii_sz(active));
+        if (auto list = drv.read(inf_key, ""); list && list->type == 7)
+            for (const auto &item : registry_multi_items(*list))
+                consider(reg_text({1, item}));
+        const S old_key = "DriverDatabase\\DriverPackages\\" + old;
+        if (!old.empty() && drv.has_key(old_key)) {
+            carried = CarriedSelection{"driverdatabase\\driverpackages\\" + c.driver_repository, {}, {}};
+            if (drv.has_key(old_key + "\\Configurations"))
+                for (const auto &name : drv.children(old_key + "\\Configurations"))
+                    carried->configurations.insert(folded(name));
+            if (drv.has_key(old_key + "\\Strings"))
+                for (const auto &name : drv.values(old_key + "\\Strings"))
+                    carried->strings.insert(folded(name));
+        }
+    }
     const auto foreign = foreign_driver_keys(c, dictionary);
     need(c.assembly.arch == "arm64" || c.assembly.arch == "amd64" || c.assembly.arch == "x86" ||
              c.assembly.arch == "arm64.x86" || c.assembly.arch == "wow64" || c.assembly.arch == "neutral",
@@ -3549,6 +3585,15 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
         if (path.starts_with("hkey_local_machine\\system\\currentcontrolset"))
             impl->select_control();
         auto target = machine_key_view(a.name, impl->control, c.assembly.arch);
+        if (carried && target.hive == "DRIVERS") {
+            auto key = folded(target.key);
+            const S configs = carried->package + "\\configurations\\";
+            if (key.starts_with(configs)) {
+                auto name = key.substr(configs.size());
+                if (!carried->configurations.contains(name.substr(0, name.find('\\'))))
+                    continue;
+            }
+        }
         if (retained_configuration && target.hive == "DRIVERS" &&
             (folded(target.key) == driver_configs || folded(target.key).starts_with(driver_configs + "\\")))
             continue; // The including devices own these sections, not the library INF.
@@ -3596,6 +3641,9 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                                   registry_security_descriptor(def->second, edit.security(target.key)));
         }
         for (const auto &v : a.entries) {
+            if (carried && target.hive == "DRIVERS" && folded(target.key) == carried->package + "\\strings" &&
+                !carried->strings.contains(folded(v.name)))
+                continue;
             if (retained_configuration && target.hive == "DRIVERS" && folded(target.key) == inf_registration &&
                 folded(v.name) == "configurations")
                 continue;
