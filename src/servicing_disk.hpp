@@ -33,6 +33,13 @@ struct HiveCache {
     bool live_edits = false, poisoned = false;
     std::map<std::string, std::shared_ptr<HiveEdit>> live;
     std::set<std::string> dirty;
+    // HKLM registry keys declared by the store manifests: lowercase key name to
+    // the component families declaring it (RegistryTransaction builds it on
+    // first use and adds the components it applies).
+    std::shared_ptr<std::map<std::string, std::set<std::string>>> declared_keys;
+    // The same keys by manifest (lowercase store name), so an upgrade finds
+    // the keys its predecessor declared without decoding it again.
+    std::shared_ptr<std::map<std::string, std::vector<std::string>>> manifest_keys;
 };
 class ServicingDisk {
     struct Impl;
@@ -102,6 +109,7 @@ class ServicingDisk {
     std::string prove_task_retention(const HiveEdit &software, const RegisteredTask &task) const;
     void use_wmi_baseline(WmiBaseline &baseline);
     void use_hive_cache(HiveCache *cache); // nullptr detaches
+    HiveCache *hive_cache() const;
     // Write hives changed in the attached cache to NTFS and read them back.
     void flush_hives();
     // The live HiveEdit of a machine hive, or nullptr without live_edits.

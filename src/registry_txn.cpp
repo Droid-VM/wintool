@@ -2701,6 +2701,58 @@ void RegistryTransaction::prepare_included_media(const CbsComponent &c,
     }
 }
 
+namespace {
+// A store name without its version and identity hash:
+// arm64_dual_ntprint.inf_31bf3856ad364e35_10.0.26100.1591_none_80dd... ->
+// arm64_dual_ntprint.inf_31bf3856ad364e35_none.
+S store_family(const S &stem) {
+    auto hash = stem.rfind('_');
+    auto lang = hash == S::npos ? S::npos : stem.rfind('_', hash - 1);
+    auto version = lang == S::npos ? S::npos : stem.rfind('_', lang - 1);
+    if (version == S::npos)
+        return folded(stem);
+    return folded(stem.substr(0, version) + stem.substr(lang, hash - lang));
+}
+// The HKLM keys every store manifest declares, by component family.
+void index_declared_keys(ServicingDisk &disk, std::span<const uint8_t> dictionary, std::map<S, std::vector<S>> &by_manifest,
+                         std::map<S, std::set<S>> &out) {
+    const S dir = "/Windows/WinSxS/Manifests/";
+    constexpr std::string_view attr = "keyname=\"";
+    for (const auto &name : disk.list_files(dir)) {
+        if (!folded(name).ends_with(".manifest"))
+            continue;
+        Bytes m;
+        try {
+            m = disk.read(dir + name, 32U << 20);
+            if (m.size() >= 4 && !memcmp(m.data(), "DCM\1", 4))
+                m = decode_manifest(dictionary, m);
+        } catch (const std::runtime_error &) {
+            continue; // not decodable with this dictionary: declares nothing here
+        }
+        const auto stem = folded(name.substr(0, name.size() - 9));
+        auto family = store_family(stem);
+        auto &own = by_manifest[stem];
+        S text(reinterpret_cast<const char *>(m.data()), m.size());
+        text = folded(text);
+        for (size_t p = text.find(attr); p != S::npos; p = text.find(attr, p)) {
+            p += attr.size();
+            auto end = text.find('"', p);
+            if (end == S::npos)
+                break;
+            S key = text.substr(p, end - p);
+            for (auto [entity, ch] : {std::pair{"&amp;", "&"}, {"&quot;", "\""}, {"&apos;", "'"},
+                                      {"&lt;", "<"}, {"&gt;", ">"}})
+                for (size_t q; (q = key.find(entity)) != S::npos;)
+                    key.replace(q, strlen(entity), ch);
+            if (key.starts_with("hkey_local_machine\\")) {
+                out[key].insert(family);
+                own.push_back(key);
+            }
+            p = end;
+        }
+    }
+}
+} // namespace
 void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> dictionary) {
     std::set<S> localized;
     for (const auto &edge : c.dependencies) {
@@ -3685,18 +3737,32 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             unowned_values.emplace(live, value);
         }
     }
-    constexpr std::string_view overrides =
-        "hkey_local_machine\\system\\currentcontrolset\\control\\featuremanagement\\overrides\\";
     // CSI uninstalls the predecessor's registry when a component is upgraded:
     // a key the old manifest declared and the new one does not is removed
     // (FeatureConfiguration-External moved 69 feature overrides from priority
-    // 15 to 0; the reference has no Overrides\15 key for them). Only a leaf
-    // key whose values all come from the old declaration is removed.
-    // Decode the predecessor only for a component that declares feature
-    // overrides (FeatureConfiguration); the SSU path passes no dictionary.
-    if (c.driver_inf.empty() && !dictionary.empty() &&
-        std::any_of(c.registry.begin(), c.registry.end(),
-                    [&](const auto &a) { return folded(a.name).starts_with(overrides); }))
+    // 15 to 0; nettrace-scenario-vpn and -tcpip dropped NetDiagFx providers;
+    // the reference has none of those keys). A key can move to another
+    // component instead (coreos: removing such keys broke Select\Current in
+    // run 52), so a key stays while any other component family in the store,
+    // or one applied in this session, declares it. Only a leaf key whose values
+    // all come from the old declaration is removed. The family index needs a
+    // hive cache; the SSU path (no dictionary) never removes anything.
+    std::map<S, std::set<S>> *declared = nullptr;
+    std::map<S, std::vector<S>> *by_manifest = nullptr;
+    if (auto *cache = impl->disk.hive_cache(); cache && !dictionary.empty()) {
+        if (!cache->declared_keys) {
+            cache->declared_keys = std::make_shared<std::map<S, std::set<S>>>();
+            cache->manifest_keys = std::make_shared<std::map<S, std::vector<S>>>();
+            index_declared_keys(impl->disk, dictionary, *cache->manifest_keys, *cache->declared_keys);
+        }
+        declared = cache->declared_keys.get();
+        by_manifest = cache->manifest_keys.get();
+        const auto family = store_family(c.identity);
+        for (const auto &a : c.registry)
+            if (auto key = folded(a.name); key.starts_with("hkey_local_machine\\"))
+                (*declared)[key].insert(family);
+    }
+    if (declared && c.driver_inf.empty())
         if (auto prev = impl->previous_winners.find(c.identity);
             prev != impl->previous_winners.end() && prev->second != c.assembly.version) {
             CsiIdentity prior = c.assembly;
@@ -3711,22 +3777,33 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                     break;
                 }
             }
-            const S manifest_path = "/Windows/WinSxS/Manifests/" + stem + ".manifest";
-            if (!stem.empty()) {
-                auto old_manifest = impl->disk.read(manifest_path, 32U << 20);
+            std::set<S> current;
+            for (const auto &a : c.registry)
+                current.insert(folded(a.name));
+            for (const auto &a : c.profile_actions)
+                current.insert(folded(a.name));
+            const auto own = store_family(stem);
+            auto dropped = [&](const S &key) {
+                if (current.contains(key) || !key.starts_with("hkey_local_machine\\") ||
+                    key.find("$(") != S::npos || key.find("\\setup\\pnpresources\\") != S::npos ||
+                    // Retired by the inbox application successor check.
+                    key.find("\\appx\\appxalluserstore\\inboxapplications\\") != S::npos)
+                    return false;
+                auto other = declared->find(key);
+                return other == declared->end() ||
+                       std::none_of(other->second.begin(), other->second.end(),
+                                    [&](const S &f) { return f != own; });
+            };
+            // The store index lists the predecessor's keys; decode it only
+            // when one of them was dropped (for its value names).
+            auto listed = stem.empty() ? by_manifest->end() : by_manifest->find(folded(stem));
+            if (listed != by_manifest->end() &&
+                std::any_of(listed->second.begin(), listed->second.end(), dropped)) {
+                auto old_manifest = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
                 if (old_manifest.size() >= 4 && !memcmp(old_manifest.data(), "DCM\1", 4))
                     old_manifest = decode_manifest(dictionary, old_manifest);
-                std::set<S> current;
-                for (const auto &a : c.registry)
-                    current.insert(folded(a.name));
-                for (const auto &a : c.profile_actions)
-                    current.insert(folded(a.name));
                 for (const auto &[key, names] : manifest_registry(old_manifest)) {
-                    // Only feature overrides for now: other keys move between
-                    // components (coreos dropped keys another component took
-                    // over; removing them broke Select\Current in run 52).
-                    if (current.contains(key) || !key.starts_with(overrides) ||
-                        key.find("$(") != S::npos || key.find("\\setup\\pnpresources\\") != S::npos)
+                    if (!dropped(key))
                         continue;
                     if (key.starts_with("hkey_local_machine\\system\\currentcontrolset"))
                         impl->select_control();

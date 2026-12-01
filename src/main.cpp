@@ -1572,6 +1572,9 @@ std::vector<uint8_t> ServicingDisk::hive(const std::string &name) const {
     }
     return bytes;
 }
+HiveCache *ServicingDisk::hive_cache() const {
+    return impl->hives;
+}
 void ServicingDisk::use_hive_cache(HiveCache *cache) {
     impl->hives = cache;
 }
