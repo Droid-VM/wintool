@@ -3523,6 +3523,33 @@ std::optional<S> declared_service_start(std::span<const uint8_t> raw, const S &s
         return {};
     return found;
 }
+// A system app that numbers its own versions (Microsoft.WindowsAppRuntime.CBS
+// 5001.70.1338.0 -> 5001.184.1607.0): its family and version, for the single
+// registration of a component whose predecessor carried exactly one too.
+std::optional<std::pair<S, std::array<uint32_t, 4>>> inbox_own_family(const S &full) {
+    std::vector<S> fields;
+    for (size_t p = 0;;) {
+        auto q = full.find('_', p);
+        fields.push_back(full.substr(p, q == S::npos ? S::npos : q - p));
+        if (q == S::npos)
+            break;
+        p = q + 1;
+    }
+    if (fields.size() != 5 || fields[0].empty() || fields[4].empty())
+        return {};
+    std::array<uint32_t, 4> v{};
+    size_t p = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        auto q = fields[1].find('.', p);
+        auto part = fields[1].substr(p, q == S::npos ? S::npos : q - p);
+        if (part.empty() || part.size() > 5 || part.find_first_not_of("0123456789") != S::npos ||
+            (i < 3) == (q == S::npos))
+            return {};
+        v[i] = uint32_t(std::stoul(part));
+        p = q + 1;
+    }
+    return std::make_pair(fields[0] + "_*_" + fields[2] + "_" + fields[3] + "_" + fields[4], v);
+}
 std::optional<S> inbox_package_family(const S &full, const S &version) {
     std::vector<S> fields;
     for (size_t p = 0;;) {
@@ -5086,7 +5113,8 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
             auto keys = inbox_keys(root);
             if (!keys.empty() && keys.size() <= 64 &&
                 std::all_of(keys.begin(), keys.end(), [&](const auto &k) {
-                    return inbox_package_family(k.first, out.assembly.version).has_value();
+                    return inbox_package_family(k.first, out.assembly.version).has_value() ||
+                           (keys.size() == 1 && inbox_own_family(k.first).has_value());
                 })) {
                 out.appx_inbox = true;
                 continue;

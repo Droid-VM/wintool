@@ -505,7 +505,10 @@ void CliLayout::normalize_tables(Bytes &image, size_t start, size_t length, cons
                         continue;
                     int64_t next = v;
                     if (c == RVA) {
-                        if (t == 6 && mapped && uint64_t(v) != last_body && visited.insert(v).second)
+                        // Only IL bodies: a mixed-mode image has native methods
+                        // (ImplFlags CodeType 1) whose RVA points at machine code.
+                        if (t == 6 && mapped && uint64_t(v) != last_body &&
+                            !(field == 0 && (get(at + row * stride + 4, 2) & 3)) && visited.insert(v).second)
                             map_il(image, v, locate, indices, il_budget);
                         next = rvas.map(v);
                     } else if (c < W)

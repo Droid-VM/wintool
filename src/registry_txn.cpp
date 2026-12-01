@@ -735,8 +735,10 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                          "shared event driver differs from its native manifest");
                     continue;
                 }
-                need(member != c.files.end() &&
-                         folded(member->second.destination) == "$(runtime.system32)\\" &&
+                // A resource only the native winner ships (MapControl: the x86
+                // build has ZTrace_Maps.dll but not Microsoft-Windows-MosHost.dll)
+                // is checked like any native projection below.
+                need((member == c.files.end() || folded(member->second.destination) == "$(runtime.system32)\\") &&
                          impl->disk.member_projects_to(stem, leaf, "/Windows/System32"),
                      "shared event resource does not belong to the native winner");
                 auto image = impl->disk.read("/Windows/System32/" + leaf, 128U << 20);
@@ -771,7 +773,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             need(owner.empty(), "ambiguous installed external resource projection");
             owner = stem;
         }
-        need(!owner.empty(), "external resource has no installed native projection");
+        if (owner.empty())
+            throw std::runtime_error("external resource has no installed native projection: " + dir + "/" + name);
         verify_registered_components([&](const S &p) { return impl->disk.read(p, 256U << 20); }, {owner},
                                      dictionary);
         auto raw = impl->disk.read("/Windows/WinSxS/Manifests/" + owner + ".manifest", 32U << 20);
@@ -1402,8 +1405,22 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                         // above is the whole proof of retention.
                         need(folded(t.module_dir).starts_with("$(runtime.system32)\\"),
                              "retained task program is not owned by its component");
-                        if (folded(t.module_dir) == "$(runtime.system32)\\")
-                            check_module(registered_module(module, "$(runtime.system32)\\", false));
+                        if (folded(t.module_dir) == "$(runtime.system32)\\") {
+                            // A retained task may run a program no component
+                            // ships any more (Application Experience\AitAgent:
+                            // aitagent.exe, kept in the base and the reference).
+                            // With no owner and no file, the canonical TaskCache
+                            // match above is the proof.
+                            const bool unowned = impl->state("COMPONENTS")
+                                                     .edit.children("DerivedData\\Components",
+                                                                    csi_file_reference(module))
+                                                     .empty();
+                            if (unowned) {
+                                for (const auto &leaf : impl->disk.list_files("/Windows/System32"))
+                                    need(folded(leaf) != folded(module), "unowned task program exists");
+                            } else
+                                check_module(registered_module(module, "$(runtime.system32)\\", false));
+                        }
                     } else {
                         need(folded(owned->second.destination) == folded(t.module_dir),
                              "misplaced retained task server");
@@ -3819,6 +3836,10 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             std::map<S, std::pair<S, std::set<S>>> successors;
             for (const auto &[leaf, values] : after) {
                 auto family = inbox_package_family(leaf, c.assembly.version);
+                // A single app with its own version scheme (WindowsAppRuntime.CBS).
+                if (!family && after.size() == 1 && before.size() == 1)
+                    if (auto own = inbox_own_family(leaf))
+                        family = own->first;
                 need(family && successors.emplace(*family, std::make_pair(leaf, values)).second,
                      "inbox application registration is not a version successor");
             }
@@ -3826,6 +3847,11 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             const S root = "Microsoft\\Windows\\CurrentVersion\\Appx\\AppxAllUserStore\\InboxApplications\\";
             for (const auto &[old_leaf, old_values] : before) {
                 auto family = inbox_package_family(old_leaf, old.version);
+                if (!family && before.size() == 1 && after.size() == 1) {
+                    auto own = inbox_own_family(old_leaf), next_own = inbox_own_family(after.begin()->first);
+                    if (own && next_own && own->second < next_own->second)
+                        family = own->first;
+                }
                 auto next = family ? successors.find(*family) : successors.end();
                 need(next != successors.end() && next->second.second == old_values && next->second.first != old_leaf,
                      "inbox application registration is not a version successor");

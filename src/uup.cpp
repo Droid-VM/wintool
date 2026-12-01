@@ -1501,7 +1501,16 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
             if (file.mutable_system_data && !staged_template) {
                 // Unchanged (kind 3), or a changed template with its PSFX
                 // recovery delta (kind 1/2): only the store copy changes.
-                require(((kind == 3 && sidecar.empty()) || (!file.lodctr_dat && (kind == 1 || kind == 2) && !sidecar.empty())) &&
+                // A lodctr template (INF\PERFLIB\0000\perfc.dat) changes only in the
+                // store when the live copy already holds the new content (base and
+                // reference both carry the 1591 counters there).
+                const bool live_current =
+                    file.lodctr_dat && (kind == 1 || kind == 2) &&
+                    std::ranges::equal(trial.read(trial.destination(file.destination, c.assembly.arch) + "/" + file.name,
+                                                  256U << 20),
+                                       data);
+                require(((kind == 3 && sidecar.empty()) ||
+                         ((!file.lodctr_dat || live_current) && (kind == 1 || kind == 2) && !sidecar.empty())) &&
                             file.links.empty() && c.driver_inf.empty(),
                         "changed mutable system template requires an explicit update policy: " + c.identity +
                             "/" + file.name + " (payload kind " + std::to_string(kind) + ", sidecar " +

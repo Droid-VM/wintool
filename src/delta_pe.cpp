@@ -318,13 +318,28 @@ struct PE {
     // alone.
     void x64_code(const OffsetMap &m) {
         uint32_t image_size = get(opt + 56, 4);
+        // The exception directory holds x64 RUNTIME_FUNCTIONs (begin, end,
+        // unwind info): their RVAs follow the map (dfshim.dll 1591).
+        if (uint32_t va = get(dirs + 24, 4), size = get(dirs + 28, 4); va && size) {
+            need(size % 12 == 0 && size <= b.size(), "invalid AMD64 exception directory");
+            auto at = offset(va, size);
+            for (size_t i = 0; i < size; i += 4)
+                if (auto v = get(at + i, 4))
+                    put(at + i, 4, m.map(v));
+        }
         for (auto &s : sections) {
             if (!(s.flags & 0x20000000U))
                 continue;
             auto len = std::min<uint64_t>(s.size, get(s.header + 8, 4));
             for (size_t p = s.off; len > 7 && p + 7 <= s.off + len; ++p) {
                 uint32_t rva = s.rva + uint32_t(p - s.off);
-                if (!amd64_at(rva) || (b[p] != 0x48 && b[p] != 0x4c) || b[p + 1] != 0x8d ||
+                // REX.W reg/mem forms with a RIP-relative operand: lea, mov,
+                // cmp, test, arithmetic (dfshim.dll: "cmp rcx, [rip+disp32]").
+                const unsigned op = b[p + 1];
+                const bool rip_op = op == 0x8d || op == 0x8b || op == 0x89 || op == 0x3b || op == 0x39 ||
+                                    op == 0x03 || op == 0x2b || op == 0x33 || op == 0x0b || op == 0x23 ||
+                                    op == 0x85 || op == 0x87;
+                if (!amd64_at(rva) || (b[p] != 0x48 && b[p] != 0x4c) || !rip_op ||
                     (b[p + 2] & 0xc7) != 0x05)
                     continue;
                 int32_t old = std::bit_cast<int32_t>(uint32_t(get(p + 3, 4)));
@@ -737,7 +752,9 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
             need(!entry || (x86 && pe.get(pe.offset(entry, 6), 2) == 0x25ff),
                  "unrecognized managed entry stub");
         } else
-            need(arm && changes.entries().empty(), "mixed native/managed RVA transforms not supported");
+            // A mixed-mode ARM64 image (iediagcmd.exe): native code takes the
+            // ARM64 transforms, IL bodies the CLR ones.
+            need(arm, "mixed native/managed image of an unsupported architecture");
         cli->normalize_tables(
             pe.b, pe.offset(md, size), size, changes,
             [&](uint32_t va, size_t len) { return pe.offset(va, len); }, cli_window);
