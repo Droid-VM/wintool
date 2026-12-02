@@ -142,6 +142,7 @@ struct RegistryTransaction::Impl {
     struct PendingMof {
         S path, digest, label;
         std::vector<wmi::MofInstance> instances; // of the registered predecessor
+        std::vector<std::pair<wmi::U16, wmi::U16>> deleted_instances; // likewise
     };
     std::vector<PendingMof> pending_mofs;
     std::map<S, S> runtime;
@@ -1012,18 +1013,22 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         if (inventory.has_key(active_component_families(inventory) + "\\" + c.assembly.family_name()))
             return false;
         // Whether nothing but the given kinds would have to be inherited.
-        auto only = [&](bool language_pack, bool aliases) {
+        auto only = [&](bool language_pack, bool aliases, bool directories = false) {
             return (language_pack || !c.language_pack) && (aliases || c.resource_aliases.empty()) &&
-                   !c.os_loader_group && !c.inherited_migration && !c.inherited_directories &&
+                   !c.os_loader_group && !c.inherited_migration && (directories || !c.inherited_directories) &&
                    c.inherited_xml.empty() && c.tasks.empty() && !c.mui_cache && c.classic_counter_inis.empty() &&
                    c.retained_counter_inis.empty() && c.profile_actions.empty() && c.retained_profile_keys.empty() &&
                    c.firewall.rules.empty() && c.firewall.authenticated_execute_url.empty() && !deferred;
         };
         const bool policy_only = c.language_pack && only(true, false);
-        // A new driver's localized resource aliases (hidi3c.inf, mptfcore.inf) are
-        // checked against the staged satellites below, per UI language.
-        const bool aliases_only = !c.resource_aliases.empty() && !c.driver_inf.empty() && only(false, true);
-        return !install || policy_only || aliases_only;
+        // A new component's localized resource aliases (hidi3c.inf, mptfcore.inf,
+        // GroupPolicy.Interop) are checked against the installed satellites per UI
+        // language: drivers below, others in apply().
+        const bool aliases_only = !c.resource_aliases.empty() && only(false, true);
+        // A new component's implicit directories are created from its declaration
+        // (AudioDiagnostic 7019: the Audio diagnostics folder).
+        const bool directories_only = c.inherited_directories && only(false, false, true);
+        return !install || policy_only || aliases_only || directories_only;
     }();
     if (!new_membership_only && !new_tasks_only && !nothing_to_inherit &&
         (c.os_loader_group || c.inherited_migration || c.inherited_directories || c.language_pack ||
@@ -1401,8 +1406,9 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                     auto after = manifest_wbem_digest(incoming, mof, macro);
                     if (!after)
                         throw std::runtime_error("MOF source is not a single signed WBEM member: " + mof);
+                    auto parsed = wmi::parse_mof(bytes);
                     impl->pending_mofs.push_back({dir_path + "/" + mof, *after, c.identity + "/" + mof,
-                                                  wmi::parse_mof(bytes).instances});
+                                                  std::move(parsed.instances), std::move(parsed.deleted_instances)});
                     continue;
                 }
                 need(registered &&
@@ -1784,8 +1790,10 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                             [](const auto &p) { return !p.control_guid.empty(); })) {
                 publisher_changes = changed_controlled_publishers(xml, current, old, c);
             } else if (install && inherited_xml_differences(xml, old, c) == std::vector<S>{"memberships"} &&
-                       memberships_only_add_services(xml, old, current, c.assembly)) {
-                // Only new services or service groups were added; the
+                       (memberships_only_add_services(xml, old, current, c.assembly) ||
+                        memberships_only_change_service_settings(xml, old, current, c.assembly))) {
+                // Only new services or service groups were added, or only a
+                // service's type or triggers changed (StorSvc, WPDBusEnum); the
                 // service installer creates them from the signed declaration.
             } else if (inherited_xml_differences(xml, old, c) == std::vector<S>{"localization"} &&
                        only_unreferenced_strings_added(xml, current, old, c)) {
@@ -3030,9 +3038,14 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                     break;
                 }
                 auto fallback = system.read(mui + "\\" + culture, "DefaultFallback");
-                if (!fallback || fallback->type != 1)
+                if (!fallback || fallback->type != 1) {
+                    // A component new to this image (WHESvc, AccountHealth 9457) gets its
+                    // satellites from a later language package: none is registered yet.
+                    if (!impl->previous_winners.contains(c.identity))
+                        break;
                     throw std::runtime_error("resource winner missing for " + request.name + " / " +
                                              culture);
+                }
                 culture = folded(reg_text(*fallback));
             }
         }
@@ -3100,7 +3113,9 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 need(existed && sys.read(key, "Alias") == reg_string(svc.alias) &&
                          !sys.has_key(S(control) + "\\Services\\" + svc.alias),
                      "ambiguous or changed SCM alias");
-            need(existed || !svc.descriptor.empty(), "new service has no explicit security policy");
+            // A new service without a declared descriptor gets no Security subkey:
+            // SCM then applies its default (122 of 251 Win32 services in the
+            // reference 1742 image have none; AdpSvc, HotPatch monitor 9278).
             bool driver = svc.type == 1 || svc.type == 2;
             if (svc.paired_display_driver) {
                 auto first = S(control) + "\\Services\\" + svc.group_sibling;
@@ -5206,7 +5221,7 @@ Json::Value RegistryTransaction::commit() {
             if (base64_sha256(bytes) != p.digest)
                 throw std::runtime_error("projected MOF differs from its signed source: " + p.label);
             auto source = wmi::parse_mof(bytes);
-            if (source.instances != p.instances)
+            if (source.instances != p.instances || source.deleted_instances != p.deleted_instances)
                 throw std::runtime_error("changed MOF instances need instance compilation: " + p.label);
             sources.push_back(std::move(source));
         }

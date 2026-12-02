@@ -2620,6 +2620,49 @@ bool same_inherited_xml(std::span<const uint8_t> raw, const CsiIdentity &expecte
     }
     return true;
 }
+// The memberships differ only in service settings the service installer writes
+// from the declaration: a type (StorSvc 9444: win32ShareProcess to
+// win32OwnProcess) or the triggers (WPDBusEnum 8972 adds a WNF trigger).
+bool memberships_only_change_service_settings(std::span<const uint8_t> previous, const CsiIdentity &old,
+                                              std::span<const uint8_t> manifest, const CsiIdentity &next) {
+    auto a = document(previous, true), b = document(manifest, true);
+    std::vector<xmlNode *> dropped;
+    auto strip = [&](xmlNode *root, std::vector<S> *types) {
+        for (auto m = xmlFirstElementChild(root); m; m = xmlNextElementSibling(m)) {
+            if (!is(m, asm3, "memberships"))
+                continue;
+            std::vector<xmlNode *> todo{m};
+            while (!todo.empty()) {
+                auto n = todo.back();
+                todo.pop_back();
+                for (auto c = xmlFirstElementChild(n); c; c = xmlNextElementSibling(c))
+                    todo.push_back(c);
+                if (is(n, asm3, "serviceTrigger") && is(n->parent, asm3, "serviceData")) {
+                    types->push_back(attr(n->parent, "name") + " trigger " + attr(n, "type") + " " + attr(n, "subtype") +
+                                     " " + attr(n, "action"));
+                    xmlUnlinkNode(n);
+                    dropped.push_back(n);
+                    continue;
+                }
+                if (is(n, asm3, "serviceData") && xmlHasProp(n, BAD_CAST "type")) {
+                    types->push_back(attr(n, "name") + "=" + attr(n, "type"));
+                    xmlUnsetProp(n, BAD_CAST "type");
+                }
+            }
+        }
+    };
+    std::vector<S> before, after;
+    auto x = xmlDocGetRootElement(a.get()), y = xmlDocGetRootElement(b.get());
+    strip(x, &before);
+    strip(y, &after);
+    std::sort(before.begin(), before.end());
+    std::sort(after.begin(), after.end());
+    const bool changed = before != after;
+    const bool same = changed && installer_groups_hash(x, "memberships", old) == installer_groups_hash(y, "memberships", next);
+    for (auto n : dropped)
+        xmlFreeNode(n);
+    return same;
+}
 bool memberships_only_add_services(std::span<const uint8_t> previous, const CsiIdentity &old,
                                    std::span<const uint8_t> manifest, const CsiIdentity &next) {
     // Each category instance, keyed by its category id (versions relative to
@@ -5308,6 +5351,8 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         ComponentFile file;
         S gac_version; // managedversion of a .NET 4 GAC installation
         S gac_culture; // managedculture of a satellite (resources) assembly in the GAC
+        S gac_name; // the GAC directory name a native module declares (clrarch arm64)
+        bool gac_native = false; // a native component's arm64 module (GAC_Arm64)
         bool gac_msil = false; // a native component's msil module (GAC_MSIL)
         S legacy_gac_version;  // managedversion of a CLR 2 GAC installation
         if (xmlHasProp(f, BAD_CAST "attributes")) {
@@ -5472,11 +5517,20 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             // A CLR 2 GAC member of a native component (Microsoft.Ink: no
             // clrversion): \Windows\assembly\GAC_Arm64\<name>\<ver>__<token>\.
             // (GAC_32 for the WOW build, as in the Microsoft-serviced image.)
-            if (is(child, asm3, "gac") && (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86") &&
-                only_attrs(child, {"managedversion"}) &&
-                !xmlChildElementCount(child) && lower(out.assembly.language) == "neutral" &&
+            // A managed (msil) CLR 2 assembly lands in GAC_MSIL, a satellite in
+            // <ver>_<culture>_<token> (Microsoft.ManagementConsole[.Resources], as in
+            // the reference 1742 image).
+            if (is(child, asm3, "gac") &&
+                (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86" || out.assembly.arch == "msil") &&
+                only_attrs(child, {"managedversion", "managedculture"}) &&
+                !xmlChildElementCount(child) &&
+                (lower(out.assembly.language) == "neutral") == attr(child, "managedculture").empty() &&
                 gac_version.empty() && legacy_gac_version.empty()) {
                 legacy_gac_version = attr(child, "managedversion");
+                gac_culture = attr(child, "managedculture");
+                need(gac_culture.size() <= 32 && gac_culture.find_first_not_of(
+                                                     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-") == S::npos,
+                     "invalid GAC managed culture");
                 need(!legacy_gac_version.empty() && legacy_gac_version.size() <= 32 &&
                          legacy_gac_version.find_first_not_of("0123456789.") == S::npos,
                      "invalid GAC managed version");
@@ -5485,11 +5539,17 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             if (is(child, asm3, "ngen") && !legacy_gac_version.empty() &&
                 only_attrs(child, {"managedversion", "parameter"}) && !xmlChildElementCount(child))
                 continue;
+            // A native arm64 module (Microsoft.GroupPolicy.Interop 9278: clrarch arm64,
+            // name) lands in GAC_Arm64 under its declared name; an x86 one in GAC_32.
+            const bool native_module = is(child, asm3, "gac") && attr(child, "clrarch") == "arm64" &&
+                                       out.assembly.arch == "arm64" && service_name(attr(child, "name"));
             const bool gac_arch = out.assembly.arch == "msil" || out.assembly.arch == "arm64.x86" ||
+                                  out.assembly.arch == "x86" || native_module || (gac_native && is(child, asm3, "ngen")) ||
                                   msil_module || (gac_msil && is(child, asm3, "ngen"));
             if (is(child, asm3, "gac") &&
-                (msil_module ? only_attrs(child, {"clrversion", "managedversion", "clrarch"})
-                             : only_attrs(child, {"clrversion", "managedversion", "managedculture"})) &&
+                (msil_module    ? only_attrs(child, {"clrversion", "managedversion", "clrarch", "managedculture"})
+                 : native_module ? only_attrs(child, {"clrversion", "managedversion", "clrarch", "name"})
+                                 : only_attrs(child, {"clrversion", "managedversion", "managedculture", "parameter"})) &&
                 !xmlChildElementCount(child) && attr(child, "clrversion") == "4.0" && gac_arch &&
                 (lower(out.assembly.language) == "neutral") == attr(child, "managedculture").empty() &&
                 gac_version.empty()) {
@@ -5500,6 +5560,8 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                                                      "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-") == S::npos,
                      "invalid GAC managed culture");
                 gac_msil = msil_module;
+                gac_native = native_module;
+                gac_name = native_module ? attr(child, "name") : S();
                 gac_version = attr(child, "managedversion");
                 need(!gac_version.empty() && gac_version.size() <= 32 &&
                          gac_version.find_first_not_of("0123456789.") == S::npos,
@@ -5535,25 +5597,35 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         file.destination = attr(f, "destinationPath");
         if (!legacy_gac_version.empty()) {
             auto stem = file.name.substr(0, file.name.rfind('.'));
-            need(lower(file.name).ends_with(".dll") && service_name(stem) && file.name.find('\\') == S::npos &&
-                     !file.destination.empty(),
+            need(lower(file.name).ends_with(".dll") && service_name(stem) && file.name.find('\\') == S::npos,
                  "unsupported GAC file name");
-            file.links.push_back("$(runtime.windows)\\assembly\\" +
-                                 S(out.assembly.arch == "arm64.x86" ? "GAC_32" : "GAC_Arm64") + "\\" + stem + "\\" +
-                                 legacy_gac_version +
-                                 "__" + out.assembly.token + "\\" + file.name);
+            const S dir = "$(runtime.windows)\\assembly\\" +
+                          S(out.assembly.arch == "msil"        ? "GAC_MSIL"
+                            : out.assembly.arch == "arm64.x86" ? "GAC_32"
+                                                                : "GAC_Arm64") +
+                          "\\" + (gac_culture.empty() ? stem : out.assembly.name) + "\\" + legacy_gac_version + "_" +
+                          gac_culture + "_" + out.assembly.token + "\\";
+            // A managed assembly without its own destination lives in the GAC only.
+            if (file.destination.empty())
+                file.destination = dir;
+            else
+                file.links.push_back(dir + file.name);
         }
         if (!gac_version.empty()) {
             // Microsoft.NET\assembly\GAC_MSIL\<name>\v4.0_<version>__<token>\<file>
             // (GAC_32 for the x86 build), as in the Microsoft-serviced image.
-            auto stem = file.name.substr(0, file.name.rfind('.'));
-            need(lower(file.name).ends_with(".dll") && service_name(stem) && file.name.find('\\') == S::npos,
+            // A native module may sit in a store subdirectory (GroupPolicy.Interop: arm64).
+            const auto leaf = gac_native ? file.name.substr(file.name.rfind('\\') + 1) : file.name;
+            auto stem = leaf.substr(0, leaf.rfind('.'));
+            need(lower(leaf).ends_with(".dll") && service_name(stem) && leaf.find('\\') == S::npos,
                  "unsupported GAC file name");
             const S dir = "$(runtime.windows)\\Microsoft.NET\\assembly\\" +
-                          S(out.assembly.arch == "msil" || gac_msil ? "GAC_MSIL" : "GAC_32") + "\\" +
+                          S(out.assembly.arch == "msil" || gac_msil ? "GAC_MSIL" : gac_native ? "GAC_Arm64" : "GAC_32") +
+                          "\\" +
                           // A satellite directory is named as the assembly (MiguiControls.Resources
-                          // for MIGUIControls.resources.dll in the reference).
-                          (gac_culture.empty() ? stem : out.assembly.name) +
+                          // for MIGUIControls.resources.dll in the reference), a native module as
+                          // it declares.
+                          (gac_native ? gac_name : gac_culture.empty() ? stem : out.assembly.name) +
                           "\\v4.0_" + gac_version + "_" + gac_culture + "_" + out.assembly.token + "\\";
             // Every file of a satellite is linked into its GAC directory as well
             // (the reference keeps Appx.psd1 beside Commands.Resources.dll).
@@ -5564,7 +5636,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             if (file.destination.empty())
                 file.destination = dir;
             else
-                file.links.push_back(dir + file.name);
+                file.links.push_back(dir + (gac_native ? leaf : file.name));
         }
         // A dual-mode print driver's architecture subdirectory: arm64\ for
         // the native driver, I386\ for the x86 one staged for x86 clients

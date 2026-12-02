@@ -294,6 +294,8 @@ bool same_inherited_xml(std::span<const uint8_t> manifest, const CsiIdentity &ex
 // The inherited sections (names) whose predecessor declaration differs.
 // The new memberships only add category instances that define services or
 // service groups; every previous instance is unchanged.
+bool memberships_only_change_service_settings(std::span<const uint8_t> previous, const CsiIdentity &old,
+                                              std::span<const uint8_t> manifest, const CsiIdentity &next);
 bool memberships_only_add_services(std::span<const uint8_t> previous, const CsiIdentity &old,
                                    std::span<const uint8_t> manifest, const CsiIdentity &next);
 std::vector<std::string> inherited_xml_differences(std::span<const uint8_t> manifest, const CsiIdentity &expected,

@@ -383,6 +383,11 @@ class Parser {
                         need(!rel.empty() && rel.find(u"..") == U16::npos, "unsupported relative namespace");
                         ns = current_ns() + u"\\" + rel;
                     }
+                } else if (word == u"deleteinstance") {
+                    need(arg.kind == Value::text && !arg.s.empty() &&
+                             std::find(rest.begin(), rest.end(), U16(u"nofail")) != rest.end(),
+                         "unsupported DeleteInstance pragma");
+                    out.deleted_instances.emplace_back(current_ns(), arg.s);
                 } else if (word == u"deleteclass") {
                     // DeleteClass(name, NOFAIL) removes a class if present (PolicMan.mfl,
                     // wmi-filter 8457). Only the no-op case is supported: the compiler
