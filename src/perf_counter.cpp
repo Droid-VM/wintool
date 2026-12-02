@@ -120,6 +120,8 @@ bool counter_block(xmlNode *set, PerfSet &s, bool user_mode, std::map<uint32_t, 
         {"perf_average_bulk", 0x40020500},        {"perf_average_base", 0x40030402},
         {"perf_average_timer", 0x30020400},       {"perf_counter_rawcount", 0x10000},
         {"perf_counter_rawcount_hex", 0},         {"perf_counter_large_delta", 0x400500},
+        // Hex display drops the decimal flag (HvStats 0x100 in the base image).
+        {"perf_counter_large_rawcount_hex", 0x100},
         {"perf_counter_large_rawcount", 0x10100}, {"perf_counter_100ns_queuelen_type", 0x550500},
         {"perf_sample_fraction", 0x20c20400},     {"perf_sample_base", 0x40030401},
         {"perf_100nsec_timer", 0x20510500},       {"perf_large_raw_fraction", 0x20020500},
@@ -131,6 +133,9 @@ bool counter_block(xmlNode *set, PerfSet &s, bool user_mode, std::map<uint32_t, 
     std::set<S> structs;
     std::map<uint32_t, uint32_t> counters;
     std::vector<std::pair<uint32_t, uint32_t>> bases;
+    // perf_elapsed_time names the counters holding its timestamp and frequency
+    // (system-counters ElapsedTime: perfTimeID 29, perfFreqID 28).
+    std::vector<uint32_t> clocks;
     for (auto n = xmlFirstElementChild(set); n; n = xmlNextElementSibling(n)) {
         if (tag(n, "structs") && attrs(n, {}) && structs.empty()) {
             for (auto t = xmlFirstElementChild(n); t; t = xmlNextElementSibling(t)) {
@@ -143,7 +148,8 @@ bool counter_block(xmlNode *set, PerfSet &s, bool user_mode, std::map<uint32_t, 
         }
         if (!tag(n, "counter") ||
             !attrs(n, {"description", "descriptionID", "id", "type", "nameID", "name", "symbol", "uri",
-                       "detailLevel", "field", "struct", "baseID", "defaultScale", "aggregate"}) ||
+                       "detailLevel", "field", "struct", "baseID", "defaultScale", "aggregate", "perfTimeID",
+                       "perfFreqID"}) ||
             !label(attr(n, "uri")) ||
             // PERF_AGGREGATE_*: undefined 0, sum 1, avg 2, min 3, max 4
             // (umpoext.dll's Power Meter counters in the installed block).
@@ -181,18 +187,20 @@ bool counter_block(xmlNode *set, PerfSet &s, bool user_mode, std::map<uint32_t, 
         }
         // Kernel providers may mark a counter by reference too (fvevol.sys).
         // A user-mode bulk average may be displayed as real (umpoext.dll).
-        // A user-mode counter of any type may be hidden (Hyper-V HvStats).
+        // A counter of any type may be hidden (Hyper-V HvStats; the kernel
+        // system-counters provider hides two large rawcounts).
         if (list && (user_mode ? (!(attributes & 1) &&
                                   attributes != 2 &&
                                   !(attributes == 8 && attr(n, "type") == "perf_average_bulk"))
                                : !((attributes == 9 && attr(n, "type") == "perf_average_bulk") ||
-                                   (attributes == 2 && attr(n, "type") == "perf_average_base") ||
+                                   attributes == 2 ||
                                    attributes == 1)))
             return false;
         auto type = types.find(attr(n, "type"));
-        uint32_t id, name, desc, base;
+        uint32_t id, name, desc, base, time, freq;
         if (type == types.end() || !number(n, "id", id) || !number(n, "nameID", name, true) ||
-            !number(n, "descriptionID", desc, true) || !number(n, "baseID", base, true))
+            !number(n, "descriptionID", desc, true) || !number(n, "baseID", base, true) ||
+            !number(n, "perfTimeID", time, true) || !number(n, "perfFreqID", freq, true))
             return false;
         if (implicit) {
             if (xmlHasProp(n, BAD_CAST "nameID") || xmlHasProp(n, BAD_CAST "descriptionID") ||
@@ -232,9 +240,15 @@ bool counter_block(xmlNode *set, PerfSet &s, bool user_mode, std::map<uint32_t, 
                                                                           : 0U;
         for (auto val : {id, type->second, attributes, 0U,
                          attr(n, "detailLevel") == "advanced" ? 200U : 100U, uint32_t(scale), name, desc,
-                         aggregation, base, UINT32_MAX, UINT32_MAX, UINT32_MAX, 0U})
+                         aggregation, base, time, freq, UINT32_MAX, 0U})
             dw(s.block, val);
+        for (auto clock : {time, freq})
+            if (clock != UINT32_MAX)
+                clocks.push_back(clock);
     }
+    for (auto clock : clocks)
+        if (!counters.contains(clock))
+            return false;
     for (auto [base, type] : bases)
         if (!counters.contains(base) || counters.at(base) != type)
             return false;
@@ -371,15 +385,23 @@ void verify_perf_provider(const HiveEdit &sw, const PerfProvider &p, bool live) 
     }
 }
 
+// A changed provider is registered again as a whole: the reference 1742 image
+// gives every set of the updated tcpip.sys provider a new range after the old
+// Last Counter, in declaration order, unchanged sets included (3c8cb362 moves
+// from 5488 to 11032 next to the new c962f5c8 and 9ec6d7ee). Its sets may gain
+// counters or change their texts (bthserv, vidperf), but none may disappear.
 void check_perf_expansion(const PerfProvider &before, const PerfProvider &after) {
     need(before.guid == after.guid && before.header == after.header && !before.sets.empty() &&
-             before.sets.size() < after.sets.size() && after.sets.size() <= 512 && after.exact_texts &&
-             !after.resource_texts.empty(),
-         "not an additive update to an existing provider");
-    for (size_t i = 0; i < before.sets.size(); i++)
-        need(before.sets[i].guid == after.sets[i].guid &&
-                 before.sets[i].declaration == after.sets[i].declaration,
-             "existing counter set changed or moved");
+             before.sets.size() <= after.sets.size() && after.sets.size() <= 512 && after.exact_texts &&
+             !after.resource_texts.empty() && before.declaration != after.declaration,
+         "not an update to an existing provider");
+    for (const auto &s : before.sets)
+        need(std::any_of(after.sets.begin(), after.sets.end(), [&](const auto &t) { return t.guid == s.guid; }),
+             "existing counter set removed");
+}
+
+static bool existed(const PerfProvider &p, const S &set) {
+    return std::any_of(p.sets.begin(), p.sets.end(), [&](const auto &s) { return s.guid == set; });
 }
 
 void register_perf_expansions(HiveEdit &sw, const HiveEdit &sys, const S &cs,
@@ -444,7 +466,7 @@ void register_perf_expansions(HiveEdit &sw, const HiveEdit &sys, const S &cs,
         need(planned.insert(p.guid).second, "duplicate provider expansion in transaction");
         for (size_t i = 0; i < p.sets.size(); ++i) {
             const auto &s = p.sets[i];
-            if (i >= change.before.sets.size())
+            if (!existed(change.before, s.guid))
                 need(all_sets.insert(s.guid).second, "new counter set already registered");
             need(!s.block.empty() && s.block.size() % 56 == 0, "malformed compiled counter set");
             last += 2 * (1 + s.block.size() / 56);
@@ -460,18 +482,18 @@ void register_perf_expansions(HiveEdit &sw, const HiveEdit &sys, const S &cs,
             auto count = uint32_t(s.block.size() / 56);
             uint32_t first = cursor + 2;
             cursor = first + 2 * count;
-            if (i >= change.before.sets.size()) {
+            if (!existed(change.before, s.guid)) {
                 need(!sw.has_key(path), "new performance key already exists");
                 sw.ensure(path);
                 need(same_file_security(sw.security(key), sw.security(path)),
                      "new counter set failed to inherit its provider security");
-                sw.set(path, "NameResource", reg_dword(s.name_id));
-                sw.set(path, "ExplainResource", reg_dword(s.description_id));
-                sw.set(path, "NeutralName", reg_string(s.name));
-                sw.set(path, "InstanceType", reg_dword(s.instance_type));
-                sw.set(path, "CounterCount", reg_dword(count));
-                sw.set(path, "CounterBlock", {3, s.block});
             }
+            sw.set(path, "NameResource", reg_dword(s.name_id));
+            sw.set(path, "ExplainResource", reg_dword(s.description_id));
+            sw.set(path, "NeutralName", reg_string(s.name));
+            sw.set(path, "InstanceType", reg_dword(s.instance_type));
+            sw.set(path, "CounterCount", reg_dword(count));
+            sw.set(path, "CounterBlock", {3, s.block});
             sw.set(path, "First Counter", reg_dword(first));
             sw.set(path, "Last Counter", reg_dword(cursor));
         }

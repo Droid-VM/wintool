@@ -1337,7 +1337,7 @@ bool ServicingDisk::member_projects_to(const std::string &component, const std::
         if (file.ends_with(".ini") && sub.ends_with("/0000")) {
             sub.resize(sub.size() - 5);
             perf_inf = simple(sub);
-        } else if (file.ends_with(".h"))
+        } else if (file.ends_with(".h") || file.ends_with(".hxx")) // ESENT: esentprf.hxx
             perf_inf = simple(sub);
     }
     const bool wow = (component.starts_with("arm64.x86_") || component.starts_with("x86_")) &&

@@ -254,10 +254,18 @@ bool same_profile_keys(std::span<const uint8_t> manifest, const CsiIdentity &own
                        const std::set<std::string> &keys);
 bool same_profile_declarations(std::span<const uint8_t> manifest,const CsiIdentity &owner,
                                const CbsComponent &updated);
-std::set<std::string> added_machine_keys(std::span<const uint8_t> previous,
-                                        std::span<const uint8_t> incoming,
-                                        const CsiIdentity &old,const CbsComponent &updated,
-                                        std::set<std::string> *new_defaults = nullptr); // "key\\name", lowercase
+// A changed machine registry declaration of an updated component: keys added
+// under HKLM\SOFTWARE or HKLM\SYSTEM, and values added, changed or dropped in
+// kept keys, whose security may change. The registry projection writes the new
+// declaration; dropped values (lowercase key -> value names) are removed.
+struct RegistryDeclarationUpdate {
+    std::set<std::string> added_keys;
+    std::map<std::string, std::set<std::string>> removed_values;
+};
+RegistryDeclarationUpdate registry_declaration_update(std::span<const uint8_t> previous,
+                                                      std::span<const uint8_t> incoming, const CsiIdentity &old,
+                                                      const CbsComponent &updated,
+                                                      std::set<std::string> *new_defaults);
 bool same_firewall_registration(std::span<const uint8_t> manifest, const CsiIdentity &expected,
                                 const FirewallRegistration &updated);
 std::vector<PerfProvider> registered_perf_declarations(std::span<const uint8_t> manifest);

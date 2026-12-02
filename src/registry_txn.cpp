@@ -170,6 +170,8 @@ struct RegistryTransaction::Impl {
     // Mutable defaults a component newly declares in a kept key ("key\\name",
     // lowercase): written when absent, unlike retained defaults.
     std::map<S, std::set<S>> new_registry_defaults;
+    // Values an updated component no longer declares, by component (lowercase key -> names).
+    std::map<S, std::map<S, std::set<S>>> retired_registry_values;
     struct SelectedDriverModel {
         std::set<S> hardware, strings;
     };
@@ -661,6 +663,24 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
     }
     if (install) {
         for (const auto &[kind, _] : c.staged_declarations) {
+            // An updated MSIL assembly whose directories (PowerShell LocalAccounts'
+            // module folder in System32) are declared as by its installed
+            // predecessor: that install created them, nothing new applies.
+            if (kind == "directories" && c.assembly.arch == "msil") {
+                auto prev = impl->previous_winners.find(c.identity);
+                need(prev != impl->previous_winners.end(), "new MSIL directory has no live installer");
+                CsiIdentity old = c.assembly;
+                old.version = prev->second;
+                const auto stem = old.store_name();
+                verify_registered_components(impl->state("COMPONENTS").edit,
+                                             [&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
+                                             dictionary);
+                auto manifest = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
+                if (manifest.size() >= 4 && !memcmp(manifest.data(), "DCM\1", 4))
+                    manifest = decode_manifest(dictionary, manifest);
+                need(same_staged_declarations(manifest, old, c), "changed MSIL directory declaration");
+                continue;
+            }
             if ((kind == "registryKeys" && c.inherited_xml.contains(kind)) ||
                 (kind == "mof" && !c.retained_mofs.empty()) ||
                 (kind == "networkComponents" && c.inherited_xml.contains(kind) &&
@@ -948,7 +968,17 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             }
             continue;
         }
-        external.emplace(name, registered_module(name, dest, c.wow_setup_launchers.contains(name)));
+        // A WOW sysprep module may exist only natively (IPv4IPv6CoexistenceMigration's
+        // iphlpsvc.dll): the action file keeps $(runtime.system32) unexpanded, as in
+        // the reference 1742 image, and the native sysprep loads the native module.
+        const bool wow = c.wow_setup_launchers.contains(name);
+        try {
+            external.emplace(name, registered_module(name, dest, wow));
+        } catch (const std::runtime_error &) {
+            if (!wow)
+                throw;
+            external.emplace(name, registered_module(name, dest, false));
+        }
     }
     for (const auto &[name, exports] : c.external_setup_exports) {
         if (!install && !external.contains(name))
@@ -964,13 +994,16 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
              "external Setup callback has the wrong resource location");
         verify_setup_exports(external.at(name), exports, c.assembly.arch == "arm64.x86");
     }
+    // A new family's migration rules (migXml) are read by Setup from the stored
+    // manifest when it upgrades the OS; offline servicing registers nothing for
+    // them (pcrpf 9278, the endpoint security policy 9457).
     // A new component whose only inherited declaration is its category
     // membership (Content-Filter-genpix, absent from the base): a membership has
     // no store binding of its own (see the category checks below), so there is
     // nothing to inherit or to install beyond the component itself.
     const bool new_membership_only = [&] {
         if (c.inherited_xml.size() != 1 || !c.inherited_xml.contains("memberships") || c.os_loader_group ||
-            c.inherited_migration || c.inherited_directories || c.language_pack || !c.tasks.empty() ||
+            c.inherited_directories || c.language_pack || !c.tasks.empty() ||
             !c.resource_aliases.empty() || c.mui_cache || !c.classic_counter_inis.empty() ||
             !c.retained_counter_inis.empty() || !c.profile_actions.empty() || !c.retained_profile_keys.empty() ||
             !c.firewall.rules.empty() || !c.firewall.authenticated_execute_url.empty() || deferred ||
@@ -983,7 +1016,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
     // whose only registration is its scheduled tasks: offline CBS registers
     // them in TaskCache, which the Microsoft-serviced image shows.
     const bool new_tasks_only = [&] {
-        if (c.tasks.empty() || !c.inherited_xml.empty() || c.os_loader_group || c.inherited_migration ||
+        if (c.tasks.empty() || !c.inherited_xml.empty() || c.os_loader_group ||
             c.inherited_directories || c.language_pack || !c.resource_aliases.empty() || c.mui_cache ||
             !c.classic_counter_inis.empty() || !c.retained_counter_inis.empty() || !c.profile_actions.empty() ||
             !c.retained_profile_keys.empty() || !c.firewall.rules.empty() ||
@@ -1015,7 +1048,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         // Whether nothing but the given kinds would have to be inherited.
         auto only = [&](bool language_pack, bool aliases, bool directories = false) {
             return (language_pack || !c.language_pack) && (aliases || c.resource_aliases.empty()) &&
-                   !c.os_loader_group && !c.inherited_migration && (directories || !c.inherited_directories) &&
+                   !c.os_loader_group && (directories || !c.inherited_directories) &&
                    c.inherited_xml.empty() && c.tasks.empty() && !c.mui_cache && c.classic_counter_inis.empty() &&
                    c.retained_counter_inis.empty() && c.profile_actions.empty() && c.retained_profile_keys.empty() &&
                    c.firewall.rules.empty() && c.firewall.authenticated_execute_url.empty() && !deferred;
@@ -1028,7 +1061,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         // A new component's implicit directories are created from its declaration
         // (AudioDiagnostic 7019: the Audio diagnostics folder).
         const bool directories_only = c.inherited_directories && only(false, false, true);
-        return !install || policy_only || aliases_only || directories_only;
+        const bool migration_only = c.inherited_migration && only(false, false);
+        return !install || policy_only || aliases_only || directories_only || migration_only;
     }();
     if (!new_membership_only && !new_tasks_only && !nothing_to_inherit &&
         (c.os_loader_group || c.inherited_migration || c.inherited_directories || c.language_pack ||
@@ -1273,7 +1307,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                     return data;
                 };
                 // The symbol header need not share the INI's name (rasctrs.ini
-                // uses rasctrnm.h): take the one header owned next to the INI
+                // uses rasctrnm.h; ESENT uses esentprf.hxx): take the one header owned next to the INI
                 // directory; the parser checks it is the INI's symbolfile.
                 S hdr;
                 if (auto f = c.files.find(ini); f != c.files.end()) {
@@ -1281,7 +1315,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                     need(dir.ends_with("\\0000\\"), "counter INI has wrong destination");
                     dir.resize(dir.size() - 5);
                     for (const auto &[leaf, file] : c.files)
-                        if (leaf.ends_with(".h") && folded(file.destination) == dir) {
+                        if ((leaf.ends_with(".h") || leaf.ends_with(".hxx")) && folded(file.destination) == dir) {
                             need(hdr.empty(), "ambiguous owned counter header");
                             hdr = leaf;
                         }
@@ -1769,40 +1803,59 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 // The ordinary CSI projection installs the signed loose .mui.
             }
         }
-        if (c.inherited_directories)
+        // A staged component's directories are created from its declaration when
+        // it is enabled (IIS WebEngine 9457 secures inetpub\temp).
+        if (c.inherited_directories && install)
             need(same_directory_declarations(xml, old, *c.inherited_directories),
                  "new directory or changed implicit directory policy");
         if (!c.inherited_xml.empty() && !same_inherited_xml(xml, old, c)) {
             auto current = c.stored_manifest;
             if (current.size() >= 4 && !memcmp(current.data(), "DCM\1", 4))
                 current = decode_manifest(dictionary, current);
-            if (install && c.inherited_xml.contains("registryKeys") && c.event_providers.empty()) {
-                for (const auto &key : added_machine_keys(xml, current, old, c, &impl->new_registry_defaults[c.identity])) {
+            const auto differences = inherited_xml_differences(xml, old, c);
+            // With its registry: migration rules, changed service settings (or
+            // added services) the service installer writes, and descriptor
+            // definitions for its keys (checked in registry_declaration_update).
+            auto alongside = [&](const S &n) {
+                return n == "registryKeys" || n == "migration" || n == "trustInfo" ||
+                       (n == "memberships" && (memberships_only_change_service_settings(xml, old, current, c.assembly) ||
+                                               memberships_only_add_services(xml, old, current, c.assembly)));
+            };
+            if (install && c.inherited_xml.contains("registryKeys") &&
+                std::find(differences.begin(), differences.end(), "registryKeys") != differences.end() &&
+                std::all_of(differences.begin(), differences.end(), alongside)) {
+                // Upgrade migration rules (migXml) are read by Setup when it
+                // upgrades the OS, never by offline servicing (win32k-settings
+                // 7309 adds a pattern). The registry projection writes the new
+                // declaration; dropped values are retired with it.
+                auto update = registry_declaration_update(xml, current, old, c, &impl->new_registry_defaults[c.identity]);
+                for (const auto &key : update.added_keys) {
+                    if (key.starts_with("hkey_local_machine\\system\\currentcontrolset"))
+                        impl->select_control();
                     auto target = machine_key_view(key, impl->control, c.assembly.arch);
-                    need(target.hive == "SOFTWARE" && !impl->state("SOFTWARE").edit.has_key(target.key),
-                         "new machine key already exists on the target");
                     auto pos = target.key.rfind('\\');
-                    need(pos != S::npos &&
-                             impl->state("SOFTWARE").edit.has_key(target.key.substr(0, pos)),
+                    need((target.hive == "SOFTWARE" || target.hive == "SYSTEM") && pos != S::npos &&
+                             impl->state(target.hive).edit.has_key(target.key.substr(0, pos)),
                          "new machine key has no registered parent");
                 }
+                impl->retired_registry_values[c.identity] = std::move(update.removed_values);
             } else if (std::any_of(c.event_providers.begin(), c.event_providers.end(),
                             [](const auto &p) { return !p.control_guid.empty(); })) {
                 publisher_changes = changed_controlled_publishers(xml, current, old, c);
-            } else if (install && inherited_xml_differences(xml, old, c) == std::vector<S>{"memberships"} &&
+            } else if (install && differences == std::vector<S>{"memberships"} &&
                        (memberships_only_add_services(xml, old, current, c.assembly) ||
                         memberships_only_change_service_settings(xml, old, current, c.assembly))) {
                 // Only new services or service groups were added, or only a
                 // service's type or triggers changed (StorSvc, WPDBusEnum); the
                 // service installer creates them from the signed declaration.
-            } else if (inherited_xml_differences(xml, old, c) == std::vector<S>{"localization"} &&
+            } else if (differences == std::vector<S>{"localization"} &&
                        only_unreferenced_strings_added(xml, current, old, c)) {
                 // Only localized strings that nothing references were added
                 // (SPP-Event's grace timer texts): nothing to register.
             } else {
                 if (!(install && c.event_message_table && !c.event_providers.empty())) {
                     S which;
-                    for (const auto &n : inherited_xml_differences(xml, old, c))
+                    for (const auto &n : differences)
                         which += (which.empty() ? "" : ", ") + n;
                     throw std::runtime_error("changed inherited declaration: " + which);
                 }
@@ -2072,18 +2125,23 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 check_perf_expansion(*prior, p);
                 verify_perf_provider(sw, *prior, true);
                 const S leaf = folded(p.module.substr(p.module.rfind('\\') + 1));
-                need(c.files.contains(leaf), "expanded Perflib provider must own its resource module");
-                auto &texts = impl->pending_perf_texts[{c.identity, leaf}];
+                // A provider may name another component's module (vidperf: vid.dll;
+                // HvHostSvcStats: HvHostSvc.dll). Its English strings are checked when a
+                // native package of this transaction writes it, else in the installed copy.
+                const bool owned = c.files.contains(leaf);
+                need(!leaf.empty() && (owned || leaf.find_first_of("\\/") == S::npos), "invalid Perflib resource module");
+                auto &texts = impl->pending_perf_texts[{owned ? c.identity : S("*"), leaf}];
                 for (const auto &[id, text] : p.resource_texts) {
                     auto [i, added] = texts.emplace(id, text);
                     need(added || i->second == text, "contradictory performance string ID");
                 }
-                localized_modules(
-                    leaf,
-                    [&](const Bytes &image, uint32_t lcid) {
-                        verify_perf_strings(image, lcid, p.resource_texts, lcid == 1033);
-                    },
-                    leaf.ends_with(".sys"));
+                if (owned)
+                    localized_modules(
+                        leaf,
+                        [&](const Bytes &image, uint32_t lcid) {
+                            verify_perf_strings(image, lcid, p.resource_texts, lcid == 1033);
+                        },
+                        leaf.ends_with(".sys"));
                 impl->perf_expansions.push_back({*prior, p});
             }
         } else
@@ -2431,9 +2489,20 @@ void RegistryTransaction::verify_event_module(const S &component, const S &filen
                                               std::span<const uint8_t> file) {
     auto perf = impl->pending_perf_texts.find({component, folded(filename)});
     if (perf != impl->pending_perf_texts.end()) {
-        verify_perf_strings(file, 1033, perf->second, true);
+        // A MUI-only module (bthserv.dll) keeps its strings in the localized
+        // satellites, which were checked when the provider was staged.
+        if (has_string_table(file))
+            verify_perf_strings(file, 1033, perf->second, true);
         impl->pending_perf_texts.erase(perf);
     }
+    // A provider of another component names this native module.
+    if (component.starts_with("arm64_"))
+        if (auto foreign = impl->pending_perf_texts.find({"*", folded(filename)});
+            foreign != impl->pending_perf_texts.end()) {
+            if (has_string_table(file))
+                verify_perf_strings(file, 1033, foreign->second, true);
+            impl->pending_perf_texts.erase(foreign);
+        }
     auto setup = impl->setup_exports.find({component, folded(filename)});
     if (setup != impl->setup_exports.end()) {
         verify_setup_exports(file, setup->second, component.starts_with("arm64.x86_"));
@@ -4052,6 +4121,27 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
     need(c.assembly.arch == "arm64" || c.assembly.arch == "amd64" || c.assembly.arch == "x86" ||
              c.assembly.arch == "arm64.x86" || c.assembly.arch == "wow64" || c.assembly.arch == "neutral",
          "registry view needs WOW64 redirection");
+    // Values this version no longer declares in a kept key go. A key another
+    // family also declares keeps them: CSI removes a value only with its last
+    // owner (win32k-settings 7309 drops remote_app_windowing_apis' values,
+    // which another family declares).
+    // The key itself stays declared.
+    if (auto retired = impl->retired_registry_values.find(c.identity); retired != impl->retired_registry_values.end()) {
+        const auto own = store_family(c.identity);
+        for (const auto &[key, names] : retired->second) {
+            if (declared)
+                if (auto other = declared->find(key); other != declared->end() &&
+                    !std::all_of(other->second.begin(), other->second.end(),
+                                 [&](const S &f) { return f == own; }))
+                    continue; // another owner may declare the values (LimitedAccessFeatures)
+            if (key.starts_with("hkey_local_machine\\system\\currentcontrolset"))
+                impl->select_control();
+            auto t = machine_key_view(key, impl->control, c.assembly.arch);
+            auto &e = impl->state(t.hive).edit;
+            for (const auto &n : names)
+                e.retire_value(t.key, n, true);
+        }
+    }
     for (const auto &a : c.registry) {
         if (foreign.contains(folded(a.name)))
             continue;
@@ -5183,6 +5273,20 @@ Json::Value RegistryTransaction::commit() {
     need(impl->pending_templates.empty() && impl->pending_messages.empty() && impl->pending_publishers.empty() &&
              impl->prior_event_messages.empty() && impl->setup_exports.empty() && impl->retained_shared_imports.empty(),
          "unverified compiled event bindings");
+    // Another component's module that no package of this transaction wrote:
+    // the installed copy carries the strings.
+    for (auto it = impl->pending_perf_texts.begin(); it != impl->pending_perf_texts.end();) {
+        if (it->first.first != "*") {
+            ++it;
+            continue;
+        }
+        const auto &leaf = it->first.second;
+        auto image = impl->disk.read((leaf.ends_with(".sys") ? "/Windows/System32/drivers/" : "/Windows/System32/") + leaf,
+                                     128U << 20);
+        if (has_string_table(image))
+            verify_perf_strings(image, 1033, it->second, true);
+        it = impl->pending_perf_texts.erase(it);
+    }
     need(impl->pending_perf_texts.empty(), "unverified Perflib string resources");
     if (!impl->perf_expansions.empty()) {
         impl->select_control();

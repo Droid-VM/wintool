@@ -102,7 +102,11 @@ std::array<uint8_t, 32> task_hash(xmlNode *task, uint32_t &trigger_crc) {
     need(xmlReconciliateNs(doc.get(), root) >= 0, "invalid task namespace");
     size_t remaining = 4096;
     remove_layout(root, 0, remaining);
-    if (auto trigger = one(one(root, "Triggers", false), "EventTrigger", false)) {
+    // Every event trigger (ClipRenew's EnableLicenseAcquisition has two).
+    for (auto trigger = xmlFirstElementChild(one(root, "Triggers", false)); trigger;
+         trigger = xmlNextElementSibling(trigger)) {
+        if (!is(trigger, "EventTrigger"))
+            continue;
         // Task Scheduler escapes quotes in the subscription's XML text as
         // well as angle brackets. libxml normally leaves text quotes literal.
         auto node = one(trigger, "Subscription");
@@ -826,6 +830,25 @@ RegisteredTask canonical_task(xmlNode *n) {
                 a.module = path.substr(defender.size());
                 t.module_dir = "$(runtime.programFiles)\\Windows Defender\\";
             }
+            // A program under ProgramData (Sense's InstallSenseClient task runs
+            // ...\Windows Defender Advanced Threat Protection\Task\SenseTask.exe,
+            // which Sense installs later): its folder is recorded, not resolved.
+            if (constexpr std::string_view data = "%programdata%\\"; a.module.empty() && path.starts_with(data)) {
+                auto rest = a.command.substr(data.size());
+                auto slash = rest.rfind('\\');
+                need(slash != S::npos && rest.size() <= 260, "invalid ProgramData task program");
+                for (size_t p = 0; p < slash;) {
+                    auto q = std::min(rest.find('\\', p), slash);
+                    auto seg = rest.substr(p, q - p);
+                    need(!seg.empty() && seg != "." && seg != ".." && seg.front() != ' ' && seg.back() != ' ' &&
+                             seg.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 -_.") ==
+                                 S::npos,
+                         "invalid ProgramData task program");
+                    p = q + 1;
+                }
+                a.module = path.substr(data.size() + slash + 1);
+                t.module_dir = "$(runtime.programData)\\" + rest.substr(0, slash) + "\\";
+            }
             need(name(a.module) && a.module.ends_with(".exe"),
                  "task command is not a direct System32 executable");
             return a;
@@ -1224,6 +1247,7 @@ void encode_trigger(xmlNode *x, JobBlob &o) {
                            : k == "IdleTrigger"           ? 0xeeee
                            : k == "WnfStateChangeTrigger" ? 0x6666
                            : k == "RegistrationTrigger"   ? 0x8888
+                           : k == "EventTrigger"          ? 0xcccc
                            : schedule                     ? 0xdddd
                                                           : 0;
     need(magic && is(x, k.c_str()), "unmodelled task trigger");
@@ -1287,13 +1311,30 @@ void encode_trigger(xmlNode *x, JobBlob &o) {
     o.u32(seconds_or(x, "ExecutionTimeLimit", UINT32_MAX), 0);
     o.u32(interval, 0);
     o.u32(span, 0);
-    o.u32(0, 0);
+    // The repetition duration again (every trigger kind in the reference
+    // TaskCache; UserTask's event trigger: 14400, 14400).
+    o.u32(span, 0);
     o.u8(stop ? 1 : 0, 3);
     o.u8(enabled ? 1 : 0, 15);
     trigger_id(x, o);
     if (k == "LogonTrigger") {
         need(!one(x, "UserId", false), "unmodelled logon trigger user");
         o.u8(1);
+    } else if (k == "EventTrigger") {
+        // The query as written (one line), by its length in UTF-16 units and
+        // without a terminator, then 24 zero bytes (no value queries), as in the
+        // reference TaskCache (BfeOnServiceStartTypeChange: 211 units).
+        need(!one(x, "ValueQueries", false) && !start && !end, // ConvertLogEntries: 8 bytes more
+             "unmodelled event trigger value queries or boundaries");
+        auto query = value(x, "Subscription");
+        need(!query.empty() && query.size() <= 32768 && query.find_first_of("\r\n\t") == S::npos,
+             "unmodelled event trigger subscription");
+        auto text = reg_utf16(query);
+        text.resize(text.size() - 2);
+        o.u32(uint32_t(text.size() / 2));
+        o.bytes(text);
+        o.align();
+        o.zero(24);
     } else if (k == "WnfStateChangeTrigger") {
         auto state = optional_value(x, "StateName");
         need(state && state->size() == 16, "invalid WNF state name");
@@ -1574,7 +1615,12 @@ std::string write_task_registration(HiveEdit &h, const RegisteredTask &t) {
     // is machine-specific, so a new folder takes the one most of its siblings have.
     for (S missing = folder; !h.has_key(missing);) {
         S parent = missing.substr(0, missing.rfind('\\'));
-        need(parent.size() > tree.size() - t.uri.size() && h.has_key(parent), "task folder is not registered");
+        need(parent.size() > tree.size() - t.uri.size(), "task folder is not registered");
+        // Outer folders first (WindowsAI 9278: \Microsoft\Windows\WindowsAI\Settings).
+        if (!h.has_key(parent)) {
+            missing = parent;
+            continue;
+        }
         std::map<std::vector<uint8_t>, unsigned> shared;
         unsigned folders = 0;
         for (const auto &sibling : h.children(parent)) {

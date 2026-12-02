@@ -2165,7 +2165,6 @@ std::optional<MuiCachePolicy> mui_cache_policy(xmlNode *root, const CsiIdentity 
         return {};
     MuiCachePolicy policy;
     policy.marker = installer != nullptr;
-    std::set<unsigned> sequences;
     for (auto file = xmlFirstElementChild(root); file; file = xmlNextElementSibling(file)) {
         if (!is(file, asm3, "file"))
             continue;
@@ -2174,19 +2173,28 @@ std::optional<MuiCachePolicy> mui_cache_policy(xmlNode *root, const CsiIdentity 
             continue;
         auto name = lower(attr(file, "name")), seq = attr(action, "sequence");
         unsigned order = 0; // An ordinary cached MUI has no boot ordering.
+        // Several files may share a boot sequence (CertEnroll.dll.mui and
+        // CertEnrollCtrl.exe.mui 9278: 7).
         if (!only_attrs(action, {"cached"})) {
             auto [end, ec] = std::from_chars(seq.data(), seq.data() + seq.size(), order);
             if (!only_attrs(action, {"affinity", "cached", "sequence"}) ||
                 attr(action, "affinity") != "boot" || ec != std::errc{} ||
-                end != seq.data() + seq.size() || !order || order > 65535 ||
-                !sequences.insert(order).second)
+                end != seq.data() + seq.size() || !order || order > 65535)
                 return {};
         }
         const S dir = lower(attr(file, "destinationPath"));
         const S localized = lang + "\\";
         // System32\<lang>\, or \Windows\<lang>\ for a Windows-directory
         // program (hh.exe.mui).
-        const bool system = dir == "$(runtime.system32)\\" + localized || dir == "$(runtime.windows)\\" + localized;
+        // A System32 subdirectory too (Com for comrepl.exe.mui).
+        const bool system = dir == "$(runtime.system32)\\" + localized || dir == "$(runtime.windows)\\" + localized ||
+                            [&] {
+                                constexpr std::string_view root = "$(runtime.system32)\\";
+                                if (!dir.starts_with(root) || !dir.ends_with("\\" + localized))
+                                    return false;
+                                auto sub = dir.substr(root.size(), dir.size() - root.size() - localized.size() - 1);
+                                return service_name(sub);
+                            }();
         const bool driver = id.arch == "arm64" && name.ends_with(".sys.mui") &&
                             (dir == "$(runtime.system32)\\drivers\\" + localized ||
                              dir == "$(runtime.drivers)\\" + localized);
@@ -2484,92 +2492,160 @@ bool same_driver_resource_keys(std::span<const uint8_t> prior, std::span<const u
     auto a = contracts(prior, old), b = contracts(next, updated);
     return a.size() == keys.size() && a == b;
 }
-std::set<S> added_machine_keys(std::span<const uint8_t> previous, std::span<const uint8_t> incoming,
-                               const CsiIdentity &old, const CbsComponent &updated, std::set<S> *new_defaults) {
+RegistryDeclarationUpdate registry_declaration_update(std::span<const uint8_t> previous,
+                                                      std::span<const uint8_t> incoming, const CsiIdentity &old,
+                                                      const CbsComponent &updated, std::set<S> *new_defaults) {
     auto a = document(previous, true), b = document(incoming, true);
     auto prior = xmlDocGetRootElement(a.get()), next = xmlDocGetRootElement(b.get());
     need(reference_identity(unique(prior, asm3, "assemblyIdentity")).store_name() == old.store_name() &&
-             reference_identity(unique(next, asm3, "assemblyIdentity")).store_name() ==
-                 updated.identity &&
+             reference_identity(unique(next, asm3, "assemblyIdentity")).store_name() == updated.identity &&
              old.family_name() == updated.assembly.family_name() && updated.assembly.arch == "arm64" &&
-             updated.inherited_xml.contains("registryKeys"),
+             updated.inherited_xml.contains("registryKeys") && new_defaults,
          "wrong registry declaration family");
-    auto old_group = unique(prior, asm3, "registryKeys"), new_group = unique(next, asm3, "registryKeys");
-    std::set<S> original, seen, added;
-    std::map<S, std::set<S>> old_values;
-    size_t added_defaults = 0;
-    for (auto k = xmlFirstElementChild(old_group); k; k = xmlNextElementSibling(k)) {
-        need(is(k, asm3, "registryKey") && original.insert(lower(attr(k, "keyName"))).second,
-             "ambiguous previous registry key");
-        auto &names = old_values[lower(attr(k, "keyName"))];
-        for (auto v = xmlFirstElementChild(k); v; v = xmlNextElementSibling(v))
+    auto machine = [](const S &key) {
+        return (key.starts_with("hkey_local_machine\\software\\") ||
+                key.starts_with("hkey_local_machine\\system\\")) &&
+               key.find("$(") == S::npos && key.find("\\\\") == S::npos && !key.ends_with('\\');
+    };
+    // A literal value: what the projection writes (mutable: only when absent).
+    auto literal = [](xmlNode *v) {
+        auto type = attr(v, "valueType");
+        return is(v, asm3, "registryValue") && !xmlChildElementCount(v) &&
+               only_attrs(v, {"name", "valueType", "value", "mutable"}) && xmlHasProp(v, BAD_CAST "value") &&
+               (!xmlHasProp(v, BAD_CAST "mutable") || attr(v, "mutable") == "true") &&
+               attr(v, "value").find("$(") == S::npos &&
+               (type == "REG_SZ" || type == "REG_DWORD" || type == "REG_QWORD" || type == "REG_BINARY");
+    };
+    struct Parts {
+        std::map<S, xmlNode *> values;
+        S descriptor;
+        std::vector<std::array<uint8_t, 32>> other;
+    };
+    auto parts = [&](xmlNode *k, const CsiIdentity &id) {
+        Parts p;
+        for (auto v = xmlFirstElementChild(k); v; v = xmlNextElementSibling(v)) {
             if (is(v, asm3, "registryValue"))
-                names.insert(lower(attr(v, "name")));
-    }
-    for (auto k = xmlFirstElementChild(new_group); k;) {
-        auto after = xmlNextElementSibling(k);
+                need(p.values.emplace(lower(attr(v, "name")), v).second, "ambiguous registry value");
+            else if (is(v, asm3, "securityDescriptor") && only_attrs(v, {"name"}) && !xmlChildElementCount(v) &&
+                     p.descriptor.empty())
+                p.descriptor = attr(v, "name");
+            else
+                p.other.push_back(alias_hash(v, id));
+        }
+        return p;
+    };
+    std::map<S, xmlNode *> before;
+    for (auto k = xmlFirstElementChild(unique(prior, asm3, "registryKeys")); k; k = xmlNextElementSibling(k))
+        need(is(k, asm3, "registryKey") && before.emplace(lower(attr(k, "keyName")), k).second,
+             "ambiguous previous registry key");
+    RegistryDeclarationUpdate out;
+    std::set<S> seen;
+    bool changed = false;
+    for (auto k = xmlFirstElementChild(unique(next, asm3, "registryKeys")); k; k = xmlNextElementSibling(k)) {
         auto key = lower(attr(k, "keyName"));
-        need(is(k, asm3, "registryKey") && seen.insert(key).second, "ambiguous incoming registry key");
-        if (!original.contains(key)) {
-            need(only_attrs(k, {"keyName"}) && key.starts_with("hkey_local_machine\\software\\") &&
-                     key.find("$(") == S::npos && key.find("\\\\") == S::npos && !key.ends_with('\\') &&
-                     added.size() < 256,
-                 "unsupported added machine registry key");
-            std::set<S> values;
-            S desc;
-            for (auto v = xmlFirstElementChild(k); v; v = xmlNextElementSibling(v)) {
-                if (is(v, asm3, "securityDescriptor") && only_attrs(v, {"name"}) &&
-                    !xmlChildElementCount(v) && desc.empty()) {
-                    desc = attr(v, "name");
-                    need(updated.file_sddl.contains(desc), "unbound added registry security");
-                    continue;
-                }
-                auto type = attr(v, "valueType");
-                need(is(v, asm3, "registryValue") && !xmlChildElementCount(v) &&
-                         only_attrs(v, {"name", "valueType", "value"}) &&
-                         xmlHasProp(v, BAD_CAST "value") && attr(v, "value").find("$(") == S::npos &&
-                         (type == "REG_SZ" || type == "REG_DWORD" || type == "REG_BINARY") &&
-                         values.insert(lower(attr(v, "name"))).second && values.size() <= 256,
-                     "new registry key is not a literal declaration");
+        need(is(k, asm3, "registryKey") && seen.insert(key).second && seen.size() <= 8192,
+             "ambiguous incoming registry key");
+        auto was = before.find(key);
+        if (was != before.end() && alias_hash(was->second, old) == alias_hash(k, updated.assembly))
+            continue;
+        changed = true;
+        need(only_attrs(k, {"keyName"}) && machine(key) &&
+                 (was == before.end() || only_attrs(was->second, {"keyName"})),
+             "unsupported changed machine registry key");
+        auto now = parts(k, updated.assembly);
+        need(now.descriptor.empty() || updated.file_sddl.contains(now.descriptor), "unbound registry key security");
+        auto fresh = [&](const S &name) {
+            if (attr(now.values.at(name), "mutable") == "true")
+                new_defaults->insert(key + "\\" + name);
+        };
+        if (was == before.end()) {
+            // A new key (win32k-settings LimitedAccessFeatures, TPM ProvisionInfo).
+            need(now.other.empty() && now.values.size() <= 256, "new registry key is not a literal declaration");
+            for (const auto &[name, v] : now.values) {
+                need(literal(v), "new registry key is not a literal declaration");
+                fresh(name);
             }
-            need(!values.empty() && !desc.empty(), "empty or unprotected added registry key");
-            added.insert(key);
-            xmlUnlinkNode(k);
-            xmlFreeNode(k);
-        } else {
-            // A new default value in a kept key (mutable="true": written only
-            // when absent, as PreventNetworkSearch in Device Metadata is in the
-            // Microsoft-serviced image). The rest of the key must not change.
-            for (auto v = xmlFirstElementChild(k); v;) {
-                auto next_value = xmlNextElementSibling(v);
-                auto type = attr(v, "valueType");
-                if (is(v, asm3, "registryValue") && attr(v, "mutable") == "true" &&
-                    only_attrs(v, {"name", "valueType", "value", "mutable"}) && !xmlChildElementCount(v) &&
-                    !old_values[key].contains(lower(attr(v, "name"))) && attr(v, "value").find("$(") == S::npos &&
-                    (type == "REG_SZ" || type == "REG_DWORD") && key.starts_with("hkey_local_machine\\software\\")) {
-                    if (new_defaults)
-                        new_defaults->insert(key + "\\" + lower(attr(v, "name")));
-                    xmlUnlinkNode(v);
-                    xmlFreeNode(v);
-                    ++added_defaults;
-                }
-                v = next_value;
+            out.added_keys.insert(key);
+            continue;
+        }
+        auto then = parts(was->second, old);
+        // Only values and the key's descriptor may change.
+        // A dropped descriptor leaves the key's security as it is (win32k-settings
+        // 7309: remote_app_windowing_apis).
+        need(now.other == then.other,
+             "registry key declaration changed beyond its values and security");
+        for (const auto &[name, v] : now.values) {
+            auto o = then.values.find(name);
+            if (o == then.values.end()) {
+                need(literal(v), "added registry value is not a literal declaration");
+                fresh(name);
+            } else if (alias_hash(o->second, old) != alias_hash(v, updated.assembly)) {
+                // A changed mutable default keeps the machine's value; a fixed
+                // value is rewritten. Neither may switch between the two.
+                need(literal(v) && literal(o->second) && attr(v, "mutable") == attr(o->second, "mutable") &&
+                         attr(v, "valueType") == attr(o->second, "valueType"),
+                     "changed registry value is not a literal declaration");
             }
         }
-        k = after;
+        for (const auto &[name, v] : then.values)
+            if (!now.values.contains(name)) {
+                // win32k-settings 7309 declares remote_app_windowing_apis
+                // without its default and FlagIndex values.
+                need(literal(v) && attr(v, "mutable").empty(), "dropped registry value is not a fixed value");
+                out.removed_values[key].insert(name);
+            }
     }
-    need(!added.empty() || added_defaults, "registered machine key changed without adding a key");
-    // Strip only the new keys. Everything else that the old component kept
-    // must match, including shared/default values and the security definitions.
-    for (const auto &[name, _] : updated.inherited_xml) {
-        auto x = unique(prior, asm3, name.c_str(), false), y = unique(next, asm3, name.c_str(), false);
-        need(x && y && alias_hash(x, old) == alias_hash(y, updated.assembly),
-             "old CSI declaration differs beyond added registry keys");
+    for (const auto &[key, _] : before)
+        changed |= !seen.contains(key); // dropped keys: retired with the old owner's values
+    // Security descriptor definitions may change for registry keys only (DNSCache
+    // 9457 tightens its ZTDNS key and adds one for its Performance key): the
+    // projection applies them to the keys. The rest of trustInfo is unchanged.
+    auto trust = [&](xmlNode *root, const CsiIdentity &id, std::map<S, S> &defs) {
+        std::optional<std::array<uint8_t, 32>> hash;
+        auto t = unique(root, asm3, "trustInfo", false);
+        if (!t)
+            return hash;
+        auto copy = xmlCopyNode(t, 1);
+        need(copy, "out of memory");
+        std::vector<xmlNode *> todo{copy}, found;
+        while (!todo.empty()) {
+            auto n = todo.back();
+            todo.pop_back();
+            for (auto c = xmlFirstElementChild(n); c; c = xmlNextElementSibling(c))
+                todo.push_back(c);
+            if (is(n, asm3, "securityDescriptorDefinition"))
+                found.push_back(n);
+        }
+        for (auto n : found) {
+            need(defs.emplace(attr(n, "name"), attr(n, "sddl") + "|" + attr(n, "operationHint")).second,
+                 "ambiguous security descriptor definition");
+            xmlUnlinkNode(n);
+            xmlFreeNode(n);
+        }
+        hash = trust_hash(copy, id);
+        xmlFreeNode(copy);
+        return hash;
+    };
+    std::map<S, S> defs_before, defs_after;
+    need(trust(prior, old, defs_before) == trust(next, updated.assembly, defs_after),
+         "trust information changed beyond security descriptor definitions");
+    std::set<S> redefined;
+    for (const auto &[name, sddl] : defs_after)
+        if (auto o = defs_before.find(name); o == defs_before.end() || o->second != sddl)
+            redefined.insert(name);
+    if (!redefined.empty()) {
+        std::vector<xmlNode *> todo{next};
+        while (!todo.empty()) {
+            auto n = todo.back();
+            todo.pop_back();
+            for (auto c = xmlFirstElementChild(n); c; c = xmlNextElementSibling(c))
+                todo.push_back(c);
+            if (is(n, asm3, "securityDescriptor") && redefined.contains(attr(n, "name")))
+                need(is(n->parent, asm3, "registryKey"), "changed security descriptor is not a registry key's");
+        }
     }
-    auto x = unique(prior, asm3, "trustInfo", false), y = unique(next, asm3, "trustInfo", false);
-    need(x && y && alias_hash(x, old) == alias_hash(y, updated.assembly),
-         "registry security authorization changed");
-    return added;
+    need(changed, "registry declaration unchanged");
+    return out;
 }
 // A WCM configuration schema without its setting defaults. A changed default
 // does not rewrite the value already in the registry (SecureBoot
@@ -2647,6 +2723,12 @@ bool memberships_only_change_service_settings(std::span<const uint8_t> previous,
                 if (is(n, asm3, "serviceData") && xmlHasProp(n, BAD_CAST "type")) {
                     types->push_back(attr(n, "name") + "=" + attr(n, "type"));
                     xmlUnsetProp(n, BAD_CAST "type");
+                }
+                // The service installer writes RequiredPrivileges (DNSCache 9457 adds
+                // SeImpersonatePrivilege).
+                if (is(n, asm3, "serviceData") && xmlHasProp(n, BAD_CAST "requiredPrivileges")) {
+                    types->push_back(attr(n, "name") + " privileges " + attr(n, "requiredPrivileges"));
+                    xmlUnsetProp(n, BAD_CAST "requiredPrivileges");
                 }
             }
         }
@@ -4782,10 +4864,11 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                 continue;
         }
         // A win32 Fusion binding in an asm.v1 manifest (IsolationAutomation ->
-        // IsolationAutomation.ProxyStub, language "*", only cmiv2:discoverable):
+        // IsolationAutomation.ProxyStub, language "*", only cmiv2:discoverable, which
+        // the asm.v1 adaptation leaves without its namespace):
         // activation-context data the loader reads from the stored manifest.
         if (is(f, asm3, "dependency") && lower(out.assembly.type) == "win32" && f->properties &&
-            !f->properties->next && f->properties->ns &&
+            !f->properties->next &&
             xmlStrEqual(f->properties->name, BAD_CAST "discoverable") && xmlChildElementCount(f) == 1) {
             auto dep = xmlFirstElementChild(f);
             auto id = dep ? xmlFirstElementChild(dep) : nullptr;
@@ -5178,7 +5261,9 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                                 "machine\\software\\microsoft\\windows\\currentversion\\sidebyside";
                         // No default is declared here. For other components
                         // require an actual compiled WCM binding for this name.
-                        if (!stack)
+                        // A per-user key's override (OneDriveSetup in HKCU\...\Run) binds no
+                        // machine setting; the profile template keeps its value.
+                        if (!stack && !user_template_key(action.name))
                             out.registry_policies.push_back(
                                 {action.name, attr(v, "name"), attr(v, "type")});
                         continue;
@@ -5302,7 +5387,8 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                 continue;
         }
         // Fusion activation-context flag; nothing is registered for it.
-        if (is(f, asm3, "noInheritable") && lower(out.assembly.type) == "win32" &&
+        // (WinHTTP.Resources declares it without a win32 type.)
+        if (is(f, asm3, "noInheritable") &&
             only_attrs(f, {}) && !xmlChildElementCount(f))
             continue;
         if (is(f, asm3, "deconstructionTool") && out.assembly.type == "dualModeDriver" &&

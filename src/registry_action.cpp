@@ -156,7 +156,9 @@ std::optional<RegistryTarget> user_template_key(const S &path) {
     if (sub.ends_with('\\'))
         sub.pop_back();
     auto low = lower(sub);
-    if (!(low.starts_with("control panel\\") || low.starts_with("software\\microsoft\\") ||
+    // Any Software subtree (browsercore: Software\Google\Chrome\NativeMessagingHosts,
+    // present in the base default user hive).
+    if (!(low.starts_with("control panel\\") || low.starts_with("software\\") ||
           low.starts_with("appevents\\")) ||
         sub.empty() || sub.size() > 1024 || sub.ends_with('\\') || sub.find("\\\\") != S::npos ||
         low.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789 _-.\\{}") != S::npos)

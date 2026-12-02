@@ -462,7 +462,7 @@ void HiveEdit::retire_driver_package(const std::string &repo) {
     impl->removed.insert(path);
     ++impl->changes;
 }
-bool HiveEdit::retire_value(const std::string &path, const std::string &name) {
+bool HiveEdit::retire_value(const std::string &path, const std::string &name, bool keep_empty_key) {
     auto h = impl->h.get();
     auto k = find(h, path);
     if (!k)
@@ -487,7 +487,8 @@ bool HiveEdit::retire_value(const std::string &path, const std::string &name) {
     }
     if (!found)
         return false;
-    if (keep.empty() && hivex_node_nr_children(h, k) == 0 && path.find('\\') != std::string::npos) {
+    if (!keep_empty_key && keep.empty() && hivex_node_nr_children(h, k) == 0 &&
+        path.find('\\') != std::string::npos) {
         sys(hivex_node_delete_child(h, k) == 0, "retire unowned PnP resource key");
         forget_index(h);
         // An emptied key is removed as a side effect, not retired: a later write

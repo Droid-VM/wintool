@@ -57,7 +57,8 @@ class HiveEdit {
     // Delete a value a driver package declared as a PnP resource that no
     // installed device owns; an emptied leaf key goes with it. Returns whether
     // anything was removed.
-    bool retire_value(const std::string &path, const std::string &name);
+    // keep_empty_key: a key that loses its last value stays (its declaration remains).
+    bool retire_value(const std::string &path, const std::string &name, bool keep_empty_key = false);
     size_t changed() const;
     // Reopen the serialized hive and check every requested key and typed value.
     std::vector<uint8_t> finish() const;

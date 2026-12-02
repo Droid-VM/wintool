@@ -16,6 +16,14 @@ bool token(const S &s) {
            s.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") ==
                S::npos;
 }
+// lodctr reads INI keys and header symbols without regard to case (ESENT's
+// OLDTasksRunning and OLDTasksRunning_009_Name).
+S upper(S s) {
+    for (auto &c : s)
+        if (c >= 'a' && c <= 'z')
+            c -= 32;
+    return s;
+}
 S trim(S s) {
     auto start = s.find_first_not_of(" \r\t");
     return start == S::npos ? S{} : s.substr(start, s.find_last_not_of(" \r\t") - start + 1);
@@ -31,9 +39,19 @@ template <class F> void lines(View b, F visit) {
     S text;
     if (b.size() >= 2 && b[0] == 0xff && b[1] == 0xfe) {
         need(b.size() % 2 == 0, "invalid UTF-16 INI");
-        HiveValue value{1, {b.begin() + 2, b.end()}};
-        value.bytes.resize(value.bytes.size() + 2);
-        text = reg_text(value);
+        // Decode line by line: a registry string is at most 64 KiB, and ESENT's
+        // UTF-16 esentprf.ini is 871 KiB.
+        for (size_t i = 2; i < b.size();) {
+            size_t j = i;
+            while (j < b.size() && !(b[j] == '\n' && !b[j + 1]))
+                j += 2;
+            need(j - i <= 2 * 8192, "line exceeds limit");
+            HiveValue value{1, {b.begin() + i, b.begin() + j}};
+            value.bytes.resize(value.bytes.size() + 2);
+            text += reg_text(value);
+            text += '\n';
+            i = j + 2;
+        }
     } else {
         need(std::all_of(b.begin(), b.end(),
                          [](uint8_t c) { return c == 9 || c == 10 || c == 13 || (c >= 32 && c < 127); }),
@@ -74,6 +92,8 @@ ClassicCounters parse_classic_counters(View ini, View header) {
         auto eq = s.find('=');
         need(eq != S::npos, "bad assignment");
         auto k = trim(s.substr(0, eq));
+        if (section == "objects" || section == "text")
+            k = upper(k);
         need(token(k) && fields[section].size() < 8192 &&
                  fields[section].emplace(k, trim(s.substr(eq + 1))).second,
              "duplicate or invalid item");
@@ -91,8 +111,10 @@ ClassicCounters parse_classic_counters(View ini, View header) {
          "unsupported driver info");
     out.service = info.at("drivername");
     out.header = info.at("symbolfile");
-    need(token(out.service) && out.header.ends_with(".h") &&
-             token(out.header.substr(0, out.header.size() - 2)),
+    // ESENT names an .hxx symbol file (esentprf.hxx).
+    const size_t ext = out.header.ends_with(".hxx") ? 4 : out.header.ends_with(".h") ? 2 : 0;
+    need(token(out.service) && ext &&
+             token(out.header.substr(0, out.header.size() - ext)),
          "invalid driver or header name");
     std::map<S, uint32_t> offsets;
     std::set<uint32_t> ids;
@@ -131,7 +153,7 @@ ClassicCounters parse_classic_counters(View ini, View header) {
         auto body = trim(s.substr(8));
         auto sp = body.find_first_of(" \t");
         need(sp != S::npos, "missing symbol offset");
-        S key = body.substr(0, sp), v = trim(body.substr(sp + 1));
+        S key = upper(body.substr(0, sp)), v = upper(trim(body.substr(sp + 1)));
         need(token(key) && !offsets.contains(key) && offsets.size() < 4096, "ambiguous counter symbol");
         if (!v.empty() && v.find_first_not_of("0123456789") == S::npos) {
             auto offset = number(v);
@@ -168,14 +190,14 @@ ClassicCounters parse_classic_counters(View ini, View header) {
         // object and counter has its name and help in [text].
         for (auto &[key, unused] : objects) {
             (void)unused;
-            if (key.ends_with("_" + lang + "_NAME"))
+            if (key.ends_with("_" + upper(lang) + "_NAME"))
                 need(texts.contains(key), "object without text");
         }
         for (auto &[key, unused] : texts) {
-            auto tail = "_" + lang + "_NAME";
+            auto tail = "_" + upper(lang) + "_NAME";
             if (!key.ends_with(tail))
                 continue;
-            auto symbol = key.substr(0, key.size() - tail.size()), help = symbol + "_" + lang + "_HELP";
+            auto symbol = key.substr(0, key.size() - tail.size()), help = symbol + "_" + upper(lang) + "_HELP";
             (void)unused;
             need(offsets.contains(symbol) && !symbol.starts_with("LAST_") &&
                      texts.contains(key) && texts.contains(help) && !texts.at(key).empty() &&

@@ -41,7 +41,8 @@ bool read_firewall_rule(xmlNode *n, FirewallRegistration &out) {
     static const std::set<S> supported{"action",   "active",       "binary", "desc",  "dir",
                                        "edge",     "edgedefer",    "group",  "internalname",
                                        "lport",    "name",         "profile", "protocol",
-                                       "ra4",      "ra6",          "rport",  "svc",  "ttk",   "luauth"};
+                                       "ra4",      "ra6",          "rport",  "svc",  "ttk",   "luauth",
+                                       "icmp4",    "icmp6"};
     std::map<S, S> fields;
     for (auto a = n->properties; a; a = a->next) {
         auto key = fold(reinterpret_cast<const char *>(a->name)), v = value(n, a->name);
@@ -65,7 +66,10 @@ bool read_firewall_rule(xmlNode *n, FirewallRegistration &out) {
         proto = "6";
     if (proto == "udp")
         proto = "17";
-    if (proto != "6" && proto != "17")
+    // ICMPv4 and ICMPv6 are stored by number and carry no ports (vm-monitoring-icmpv4
+    // and -icmpv6 in the base image: Protocol=1, Protocol=58).
+    const bool icmp = proto == "1" || proto == "58";
+    if ((proto != "6" && proto != "17" && !icmp) || (icmp && (fields.contains("lport") || fields.contains("rport"))))
         return false;
     S encoded = "v2.33|Action=Allow|Active=" + S(active == "true" ? "TRUE" : "FALSE") + "|Dir=" + fields["dir"] +
                 "|Protocol=" + proto + "|";
@@ -126,6 +130,21 @@ bool read_firewall_rule(xmlNode *n, FirewallRegistration &out) {
                 return true;
             }))
             return false;
+    // An ICMP type and code ("8:*", "128:*") follow the ports, as in the base
+    // image's FPS-ICMP4-ERQ-In: ...|Profile=Public|ICMP4=8:*|RA4=LocalSubnet|.
+    for (auto [k, number] : {std::pair{"ICMP4", "1"}, std::pair{"ICMP6", "58"}})
+        if (fields.contains(fold(k))) {
+            const auto &v = fields.at(fold(k));
+            auto colon = v.find(':');
+            auto digits = [](const S &s) {
+                return !s.empty() && s.size() <= 3 && s.find_first_not_of("0123456789") == S::npos &&
+                       std::stoul(s) <= 255;
+            };
+            if (proto != number || colon == S::npos || !digits(v.substr(0, colon)) ||
+                (v.substr(colon + 1) != "*" && !digits(v.substr(colon + 1))))
+                return false;
+            add(k, v);
+        }
     for (auto k : {"RA4", "RA6"})
         if (fields.contains(fold(k))) {
             auto v = fields.at(fold(k));
