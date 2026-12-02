@@ -1447,6 +1447,7 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                         continue;
                 }
                 std::vector<uint8_t> sd;
+                bool created = false;
                 if (!descriptor.empty()) {
                     auto def = c.file_sddl.find(descriptor);
                     require(def != c.file_sddl.end(), "missing CSI directory security");
@@ -1465,7 +1466,16 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                                 def->second.substr(dacl + 2, def->second.find('(', dacl) - dacl - 2)
                                         .find('P') == S::npos &&
                                 trial.has_directory(dest);
-                            if(c.borrowed_directories.contains(dir) || groupless || unprotected || (def->second.starts_with("D:") && def->second.find("O:")==S::npos && def->second.find("G:")==S::npos))
+                            // A missing implicit directory with a complete protected
+                            // descriptor is created with it (CodeIntegrity's
+                            // CIPolicies\Internal in the reference 1742 image).
+                            if (c.borrowed_directories.contains(dir) && !trial.has_directory(dest) &&
+                                def->second.starts_with("O:") && def->second.find("G:") != S::npos &&
+                                def->second.find("D:P") != S::npos)
+                                created = true;
+                            if (created)
+                                sd = file_security_descriptor(def->second);
+                            else if(c.borrowed_directories.contains(dir) || groupless || unprotected || (def->second.starts_with("D:") && def->second.find("O:")==S::npos && def->second.find("G:")==S::npos))
                                 sd=existing_directory_security_descriptor(def->second,trial.directory_security(dest));
                             else sd=file_security_descriptor(def->second);
                         } catch (const std::runtime_error &e) {
@@ -1473,7 +1483,7 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                         }
                     }
                 }
-                trial.directory(dest, sd, !c.borrowed_directories.contains(dir),
+                trial.directory(dest, sd, created || !c.borrowed_directories.contains(dir),
                                 c.uncompressed_directories.contains(dir),
                                 c.directory_attributes.contains(dir) ? c.directory_attributes.at(dir)
                                                                      : 0);

@@ -22,6 +22,7 @@ extern "C" int wt_hive_transfer_only_subkey(hive_h *, hive_node_h, hive_node_h, 
 extern "C" int wt_hive_get_security(hive_h *, hive_node_h, void *, size_t);
 extern "C" int wt_hive_set_security(hive_h *, hive_node_h, const void *, size_t);
 extern "C" int wt_hive_virtualization_flags(hive_h *, hive_node_h);
+extern "C" int wt_hive_set_virtualization_flags(hive_h *, hive_node_h, int);
 namespace {
 void need(bool ok, const char *why) {
     if (!ok)
@@ -300,13 +301,16 @@ void HiveEdit::set_security(const std::string &path, std::span<const uint8_t> sd
         "write registry security cell");
     ++impl->changes;
 }
-void HiveEdit::require_disable_recurse(const std::string &path) {
+void HiveEdit::apply_disable_recurse(const std::string &path) {
+    ensure(path); // a key new to the image gets its policy as it is created
     auto h = impl->h.get();
     auto node = find(h, path);
-    // DONT_VIRTUALIZE | RECURSE; DONT_SILENT_FAIL (0x4) may also be set (the
-    // ODBC keys are 0xe in the base and in the Microsoft-serviced image).
-    need(node && (wt_hive_virtualization_flags(h, node) & ~0x4) == 0xa,
-         "existing registry key lacks the recursive no-virtualization policy");
+    int flags = node ? wt_hive_virtualization_flags(h, node) : -1;
+    need(flags >= 0, "missing registry key for its virtualization policy");
+    if ((flags & ~0x4) != 0xa) {
+        sys(wt_hive_set_virtualization_flags(h, node, (flags & 0x4) | 0xa) == 0, "set key virtualization policy");
+        ++impl->changes;
+    }
     impl->disable_recurse.insert(path);
 }
 void HiveEdit::require_disable_virtualization(const std::string &path) {
@@ -323,6 +327,10 @@ void HiveEdit::ensure(const std::string &path) {
         ++impl->changes;
     }
     impl->keys.insert(path);
+}
+void HiveEdit::replace(const std::string &path, const std::string &name, const HiveValue &value) {
+    impl->wanted.erase(std::pair{path, name});
+    set(path, name, value);
 }
 void HiveEdit::set(const std::string &path, const std::string &name, const HiveValue &value) {
     need(name.size() <= 16383 && name.find('\0') == name.npos && value.bytes.size() <= 32U << 20,

@@ -25,7 +25,9 @@ class HiveEdit {
     std::unique_ptr<HiveEdit> clone() const;
     ~HiveEdit();
     bool has_key(const std::string &path) const;
-    void require_disable_recurse(const std::string &path);
+    // A key declared with perUserVirtualization="DisableRecurse" gets the
+    // policy (DONT_VIRTUALIZE | RECURSE), keeping DONT_SILENT_FAIL.
+    void apply_disable_recurse(const std::string &path);
     // The existing key must not be virtualized (REG_KEY_DONT_VIRTUALIZE).
     void require_disable_virtualization(const std::string &path);
     void carry_driver_config(const std::string &old_repository, const std::string &new_repository,
@@ -37,6 +39,9 @@ class HiveEdit {
     void set_security(const std::string &path, std::span<const uint8_t> security);
     void ensure(const std::string &path);
     void set(const std::string &path, const std::string &name, const HiveValue &value);
+    // A value this transaction may already have written, grown again (a shared
+    // service list another component appended to earlier).
+    void replace(const std::string &path, const std::string &name, const HiveValue &value);
     void retire_publisher_leaf(const std::string &guid,
                                const std::map<std::string, HiveValue> &expected);
     // Delete a superseded leaf key whose (lowercase) value names are exactly `names`.

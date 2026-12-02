@@ -2267,14 +2267,6 @@ static std::optional<std::array<uint8_t, 32>> directory_contract(xmlNode *root) 
         append_declaration(text, trust);
     return digest({reinterpret_cast<const uint8_t *>(text.data()), text.size()});
 }
-bool same_directory_declarations(std::span<const uint8_t> raw, const CsiIdentity &expected,
-                                 const std::array<uint8_t, 32> &hash) {
-    auto doc = document(raw, true);
-    auto root = xmlDocGetRootElement(doc.get());
-    return reference_identity(unique(root, asm3, "assemblyIdentity")).store_name() ==
-               expected.store_name() &&
-           directory_contract(root) == hash;
-}
 namespace {
 constexpr auto internal_v1 = "urn:schemas-microsoft-com:asm.internal.v1";
 std::optional<LanguagePackPolicy> read_language_pack(xmlNode *root, const CsiIdentity &id) {
@@ -2549,8 +2541,14 @@ RegistryDeclarationUpdate registry_declaration_update(std::span<const uint8_t> p
         if (was != before.end() && alias_hash(was->second, old) == alias_hash(k, updated.assembly))
             continue;
         changed = true;
-        need(only_attrs(k, {"keyName"}) && machine(key) &&
-                 (was == before.end() || only_attrs(was->second, {"keyName"})),
+        // A new key may ask for the recursive no-virtualization policy (webauthn
+        // 9444: HKLM\Software\Microsoft\FIDO); the projection applies it.
+        need(machine(key) &&
+                 (was == before.end()
+                      ? only_attrs(k, {"keyName", "perUserVirtualization"}) &&
+                            (!xmlHasProp(k, BAD_CAST "perUserVirtualization") ||
+                             attr(k, "perUserVirtualization") == "DisableRecurse")
+                      : only_attrs(k, {"keyName"}) && only_attrs(was->second, {"keyName"})),
              "unsupported changed machine registry key");
         auto now = parts(k, updated.assembly);
         need(now.descriptor.empty() || updated.file_sddl.contains(now.descriptor), "unbound registry key security");
@@ -2699,44 +2697,46 @@ bool same_inherited_xml(std::span<const uint8_t> raw, const CsiIdentity &expecte
 // The memberships differ only in service settings the service installer writes
 // from the declaration: a type (StorSvc 9444: win32ShareProcess to
 // win32OwnProcess) or the triggers (WPDBusEnum 8972 adds a WNF trigger).
+// Remove the service settings the service installer writes from a declaration:
+// the type (StorSvc), triggers (WPDBusEnum), required privileges (DNSCache) and
+// the image path (SENS moves to svchost -k netsvcsRedirectionGuard) and the
+// start type, applied by the installer's default rule (InventorySvc 9278). Each
+// removed setting is listed in `changes`; dropped nodes are freed by the caller.
+void strip_service_settings(xmlNode *root, std::vector<S> &changes, std::vector<xmlNode *> &dropped) {
+    for (auto m = xmlFirstElementChild(root); m; m = xmlNextElementSibling(m)) {
+        if (!is(m, asm3, "memberships"))
+            continue;
+        std::vector<xmlNode *> todo{m};
+        while (!todo.empty()) {
+            auto n = todo.back();
+            todo.pop_back();
+            for (auto c = xmlFirstElementChild(n); c; c = xmlNextElementSibling(c))
+                todo.push_back(c);
+            if (is(n, asm3, "serviceTrigger") && is(n->parent, asm3, "serviceData")) {
+                changes.push_back(attr(n->parent, "name") + " trigger " + attr(n, "type") + " " + attr(n, "subtype") +
+                                  " " + attr(n, "action"));
+                xmlUnlinkNode(n);
+                dropped.push_back(n);
+                continue;
+            }
+            if (!is(n, asm3, "serviceData"))
+                continue;
+            for (auto field : {"type", "requiredPrivileges", "imagePath", "start"})
+                if (xmlHasProp(n, BAD_CAST field)) {
+                    changes.push_back(attr(n, "name") + " " + field + "=" + attr(n, field));
+                    xmlUnsetProp(n, BAD_CAST field);
+                }
+        }
+    }
+}
 bool memberships_only_change_service_settings(std::span<const uint8_t> previous, const CsiIdentity &old,
                                               std::span<const uint8_t> manifest, const CsiIdentity &next) {
     auto a = document(previous, true), b = document(manifest, true);
     std::vector<xmlNode *> dropped;
-    auto strip = [&](xmlNode *root, std::vector<S> *types) {
-        for (auto m = xmlFirstElementChild(root); m; m = xmlNextElementSibling(m)) {
-            if (!is(m, asm3, "memberships"))
-                continue;
-            std::vector<xmlNode *> todo{m};
-            while (!todo.empty()) {
-                auto n = todo.back();
-                todo.pop_back();
-                for (auto c = xmlFirstElementChild(n); c; c = xmlNextElementSibling(c))
-                    todo.push_back(c);
-                if (is(n, asm3, "serviceTrigger") && is(n->parent, asm3, "serviceData")) {
-                    types->push_back(attr(n->parent, "name") + " trigger " + attr(n, "type") + " " + attr(n, "subtype") +
-                                     " " + attr(n, "action"));
-                    xmlUnlinkNode(n);
-                    dropped.push_back(n);
-                    continue;
-                }
-                if (is(n, asm3, "serviceData") && xmlHasProp(n, BAD_CAST "type")) {
-                    types->push_back(attr(n, "name") + "=" + attr(n, "type"));
-                    xmlUnsetProp(n, BAD_CAST "type");
-                }
-                // The service installer writes RequiredPrivileges (DNSCache 9457 adds
-                // SeImpersonatePrivilege).
-                if (is(n, asm3, "serviceData") && xmlHasProp(n, BAD_CAST "requiredPrivileges")) {
-                    types->push_back(attr(n, "name") + " privileges " + attr(n, "requiredPrivileges"));
-                    xmlUnsetProp(n, BAD_CAST "requiredPrivileges");
-                }
-            }
-        }
-    };
     std::vector<S> before, after;
     auto x = xmlDocGetRootElement(a.get()), y = xmlDocGetRootElement(b.get());
-    strip(x, &before);
-    strip(y, &after);
+    strip_service_settings(x, before, dropped);
+    strip_service_settings(y, after, dropped);
     std::sort(before.begin(), before.end());
     std::sort(after.begin(), after.end());
     const bool changed = before != after;
@@ -2746,7 +2746,8 @@ bool memberships_only_change_service_settings(std::span<const uint8_t> previous,
     return same;
 }
 bool memberships_only_add_services(std::span<const uint8_t> previous, const CsiIdentity &old,
-                                   std::span<const uint8_t> manifest, const CsiIdentity &next) {
+                                   std::span<const uint8_t> manifest, const CsiIdentity &next,
+                                   bool with_service_settings) {
     // Each category instance, keyed by its category id (versions relative to
     // the owner) and its own declaration.
     using Entry = std::pair<std::array<uint8_t, 32>, std::array<uint8_t, 32>>;
@@ -2772,6 +2773,21 @@ bool memberships_only_add_services(std::span<const uint8_t> previous, const CsiI
     };
     auto a = document(previous, true), b = document(manifest, true);
     std::map<Entry, xmlNode *> before, after;
+    // Service settings the installer rewrites may change too: compare without
+    // them, and require some change somewhere.
+    std::vector<S> settings_before, settings_after;
+    std::vector<xmlNode *> dropped;
+    if (with_service_settings) {
+        strip_service_settings(xmlDocGetRootElement(a.get()), settings_before, dropped);
+        strip_service_settings(xmlDocGetRootElement(b.get()), settings_after, dropped);
+    }
+    struct Free {
+        std::vector<xmlNode *> &nodes;
+        ~Free() {
+            for (auto n : nodes)
+                xmlFreeNode(n);
+        }
+    } release{dropped};
     if (!collect(xmlDocGetRootElement(a.get()), old, before) || !collect(xmlDocGetRootElement(b.get()), next, after))
         return false;
     size_t added = 0;
@@ -5584,7 +5600,9 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                  xmlStrEqual(child->ns->href, BAD_CAST asm3)) &&
                 (xmlStrEqual(child->name, BAD_CAST "windowClass") ||
                  xmlStrEqual(child->name, BAD_CAST "comClass") ||
-                 xmlStrEqual(child->name, BAD_CAST "typelib"));
+                 xmlStrEqual(child->name, BAD_CAST "typelib") ||
+                 // IsolationAutomation.ProxyStub's sxsoaps.dll (IActCtx)
+                 xmlStrEqual(child->name, BAD_CAST "comInterfaceProxyStub"));
             if (fusion_activation)
                 continue;
             // Legacy WRP protection behaviour. Offline, the file's protection
@@ -5631,7 +5649,11 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                                        out.assembly.arch == "arm64" && service_name(attr(child, "name"));
             const bool gac_arch = out.assembly.arch == "msil" || out.assembly.arch == "arm64.x86" ||
                                   out.assembly.arch == "x86" || native_module || (gac_native && is(child, asm3, "ngen")) ||
-                                  msil_module || (gac_msil && is(child, asm3, "ngen"));
+                                  msil_module || (gac_msil && is(child, asm3, "ngen")) ||
+                                  // A mixed-mode arm64 assembly (AdmTmplEditor 9278) lands in GAC_Arm64.
+                                  (out.assembly.arch == "arm64" && is(child, asm3, "gac") &&
+                                   !xmlHasProp(child, BAD_CAST "clrarch")) ||
+                                  (out.assembly.arch == "arm64" && !gac_version.empty() && is(child, asm3, "ngen"));
             if (is(child, asm3, "gac") &&
                 (msil_module    ? only_attrs(child, {"clrversion", "managedversion", "clrarch", "managedculture"})
                  : native_module ? only_attrs(child, {"clrversion", "managedversion", "clrarch", "name"})
@@ -5706,7 +5728,9 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             need(lower(leaf).ends_with(".dll") && service_name(stem) && leaf.find('\\') == S::npos,
                  "unsupported GAC file name");
             const S dir = "$(runtime.windows)\\Microsoft.NET\\assembly\\" +
-                          S(out.assembly.arch == "msil" || gac_msil ? "GAC_MSIL" : gac_native ? "GAC_Arm64" : "GAC_32") +
+                          S(out.assembly.arch == "msil" || gac_msil                     ? "GAC_MSIL"
+                            : gac_native || out.assembly.arch == "arm64" ? "GAC_Arm64"
+                                                                          : "GAC_32") +
                           "\\" +
                           // A satellite directory is named as the assembly (MiguiControls.Resources
                           // for MIGUIControls.resources.dll in the reference), a native module as

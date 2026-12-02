@@ -278,7 +278,7 @@ void append_service_names(HiveEdit &sw, const S &key, const S &group, const std:
     for (const auto &item : items)
         encoded.insert(encoded.end(), item.begin(), item.end());
     encoded.resize(encoded.size() + 2);
-    sw.set(key, group, {7, std::move(encoded)});
+    sw.replace(key, group, {7, std::move(encoded)});
 }
 void append_svchost_members(HiveEdit &sw, const S &group, const std::vector<S> &services) {
     append_service_names(sw, "Microsoft\\Windows NT\\CurrentVersion\\Svchost", group, services);
@@ -958,6 +958,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                                      "/" + name);
         return image;
     };
+    std::set<S> native_fallback; // WOW sysprep modules found only natively
     for (const auto &[name, dest] : c.external_modules) {
         // A staged-only component (an optional feature such as UWF) may name
         // another component's module that this edition does not install.
@@ -978,6 +979,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             if (!wow)
                 throw;
             external.emplace(name, registered_module(name, dest, false));
+            native_fallback.insert(name);
         }
     }
     for (const auto &[name, exports] : c.external_setup_exports) {
@@ -992,7 +994,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                   c.wow_setup_launchers.contains(name) &&
                   (!c.sysprep_hooks.empty() || c.inherited_xml.contains("unattendActions"))),
              "external Setup callback has the wrong resource location");
-        verify_setup_exports(external.at(name), exports, c.assembly.arch == "arm64.x86");
+        verify_setup_exports(external.at(name), exports,
+                             c.assembly.arch == "arm64.x86" && !native_fallback.contains(name));
     }
     // A new family's migration rules (migXml) are read by Setup from the stored
     // manifest when it upgrades the OS; offline servicing registers nothing for
@@ -1007,10 +1010,23 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             !c.resource_aliases.empty() || c.mui_cache || !c.classic_counter_inis.empty() ||
             !c.retained_counter_inis.empty() || !c.profile_actions.empty() || !c.retained_profile_keys.empty() ||
             !c.firewall.rules.empty() || !c.firewall.authenticated_execute_url.empty() || deferred ||
-            !c.category_groups.empty() || c.self_category)
+            c.self_category)
             return false;
         const auto &inventory = impl->state("COMPONENTS").edit;
-        return !inventory.has_key(active_component_families(inventory) + "\\" + c.assembly.family_name());
+        const auto index = active_component_families(inventory);
+        if (inventory.has_key(index + "\\" + c.assembly.family_name()))
+            return false;
+        // A versioned category membership (NTLM-ADM in Computer Management,
+        // a keyboard layout in NLS-Core-Keyboards) is a grouping with no store
+        // binding of its own, checked as for an existing family.
+        for (const auto &[name, arch] : c.category_groups) {
+            CsiIdentity category{name, "neutral", c.assembly.version, c.assembly.token, arch, {}, {}, {}};
+            need(!inventory.has_key(index + "\\" + category.family_name()) &&
+                     !inventory.has_key("CanonicalData\\Deployments\\" + category.deployment_name()) &&
+                     !inventory.has_key("DerivedData\\Components\\" + category.store_name()),
+                 "category needs a separate store binding");
+        }
+        return true;
     }();
     // A new component (OOBE-SetupHelper's OOBEFodSetup, absent from the base)
     // whose only registration is its scheduled tasks: offline CBS registers
@@ -1549,8 +1565,10 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                  manifest_projects_file(xml,stem,leaf,"$(runtime.system32)\\",impl->disk.read("/Windows/System32/"+leaf,128U<<20)),
                  "existing protected service no longer uses its signed executable");
             }
-        if (!c.tasks.empty()) {
-            need(install && impl->previous_winners.contains(c.identity),
+        // A staged component (UnifiedWriteFilter-UX) registers its tasks when it is
+        // enabled; offline servicing leaves them alone.
+        if (!c.tasks.empty() && install) {
+            need(impl->previous_winners.contains(c.identity),
                  "scheduled task has no installed predecessor");
             auto previous_tasks = predecessor_tasks(xml, old);
             const bool unchanged = previous_tasks.size() == c.tasks.size() &&
@@ -1803,11 +1821,11 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 // The ordinary CSI projection installs the signed loose .mui.
             }
         }
-        // A staged component's directories are created from its declaration when
-        // it is enabled (IIS WebEngine 9457 secures inetpub\temp).
-        if (c.inherited_directories && install)
-            need(same_directory_declarations(xml, old, *c.inherited_directories),
-                 "new directory or changed implicit directory policy");
+        // A changed directory declaration needs no inherited contract: the
+        // projection amends each existing directory with its new descriptor and
+        // creates a missing one only from a complete descriptor (CodeIntegrity
+        // 9444 adds CIPolicies\Reserved). A staged component's directories are
+        // created when it is enabled (IIS WebEngine 9457 secures inetpub\temp).
         if (!c.inherited_xml.empty() && !same_inherited_xml(xml, old, c)) {
             auto current = c.stored_manifest;
             if (current.size() >= 4 && !memcmp(current.data(), "DCM\1", 4))
@@ -1819,7 +1837,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             auto alongside = [&](const S &n) {
                 return n == "registryKeys" || n == "migration" || n == "trustInfo" ||
                        (n == "memberships" && (memberships_only_change_service_settings(xml, old, current, c.assembly) ||
-                                               memberships_only_add_services(xml, old, current, c.assembly)));
+                                               memberships_only_add_services(xml, old, current, c.assembly) ||
+                                               memberships_only_add_services(xml, old, current, c.assembly, true)));
             };
             if (install && c.inherited_xml.contains("registryKeys") &&
                 std::find(differences.begin(), differences.end(), "registryKeys") != differences.end() &&
@@ -1844,7 +1863,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 publisher_changes = changed_controlled_publishers(xml, current, old, c);
             } else if (install && differences == std::vector<S>{"memberships"} &&
                        (memberships_only_add_services(xml, old, current, c.assembly) ||
-                        memberships_only_change_service_settings(xml, old, current, c.assembly))) {
+                        memberships_only_change_service_settings(xml, old, current, c.assembly) ||
+                        memberships_only_add_services(xml, old, current, c.assembly, true))) {
                 // Only new services or service groups were added, or only a
                 // service's type or triggers changed (StorSvc, WPDBusEnum); the
                 // service installer creates them from the signed declaration.
@@ -1869,8 +1889,17 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                                          return path.substr(path.rfind('\\') + 1) == leaf;
                                      }),
                      "added message table requires a single owned resource module");
+                // The declared texts are English; another UI language's satellite
+                // carries its translation (SAM 9278's zh-CN "管理员实用工具账户(%1)"),
+                // so only the message ids are checked there.
+                std::set<uint32_t> ids;
+                for (const auto &[id, _] : messages)
+                    ids.insert(id);
                 localized_modules(leaf, [&](const Bytes &image, uint32_t lcid) {
-                    verify_event_texts(image, lcid, messages);
+                    if (lcid == 1033)
+                        verify_event_texts(image, lcid, messages);
+                    else
+                        verify_event_ids(image, lcid, ids);
                 });
             }
         }
@@ -4210,8 +4239,10 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 continue;
         }
         need(++impl->keys <= 200000, "excessive registry keys");
+        // CSI writes a declared key with its recursive no-virtualization policy
+        // (webauthn 9444: HKLM\Software\Microsoft\FIDO already exists without it).
         if (a.disable_recurse)
-            edit.require_disable_recurse(target.key);
+            edit.apply_disable_recurse(target.key);
         if (a.disable_virtualization)
             edit.require_disable_virtualization(target.key);
         if (a.require_existing_owner || a.retain_local_admin_acl || a.retain_offline_dacl)

@@ -1,0 +1,24 @@
+--- a/lib/node.c
++++ b/lib/node.c
+@@ -644,3 +644,21 @@
+   }
+   return ret;
+ }
++
++/* Set the virtualization policy nibble of a key CSI declares with one
++ * (perUserVirtualization="DisableRecurse": DONT_VIRTUALIZE | RECURSE).
++ * Only those bits change; the rest of the NK flags word is kept. */
++int wt_hive_set_virtualization_flags (hive_h *, hive_node_h, int);
++int
++wt_hive_set_virtualization_flags (hive_h *h, hive_node_h node, int flags)
++{
++  CHECK_WRITABLE (-1);
++  if (flags < 0 || flags > 15 || wt_hive_virtualization_flags (h, node) < 0) {
++    SET_ERRNO (EINVAL, "invalid key control flags");
++    return -1;
++  }
++  struct ntreg_nk_record *nk = (void *) ((char *) h->addr + node);
++  uint16_t word = le16toh (nk->unknown2);
++  nk->unknown2 = htole16 ((uint16_t) ((word & ~0xf0) | (flags << 4)));
++  return 0;
++}

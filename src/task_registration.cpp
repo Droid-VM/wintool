@@ -1248,6 +1248,7 @@ void encode_trigger(xmlNode *x, JobBlob &o) {
                            : k == "WnfStateChangeTrigger" ? 0x6666
                            : k == "RegistrationTrigger"   ? 0x8888
                            : k == "EventTrigger"          ? 0xcccc
+                           : k == "SessionStateChangeTrigger" ? 0x7777
                            : schedule                     ? 0xdddd
                                                           : 0;
     need(magic && is(x, k.c_str()), "unmodelled task trigger");
@@ -1319,6 +1320,16 @@ void encode_trigger(xmlNode *x, JobBlob &o) {
     trigger_id(x, o);
     if (k == "LogonTrigger") {
         need(!one(x, "UserId", false), "unmodelled logon trigger user");
+        o.u8(1);
+    } else if (k == "SessionStateChangeTrigger") {
+        // TASK_SESSION_STATE_CHANGE_TYPE, then the any-user flag as for a logon
+        // trigger (UserTask-Roam: SessionLock 7, SessionUnlock 8; NCSI: 3, 1).
+        static const std::map<S, uint32_t> changes = {{"ConsoleConnect", 1}, {"ConsoleDisconnect", 2},
+                                                      {"RemoteConnect", 3},  {"RemoteDisconnect", 4},
+                                                      {"SessionLock", 7},    {"SessionUnlock", 8}};
+        auto change = changes.find(optional_value(x, "StateChange").value_or(""));
+        need(change != changes.end() && !one(x, "UserId", false), "unmodelled session state trigger");
+        o.u32(change->second);
         o.u8(1);
     } else if (k == "EventTrigger") {
         // The query as written (one line), by its length in UTF-16 units and
@@ -1550,8 +1561,7 @@ S sid_text(const B &sid) {
 // matches_task_dacl() verifies.
 B task_tree_security(const S &sddl, std::span<const uint8_t> folder) {
     const B owner = sid_of("S-1-5-32-544"), group = sd_sid(folder, 8);
-    if (!sddl.empty()) {
-        need(sddl.starts_with("D:P("), "unmodelled task security descriptor");
+    if (sddl.starts_with("D:P(")) {
         auto sd = file_security_descriptor("O:BAG:" + sid_text(group) + sddl);
         sd[2] = 0x04;
         sd[3] = 0x9c;
@@ -1561,8 +1571,31 @@ B task_tree_security(const S &sddl, std::span<const uint8_t> folder) {
     uint32_t off = folder[16] | folder[17] << 8 | folder[18] << 16 | uint32_t(folder[19]) << 24;
     need(off && off + 8 <= folder.size(), "invalid task folder DACL");
     const unsigned n = folder[off + 4] | folder[off + 5] << 8;
+    // An unprotected task DACL (Compatibility Appraiser 9278: D:(A;;GA;;;BA)...)
+    // keeps its own entries first, then the folder's inheritable ones.
     B acl{2, 0, 0, 0, 0, 0, 0, 0};
     unsigned count = 0;
+    if (!sddl.empty()) {
+        need(sddl.starts_with("D:(") && sddl.find(':', 2) == S::npos, "unmodelled task security descriptor");
+        auto own = file_security_descriptor("O:BAG:" + sid_text(group) + sddl);
+        uint32_t at = own[16] | own[17] << 8 | own[18] << 16 | uint32_t(own[19]) << 24;
+        need(at && at + 8 <= own.size(), "invalid task DACL");
+        const size_t size = own[at + 2] | own[at + 3] << 8;
+        need(at + size <= own.size(), "invalid task DACL");
+        acl.assign(own.begin() + at, own.begin() + at + size);
+        count = own[at + 4] | own[at + 5] << 8;
+        // A task is a leaf: its own entries keep no container or object
+        // inheritance (PolicyConverter's CI and NGEN's OICI are stored as 0).
+        for (size_t p = 8, i = 0; i < count; ++i) {
+            need(p + 4 <= acl.size() && !(acl[p + 1] & 0x08), "unmodelled inherit-only task ACE");
+            acl[p + 1] &= ~0x07;
+            // Rights beyond FILE_ALL_ACCESS go (Maps tasks declare 0x111FFFFF, stored
+            // as 0x1F01FF).
+            for (size_t b = 0; b < 4; ++b)
+                acl[p + 4 + b] &= uint8_t(0x001f01ffu >> (8 * b));
+            p += acl[p + 2] | acl[p + 3] << 8;
+        }
+    }
     size_t pos = off + 8;
     const B co = sid_of("S-1-3-0"), cg = sid_of("S-1-3-1");
     for (unsigned i = 0; i < n; ++i) {
@@ -1634,6 +1667,15 @@ std::string write_task_registration(HiveEdit &h, const RegisteredTask &t) {
         }
         auto best = std::max_element(shared.begin(), shared.end(),
                                      [](const auto &a, const auto &b) { return a.second < b.second; });
+        // A folder with no sibling folders (WindowsAI\Settings under the WindowsAI
+        // folder created just before) takes its parent's descriptor.
+        auto parent_sd = h.read(parent, "SD");
+        if (!folders && parent_sd && parent_sd->type == 3) {
+            h.ensure(missing);
+            h.set(missing, "SD", *parent_sd);
+            missing = folder;
+            continue;
+        }
         need(best != shared.end() && best->second * 2 > folders, "task folder has no common sibling descriptor");
         h.ensure(missing);
         h.set(missing, "SD", HiveValue{3, best->first});

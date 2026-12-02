@@ -305,7 +305,8 @@ bool same_inherited_xml(std::span<const uint8_t> manifest, const CsiIdentity &ex
 bool memberships_only_change_service_settings(std::span<const uint8_t> previous, const CsiIdentity &old,
                                               std::span<const uint8_t> manifest, const CsiIdentity &next);
 bool memberships_only_add_services(std::span<const uint8_t> previous, const CsiIdentity &old,
-                                   std::span<const uint8_t> manifest, const CsiIdentity &next);
+                                   std::span<const uint8_t> manifest, const CsiIdentity &next,
+                                   bool with_service_settings = false); // also changed settings (SENS)
 std::vector<std::string> inherited_xml_differences(std::span<const uint8_t> manifest, const CsiIdentity &expected,
                                                    const CbsComponent &updated);
 bool same_native_contracts(std::span<const uint8_t> manifest, const CsiIdentity &expected,
@@ -322,8 +323,6 @@ std::map<uint32_t, std::string> added_event_messages(std::span<const uint8_t> pr
                                                      std::span<const uint8_t> manifest,
                                                      const CsiIdentity &old,
                                                      const CbsComponent &updated);
-bool same_directory_declarations(std::span<const uint8_t> manifest, const CsiIdentity &expected,
-                                 const std::array<uint8_t, 32> &digest);
 bool same_resource_aliases(std::span<const uint8_t> manifest, const CsiIdentity &expected,
                            const CbsComponent &updated);
 bool same_cached_mui_resources(std::span<const uint8_t> manifest, const CsiIdentity &expected,
