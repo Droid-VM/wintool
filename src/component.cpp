@@ -6333,6 +6333,12 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             continue;
         }
         if (task.system_trigger == RegisteredTask::SystemTrigger::expired_time) {
+            // The WOW build repeats the native declaration; bind it to the native winner.
+            if (out.assembly.arch == "arm64.x86" && task.module == "cmd.exe" && task.arguments.empty()) {
+                out.native_contracts.insert("taskScheduler");
+                out.inherited_xml["taskScheduler"] = *installer_groups_hash(root, "taskScheduler", out.assembly);
+                continue;
+            }
             need(out.assembly.arch == "arm64" && task.module == "cmd.exe" && task.arguments.empty(),
                  "unrecognized expired task command");
             out.external_modules[task.module] = "$(runtime.system32)\\";

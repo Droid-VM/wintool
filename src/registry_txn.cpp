@@ -774,6 +774,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         }
     };
     CsiIdentity native_peer;
+    bool native_follows = false; // a newer native build registers the shared declarations
     Bytes native_manifest;
     if (!c.native_contracts.empty()) {
         need(c.assembly.arch == "arm64.x86" || c.assembly.arch == "x86",
@@ -855,7 +856,13 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             if (manifest.size() >= 4 && !memcmp(manifest.data(), "DCM\1", 4))
                 manifest = decode_manifest(dictionary, manifest);
             if (!same_native_contracts(manifest, native_peer, c)) {
-                need(same_as_wow_predecessor(), "WOW declaration does not match the installed native winner");
+                // The native build may follow later in this update (WindowsUIImmersive
+                // 9444 over a 1742 native winner): the shared declaration is its to register.
+                if (!same_as_wow_predecessor()) {
+                    need(parse_version(native_peer.version, 4) < parse_version(c.assembly.version, 4),
+                         "WOW declaration does not match the installed native winner");
+                    native_follows = true;
+                }
                 native_peer = {};
             } else
                 native_peer.version.clear();
@@ -882,7 +889,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
              "WOW declaration does not match the installed native winner");
         if (c.native_contracts.contains("taskScheduler")) {
             for (const auto &task : c.tasks) {
-                if (task.canonical_task)
+                if (task.canonical_task || task.system_trigger == RegisteredTask::SystemTrigger::expired_time)
                     continue; // equal to the native declaration (same_native_contracts)
                 const auto &leaf = task.callback_dll;
                 need(!task.subscription.empty() && impl->disk.member_projects_to(stem, leaf, "/Windows/System32"),
@@ -1901,7 +1908,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             // A WOW build's declaration shared with its native winner was checked
             // against that winner above (WinSrvExt 3624 adds its x86 publisher with
             // the native one); the native component registers it.
-            if (!native_peer.arch.empty())
+            if (!native_peer.arch.empty() || native_follows)
                 std::erase_if(differences, [&](const S &n) {
                     return c.native_contracts.contains(n.ends_with(" (absent)") ? n.substr(0, n.size() - 9) : n);
                 });

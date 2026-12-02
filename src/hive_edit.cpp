@@ -177,6 +177,16 @@ std::vector<uint8_t> key_security(hive_h *h, const std::string &path) {
     return buf;
 }
 } // namespace
+// Registry paths compare case-insensitively: two declarations of one key may
+// spell it differently (Wow6432Node\Microsoft\Wbem\Scripting and
+// WOW6432Node\Microsoft\WBEM\Scripting).
+struct PathLess {
+    bool operator()(const std::string &a, const std::string &b) const {
+        return std::lexicographical_compare(a.begin(), a.end(), b.begin(), b.end(), [](unsigned char x, unsigned char y) {
+            return (x >= 'A' && x <= 'Z' ? x + 32 : x) < (y >= 'A' && y <= 'Z' ? y + 32 : y);
+        });
+    }
+};
 struct HiveEdit::Impl {
     Hive h{nullptr, close_hive};
     size_t changes = 0;
@@ -186,11 +196,11 @@ struct HiveEdit::Impl {
     std::set<std::pair<std::string, std::string>> removed_values;
     std::set<std::string> disable_recurse, disable_virtualization;
     std::set<std::string> keys;
-    std::map<std::string, std::vector<uint8_t>> descriptors;
+    std::map<std::string, std::vector<uint8_t>, PathLess> descriptors;
     // Security before this transaction first touched the key, and every
     // descriptor components declared for it.
-    std::map<std::string, std::vector<uint8_t>> original_descriptors;
-    std::map<std::string, std::vector<std::vector<uint8_t>>> declared_descriptors;
+    std::map<std::string, std::vector<uint8_t>, PathLess> original_descriptors;
+    std::map<std::string, std::vector<std::vector<uint8_t>>, PathLess> declared_descriptors;
     std::map<std::pair<std::string, std::string>, HiveValue> wanted;
     Impl() = default;
     explicit Impl(std::span<const uint8_t> bytes) {
@@ -741,7 +751,8 @@ void HiveEdit::verify_open() const {
     for (const auto &[loc, value] : impl->wanted)
         need(get(h, find(h, loc.first), loc.second) == value, "registry value readback mismatch");
     for (const auto &[path, sd] : impl->descriptors)
-        need(same_file_security(key_security(h, path), sd), "registry security readback mismatch");
+        if (!same_file_security(key_security(h, path), sd))
+            throw std::runtime_error("registry security readback mismatch: " + path);
 }
 std::vector<uint8_t> HiveEdit::finish() const {
     MemoryFile f;
@@ -784,8 +795,8 @@ std::vector<uint8_t> HiveEdit::finish() const {
         need(get(verify.get(), index.find(loc.first), loc.second) == value,
              "registry value readback mismatch");
     for (const auto &[path, sd] : impl->descriptors)
-        need(same_file_security(key_security(verify.get(), path), sd),
-             "registry security readback mismatch");
+        if (!same_file_security(key_security(verify.get(), path), sd))
+            throw std::runtime_error("registry security readback mismatch after commit: " + path);
     return out;
 }
 std::vector<uint8_t> reg_utf16(const std::string &s) {
