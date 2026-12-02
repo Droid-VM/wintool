@@ -390,6 +390,16 @@ void HiveEdit::retire_channel_references(const std::string &guid) {
     // The caller rewrites the table at once: it is replaced, not retired.
     ++impl->changes;
 }
+void HiveEdit::retire_schema_key(const std::string &path) {
+    need(path.starts_with("wcm://") && path.find("\\metadata\\") != std::string::npos && has_key(path) &&
+             children(path).empty(),
+         "refusing to retire a nonleaf or foreign WCM schema key");
+    auto h = impl->h.get();
+    sys(hivex_node_delete_child(h, find(h, path)) == 0, "retire WCM schema key");
+    forget_index(h);
+    impl->removed.insert(path);
+    ++impl->changes;
+}
 void HiveEdit::retire_event_channel(const std::string &name, const std::string &owner) {
     const std::string path = "Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels\\" + name;
     need(!name.empty() && name.size() <= 255 && has_key(path) && children(path).empty(),

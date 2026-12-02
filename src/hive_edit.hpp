@@ -52,6 +52,9 @@ class HiveEdit {
     void retire_event_channel(const std::string &name, const std::string &owner);
     // A service's TriggerInfo table, rewritten when its trigger list changes.
     void retire_service_triggers(const std::string &path);
+    // A compiled WCM schema key the recompiled declaration no longer has (a
+    // removed complex type member); it must have no subkeys.
+    void retire_schema_key(const std::string &path);
     // Transfer the existing component-family index without rewriting all of
     // its immutable descendants. Only a one-child, value-free sibling is valid.
     void move_version_index(const std::string &old_name, const std::string &new_name);

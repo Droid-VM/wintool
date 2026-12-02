@@ -283,10 +283,12 @@ bool read_perf_providers(xmlNode *group, std::vector<PerfProvider> &out) {
         if (!tag(p, "provider") ||
             !attrs(p, {"applicationIdentity", "providerGuid", "providerType", "callback", "providerName",
                        "symbol"}) ||
-            (attr(p, "providerType") != "kernelMode" && attr(p, "providerType") != "userMode"))
+            (attr(p, "providerType") != "kernelMode" && attr(p, "providerType") != "userMode" &&
+             // Omitted, it is a user-mode provider (fwpuclnt.dll in network-security-counters).
+             xmlHasProp(p, BAD_CAST "providerType")))
             return false;
         PerfProvider item;
-        item.user_mode = attr(p, "providerType") == "userMode";
+        item.user_mode = attr(p, "providerType") != "kernelMode";
         item.name = attr(p, "providerName");
         item.unnamed_callback = attr(p, "callback") == "custom" && item.name.empty();
         if ((xmlHasProp(p, BAD_CAST "providerName") && !label(item.name)) ||
@@ -324,6 +326,8 @@ bool read_perf_providers(xmlNode *group, std::vector<PerfProvider> &out) {
                 s.instance_type = 6;
             else if (style == "single")
                 s.instance_type = 0;
+            else if (style == "globalAggregate") // PERF_COUNTERSET_SINGLE_AGGREGATE (http.sys: HTTP Service)
+                s.instance_type = 4;
             else if (style == "multiple")
                 s.instance_type = 2;
             else

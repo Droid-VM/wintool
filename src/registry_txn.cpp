@@ -175,6 +175,8 @@ struct RegistryTransaction::Impl {
     std::map<S, std::set<S>> new_registry_defaults;
     // Values an updated component no longer declares, by component (lowercase key -> names).
     std::map<S, std::map<S, std::set<S>>> retired_registry_values;
+    // Opaque WCM schemas whose changed declaration is recompiled (wcm_compiled_metadata).
+    std::set<S> recompiled_wcm;
     struct SelectedDriverModel {
         std::set<S> hardware, strings;
     };
@@ -925,11 +927,13 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
              "invalid WOW setup launcher destination");
         const S arch = wow ? c.assembly.arch : "arm64";
         need(dest == "$(runtime.system32)\\" || dest == "$(runtime.system32)\\setup\\" ||
-                 dest == "$(runtime.system32)\\oobe\\" || dest == "$(runtime.drivers)\\",
+                 dest == "$(runtime.system32)\\oobe\\" || dest == "$(runtime.drivers)\\" ||
+                 dest == "$(runtime.system32)\\drivers\\umdf\\",
              "unsupported registered module destination");
         const S dir = wow                                      ? "/Windows/SysWOW64"
                       : dest == "$(runtime.system32)\\setup\\" ? "/Windows/System32/setup"
                       : dest == "$(runtime.system32)\\oobe\\"  ? "/Windows/System32/oobe"
+                      : dest == "$(runtime.system32)\\drivers\\umdf\\" ? "/Windows/System32/drivers/UMDF"
                       : dest == "$(runtime.system32)\\"        ? "/Windows/System32"
                                                                : "/Windows/System32/drivers";
         auto owners = inventory.children("DerivedData\\Components", csi_file_reference(name));
@@ -956,7 +960,9 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         // $(runtime.system32)\drivers\).
         if (!manifest_projects_file(raw, owner, name, dest, image, owner_arch) &&
             !(dest == "$(runtime.drivers)\\" &&
-              manifest_projects_file(raw, owner, name, "$(runtime.system32)\\drivers\\", image, owner_arch)))
+              manifest_projects_file(raw, owner, name, "$(runtime.system32)\\drivers\\", image, owner_arch)) &&
+            !(dest == "$(runtime.system32)\\drivers\\umdf\\" &&
+              manifest_projects_file(raw, owner, name, "$(runtime.drivers)\\umdf\\", image, owner_arch)))
             throw std::runtime_error("external module does not match its registered manifest: " + owner +
                                      "/" + name);
         return image;
@@ -1839,6 +1845,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             // definitions for its keys (checked in registry_declaration_update).
             auto alongside = [&](const S &n) {
                 return n == "registryKeys" || n == "migration" || n == "trustInfo" ||
+                       (n == "configuration" && c.opaque_wcm) || // recompiled with it (TwinUI 9444)
                        (n == "memberships" && (memberships_only_change_service_settings(xml, old, current, c.assembly) ||
                                                memberships_only_add_services(xml, old, current, c.assembly) ||
                                                memberships_only_add_services(xml, old, current, c.assembly, true)));
@@ -1861,6 +1868,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                          "new machine key has no registered parent");
                 }
                 impl->retired_registry_values[c.identity] = std::move(update.removed_values);
+                if (std::find(differences.begin(), differences.end(), "configuration") != differences.end())
+                    impl->recompiled_wcm.insert(c.identity);
             } else if (std::any_of(c.event_providers.begin(), c.event_providers.end(),
                             [](const auto &p) { return !p.control_guid.empty(); })) {
                 publisher_changes = changed_controlled_publishers(xml, current, old, c);
@@ -1871,6 +1880,14 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 // Only new services or service groups were added, or only a
                 // service's type or triggers changed (StorSvc, WPDBusEnum); the
                 // service installer creates them from the signed declaration.
+            } else if (install && c.opaque_wcm &&
+                       std::find(differences.begin(), differences.end(), "configuration") != differences.end() &&
+                       std::all_of(differences.begin(), differences.end(),
+                                   [](const S &n) { return n == "configuration" || n == "migration"; })) {
+                // A changed WCM schema without a flat model is recompiled below,
+                // after its predecessor's compilation is checked against the same
+                // model (Shell-Setup 9278 drops WindowsSpotlightDefaultContent).
+                impl->recompiled_wcm.insert(c.identity);
             } else if (install && !c.event_providers.empty() && !c.event_message_table &&
                        std::find(differences.begin(), differences.end(), "instrumentation") != differences.end() &&
                        std::all_of(differences.begin(), differences.end(),
@@ -4028,9 +4045,93 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             auto prior = impl->previous_winners.find(c.identity);
             need(prior != impl->previous_winners.end() && prior->second == version,
                  "compiled WCM schema does not belong to the verified predecessor");
+            // A recompiled schema: the registered compilation must be exactly the
+            // model of the predecessor's declaration before the model of the new
+            // one replaces it (security definitions and identity values aside).
+            std::optional<WcmMetadata> was, now;
+            if (impl->recompiled_wcm.contains(c.identity)) {
+                auto old = id;
+                old.version = version;
+                const auto stem = old.store_name();
+                verify_registered_components(impl->state("COMPONENTS").edit,
+                                             [&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
+                                             dictionary);
+                auto raw = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
+                if (raw.size() >= 4 && !memcmp(raw.data(), "DCM\1", 4))
+                    raw = decode_manifest(dictionary, raw);
+                auto incoming = c.stored_manifest;
+                if (incoming.size() >= 4 && !memcmp(incoming.data(), "DCM\1", 4))
+                    incoming = decode_manifest(dictionary, incoming);
+                was = wcm_compiled_metadata(raw);
+                now = wcm_compiled_metadata(incoming);
+                need(was && now, "changed WCM schema is outside the compiler model");
+                std::map<S, std::map<S, HiveValue>> got;
+                std::function<void(const S &, const S &)> walk = [&](const S &path, const S &rel) {
+                    if (rel == "securityDefinitions" || rel.starts_with("securityDefinitions\\"))
+                        return;
+                    auto &values = got[rel];
+                    for (const auto &n : schema.values(path)) {
+                        if (rel.empty() && (n == "@version" || n == "@language" || n == "@processorArchitecture" ||
+                                            n == "@publicKeyToken" || n == "@versionScope"))
+                            continue;
+                        if (rel == "simpleTypes\\wcm:multiString" && n == "@description")
+                            continue; // the engine's own text
+                        values[n] = *schema.read(path, n);
+                    }
+                    for (const auto &k : schema.children(path))
+                        walk(path + "\\" + k, rel.empty() ? k : rel + "\\" + k);
+                };
+                walk(meta, "");
+                need(got == was->keys, "registered WCM schema differs from its predecessor's compiled model");
+                need(!now->keys.contains("simpleTypes\\wcm:multiString") ||
+                         was->keys.contains("simpleTypes\\wcm:multiString"),
+                     "a new built-in multiString type needs the engine's description");
+                for (const auto &name : now->access)
+                    need(now->security.contains(name), "WCM setting names an undefined security definition");
+            }
             auto after = before.substr(0, pre.size()) + id.version + before.substr(pre.size() + version.size());
             schema.move_wcm_schema(before, after);
             schema.set(after + "\\metadata", "@version", {string_type, reg_utf16(id.version)});
+            if (was) {
+                const S m = after + "\\metadata";
+                auto full = [&](const S &rel) { return rel.empty() ? m : m + "\\" + rel; };
+                std::vector<S> gone;
+                for (const auto &[rel, _] : was->keys)
+                    if (!now->keys.contains(rel))
+                        gone.push_back(rel);
+                std::sort(gone.begin(), gone.end(), [](const S &a, const S &b) {
+                    return std::count(a.begin(), a.end(), '\\') > std::count(b.begin(), b.end(), '\\');
+                });
+                for (const auto &rel : gone)
+                    schema.retire_schema_key(full(rel));
+                for (const auto &[rel, values] : now->keys) { // parents sort before their subkeys
+                    const auto path = full(rel);
+                    if (!schema.has_key(path))
+                        schema.ensure(path);
+                    auto prior = was->keys.find(rel);
+                    if (prior != was->keys.end())
+                        for (const auto &[n, _] : prior->second)
+                            if (!values.contains(n))
+                                (void)schema.retire_value(path, n, true);
+                    for (const auto &[n, v] : values)
+                        if (prior == was->keys.end() || !prior->second.contains(n) || prior->second.at(n) != v)
+                            schema.set(path, n, v);
+                }
+                // Compiled security definitions follow their declaration; one a
+                // new setting names is added.
+                const S defs = m + "\\securityDefinitions";
+                for (const auto &[name, sddl] : now->security) {
+                    const S key = defs + "\\securityDefinition[@name=\"" + name + "\"]";
+                    const HiveValue text{string_type, reg_utf16(sddl)};
+                    if (schema.has_key(key)) {
+                        if (schema.read(key, "") != text)
+                            schema.set(key, "", text);
+                    } else if (now->access.contains(name)) {
+                        schema.ensure(key);
+                        schema.set(key, "", text);
+                    }
+                }
+            }
             need(schema.read(after + "\\metadata", "@version") == HiveValue{string_type, reg_utf16(id.version)} &&
                      !schema.has_key(before),
                  "WCM schema re-key readback failed");

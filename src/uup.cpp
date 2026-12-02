@@ -1285,9 +1285,23 @@ RestoredLcuFile restore_lcu_file(LcuSource &source, const BasisReader &basis,
             else if (kind == 1) {
                 data = psfx::apply_delta({}, delta, true);
                 sidecar = std::move(delta);
-            } else
+            } else {
+                std::vector<uint8_t> basis_hash;
                 data = psfx::apply_from_store(
-                    delta, [&](auto hash) { return basis(label, hash); }, &sidecar);
+                    delta,
+                    [&](auto hash) {
+                        basis_hash.assign(hash.begin(), hash.end());
+                        return basis(label, hash);
+                    },
+                    &sidecar);
+                // A forward delta onto identical bytes: CBS keeps no reverse delta
+                // and records the file as unchanged (1742's WindowsShell.Manifest
+                // and DefaultQuestions.json, equal to their 26100.1 versions).
+                if (std::ranges::equal(basis_hash, file.digest)) {
+                    kind = 4; // identical to its basis: plain, without recovery data
+                    sidecar.clear();
+                }
+            }
         }
     } catch (const std::exception &e) {
         throw std::runtime_error("restore " + component + "/" + name + ": " + e.what());
@@ -1617,14 +1631,14 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                     std::ranges::equal(trial.read(trial.destination(file.destination, c.assembly.arch) + "/" + file.name,
                                                   256U << 20),
                                        data);
-                require(((kind == 3 && sidecar.empty()) ||
+                require((((kind == 3 || kind == 4) && sidecar.empty()) ||
                          ((!file.lodctr_dat || live_current) && (kind == 1 || kind == 2) && !sidecar.empty())) &&
                             file.links.empty() && c.driver_inf.empty(),
                         "changed mutable system template requires an explicit update policy: " + c.identity +
                             "/" + file.name + " (payload kind " + std::to_string(kind) + ", sidecar " +
                             std::to_string(sidecar.size()) + ", links " + std::to_string(file.links.size()) +
                             (c.driver_inf.empty() ? S{} : ", driver " + c.driver_inf) + ")");
-                sd = registry.mutable_template_security(c, file, data, dict, kind != 3);
+                sd = registry.mutable_template_security(c, file, data, dict, kind != 3 && kind != 4);
             } else if (!file.descriptor.empty()) {
                 auto def = c.file_sddl.find(file.descriptor);
                 require(def != c.file_sddl.end() && !def->second.empty(),
@@ -1701,8 +1715,9 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                     // A complete verified plain predecessor supplies recovery;
                     // the CSI record stays 1 and no n/ or r/ file is created.
                     registry.verify_carried_recovery_file(c, file, data, dict);
-                } else if (kind == 0) {
-                    // A complete (non-delta) payload, verified against the
+                } else if (kind == 0 || kind == 4) {
+                    // A complete (non-delta) payload, or one identical to its delta
+                    // basis (DeviceGuard.admx 9444), verified against the
                     // manifest digest above, is stored plain: the factory
                     // records it as 1 with no n/ or r/ recovery file.
                     require(sidecar.empty() && flags == 1, "unexpected recovery data for a full payload");

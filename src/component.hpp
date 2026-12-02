@@ -331,6 +331,17 @@ std::map<std::string, uint32_t> installed_transform_markers(std::span<const uint
 std::string wcm_multistring_description(std::span<const uint8_t> stack_manifest,
                                         std::span<const uint8_t> schema);
 std::optional<WcmContract> installed_wcm_contract(std::span<const uint8_t> manifest);
+// The compiled metadata of a WCM schema in the SCHEMA hive (wcm://...\metadata),
+// as all 494 modelled schemas of the reference image show it: relative key
+// ("" is metadata itself) -> values. The identity values are re-keyed by the
+// caller and securityDefinitions are kept from the first compilation; both
+// are left out. Unsupported constructs give nothing.
+struct WcmMetadata {
+    std::map<std::string, std::map<std::string, HiveValue>> keys;
+    std::map<std::string, std::string> security; // trustInfo definitions by name
+    std::set<std::string> access;                 // definitions the settings name
+};
+std::optional<WcmMetadata> wcm_compiled_metadata(std::span<const uint8_t> manifest);
 bool same_efi_transport_action(std::span<const uint8_t> manifest, const CsiIdentity &expected,
                                const std::set<std::string> &files);
 std::set<std::string> added_wcm_strings(std::span<const uint8_t> raw, const CsiIdentity &expected,

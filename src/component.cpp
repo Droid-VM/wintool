@@ -3936,6 +3936,394 @@ std::optional<WcmContract> installed_wcm_contract(std::span<const uint8_t> manif
     return schema_contract(xmlDocGetRootElement(doc.get()));
 }
 namespace {
+// XML character references left in a multiString item ("autocheck&#x20;autochk&#x20;*").
+std::optional<S> unescape_refs(const S &v) {
+    S out;
+    for (size_t i = 0; i < v.size();) {
+        if (v[i] != '&') {
+            out += v[i++];
+            continue;
+        }
+        auto end = v.find(';', i);
+        if (end == S::npos || end - i > 12)
+            return {};
+        auto ref = v.substr(i + 1, end - i - 1);
+        static const std::map<S, char> named{{"amp", '&'}, {"lt", '<'}, {"gt", '>'}, {"quot", '"'}, {"apos", '\''}};
+        if (auto n = named.find(ref); n != named.end())
+            out += n->second;
+        else if (ref.size() > 1 && ref[0] == '#') {
+            const bool hex = ref[1] == 'x' || ref[1] == 'X';
+            unsigned c = 0;
+            auto digits = ref.substr(hex ? 2 : 1);
+            auto [p, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), c, hex ? 16 : 10);
+            if (ec != std::errc{} || p != digits.data() + digits.size() || !c || c > 0x7e)
+                return {};
+            out += char(c);
+        } else
+            return {};
+        i = end + 1;
+    }
+    return out;
+}
+// Kind codes of the WCM compiler (the @_type values of the reference SCHEMA hive).
+std::optional<uint32_t> wcm_kind(const S &type) {
+    static const std::map<S, uint32_t> kinds{
+        {"xsd:boolean", 11},        {"xsd:unsignedInt", 5},  {"xsd:string", 12},       {"xsd:hexBinary", 0x8101},
+        {"xsd:int", 6},             {"xsd:integer", 6},      {"xsd:unsignedByte", 1},  {"xsd:unsignedShort", 3},
+        {"xsd:positiveInteger", 5}, {"xsd:nonNegativeInteger", 5}, {"xsd:dateTime", 0x13},
+        {"xsd:unsignedLong", 7},    {"xsd:long", 8},         {"wcm:multiString", 0xa00c}};
+    auto k = kinds.find(type);
+    if (k == kinds.end())
+        return {};
+    return k->second;
+}
+// A typed value: 0x10000000 | kind, its data as that kind stores it.
+std::optional<HiveValue> wcm_value(uint32_t kind, const S &v) {
+    HiveValue out{0x10000000 | kind, {}};
+    const uint32_t base = kind & 0xff;
+    auto number = [&](int64_t &x) {
+        const char *p = v.c_str();
+        char *end = nullptr;
+        errno = 0;
+        x = std::strtoll(p, &end, 0);
+        return !v.empty() && !errno && end == p + v.size();
+    };
+    auto put = [&](uint64_t x, unsigned bytes) {
+        for (unsigned i = 0; i < bytes; ++i)
+            out.bytes.push_back(uint8_t(x >> (8 * i)));
+    };
+    if (kind & 0x100) {
+        if (v.size() % 2 || v.find_first_not_of("0123456789abcdefABCDEF") != S::npos)
+            return {};
+        for (size_t i = 0; i < v.size(); i += 2)
+            out.bytes.push_back(uint8_t(std::stoul(v.substr(i, 2), nullptr, 16)));
+    } else if (kind == 0xa00c) {
+        // Space-separated items, each NUL-terminated, then a final NUL.
+        for (size_t p = 0; !v.empty() && p <= v.size();) {
+            auto q = std::min(v.find(' ', p), v.size());
+            auto item = unescape_refs(v.substr(p, q - p));
+            if (!item)
+                return {};
+            auto text = reg_utf16(*item);
+            out.bytes.insert(out.bytes.end(), text.begin(), text.end());
+            p = q + 1;
+        }
+        out.bytes.resize(out.bytes.size() + 2);
+    } else if (base == 0x0b) {
+        if (v != "true" && v != "false" && v != "1" && v != "0")
+            return {};
+        out.bytes = {uint8_t(v == "true" || v == "1")};
+    } else if (base == 5 || base == 6 || base == 7 || base == 8 || base == 1 || base == 2 || base == 3 ||
+               base == 4) {
+        int64_t x;
+        if (!number(x))
+            return {};
+        put(uint64_t(x), base >= 7 ? 8 : base >= 5 ? 4 : base >= 3 ? 2 : 1);
+    } else if (base == 0x0c)
+        out.bytes = reg_utf16(v);
+    else
+        return {};
+    return out;
+}
+HiveValue wcm_text(const S &v) {
+    return {0x1000000c, reg_utf16(v)};
+}
+HiveValue wcm_number(uint32_t v, uint32_t type = 0x10000005) {
+    auto x = reg_dword(v);
+    x.type = type;
+    return x;
+}
+HiveValue wcm_list(const std::vector<S> &items) {
+    HiveValue out{0x1000800c, {}};
+    for (const auto &i : items) {
+        auto text = reg_utf16(i);
+        out.bytes.insert(out.bytes.end(), text.begin(), text.end());
+    }
+    out.bytes.resize(out.bytes.size() + 2);
+    return out;
+}
+} // namespace
+std::optional<WcmMetadata> wcm_compiled_metadata(std::span<const uint8_t> manifest) {
+    constexpr auto wcm = "http://schemas.microsoft.com/WMIConfig/2002/State";
+    constexpr auto xsd = "http://www.w3.org/2001/XMLSchema";
+    auto doc = document(manifest, true);
+    auto root = xmlDocGetRootElement(doc.get());
+    auto config = unique(root, asm3, "configuration", false);
+    auto schema = unique(unique(config, asm3, "configurationSchema", false), xsd, "schema", false);
+    if (!schema)
+        return {};
+    WcmMetadata out;
+    auto &meta = out.keys[""];
+    std::vector<xmlNode *> elements;
+    std::vector<std::pair<S, xmlNode *>> simple, complex_;
+    for (auto n = xmlFirstElementChild(schema); n; n = xmlNextElementSibling(n)) {
+        if (is(n, xsd, "element"))
+            elements.push_back(n);
+        else if (is(n, xsd, "simpleType"))
+            simple.emplace_back(attr(n, "name"), n);
+        else if (is(n, xsd, "complexType"))
+            complex_.emplace_back(attr(n, "name"), n);
+        else
+            return {};
+    }
+    auto find = [](const auto &list, const S &name) -> xmlNode * {
+        for (const auto &[n, node] : list)
+            if (n == name)
+                return node;
+        return nullptr;
+    };
+    // The type stored for a reference: one in the schema's own namespace
+    // drops its prefix (app:YesNo).
+    auto local = [](S t) {
+        if (auto c = t.find(':'); c != S::npos && !t.starts_with("xsd:") && !t.starts_with("wcm:"))
+            t = t.substr(c + 1);
+        return t;
+    };
+    // maxLength 1, enumeration 2, maxInclusive 4, minInclusive 8 (SCHEMA @_hint).
+    static const std::map<S, uint32_t> facets{{"maxLength", 1}, {"enumeration", 2}, {"maxInclusive", 4}, {"minInclusive", 8}};
+    auto restriction_of = [&](xmlNode *type, uint32_t &kind, uint32_t &hint) -> xmlNode * {
+        auto r = xmlFirstElementChild(type);
+        if (xmlChildElementCount(type) != 1 || !is(r, xsd, "restriction"))
+            return nullptr;
+        auto base = wcm_kind(attr(r, "base"));
+        if (!base || (*base & 0xff00))
+            return nullptr;
+        kind = 0x2000 | *base;
+        hint = 0;
+        for (auto f = xmlFirstElementChild(r); f; f = xmlNextElementSibling(f)) {
+            auto bit = facets.find(reinterpret_cast<const char *>(f->name));
+            if (!f->ns || !xmlStrEqual(f->ns->href, BAD_CAST xsd) || bit == facets.end() || !only_attrs(f, {"value"}) ||
+                xmlChildElementCount(f))
+                return nullptr;
+            hint |= bit->second;
+        }
+        return r;
+    };
+    auto fields = [&](xmlNode *e, std::map<S, HiveValue> &f) {
+        if (xmlChildElementCount(e))
+            return false;
+        auto t = local(attr(e, "type"));
+        if (t.empty() || t.find("$(") != S::npos)
+            return false;
+        f["@xsd:type"] = wcm_text(t);
+        std::optional<uint32_t> kind = wcm_kind(t);
+        if (!kind) {
+            if (auto st = find(simple, t)) {
+                uint32_t k, hint;
+                if (!restriction_of(st, k, hint))
+                    return false;
+                kind = k;
+                if (hint)
+                    f["@_hint"] = wcm_number(hint, 0x10000006);
+            } else if (find(complex_, t))
+                kind = 0x10;
+            else
+                return false;
+        }
+        auto max = attr(e, "maxOccurs");
+        f["@_type"] = wcm_number(*kind | (!max.empty() && max != "1" ? 0x4000 : 0));
+        for (auto a = e->properties; a; a = a->next) {
+            S k(reinterpret_cast<const char *>(a->name));
+            S v = take(xmlNodeListGetString(e->doc, a->children, 1));
+            if (v.find("$(") != S::npos || v.size() > 65536)
+                return false;
+            if (a->ns) {
+                if (!xmlStrEqual(a->ns->href, BAD_CAST wcm))
+                    return false;
+                if (k == "default") {
+                    auto x = wcm_value(*kind & 0xbfff, v);
+                    if (!x)
+                        return false;
+                    f["@default"] = *x;
+                } else if ((k == "visible" || k == "dataOnly") && (v == "true" || v == "false"))
+                    f["@" + k] = {0x1000000b, {uint8_t(v == "true")}};
+                else
+                    f["@" + k] = wcm_text(v);
+                continue;
+            }
+            if (k == "name" || k == "type")
+                continue;
+            if (k == "default") {
+                auto x = wcm_value(*kind & 0xbfff, v);
+                if (!x)
+                    return false;
+                f["@default"] = *x;
+            } else if (k == "minOccurs" || k == "maxOccurs") {
+                if (v == "1")
+                    continue; // the XSD default is not stored
+                uint32_t n = UINT32_MAX;
+                if (v != "unbounded") {
+                    auto [p, ec] = std::from_chars(v.data(), v.data() + v.size(), n);
+                    if (ec != std::errc{} || p != v.data() + v.size())
+                        return false;
+                }
+                f["@xsd:" + k] = wcm_number(n, 0x10000006);
+            } else if (v == "true" || v == "false")
+                f["@xsd:" + k] = {0x1000000b, {uint8_t(v == "true")}};
+            else
+                f["@xsd:" + k] = wcm_text(v);
+        }
+        return true;
+    };
+    auto annotations = [&](xmlNode *type, std::map<S, HiveValue> &f) {
+        for (auto a = type->properties; a; a = a->next) {
+            S k(reinterpret_cast<const char *>(a->name));
+            if (!a->ns) {
+                if (k != "name")
+                    return false;
+                continue;
+            }
+            if (!xmlStrEqual(a->ns->href, BAD_CAST wcm))
+                return false;
+            f["@" + k] = wcm_text(take(xmlNodeListGetString(type->doc, a->children, 1)));
+        }
+        return true;
+    };
+    std::vector<S> names;
+    for (auto e : elements) {
+        names.push_back(attr(e, "name"));
+        if (!service_name(names.back()) || out.keys.contains("elements\\" + names.back()) ||
+            !fields(e, out.keys["elements\\" + names.back()]))
+            return {};
+    }
+    if (!names.empty())
+        meta["@_elementsList"] = wcm_list(names);
+    out.keys["elements"];
+    meta["@_targetNamespace"] = wcm_text(attr(schema, "targetNamespace"));
+    for (const auto &[k, v] : {std::pair<S, S>{"wcm", wcm}, {"asmv3", asm3}, {"xsd", xsd},
+                               {"xmlns", "http://www.w3.org/2000/xmlns/"}})
+        meta["@xmlns:" + k] = wcm_text(v);
+    uint32_t handlers = 0;
+    bool multistring = false;
+    std::vector<xmlNode *> todo{schema};
+    while (!todo.empty()) {
+        auto n = todo.back();
+        todo.pop_back();
+        for (auto c = xmlFirstElementChild(n); c; c = xmlNextElementSibling(c))
+            todo.push_back(c);
+        if (!is(n, xsd, "element"))
+            continue;
+        for (auto a = n->properties; a; a = a->next) {
+            if (!a->ns || !xmlStrEqual(a->ns->href, BAD_CAST wcm))
+                continue;
+            S v = take(xmlNodeListGetString(n->doc, a->children, 1));
+            if (xmlStrEqual(a->name, BAD_CAST "handler") && (v.starts_with("regkey(") || v.starts_with("regtree(")))
+                ++handlers;
+            if (xmlStrEqual(a->name, BAD_CAST "accessControl"))
+                out.access.insert(v);
+        }
+        multistring |= attr(n, "type") == "wcm:multiString";
+    }
+    if (handlers)
+        meta["@_legacyHandler"] = wcm_number(handlers);
+    if (!simple.empty() || !complex_.empty() || multistring) {
+        // Both type keys exist once there is any type, declared or built in.
+        out.keys["simpleTypes"];
+        out.keys["complexTypes"];
+    }
+    if (multistring) {
+        auto &f = out.keys["simpleTypes\\wcm:multiString"];
+        f["@xsd:type"] = wcm_text("xsd:string");
+        f["@_type"] = wcm_number(0xa00c);
+        out.keys["simpleTypes\\wcm:multiString\\restriction"];
+    }
+    std::vector<S> simple_names, complex_names;
+    for (const auto &[name, st] : simple) {
+        uint32_t kind, hint;
+        auto r = restriction_of(st, kind, hint);
+        if (!r || !service_name(name))
+            return {};
+        simple_names.push_back(name);
+        const S key = "simpleTypes\\" + name;
+        auto &f = out.keys[key];
+        f["@xsd:type"] = wcm_text(attr(r, "base"));
+        f["@_type"] = wcm_number(kind);
+        if (!annotations(st, f))
+            return {};
+        if (hint)
+            f["@_hint"] = wcm_number(hint, 0x10000006);
+        out.keys[key + "\\restriction"];
+        std::map<S, std::vector<S>> values;
+        for (auto fct = xmlFirstElementChild(r); fct; fct = xmlNextElementSibling(fct))
+            values[reinterpret_cast<const char *>(fct->name)].push_back(attr(fct, "value"));
+        for (const auto &[facet, list] : values) {
+            auto &slot = out.keys[key + "\\restriction\\" + facet][""];
+            if (facet == "enumeration") {
+                slot = {0x10008000 | kind, {}};
+                for (const auto &v : list) {
+                    auto x = wcm_value(kind, v);
+                    if (!x)
+                        return {};
+                    slot.bytes.insert(slot.bytes.end(), x->bytes.begin(), x->bytes.end());
+                }
+                if ((kind & 0xff) == 0x0c)
+                    slot.bytes.resize(slot.bytes.size() + 2);
+            } else if (list.size() != 1)
+                return {};
+            else if (facet == "maxLength") {
+                uint32_t n;
+                auto [p, ec] = std::from_chars(list[0].data(), list[0].data() + list[0].size(), n);
+                if (ec != std::errc{} || p != list[0].data() + list[0].size())
+                    return {};
+                slot = wcm_number(n);
+            } else {
+                auto x = wcm_value(kind, list[0]);
+                if (!x)
+                    return {};
+                slot = *x;
+            }
+        }
+    }
+    for (const auto &[name, ct] : complex_) {
+        if (!service_name(name))
+            return {};
+        complex_names.push_back(name);
+        const S key = "complexTypes\\" + name;
+        auto &f = out.keys[key];
+        f["@_valid"] = {0x10000001, {0}};
+        if (!annotations(ct, f))
+            return {};
+        std::vector<S> members;
+        std::vector<xmlNode *> walk{ct};
+        std::vector<xmlNode *> found;
+        while (!walk.empty()) { // document order
+            auto n = walk.front();
+            walk.erase(walk.begin());
+            std::vector<xmlNode *> kids;
+            for (auto c = xmlFirstElementChild(n); c; c = xmlNextElementSibling(c))
+                kids.push_back(c);
+            walk.insert(walk.begin(), kids.begin(), kids.end());
+            if (n != ct && is(n, xsd, "element"))
+                found.push_back(n);
+            else if (n != ct && !is(n, xsd, "sequence") && !is(n, xsd, "all") && !is(n, xsd, "choice"))
+                return {};
+        }
+        for (auto e : found) {
+            members.push_back(attr(e, "name"));
+            if (!service_name(members.back()) || out.keys.contains(key + "\\" + members.back()) ||
+                !fields(e, out.keys[key + "\\" + members.back()]))
+                return {};
+        }
+        f["@_MemberList"] = wcm_list(members);
+    }
+    if (!simple_names.empty())
+        meta["@_simpleTypesList"] = wcm_list(simple_names);
+    if (!complex_names.empty())
+        meta["@_complexTypesList"] = wcm_list(complex_names);
+    if (auto trust = unique(root, asm3, "trustInfo", false)) {
+        std::vector<xmlNode *> walk{trust};
+        while (!walk.empty()) {
+            auto n = walk.back();
+            walk.pop_back();
+            for (auto c = xmlFirstElementChild(n); c; c = xmlNextElementSibling(c))
+                walk.push_back(c);
+            if (is(n, asm3, "securityDescriptorDefinition"))
+                out.security[attr(n, "name")] = attr(n, "sddl");
+        }
+    }
+    return out;
+}
+namespace {
 bool read_sysprep_registry(xmlNode *n, CbsComponent &c) {
     if (!is(n, asm3, "imaging") || !only_attrs(n, {}) || xmlChildElementCount(n) != 1 ||
         (c.assembly.arch != "arm64" && c.assembly.arch != "arm64.x86" && c.assembly.arch != "x86") ||
@@ -4597,13 +4985,15 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                     if (!g->children && only_attrs(g, {}))
                         continue;
                     auto marker = xmlFirstElementChild(g);
-                    if (xmlChildElementCount(f) == 1 && only_attrs(g, {}) &&
+                    if (only_attrs(g, {}) &&
                         xmlChildElementCount(g) == 1 &&
                         is(marker,"http://schemas.microsoft.com/win/2004/08/events","cmi") &&
                         only_attrs(marker,{}) && !marker->children) {
                         // A CMI compiler marker by itself declares no ETW
                         // publisher, channel, event or localized message.
-                        out.inherited_xml["instrumentation"] = alias_hash(f,out.assembly);
+                        // Beside counters (http-counters 7705) it is just as empty.
+                        if (xmlChildElementCount(f) == 1)
+                            out.inherited_xml["instrumentation"] = alias_hash(f, out.assembly);
                         continue;
                     }
                     if (!read_event_providers(g, out) && !staged_external_events(f, out))
@@ -6106,6 +6496,11 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             if (!path.starts_with(native_dir))
                 return false;
             auto rel = path.substr(native_dir.size());
+            // Or a UMDF driver's user-mode module (USB-CCID: drivers\UMDF\UsbccidDriver.dll).
+            if (rel.starts_with("drivers\\umdf\\")) {
+                native_sub = "drivers\\umdf\\";
+                return service_name(rel.substr(13)) && rel.ends_with(".dll");
+            }
             if (rel.starts_with("oobe\\")) {
                 native_sub = "oobe\\";
                 rel = rel.substr(5);
