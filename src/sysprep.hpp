@@ -34,6 +34,11 @@ struct SysprepRegistryActions {
 std::vector<uint8_t> rebind_sysprep_registry(std::span<const uint8_t> before, const CsiIdentity &old,
                                              const CsiIdentity &updated,
                                              const SysprepRegistryActions &declaration);
+// Append the registration of a provider its predecessor did not declare.
+std::vector<uint8_t> add_sysprep_registry(std::span<const uint8_t> before, const CsiIdentity &id,
+                                          const SysprepRegistryActions &declaration);
+void add_sysprep_hooks(ServicingDisk &disk, const CsiIdentity &id,
+                       const std::map<std::string, SysprepHook> &hooks);
 void rebind_sysprep_hooks(ServicingDisk &disk, const CsiIdentity &old, const CsiIdentity &updated,
                           const std::map<std::string, SysprepHook> &hooks);
 void verify_staged_sysprep(ServicingDisk &disk, const std::string &assembly,

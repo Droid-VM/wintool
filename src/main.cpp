@@ -1375,7 +1375,8 @@ void ServicingDisk::check_mutable_template(const std::string &component, const s
                                           std::span<const uint8_t> sd,
                                           const std::string &working_dir) const {
     if (!template_leaf(component) || component.find(' ') != component.npos ||
-        !(component.starts_with("arm64_") || component.starts_with("arm64.x86_") || component.starts_with("msil_")) ||
+        !(component.starts_with("arm64_") || component.starts_with("arm64.x86_") || component.starts_with("msil_") ||
+          component.starts_with("x86_")) || // a pure x86 template (vulkan-1.dll in SysWOW64)
         !template_leaf(file) ||
         sd.empty() || !working_dir.starts_with("/") || working_dir.find_first_of(":\\") != working_dir.npos)
         throw std::runtime_error("invalid writable system template");

@@ -1850,9 +1850,15 @@ S task_server(const HiveEdit &h, const S &k) {
     else if (path.starts_with("%windir%\\"))
         path = "\\windows\\" + path.substr(9);
     constexpr std::string_view system = "\\windows\\system32\\";
-    need(path.starts_with(system) && path.ends_with(".dll") && name(path.substr(system.size())),
+    // One System32 subdirectory may hold it (SetupCleanupTask: oobe\SetupCleanupTask.dll).
+    auto rel = path.substr(std::min(path.size(), system.size()));
+    auto slash = rel.find('\\');
+    need(path.starts_with(system) && path.ends_with(".dll") &&
+             (slash == S::npos ? name(rel)
+                               : name(rel.substr(0, slash)) && name(rel.substr(slash + 1)) &&
+                                     rel.find('\\', slash + 1) == S::npos),
          "task handler is not a native System32 DLL");
-    return path.substr(system.size());
+    return rel;
 }
 // retained: the task XML equals its registered predecessor's, so CBS keeps
 // the canonical registration (whose Hash may come from another build of the

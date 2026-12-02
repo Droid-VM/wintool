@@ -2528,7 +2528,8 @@ RegistryDeclarationUpdate registry_declaration_update(std::span<const uint8_t> p
              updated.inherited_xml.contains("registryKeys") && new_defaults,
          "wrong registry declaration family");
     auto machine = [](const S &key) {
-        return (key.starts_with("hkey_local_machine\\software\\") ||
+        // HKCR is SOFTWARE\Classes (AppX deployment server 9457 adds a COM AppID and class).
+        return (key.starts_with("hkey_local_machine\\software\\") || key.starts_with("hkey_classes_root\\") ||
                 key.starts_with("hkey_local_machine\\system\\")) &&
                key.find("$(") == S::npos && key.find("\\\\") == S::npos && !key.ends_with('\\');
     };
@@ -2539,7 +2540,9 @@ RegistryDeclarationUpdate registry_declaration_update(std::span<const uint8_t> p
                only_attrs(v, {"name", "valueType", "value", "mutable"}) && xmlHasProp(v, BAD_CAST "value") &&
                (!xmlHasProp(v, BAD_CAST "mutable") || attr(v, "mutable") == "true") &&
                attr(v, "value").find("$(") == S::npos &&
-               (type == "REG_SZ" || type == "REG_DWORD" || type == "REG_QWORD" || type == "REG_BINARY");
+               (type == "REG_SZ" || type == "REG_DWORD" || type == "REG_QWORD" || type == "REG_BINARY" ||
+                // Power setting descriptions (policy-definitions 3912)
+                type == "REG_EXPAND_SZ" || type == "REG_MULTI_SZ");
     };
     struct Parts {
         std::map<S, xmlNode *> values;
@@ -2985,16 +2988,18 @@ std::map<uint32_t, S> added_event_messages(std::span<const uint8_t> previous,
         return rows;
     };
     auto prior = messages(a), next = messages(b);
-    auto strings =
-        unique(unique(unique(b, asm3, "localization"), asm3, "resources"), asm3, "stringTable");
-    std::map<S, xmlNode *> literals;
-    for (auto n = xmlFirstElementChild(strings); n; n = xmlNextElementSibling(n))
-        need(is(n, asm3, "string") && literals.emplace(attr(n, "id"), n).second,
-             "ambiguous event string");
-    std::map<uint32_t, S> result;
-    for (auto [id, n] : next) {
-        if (prior.contains(id))
-            continue;
+    auto literal_table = [&](xmlNode *root) {
+        auto strings =
+            unique(unique(unique(root, asm3, "localization"), asm3, "resources"), asm3, "stringTable");
+        std::map<S, xmlNode *> literals;
+        for (auto n = xmlFirstElementChild(strings); n; n = xmlNextElementSibling(n))
+            need(is(n, asm3, "string") && literals.emplace(attr(n, "id"), n).second,
+                 "ambiguous event string");
+        return literals;
+    };
+    auto literals_a = literal_table(a), literals_b = literal_table(b);
+    // A message's string id and literal text.
+    auto text = [](std::map<S, xmlNode *> &literals, xmlNode *n) {
         auto ref = attr(n, "message");
         need(ref.starts_with("$(string.") && ref.ends_with(')') && ref.size() > 10,
              "invalid added message reference");
@@ -3003,15 +3008,34 @@ std::map<uint32_t, S> added_event_messages(std::span<const uint8_t> previous,
                  only_attrs(s->second, {"id", "value"}),
              "added message is not a unique literal");
         auto value = attr(s->second, "value");
-        need(!value.empty() && value.size() <= 8192 && value.find("$(") == S::npos &&
-                 result.size() < 256,
+        need(!value.empty() && value.size() <= 8192 && value.find("$(") == S::npos,
              "unsupported added message text");
-        result.emplace(id, std::move(value));
+        return std::pair{s->first, value};
+    };
+    auto drop = [](std::map<S, xmlNode *> &literals, xmlNode *n, const S &id) {
         xmlUnlinkNode(n);
         xmlFreeNode(n);
-        xmlUnlinkNode(s->second);
-        xmlFreeNode(s->second);
-        literals.erase(s);
+        if (auto s = literals.find(id); s != literals.end()) {
+            xmlUnlinkNode(s->second);
+            xmlFreeNode(s->second);
+            literals.erase(s);
+        }
+    };
+    // Added messages, and messages whose text changed (LSA 9444 rewords its
+    // machine identity status as the machine credential status): the module's
+    // message table carries them, checked by the caller.
+    std::map<uint32_t, S> result;
+    for (auto [id, n] : next) {
+        auto [sid, value] = text(literals_b, n);
+        if (auto p = prior.find(id); p != prior.end()) {
+            auto [old_sid, old_value] = text(literals_a, p->second);
+            if (old_sid == sid && old_value == value)
+                continue;
+            drop(literals_a, p->second, old_sid);
+        }
+        need(result.size() < 256, "unsupported added message text");
+        result.emplace(id, value);
+        drop(literals_b, n, sid);
     }
     need(!result.empty(), "unexplained change in inherited declarations");
     // After removing exactly the added message/string pairs, every signed
@@ -5943,7 +5967,13 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                 continue;
             // A .NET 4 GAC member of an msil component is also projected into
             // the GAC below (a live install); NGEN stays deferred.
-            const bool projected_gac = is(child, asm3, "gac") && out.assembly.arch == "msil" &&
+            // So is a native module's (NapCrypt 9278: System32 and GAC_Arm64 share one file).
+            const bool projected_gac = is(child, asm3, "gac") &&
+                                       (out.assembly.arch == "msil" ||
+                                        ((out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86") &&
+                                         lower(attr(f, "name")).ends_with(".dll") &&
+                                         attr(f, "name").find('\\') == S::npos &&
+                                         service_name(lower(attr(f, "name"))))) &&
                                        only_attrs(child, {"clrversion", "managedversion"}) &&
                                        attr(child, "clrversion") == "4.0" &&
                                        lower(out.assembly.language) == "neutral";

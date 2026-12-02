@@ -332,3 +332,110 @@ void rebind_sysprep_hooks(ServicingDisk &disk, const CsiIdentity &old, const Csi
             disk.replace_sysprep(name, before, next);
     }
 }
+std::vector<uint8_t> add_sysprep_registry(std::span<const uint8_t> before, const CsiIdentity &id,
+                                          const SysprepRegistryActions &declaration) {
+    // A provider the predecessor did not declare (CMISetup 9278, Setup-Component
+    // 9444): Sysprep finds it as one more imaging entry, appended after the
+    // existing ones, holding the manifest's rows verbatim.
+    need((id.arch == "arm64" || id.arch == "arm64.x86" || id.arch == "x86") && declaration.groups.empty() &&
+         !declaration.files && !declaration.rows.empty() && declaration.rows.size() <= 128 &&
+         (declaration.stage == "Generalize" || declaration.stage == "Specialize" ||
+          declaration.stage == "Cleanup") &&
+         !declaration.order.empty());
+    auto doc = action_document(before);
+    auto root = xmlDocGetRootElement(doc.get());
+    for (auto op = xmlFirstElementChild(root); op; op = xmlNextElementSibling(op))
+        if (is(op, "imaging")) {
+            auto other = only(op, "assemblyIdentity");
+            if (prop(other, "name") == id.name && prop(other, "processorArchitecture") == id.arch)
+                throw std::runtime_error("new Sysprep provider of " + id.name + " (" + id.arch +
+                                         ") is already registered");
+        }
+    auto child = [](xmlNode *parent, const char *tag, bool newline) {
+        if (newline)
+            need(xmlAddChild(parent, xmlNewText(BAD_CAST "\n")) != nullptr);
+        auto n = xmlNewChild(parent, nullptr, BAD_CAST tag, nullptr);
+        need(n != nullptr);
+        return n;
+    };
+    auto set = [](xmlNode *n, const S &k, const S &v) {
+        need(xmlNewProp(n, BAD_CAST k.c_str(), BAD_CAST v.c_str()) != nullptr);
+    };
+    auto op = child(root, "imaging", false);
+    set(op, "exclude", "");
+    auto ident = child(op, "assemblyIdentity", false);
+    set(ident, "name", id.name);
+    set(ident, "version", id.version);
+    set(ident, "publicKeyToken", id.token);
+    set(ident, "processorArchitecture", id.arch);
+    set(ident, "versionScope", "NonSxS");
+    set(child(op, "sysprepOrder", true), "order", declaration.order);
+    auto group = child(op, "registryActions", true);
+    for (const auto &[tag, attrs] : declaration.rows) {
+        need(tag == "setValue" || tag == "deleteValue" || tag == "deleteKey");
+        auto row = child(group, tag.c_str(), true);
+        for (const auto &[k, v] : attrs)
+            set(row, k, v);
+    }
+    xmlChar *raw = nullptr;
+    int len = 0;
+    xmlDocDumpMemory(doc.get(), &raw, &len);
+    std::unique_ptr<xmlChar, decltype(xmlFree)> guard(raw, xmlFree);
+    need(raw && len > 0 && len <= 4 << 20);
+    return {raw, raw + len};
+}
+void add_sysprep_hooks(ServicingDisk &disk, const CsiIdentity &id, const std::map<S, SysprepHook> &hooks) {
+    // Module providers the predecessor did not declare (UpdateOrchestratorCore
+    // 9278: usosvc.dll GeneralizeForImaging): one imaging entry appended per stage.
+    need(id.arch == "arm64" || id.arch == "arm64.x86");
+    for (const auto &[stage, expected] : hooks) {
+        need((stage == "generalize" || stage == "cleanup" || stage == "specialize" || stage == "respecialize") &&
+             !expected.modules.empty() && expected.modules.size() <= 3 && !expected.order.empty());
+        S name = stage == "generalize"     ? "Generalize"
+                 : stage == "cleanup"      ? "Cleanup"
+                 : stage == "respecialize" ? "Respecialize"
+                                           : "Specialize";
+        auto before = disk.read("/Windows/System32/Sysprep/ActionFiles/" + name + ".xml", 4U << 20);
+        auto doc = action_document(before);
+        auto root = xmlDocGetRootElement(doc.get());
+        for (auto op = xmlFirstElementChild(root); op; op = xmlNextElementSibling(op))
+            if (is(op, "imaging")) {
+                auto other = only(op, "assemblyIdentity");
+                if (prop(other, "name") == id.name && prop(other, "processorArchitecture") == id.arch)
+                    throw std::runtime_error("new Sysprep provider of " + id.name + " (" + id.arch +
+                                             ") is already registered");
+            }
+        auto child = [](xmlNode *parent, const char *tag, bool newline) {
+            if (newline)
+                need(xmlAddChild(parent, xmlNewText(BAD_CAST "\n")) != nullptr);
+            auto n = xmlNewChild(parent, nullptr, BAD_CAST tag, nullptr);
+            need(n != nullptr);
+            return n;
+        };
+        auto set = [](xmlNode *n, const S &k, const S &v) {
+            need(xmlNewProp(n, BAD_CAST k.c_str(), BAD_CAST v.c_str()) != nullptr);
+        };
+        auto op = child(root, "imaging", false);
+        set(op, "exclude", "");
+        auto ident = child(op, "assemblyIdentity", false);
+        set(ident, "name", id.name);
+        set(ident, "version", id.version);
+        set(ident, "publicKeyToken", id.token);
+        set(ident, "processorArchitecture", id.arch);
+        set(ident, "versionScope", "NonSxS");
+        set(child(op, "sysprepOrder", true), "order", expected.order);
+        for (const auto &m : expected.modules) {
+            auto n = child(op, m.validate ? "sysprepValidate" : "sysprepModule", true);
+            set(n, "methodName", m.method);
+            set(n, "moduleName", m.module);
+            if (!m.mode.empty())
+                set(n, "moduleType", m.mode);
+        }
+        xmlChar *raw = nullptr;
+        int len = 0;
+        xmlDocDumpMemory(doc.get(), &raw, &len);
+        std::unique_ptr<xmlChar, decltype(xmlFree)> hold(raw, xmlFree);
+        need(raw && len > 0 && len <= 4 << 20);
+        disk.replace_sysprep(name, before, {raw, size_t(len)});
+    }
+}

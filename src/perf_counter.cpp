@@ -178,7 +178,7 @@ bool counter_block(xmlNode *set, PerfSet &s, bool user_mode, std::map<uint32_t, 
             uint32_t flag =
                 kind == "reference"                                                               ? 1u
                 : kind == "noDisplay"                                                             ? 2u
-                : kind == "displayAsReal" && attr(n, "type") == "perf_average_bulk" ? 8u
+                : kind == "displayAsReal"                                                         ? 8u
                                                                                                   : 0u;
             if (!tag(a, "counterAttribute") || !attrs(a, {"name"}) || xmlChildElementCount(a) || !flag ||
                 (attributes & flag))
@@ -186,13 +186,14 @@ bool counter_block(xmlNode *set, PerfSet &s, bool user_mode, std::map<uint32_t, 
             attributes |= flag;
         }
         // Kernel providers may mark a counter by reference too (fvevol.sys).
-        // A user-mode bulk average may be displayed as real (umpoext.dll).
+        // A user-mode bulk average may be displayed as real (umpoext.dll), a
+        // kernel counter of any type with its reference (spaceport.sys timers).
         // A counter of any type may be hidden (Hyper-V HvStats; the kernel
         // system-counters provider hides two large rawcounts).
         if (list && (user_mode ? (!(attributes & 1) &&
                                   attributes != 2 &&
                                   !(attributes == 8 && attr(n, "type") == "perf_average_bulk"))
-                               : !((attributes == 9 && attr(n, "type") == "perf_average_bulk") ||
+                               : !(attributes == 9 || // spaceport.sys: timers and fractions too
                                    attributes == 2 ||
                                    attributes == 1)))
             return false;

@@ -763,9 +763,10 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
             need(!entry || (x86 && pe.get(pe.offset(entry, 6), 2) == 0x25ff),
                  "unrecognized managed entry stub");
         } else
-            // A mixed-mode ARM64 image (iediagcmd.exe): native code takes the
-            // ARM64 transforms, IL bodies the CLR ones.
-            need(arm, "mixed native/managed image of an unsupported architecture");
+            // A mixed-mode ARM64 or x86 image (iediagcmd.exe, napcrypt.dll): native code takes the
+            // architecture transforms, IL bodies the CLR ones. The target digest
+            // checks the result.
+            need(arm || x86, "mixed native/managed image of an unsupported architecture");
         cli->normalize_tables(
             pe.b, pe.offset(md, size), size, changes,
             [&](uint32_t va, size_t len) { return pe.offset(va, len); }, cli_window, &il_data);
