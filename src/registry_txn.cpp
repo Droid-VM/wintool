@@ -173,6 +173,7 @@ struct RegistryTransaction::Impl {
     // Mutable defaults a component newly declares in a kept key ("key\\name",
     // lowercase): written when absent, unlike retained defaults.
     std::map<S, std::set<S>> new_registry_defaults;
+    std::map<S, std::map<S, RegistryEntry>> previous_registry_values; // registry_declaration_update
     // Values an updated component no longer declares, by component (lowercase key -> names).
     std::map<S, std::map<S, std::set<S>>> retired_registry_values;
     // Opaque WCM schemas whose changed declaration is recompiled (wcm_compiled_metadata).
@@ -1952,6 +1953,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                          "new machine key has no registered parent");
                 }
                 impl->retired_registry_values[c.identity] = std::move(update.removed_values);
+                impl->previous_registry_values[c.identity] = std::move(update.previous_values);
                 if (std::find(differences.begin(), differences.end(), "configuration") != differences.end())
                     impl->recompiled_wcm.insert(c.identity);
             } else if (std::any_of(c.event_providers.begin(), c.event_providers.end(),
@@ -4896,8 +4898,34 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             for (const auto &policy : c.registry_policies)
                 if (folded(policy.key) == folded(a.name) && folded(policy.name) == folded(v.name)) {
                     auto old = edit.read(target.key, v.name);
-                    need(value.type == registry_override_type(policy.type).value() &&
-                             (!old || *old == value),
+                    // A changed default replaces the predecessor's default when the
+                    // machine still holds that one (capability lists 7705): it was
+                    // never configured.
+                    bool unconfigured = !old || *old == value;
+                    if (!unconfigured)
+                        if (auto prev = impl->previous_registry_values.find(c.identity);
+                            prev != impl->previous_registry_values.end())
+                            if (auto was = prev->second.find(folded(a.name) + "\\" + folded(v.name));
+                                was != prev->second.end())
+                                unconfigured = *old == registry_data(was->second, impl->runtime);
+                    if (!unconfigured)
+                        if (auto prior = impl->previous_winners.find(c.identity);
+                            prior != impl->previous_winners.end() && prior->second != c.assembly.version) {
+                            // Without an inherited registry declaration, the registered
+                            // predecessor's own declaration of the value decides.
+                            auto id = c.assembly;
+                            id.version = prior->second;
+                            const auto stem = id.store_name();
+                            verify_registered_components(impl->state("COMPONENTS").edit,
+                                                         [&](const S &p) { return impl->disk.read(p, 256U << 20); },
+                                                         {stem}, dictionary);
+                            auto manifest = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
+                            if (manifest.size() >= 4 && !memcmp(manifest.data(), "DCM\1", 4))
+                                manifest = decode_manifest(dictionary, manifest);
+                            if (auto was = declared_registry_value(manifest, a.name, v.name))
+                                unconfigured = *old == registry_data(*was, impl->runtime);
+                        }
+                    need(value.type == registry_override_type(policy.type).value() && unconfigured,
                          "configured override differs from signed registry default");
                 }
             edit.set(target.key, v.name, value);

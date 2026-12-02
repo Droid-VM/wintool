@@ -261,6 +261,8 @@ bool same_profile_declarations(std::span<const uint8_t> manifest,const CsiIdenti
 struct RegistryDeclarationUpdate {
     std::set<std::string> added_keys;
     std::map<std::string, std::set<std::string>> removed_values;
+    // A changed value's previous declaration ("key\\name", lowercase).
+    std::map<std::string, RegistryEntry> previous_values;
 };
 RegistryDeclarationUpdate registry_declaration_update(std::span<const uint8_t> previous,
                                                       std::span<const uint8_t> incoming, const CsiIdentity &old,
@@ -270,6 +272,9 @@ bool same_firewall_registration(std::span<const uint8_t> manifest, const CsiIden
                                 const FirewallRegistration &updated);
 std::vector<PerfProvider> registered_perf_declarations(std::span<const uint8_t> manifest);
 bool manifest_declares_override(std::span<const uint8_t> manifest, const RegistryPolicy &policy);
+// A manifest's declaration of one registry value (key and name as declared, any case).
+std::optional<RegistryEntry> declared_registry_value(std::span<const uint8_t> manifest, const std::string &key,
+                                                    const std::string &name);
 // Declared registry keys (lowercase keyName) and their value names (lowercase).
 using ManifestRegistry = std::map<std::string, std::set<std::string>>;
 ManifestRegistry manifest_registry(std::span<const uint8_t> manifest);

@@ -2623,6 +2623,8 @@ RegistryDeclarationUpdate registry_declaration_update(std::span<const uint8_t> p
                 need(literal(v) && literal(o->second) && attr(v, "mutable") == attr(o->second, "mutable") &&
                          attr(v, "valueType") == attr(o->second, "valueType"),
                      "changed registry value is not a literal declaration");
+                out.previous_values[key + "\\" + name] = RegistryEntry{attr(o->second, "name"), attr(o->second, "valueType"),
+                                                                       attr(o->second, "value"), {}};
             }
         }
         for (const auto &[name, v] : then.values)
@@ -3531,6 +3533,19 @@ ManifestRegistry manifest_registry(std::span<const uint8_t> manifest) {
                 values.insert(lower(attr(v, "name")));
     }
     return out;
+}
+std::optional<RegistryEntry> declared_registry_value(std::span<const uint8_t> manifest, const S &key, const S &name) {
+    auto doc = document(manifest, true);
+    auto root = xmlDocGetRootElement(doc.get());
+    std::optional<RegistryEntry> found;
+    for (auto k = xmlFirstElementChild(unique(root, asm3, "registryKeys", false)); k; k = xmlNextElementSibling(k))
+        if (is(k, asm3, "registryKey") && lower(attr(k, "keyName")) == lower(key))
+            for (auto v = xmlFirstElementChild(k); v; v = xmlNextElementSibling(v))
+                if (is(v, asm3, "registryValue") && lower(attr(v, "name")) == lower(name)) {
+                    need(!found, "ambiguous declared registry value");
+                    found = RegistryEntry{attr(v, "name"), attr(v, "valueType"), attr(v, "value"), {}};
+                }
+    return found;
 }
 bool manifest_declares_override(std::span<const uint8_t> manifest, const RegistryPolicy &p) {
     auto doc = document(manifest, true);
@@ -6913,6 +6928,11 @@ CbsPayload resolve_payload(const PackageMetadata &meta, std::span<const uint8_t>
             if (auto found = drivers.find(k); found != drivers.end()) {
                 const auto &inf = found->second;
                 auto file = c.files.find(inf);
+                // An INF the package names without the infFile marker (tsprint.inf 9278:
+                // only its hash, no destination) is still that driver's INF.
+                if (file != c.files.end() && !file->second.inf_file && c.assembly.type == "dualModeDriver" &&
+                    file->second.destination.empty() && file->first.ends_with(".inf") && file->first.find('/') == S::npos)
+                    file->second.inf_file = true;
                 need(file != c.files.end() && file->second.inf_file,
                      "driver not represented by a matching INF file: " + name + " (" + inf + ")");
                 c.driver_inf = inf;
