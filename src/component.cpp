@@ -6503,7 +6503,13 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                 correct_path = out.assembly.arch == "arm64" && path == lower(file->second.name) &&
                                lower(file->second.destination) == "$(runtime.system32)\\";
             } else {
-                S expected = "/windows" + path.substr(start);
+                // A module under Program Files (PhotoAcq.dll, WMPMediaSharing.dll).
+                constexpr std::string_view pf = "%programfiles%\\";
+                S expected = path.starts_with(pf)
+                                 ? (out.assembly.arch == "arm64.x86" || out.assembly.arch == "x86" ? "/program files (x86)"
+                                                                                                  : "/program files") +
+                                       path.substr(pf.size() - 1)
+                                 : "/windows" + path.substr(start);
                 std::replace(expected.begin(), expected.end(), '\\', '/');
                 try {
                     auto dir = lower(component_destination(file->second.destination, out.assembly.arch));

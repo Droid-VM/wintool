@@ -1418,6 +1418,10 @@ void ServicingDisk::use_task_baseline(TaskBaseline &baseline) {
         throw std::logic_error("cannot replace a bound canonical task hive");
     impl->task_baseline = &baseline;
 }
+void ServicingDisk::task_rewritten(const std::string &uri) const {
+    if (impl->task_baseline)
+        impl->task_baseline->rewritten(uri);
+}
 std::string ServicingDisk::prove_task_retention(const HiveEdit &software,
                                                 const RegisteredTask &t) const {
     if (!impl->task_baseline)

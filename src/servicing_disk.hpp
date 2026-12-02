@@ -107,6 +107,7 @@ class ServicingDisk {
     void update_feature_tasks(HiveEdit &software, const std::vector<RegisteredTask> &previous,
                               const std::vector<RegisteredTask> &incoming);
     std::string prove_task_retention(const HiveEdit &software, const RegisteredTask &task) const;
+    void task_rewritten(const std::string &uri) const;
     void use_wmi_baseline(WmiBaseline &baseline);
     void use_hive_cache(HiveCache *cache); // nullptr detaches
     HiveCache *hive_cache() const;

@@ -1046,7 +1046,11 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
     // whose only registration is its scheduled tasks: offline CBS registers
     // them in TaskCache, which the Microsoft-serviced image shows.
     const bool new_tasks_only = [&] {
-        if (c.tasks.empty() || !c.inherited_xml.empty() || c.os_loader_group ||
+        // Activation-context settings (AccountHealth 9457: dpiAware) install nothing.
+        if (c.tasks.empty() ||
+            std::any_of(c.inherited_xml.begin(), c.inherited_xml.end(),
+                        [](const auto &x) { return x.first != "application"; }) ||
+            c.os_loader_group ||
             c.inherited_directories || c.language_pack || !c.resource_aliases.empty() || c.mui_cache ||
             !c.classic_counter_inis.empty() || !c.retained_counter_inis.empty() || !c.profile_actions.empty() ||
             !c.retained_profile_keys.empty() || !c.firewall.rules.empty() ||
@@ -1076,12 +1080,12 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         if (inventory.has_key(active_component_families(inventory) + "\\" + c.assembly.family_name()))
             return false;
         // Whether nothing but the given kinds would have to be inherited.
-        auto only = [&](bool language_pack, bool aliases, bool directories = false) {
+        auto only = [&](bool language_pack, bool aliases, bool directories = false, bool firewall = false) {
             return (language_pack || !c.language_pack) && (aliases || c.resource_aliases.empty()) &&
                    !c.os_loader_group && (directories || !c.inherited_directories) &&
                    c.inherited_xml.empty() && c.tasks.empty() && !c.mui_cache && c.classic_counter_inis.empty() &&
                    c.retained_counter_inis.empty() && c.profile_actions.empty() && c.retained_profile_keys.empty() &&
-                   c.firewall.rules.empty() && c.firewall.authenticated_execute_url.empty() && !deferred;
+                   (firewall || (c.firewall.rules.empty() && c.firewall.authenticated_execute_url.empty())) && !deferred;
         };
         const bool policy_only = c.language_pack && only(true, false);
         // A new component's localized resource aliases (hidi3c.inf, mptfcore.inf,
@@ -1092,7 +1096,19 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         // (AudioDiagnostic 7019: the Audio diagnostics folder).
         const bool directories_only = c.inherited_directories && only(false, false, true);
         const bool migration_only = c.inherited_migration && only(false, false);
-        return !install || policy_only || aliases_only || directories_only || migration_only;
+        // A new component that takes over firewall rules already registered
+        // exactly as it declares them (WininitExt-FirewallRules 3323: wininit's
+        // shutdown rules) registers nothing new.
+        const bool firewall_only =
+            install && (!c.firewall.rules.empty() || !c.firewall.authenticated_execute_url.empty()) &&
+            only(false, false, false, true) && [&] {
+                impl->select_control();
+                char cs[20];
+                snprintf(cs, sizeof cs, "ControlSet%03u", impl->control);
+                verify_firewall_registration(impl->state("SYSTEM").edit, cs, c.firewall);
+                return true;
+            }();
+        return !install || policy_only || aliases_only || directories_only || migration_only || firewall_only;
     }();
     if (!new_membership_only && !new_tasks_only && !nothing_to_inherit &&
         (c.os_loader_group || c.inherited_migration || c.inherited_directories || c.language_pack ||
@@ -1612,8 +1628,10 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                     });
                     if (same)
                         (void)impl->disk.prove_task_retention(software, t);
-                    else
+                    else {
                         (void)write_task_registration(software, t);
+                        impl->disk.task_rewritten(t.uri);
+                    }
                 }
             } else if (!unchanged) {
                 need(feature_predecessor && c.assembly.arch == "arm64" &&
@@ -3257,14 +3275,39 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                     winner = id.store_name();
                 }
                 if (winner) {
-                    localized.insert(*winner);
+                    // A satellite this transaction just selected (MCCS-APHostRes zh-CN 8457 in
+                    // the same package) is verified by its own install; its store record
+                    // comes later.
+                    if (!impl->previous_winners.contains(*winner))
+                        localized.insert(*winner);
                     break;
                 }
                 auto fallback = system.read(mui + "\\" + culture, "DefaultFallback");
+                // A resource family new to this image (Deployment 9278 starts to
+                // depend on Deployment.Resources) has no winner in any language:
+                // its satellites also come from a later language package.
+                auto unregistered_family = [&] {
+                    const S root = "Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners";
+                    const auto keys = software.children(root);
+                    for (const auto &arch : arches)
+                        for (const auto &name : names) {
+                            auto id = request;
+                            id.arch = arch;
+                            id.name = name;
+                            id.language = "en-us";
+                            auto prefix = folded(id.family_name());
+                            prefix = prefix.substr(0, prefix.rfind('_'));
+                            prefix = prefix.substr(0, prefix.rfind('_') + 1);
+                            for (const auto &k : keys)
+                                if (folded(k).starts_with(prefix))
+                                    return false;
+                        }
+                    return true;
+                };
                 if (!fallback || fallback->type != 1) {
                     // A component new to this image (WHESvc, AccountHealth 9457) gets its
                     // satellites from a later language package: none is registered yet.
-                    if (!impl->previous_winners.contains(c.identity))
+                    if (!impl->previous_winners.contains(c.identity) || unregistered_family())
                         break;
                     throw std::runtime_error("resource winner missing for " + request.name + " / " +
                                              culture);
@@ -3531,7 +3574,9 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                     // Keep its target-specific setting only when both the
                     // prior service and its explicit override contract match.
                     auto winner = impl->previous_winners.find(c.identity);
-                    need(!driver && svc.start >= 2 && number(configured) >= 2 && number(configured) <= 4,
+                    // A demand-start driver may be overridden too (MMCSS: auto); boot and
+                    // system starts stay out of range.
+                    need(svc.start >= 2 && svc.start <= 4 && number(configured) >= 2 && number(configured) <= 4,
                          "service has a configured WCM start override outside the service range");
                     // The predecessor must have declared Start overridable
                     // (checked below) for the same service binding.
@@ -4876,6 +4921,10 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             auto before = inbox_app_keys(xml), after = inbox_app_keys(incoming);
             need(!before.empty() && before.size() == after.size(),
                  "unexpected inbox application registrations");
+            // An app with its own version kept unchanged (FilePicker 9278 keeps
+            // 1527c705-..._10.0.19640.1000): its registration is retained as is.
+            if (before == after)
+                return;
             // Pair each package by its family (full name without the version);
             // each version must belong to its component version.
             std::map<S, std::pair<S, std::set<S>>> successors;

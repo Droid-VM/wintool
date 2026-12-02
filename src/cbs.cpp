@@ -363,6 +363,8 @@ std::map<std::string, std::string> verify_registered_components(const HiveEdit &
              "installed component manifest differs from COMPONENTS hive");
         verified.insert(checked);
     }
-    need(result.size() == identities.size(), "referenced assembly missing from COMPONENTS hive");
+    for (const auto &key : identities)
+        if (!result.contains(key))
+            throw std::runtime_error("referenced assembly missing from COMPONENTS hive: " + key);
     return result;
 }

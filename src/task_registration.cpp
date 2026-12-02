@@ -1727,6 +1727,44 @@ std::string write_task_registration(HiveEdit &h, const RegisteredTask &t) {
         h.ensure(root + "Maintenance\\" + g);
     return g;
 }
+// Exactly what write_task_registration wrote for this XML (an earlier update of
+// the same image registered it): the digest GUID, index and links, the record
+// and the tree descriptor.
+void verify_cached_registration(const HiveEdit &h, const RegisteredTask &t) {
+    need(t.cache.has_value(), "unmodelled task registration");
+    const S root = "Microsoft\\Windows NT\\CurrentVersion\\Schedule\\TaskCache\\", tree = root + "Tree" + t.uri;
+    const S folder = tree.substr(0, tree.rfind('\\'));
+    auto fail = [&](const char *what) {
+        throw std::runtime_error(S("re-registered task ") + what + " differs from its compiled registration: " + t.uri);
+    };
+    // The GUID is the registration's own (Task Scheduler picks it; ours derive
+    // from the digest): nothing but TaskCache refers to it.
+    auto id = h.read(tree, "Id");
+    if (!id || id->type != 1)
+        fail("Id");
+    if (id->bytes.size() == 80 && !id->bytes[78] && !id->bytes[79])
+        id->bytes.resize(78);
+    const S g = reg_text(*id);
+    if (id->bytes.size() != 78 || !guid(g))
+        fail("Id");
+    const S record = root + "Tasks\\" + g;
+    if (h.read(tree, "Index") != reg_dword(t.cache->index))
+        fail("Index");
+    if (h.read(tree, "SD") != HiveValue{3, task_tree_security(t.sddl, binary(h, folder, "SD"))})
+        fail("SD");
+    need(h.read(record, "Path") == reg_string(t.uri) &&
+             h.read(record, "Hash") == HiveValue{3, B(t.digest.begin(), t.digest.end())} &&
+             h.read(record, "Triggers") == HiveValue{3, t.cache->triggers} &&
+             h.read(record, "Actions") == HiveValue{3, t.cache->actions} &&
+             std::all_of(t.registration.begin(), t.registration.end(),
+                         [&](const auto &r) { return h.read(record, r.first) == reg_string(r.second); }),
+         ("re-registered task record differs from its compiled registration: " + t.uri).c_str());
+    need(h.has_key(root + "Boot\\" + g) == (t.cache->index == 1) &&
+             h.has_key(root + "Logon\\" + g) == (t.cache->index == 2) &&
+             h.has_key(root + "Plain\\" + g) == (t.cache->index != 1 && t.cache->index != 2) &&
+             h.has_key(root + "Maintenance\\" + g) == t.cache->maintenance,
+         ("re-registered task links differ from its compiled registration: " + t.uri).c_str());
+}
 bool read_registered_tasks(xmlNode *group, std::vector<RegisteredTask> &out) {
     try {
         const auto count = xmlChildElementCount(group);
@@ -1828,8 +1866,8 @@ void same_task_subtree(const HiveEdit &base, const HiveEdit &installed, const S 
              "unexpected values or children in canonical task registration");
         for (const auto &n : a) {
             auto value = base.read(k, n);
-            need(value.has_value() && value == installed.read(k, n),
-                 "compiled task field differs from canonical registration");
+            if (!value.has_value() || value != installed.read(k, n))
+                throw std::runtime_error("compiled task field differs from canonical registration: " + k + " " + n);
             bytes += value->bytes.size();
             need(bytes <= 8U << 20, "task cache comparison too large");
         }
@@ -1959,14 +1997,41 @@ std::string TaskBaseline::verify(const HiveEdit &installed, const RegisteredTask
         need(prior->second.task.digest == t.digest, "changed a task that was previously registered");
         return verify_update(installed, prior->second);
     }
+    // Registered anew by an earlier update of this image from the same XML
+    // (EcoScore 1591 runs its telemetry task for AllUsers; 9278 keeps that
+    // declaration): its own registration is verified instead.
+    {
+        const S tree = "Microsoft\\Windows NT\\CurrentVersion\\Schedule\\TaskCache\\Tree" + t.uri;
+        auto now = installed.read(tree, "Id");
+        // Or new to this image and registered by an earlier component (AccountHealth 9457).
+        if (now && (!original->has_key(tree) || original->read(tree, "Id") != now)) {
+            t.cache ? verify_cached_registration(installed, t) : verify_registered_task(installed, t);
+            auto [it, fresh] = retained.emplace(t.uri, t);
+            need(fresh || it->second.digest == t.digest, "retained task changed within servicing chain");
+            return t.module;
+        }
+    }
     auto module = check_canonical_task(installed, *original, t, true);
     auto [it, fresh] = retained.emplace(t.uri, t);
     need(fresh || it->second.digest == t.digest, "retained task changed within servicing chain");
     return module;
 }
+void TaskBaseline::rewritten(const std::string &uri) {
+    retained.erase(uri);
+}
 void TaskBaseline::verify_reopened(const HiveEdit &installed) {
-    for (const auto &[uri, t] : retained)
-        (void)check_canonical_task(installed, *original, t, true);
+    for (const auto &[uri, t] : retained) {
+        // Updated later in the chain: verified as modified.
+        if (modified.contains(uri))
+            continue;
+        else if (auto tree = "Microsoft\\Windows NT\\CurrentVersion\\Schedule\\TaskCache\\Tree" + uri;
+            installed.read(tree, "Id") && (!original->has_key(tree) ||
+                                           original->read(tree, "Id") != installed.read(tree, "Id")))
+            t.cache ? verify_cached_registration(installed, t)
+                    : verify_registered_task(installed, t); // registered anew earlier (see verify)
+        else
+            (void)check_canonical_task(installed, *original, t, true);
+    }
     for (const auto &[uri, e] : modified)
         (void)verify_update(installed, e);
 }

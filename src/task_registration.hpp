@@ -81,6 +81,9 @@ class TaskBaseline {
     explicit TaskBaseline(std::function<std::vector<uint8_t>()> source);
     std::string verify(const HiveEdit &installed, const RegisteredTask &task);
     void verify_reopened(const HiveEdit &installed);
+    // A later component registered this task anew: its earlier retention no
+    // longer holds (Compatibility Appraiser within one update).
+    void rewritten(const std::string &uri);
     void update_feature_tasks(HiveEdit &installed, const std::vector<RegisteredTask> &previous,
                               const std::vector<RegisteredTask> &incoming);
     bool used() const {
