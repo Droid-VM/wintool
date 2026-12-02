@@ -1489,6 +1489,17 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                                 created = true;
                             if (created)
                                 sd = file_security_descriptor(def->second);
+                            else if (!trial.has_directory(dest) &&
+                                     (c.borrowed_directories.contains(dir) || groupless ||
+                                      (def->second.starts_with("D:") && def->second.find("O:") == S::npos &&
+                                       def->second.find("G:") == S::npos))) {
+                                // A missing directory whose descriptor relies on
+                                // inheritance (spool\V4Dirs: "D:AI"; Sense's Task
+                                // folder: no owner) takes what its parent propagates.
+                                const auto parent = dest.substr(0, dest.rfind('/'));
+                                sd = new_directory_security_descriptor(def->second, trial.directory_security(parent));
+                                created = true;
+                            }
                             else if(c.borrowed_directories.contains(dir) || groupless || unprotected || (def->second.starts_with("D:") && def->second.find("O:")==S::npos && def->second.find("G:")==S::npos))
                                 sd=existing_directory_security_descriptor(def->second,trial.directory_security(dest));
                             else sd=file_security_descriptor(def->second);

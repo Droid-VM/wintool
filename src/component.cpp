@@ -3664,8 +3664,14 @@ bool same_firewall_registration(std::span<const uint8_t> raw, const CsiIdentity 
     for (auto n = xmlFirstElementChild(root); n; n = xmlNextElementSibling(n)) {
         if (is(n, asm3, "firewallRule") && !read_firewall_rule(n, prior))
             return false;
-        if (is(n, asm3, "HTTPAI") && !read_http_reservation(n, prior))
-            return false;
+        // Mirror the component parse: a reservation the firewall model does not
+        // read (WMPNSS: two service-SID URLs) is an inherited declaration instead,
+        // and only the native build registers one.
+        if (is(n, asm3, "HTTPAI") && expected.arch == "arm64") {
+            auto probe = prior;
+            if (read_http_reservation(n, probe))
+                prior = std::move(probe);
+        }
     }
     return prior == updated;
 }

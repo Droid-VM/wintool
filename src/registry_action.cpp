@@ -177,7 +177,10 @@ RegistryTarget machine_key(const S &input, unsigned current) {
     auto k = lower(path);
     RegistryTarget target;
     constexpr std::string_view lm = "hkey_local_machine\\", cr = "hkey_classes_root\\";
-    if (k.starts_with(cr)) {
+    if (k == "hkey_classes_root") {
+        // The bare root (WMI NT event provider: "HKEY_CLASSES_ROOT\\" with no values).
+        target = {"SOFTWARE", "Classes"};
+    } else if (k.starts_with(cr)) {
         target = {"SOFTWARE", "Classes\\" + path.substr(cr.size())};
     } else {
         need(k.starts_with(lm), "unsupported per-user CBS registry root");

@@ -799,6 +799,10 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 prior.version == c.assembly.version && before != impl->previous_winners.end() &&
                 before->second != c.assembly.version)
                 prior.version = before->second;
+            // A WOW family new to this image (PCRPF 9278) has no predecessor: its
+            // shared declarations are the native component's to register.
+            if (prior.version == c.assembly.version && !impl->previous_winners.contains(c.identity))
+                return true;
             // The versionScope (part of the identity hash) may differ between
             // builds; take the scope under which the predecessor is registered.
             const auto &inventory = impl->state("COMPONENTS").edit;
@@ -1108,7 +1112,20 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 verify_firewall_registration(impl->state("SYSTEM").edit, cs, c.firewall);
                 return true;
             }();
-        return !install || policy_only || aliases_only || directories_only || migration_only || firewall_only;
+        // A new WOW component whose declarations are all shared with the native
+        // build (PCRPF 9278: its task, beside Setup's migration rules) registers
+        // nothing itself; the native component does.
+        const bool wow_shared_only =
+            (c.assembly.arch == "arm64.x86" || c.assembly.arch == "x86") && !c.native_contracts.empty() &&
+            std::all_of(c.inherited_xml.begin(), c.inherited_xml.end(),
+                        [&](const auto &x) { return c.native_contracts.contains(x.first); }) &&
+            (c.tasks.empty() || c.native_contracts.contains("taskScheduler")) && !c.os_loader_group &&
+            !c.inherited_directories && !c.language_pack && c.resource_aliases.empty() && !c.mui_cache &&
+            c.classic_counter_inis.empty() && c.retained_counter_inis.empty() && c.profile_actions.empty() &&
+            c.retained_profile_keys.empty() && c.firewall.rules.empty() &&
+            c.firewall.authenticated_execute_url.empty() && !deferred;
+        return !install || policy_only || aliases_only || directories_only || migration_only || firewall_only ||
+               wow_shared_only;
     }();
     if (!new_membership_only && !new_tasks_only && !nothing_to_inherit &&
         (c.os_loader_group || c.inherited_migration || c.inherited_directories || c.language_pack ||

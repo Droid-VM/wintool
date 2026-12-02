@@ -7,6 +7,7 @@
 // Build a self-relative Windows file descriptor. Unsupported or ambiguous
 // rights, conditional ACEs and domain-relative SIDs are never approximated.
 std::vector<uint8_t> borrowed_directory_security_descriptor(std::string_view sddl);
+std::vector<uint8_t> new_directory_security_descriptor(std::string_view sddl, std::span<const uint8_t> parent);
 std::vector<uint8_t> existing_directory_security_descriptor(std::string_view sddl,
                                                             std::span<const uint8_t> previous);
 std::vector<uint8_t> file_security_descriptor(std::string_view sddl);

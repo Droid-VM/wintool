@@ -124,7 +124,9 @@ uint32_t rights(S s, bool registry, bool service, bool keep_generic = false) {
         s.starts_with("0x") || s.starts_with("0X") ||
                 (!s.empty() && s.find_first_not_of("0123456789") == S::npos) // decimal: (ML;CIOIIO;1;;;LW)
             ? uint32_t(num(s, UINT32_MAX))
-            : values(s, masks);
+            : s.find("0x") != S::npos // mnemonics, then extra bits (Sense audit: WDWOSD0x1000000)
+                  ? values(s.substr(0, s.find("0x")), masks) | uint32_t(num(s.substr(s.find("0x")), UINT32_MAX))
+                  : values(s, masks);
     if (keep_generic)
         return m;
     uint32_t mapped = m & 0x0fffffff;
@@ -355,8 +357,97 @@ static B inherit_existing_aces(const B &explicit_acl, std::span<const uint8_t> e
     put(out, 4, count, 2);
     return out;
 }
+// The ACEs a parent directory's ACL gives a new child directory under NTFS
+// automatic inheritance. Checked against the reference 1742 image: 200 of the
+// 201 inheriting directories under spool, ProgramData\Microsoft, ServiceState
+// and System32\Tasks match (the other is a Task Scheduler folder, which merges
+// redundant ACEs itself).
+// - Container-inherit: kept with INHERIT_ONLY cleared; generic rights split into
+//   an effective copy with file rights and an inherit-only generic copy, unless
+//   an earlier effective ACE already grants the same. NO_PROPAGATE: effective only.
+// - Object-inherit only: an inherit-only copy (none with NO_PROPAGATE).
+// - CREATOR OWNER/GROUP: only the inherit-only copy.
+// - A plain copy equal to an earlier one appears once (a SACL that holds an
+//   explicit and an inherited copy of one audit ACE).
+static B inherited_for_directory(std::span<const uint8_t> parent) {
+    struct Ace {
+        uint8_t type, flags;
+        uint32_t mask;
+        B sid;
+        bool operator==(const Ace &) const = default;
+    };
+    std::vector<Ace> out;
+    auto file_rights = [](uint32_t m) {
+        uint32_t r = m & 0x0FFFFFFF;
+        if (m & 0x10000000)
+            r |= 0x1F01FF;
+        if (m & 0x80000000)
+            r |= 0x120089;
+        if (m & 0x40000000)
+            r |= 0x120116;
+        if (m & 0x20000000)
+            r |= 0x1200A0;
+        return r;
+    };
+    const B creator_owner = sid("S-1-3-0"), creator_group = sid("S-1-3-1");
+    if (parent.size() >= 8) {
+        const unsigned count = parent[4] | (unsigned(parent[5]) << 8);
+        size_t pos = 8;
+        for (unsigned i = 0; i < count; ++i) {
+            need(parent.size() - pos >= 8, "truncated ACE");
+            const size_t size = parent[pos + 2] | (size_t(parent[pos + 3]) << 8);
+            need(size >= 12 && size <= parent.size() - pos, "invalid ACE size");
+            const uint8_t type = parent[pos], flags = parent[pos + 1];
+            const uint32_t mask = parent[pos + 4] | (uint32_t(parent[pos + 5]) << 8) |
+                                  (uint32_t(parent[pos + 6]) << 16) | (uint32_t(parent[pos + 7]) << 24);
+            const B id(parent.begin() + pos + 8, parent.begin() + pos + size);
+            pos += size;
+            if (!(flags & 0x03))
+                continue;
+            need(type <= 2, "unsupported inheritable ACE type");
+            const bool creator = id == creator_owner || id == creator_group;
+            if (flags & 0x02) {
+                if (flags & 0x04) {
+                    need(!creator, "unsupported non-propagating creator ACE");
+                    out.push_back({type, uint8_t((flags & 0xC0) | 0x10), file_rights(mask), id});
+                    continue;
+                }
+                const uint8_t inherit = uint8_t((flags & ~0x08) | 0x10);
+                if (creator) {
+                    out.push_back({type, uint8_t(inherit | 0x08), mask, id});
+                } else if (mask & 0xF0000000) {
+                    Ace effective{type, uint8_t((flags & 0xC0) | 0x10), file_rights(mask), id};
+                    if (std::none_of(out.begin(), out.end(), [&](const Ace &o) {
+                            return o.type == type && o.mask == effective.mask && o.sid == id && !(o.flags & 0x08);
+                        }))
+                        out.push_back(effective);
+                    out.push_back({type, uint8_t(inherit | 0x08), mask, id});
+                } else {
+                    Ace plain{type, inherit, mask, id};
+                    if (std::find(out.begin(), out.end(), plain) == out.end())
+                        out.push_back(plain);
+                }
+            } else if (!(flags & 0x04)) {
+                out.push_back({type, uint8_t(flags | 0x08 | 0x10), mask, id});
+            }
+        }
+    }
+    B acl(8);
+    acl[0] = parent.size() >= 8 ? parent[0] : 2;
+    for (const auto &a : out) {
+        append(acl, a.type, 1);
+        append(acl, a.flags, 1);
+        append(acl, 8 + a.sid.size(), 2);
+        append(acl, a.mask, 4);
+        acl.insert(acl.end(), a.sid.begin(), a.sid.end());
+    }
+    need(acl.size() <= 65535, "excessive inherited ACL");
+    put(acl, 2, acl.size(), 2);
+    put(acl, 4, out.size(), 2);
+    return acl;
+}
 static B descriptor(S text, bool registry, std::span<const uint8_t> original, bool service = false,
-                    bool directory = false) {
+                    bool directory = false, bool new_directory = false) {
     need(!text.empty() && text.size() <= 65536, "invalid file SDDL length");
     std::map<char, S> fields;
     size_t pos = 0;
@@ -407,6 +498,10 @@ static B descriptor(S text, bool registry, std::span<const uint8_t> original, bo
                 // written; the existing directory's inherited ACEs stay.
                 encoded = inherit_existing_aces(encoded, sd_piece(original, 16));
             }
+            // A new directory also inherits audit ACEs through an unprotected SACL
+            // (the reference Sense Cache folder holds its parent's audit entry).
+            if (new_directory && key == 'S' && !(control & 0x2000))
+                encoded = inherit_existing_aces(encoded, sd_piece(original, 12));
             part = encoded;
             if (directory && inherit && (key == 'D' || key == 'S')) {
                 // Windows records AUTO_INHERITED after applying inheritance,
@@ -437,6 +532,27 @@ std::vector<uint8_t> existing_directory_security_descriptor(S text, std::span<co
              (text.find("D:") != text.npos || text.starts_with("O:") || text.starts_with("G:")),
          "expected an existing directory DACL");
     return descriptor(text, false, previous, false, true);
+}
+std::vector<uint8_t> new_directory_security_descriptor(S text, std::span<const uint8_t> parent) {
+    // A missing directory whose declaration relies on inheritance (spool\V4Dirs:
+    // "D:AI(...)"; Sense's Task folder: "D:P(...)S:(...)" without owner) is created
+    // with what its parent propagates. TrustedInstaller creates it as SYSTEM, so an
+    // undeclared owner and group are SY (the reference Sense Cache folder).
+    need(parent.size() >= 20 && parent[0] == 1 && (parent[3] & 0x80), "invalid parent directory descriptor");
+    B dacl = inherited_for_directory(sd_piece(parent, 16)), sacl = inherited_for_directory(sd_piece(parent, 12));
+    B owner = sid("SY"), group = sid("SY");
+    const bool audit = sacl[4] || sacl[5];
+    uint16_t control = 0x8000 | 0x0004 | 0x0400 | (audit ? 0x0810 : 0);
+    B synth(20);
+    synth[0] = 1;
+    for (auto [field, piece] : {std::pair{4, &owner}, {8, &group}, {12, &sacl}, {16, &dacl}}) {
+        if (field == 12 && !audit)
+            continue;
+        put(synth, field, synth.size(), 4);
+        synth.insert(synth.end(), piece->begin(), piece->end());
+    }
+    put(synth, 2, control, 2);
+    return descriptor(text, false, synth, false, true, true);
 }
 std::vector<uint8_t> service_security_descriptor(S text, std::span<const uint8_t> previous) {
     return descriptor(text, false, previous, true);
