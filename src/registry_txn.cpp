@@ -149,6 +149,9 @@ struct RegistryTransaction::Impl {
     using Channels = std::map<S, CompiledChannel>;
     std::map<std::pair<S, S>, std::map<S, Channels>> pending_templates;
     std::set<std::pair<S, S>> pending_messages;
+    // Event modules of other components whose new build this transaction writes
+    // (folded leaf -> the component whose publisher waits for it).
+    std::map<S, S> deferred_external_modules;
     // Publisher registrations to write once their compiled template assigns ids.
     std::map<std::pair<S, S>, EventProvider> pending_publishers;
     std::map<std::pair<S,S>,EventTemplateIndex> retained_shared_imports;
@@ -1868,6 +1871,16 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 // Only new services or service groups were added, or only a
                 // service's type or triggers changed (StorSvc, WPDBusEnum); the
                 // service installer creates them from the signed declaration.
+            } else if (install && !c.event_providers.empty() && !c.event_message_table &&
+                       std::find(differences.begin(), differences.end(), "instrumentation") != differences.end() &&
+                       std::all_of(differences.begin(), differences.end(),
+                                   [](const S &n) { return n == "instrumentation" || n == "localization"; }) &&
+                       std::none_of(c.event_providers.begin(), c.event_providers.end(),
+                                    [](const auto &p) { return !p.control_guid.empty(); })) {
+                // A changed publisher declaration (ReFS dedup resizes its
+                // Operational channel; WebAuthN adds passkey channels) is
+                // registered anew below and checked against the compiled
+                // template of its module (write_event_publisher).
             } else if (differences == std::vector<S>{"localization"} &&
                        only_unreferenced_strings_added(xml, current, old, c)) {
                 // Only localized strings that nothing references were added
@@ -2243,7 +2256,11 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         const bool templateless_external = !c.files.contains(leaf) && external.contains(leaf) &&
                                            c.inherited_xml.contains("instrumentation") &&
                                            !has_event_template(external.at(leaf));
-        if (!templateless_external && (deferred || p.check_template || external.contains(leaf))) {
+        // A WOW copy of the native publisher (SmartScreen: smartscreen.exe) is bound
+        // to the native winner's identical declaration (native contract).
+        const bool native_bound = c.native_contracts.contains("instrumentation") && !c.files.contains(leaf) &&
+                                  !external.contains(leaf);
+        if (!templateless_external && !native_bound && (deferred || p.check_template || external.contains(leaf))) {
             auto file = folded(p.module.substr(p.module.rfind('\\') + 1));
             need(c.files.contains(file) || external.contains(file),
                  "custom channel import needs a verified compiled event module");
@@ -2366,8 +2383,38 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 write_event_publisher(edit, p, {});
         }
     }
+    // Another component's module may gain channels in this transaction
+    // (webauthn.dll for WebAuthN-Eventing 7705, locationframework.dll): when the
+    // installed copy does not carry the declared channels yet, the check waits
+    // for the module this transaction writes, or reads it again at commit.
+    auto compiled_later = [&](const S &file, const Bytes &image) {
+        auto it = impl->pending_templates.find({c.identity, folded(file)});
+        if (!install || it == impl->pending_templates.end())
+            return false;
+        for (const auto &[guid, refs] : it->second) {
+            if (impl->retained_shared_imports.contains({c.identity, guid}))
+                continue;
+            try {
+                auto channels =
+                    pe_event_channels(image, guid, impl->pending_messages.contains({c.identity, guid}), refs.empty());
+                if (channels.size() != refs.size())
+                    return true;
+                for (const auto &[name, _] : refs)
+                    if (!channels.contains(name))
+                        return true;
+            } catch (const std::runtime_error &) {
+                return true;
+            }
+        }
+        return false;
+    };
     for (const auto &[file, image] : external)
         try {
+            if (compiled_later(file, image)) {
+                need(impl->deferred_external_modules.emplace(folded(file), c.identity).second,
+                     "two components wait for one event module");
+                continue;
+            }
             verify_event_module(c.identity, file, image);
         } catch (const std::runtime_error &e) {
             throw std::runtime_error("external event module " + file + ": " + e.what());
@@ -2516,6 +2563,12 @@ void RegistryTransaction::refresh_timezone_names(std::span<const uint8_t> mui) {
 }
 void RegistryTransaction::verify_event_module(const S &component, const S &filename,
                                               std::span<const uint8_t> file) {
+    if (component.starts_with("arm64_"))
+        if (auto d = impl->deferred_external_modules.find(folded(filename)); d != impl->deferred_external_modules.end()) {
+            const auto owner = d->second;
+            impl->deferred_external_modules.erase(d);
+            verify_event_module(owner, filename, file);
+        }
     auto perf = impl->pending_perf_texts.find({component, folded(filename)});
     if (perf != impl->pending_perf_texts.end()) {
         // A MUI-only module (bthserv.dll) keeps its strings in the localized
@@ -3627,6 +3680,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                  value(meta, "@processorArchitecture", wcm_arch),
              "inconsistent compiled WCM identity");
         std::optional<WcmContract> contract;
+        bool recompiled_flat = false;
         std::set<S> added;
         auto elements_list = [](const WcmContract &def) {
             Bytes list;
@@ -3659,12 +3713,20 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 raw = decode_manifest(dictionary, raw);
             contract = installed_wcm_contract(raw);
             need(contract.has_value(), "unsupported registered WCM predecessor");
-            if (!c.wcm->flat_settings.empty() || !contract->flat_settings.empty())
-                need(contract->digest == c.wcm->digest &&
-                         contract->flat_settings == c.wcm->flat_settings &&
-                         contract->integer_enumerations == c.wcm->integer_enumerations,
+            // A changed flat schema is compiled from its declaration: the same
+            // model that every unchanged flat schema is verified against
+            // (commandprompt 9278 adds HKLMLockBatchFilesWhenInUse).
+            if ((!c.wcm->flat_settings.empty() || !contract->flat_settings.empty()) &&
+                !(contract->digest == c.wcm->digest && contract->flat_settings == c.wcm->flat_settings &&
+                  contract->integer_enumerations == c.wcm->integer_enumerations)) {
+                need(!c.wcm->flat_settings.empty() && !contract->flat_settings.empty() &&
+                         contract->integer_enumerations == c.wcm->integer_enumerations &&
+                         std::ranges::all_of(contract->flat_settings,
+                                             [&](const auto &e) { return c.wcm->flat_settings.contains(e.first); }),
                      "a flat WCM registry schema changed and requires compilation");
-            if (contract->structural_digest != c.wcm->structural_digest) {
+                recompiled_flat = true;
+            }
+            if (!recompiled_flat && contract->structural_digest != c.wcm->structural_digest) {
                 auto incoming = c.stored_manifest;
                 if (incoming.size() >= 4 && !memcmp(incoming.data(), "DCM\1", 4))
                     incoming = decode_manifest(dictionary, incoming);
@@ -3705,10 +3767,12 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
         }
         if (!c.wcm->flat_settings.empty()) {
             auto els = meta + "\\elements";
-            need(schema.children(els).size() == c.wcm->flat_settings.size() &&
-                     schema.read(meta, "@_elementsList") == elements_list(*c.wcm),
+            // Recompiled: the registered schema must still be the predecessor's.
+            const auto &installed = recompiled_flat ? *contract : *c.wcm;
+            need(schema.children(els).size() == installed.flat_settings.size() &&
+                     schema.read(meta, "@_elementsList") == elements_list(installed),
                  "flat WCM element list differs");
-            for (const auto &[name, fields] : c.wcm->flat_settings) {
+            for (const auto &[name, fields] : installed.flat_settings) {
                 auto path = els + "\\" + name;
                 need(schema.has_key(path) && schema.children(path).empty() &&
                          schema.values(path).size() == fields.size(),
@@ -3724,6 +3788,11 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
         }
         for (const auto &b : c.wcm->bindings) {
             auto path = meta + "\\elements\\" + b.name;
+            // A recompiled element's new fields are written after the rename.
+            if (recompiled_flat && c.wcm->flat_settings.contains(b.name) &&
+                (!contract->flat_settings.contains(b.name) ||
+                 contract->flat_settings.at(b.name) != c.wcm->flat_settings.at(b.name)))
+                continue;
             if (added.contains(b.name)) {
                 need(!schema.has_key(path), "new WCM string already has an unrelated registration");
                 const auto &def = c.wcm->plain_strings.at(b.name);
@@ -3807,7 +3876,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
         }
         if (version != id.version) {
             std::map<std::pair<S, S>, S> revised;
-            if (contract->digest != c.wcm->digest) {
+            if (contract->digest != c.wcm->digest && !recompiled_flat) {
                 auto compare = [&](const S &field, const auto &prior, const auto &next) {
                     need(prior.size() == next.size(), "changed WCM literal field set needs compilation");
                     for (const auto &[name, literal] : next) {
@@ -3870,6 +3939,40 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             }
             schema.move_wcm_schema(before, after);
             schema.set(after + "\\metadata", "@version", {string_type, reg_utf16(id.version)});
+            if (recompiled_flat) {
+                // New elements take the security their compiled siblings share;
+                // changed ones are rewritten field by field.
+                const auto els = after + "\\metadata\\elements";
+                std::optional<Bytes> shared;
+                for (const auto &[name, _] : contract->flat_settings) {
+                    auto sd = schema.security(els + "\\" + name);
+                    need(!shared || *shared == sd, "compiled WCM elements differ in security");
+                    shared = sd;
+                }
+                need(shared.has_value(), "no compiled WCM element to take security from");
+                for (const auto &[name, fields] : c.wcm->flat_settings) {
+                    const auto path = els + "\\" + name;
+                    auto old = contract->flat_settings.find(name);
+                    if (old != contract->flat_settings.end() && old->second == fields)
+                        continue;
+                    if (old == contract->flat_settings.end()) {
+                        need(!schema.has_key(path), "new WCM element already registered");
+                        // Its access control must name a definition the schema already holds.
+                        if (auto ac = fields.find("@accessControl"); ac != fields.end())
+                            need(schema.has_key(after + "\\metadata\\securityDefinitions\\securityDefinition[@name=\"" +
+                                                reg_text({1, ac->second.bytes}) + "\"]"),
+                                 "new WCM element needs a new security definition");
+                        schema.ensure(path);
+                        schema.set_security(path, *shared);
+                    } else
+                        for (const auto &[key, _] : old->second)
+                            if (!fields.contains(key))
+                                (void)schema.retire_value(path, key, true);
+                    for (const auto &[key, value] : fields)
+                        schema.set(path, key, value);
+                }
+                schema.set(after + "\\metadata", "@_elementsList", elements_list(*c.wcm));
+            }
             if (!added.empty()) {
                 for (const auto &b : c.wcm->bindings)
                     if (added.contains(b.name)) {
@@ -5300,6 +5403,18 @@ Json::Value RegistryTransaction::commit() {
         auto &sw = impl->state("SOFTWARE").edit;
         for (const auto &[path, claims] : impl->pnp_resource_claims)
             sw.set(path, "Owners", pnp_resource_owner_list(sw.read(path, "Owners"), claims));
+    }
+    // A deferred event module no package of this transaction wrote: the
+    // installed copy must carry the declared channels after all.
+    while (!impl->deferred_external_modules.empty()) {
+        auto d = impl->deferred_external_modules.begin();
+        const auto leaf = d->first, owner = d->second;
+        impl->deferred_external_modules.erase(d);
+        try {
+            verify_event_module(owner, leaf, impl->disk.read("/Windows/System32/" + leaf, 128U << 20));
+        } catch (const std::runtime_error &e) {
+            throw std::runtime_error("external event module " + leaf + ": " + e.what());
+        }
     }
     need(impl->pending_templates.empty() && impl->pending_messages.empty() && impl->pending_publishers.empty() &&
              impl->prior_event_messages.empty() && impl->setup_exports.empty() && impl->retained_shared_imports.empty(),

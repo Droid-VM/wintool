@@ -1792,7 +1792,40 @@ std::optional<WcmContract> schema_contract(xmlNode *root) {
     // namespace-qualified types, security definitions and localized strings
     // all participate. Only XML formatting between elements is immaterial.
     S text, structure;
-    for (auto target : {config, unique(root, asm3, "trustInfo", false)})
+    // The compiled schema keeps only the security definitions its elements name
+    // (NetworkProfile: NetworkListRootKey_SDDL under metadata\securityDefinitions
+    // in the reference SCHEMA hive), so other definitions are left out (9278
+    // changes NLM_NLA_SDDL, which no setting names).
+    std::set<S> referenced;
+    std::vector<xmlNode *> todo{config};
+    while (!todo.empty()) {
+        auto n = todo.back();
+        todo.pop_back();
+        for (auto c = xmlFirstElementChild(n); c; c = xmlNextElementSibling(c))
+            todo.push_back(c);
+        for (auto a = n->properties; a; a = a->next)
+            if (xmlStrEqual(a->name, BAD_CAST "accessControl"))
+                referenced.insert(take(xmlNodeGetContent(reinterpret_cast<xmlNode *>(a))));
+    }
+    std::unique_ptr<xmlNode, decltype(&xmlFreeNode)> trust(nullptr, xmlFreeNode);
+    if (auto t = unique(root, asm3, "trustInfo", false)) {
+        trust.reset(xmlCopyNode(t, 1));
+        need(bool(trust), "out of memory");
+        std::vector<xmlNode *> walk{trust.get()}, unused;
+        while (!walk.empty()) {
+            auto n = walk.back();
+            walk.pop_back();
+            for (auto c = xmlFirstElementChild(n); c; c = xmlNextElementSibling(c))
+                walk.push_back(c);
+            if (is(n, asm3, "securityDescriptorDefinition") && !referenced.contains(attr(n, "name")))
+                unused.push_back(n);
+        }
+        for (auto n : unused) {
+            xmlUnlinkNode(n);
+            xmlFreeNode(n);
+        }
+    }
+    for (auto target : {config, trust.get()})
         if (target) {
             append_declaration(text, target);
             append_declaration(structure, target, nullptr, &descriptions, &annotations);
@@ -2516,6 +2549,10 @@ RegistryDeclarationUpdate registry_declaration_update(std::span<const uint8_t> p
     auto parts = [&](xmlNode *k, const CsiIdentity &id) {
         Parts p;
         for (auto v = xmlFirstElementChild(k); v; v = xmlNextElementSibling(v)) {
+            // An override declaration writes nothing; its policy is bound to the
+            // compiled WCM setting (commandprompt 9278: LockBatchFilesWhenInUse).
+            if (is(v, asm3, "overridable"))
+                continue;
             if (is(v, asm3, "registryValue"))
                 need(p.values.emplace(lower(attr(v, "name")), v).second, "ambiguous registry value");
             else if (is(v, asm3, "securityDescriptor") && only_attrs(v, {"name"}) && !xmlChildElementCount(v) &&
@@ -4415,11 +4452,24 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             auto a = xmlFirstElementChild(f);
             constexpr std::string_view root = "$(runtime.system32)\\";
             auto path = lower(attr(a, "executableName"));
+            auto setup_passes = [](const S &list) {
+                static const std::set<S> known{"windowsPE", "offlineServicing", "generalize", "specialize",
+                                               "auditSystem", "auditUser", "oobeSystem"};
+                std::set<S> seen;
+                for (size_t p = 0; p <= list.size();) {
+                    auto q = std::min(list.find(' ', p), list.size());
+                    if (!known.contains(list.substr(p, q - p)) || !seen.insert(list.substr(p, q - p)).second)
+                        return false;
+                    p = q + 1;
+                }
+                return !seen.empty();
+            };
             // Setup runs the action from the stored manifest in that pass; offline
             // the declaration must equal its predecessor's (inherited_xml).
             if (is(a, asm3, "unattendAction") &&
                 only_attrs(a, {"executableName", "arguments", "passes"}) && !xmlChildElementCount(a) &&
-                (attr(a, "passes") == "specialize" || attr(a, "passes") == "oobeSystem") &&
+                // Any Setup passes (Shell-Setup: specialize auditSystem auditUser oobeSystem).
+                setup_passes(attr(a, "passes")) &&
                 path == S(root) + "rundll32.exe") {
                 auto args = attr(a, "arguments");
                 auto sep = args.find(',');
@@ -4447,18 +4497,6 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                     continue;
                 }
             }
-            auto setup_passes = [](const S &list) {
-                static const std::set<S> known{"windowsPE", "offlineServicing", "generalize", "specialize",
-                                               "auditSystem", "auditUser", "oobeSystem"};
-                std::set<S> seen;
-                for (size_t p = 0; p <= list.size();) {
-                    auto q = std::min(list.find(' ', p), list.size());
-                    if (!known.contains(list.substr(p, q - p)) || !seen.insert(list.substr(p, q - p)).second)
-                        return false;
-                    p = q + 1;
-                }
-                return !seen.empty();
-            };
             if (is(a, asm3, "unattendAction") && only_attrs(a, {"executableName", "passes"}) &&
                 !xmlChildElementCount(a) && setup_passes(attr(a, "passes")) &&
                 path.starts_with(root) && service_name(path.substr(root.size())) &&
