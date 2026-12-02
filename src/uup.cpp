@@ -2263,9 +2263,20 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
         source.metadata, installed, kb, target, arch, features, owners,
         [&](const S &p) { return disk.read(p, 256U << 20); }, edition, &required, &execution);
     auto &graph = selection["payload_graph"];
-    require(graph["unresolved_rules"].empty() && !selection["other_parent_states"].asUInt() &&
-                selection["staged_parent_children"].empty(),
-            "unresolved rollup conditions on the applied disk");
+    if (!graph["unresolved_rules"].empty() || selection["other_parent_states"].asUInt() ||
+        !selection["staged_parent_children"].empty()) {
+        // Name what is unresolved: the first rule, or the parent states.
+        S detail;
+        if (auto rules = graph["unresolved_rules"].getMemberNames(); !rules.empty()) {
+            const auto &blocked = graph["unresolved_rules"][rules.front()];
+            detail = "CBS rule " + rules.front() + " for " + blocked["example"].asString() + " (" +
+                     std::to_string(blocked["count"].asUInt64()) + " packages)";
+        } else
+            detail = std::to_string(selection["other_parent_states"].asUInt()) +
+                     " other parent states, staged parent children " +
+                     Json::FastWriter().write(selection["staged_parent_children"]);
+        throw std::runtime_error("unresolved rollup conditions on the applied disk: " + detail);
+    }
     source.index_payloads();
     const auto root = selection["rollup"].asString();
     verify_rollup_container(source.metadata, root, true, arch);
@@ -2324,6 +2335,11 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
     }
     require(!wrappers.empty(), "rollup contains no applicable packages");
     store_container(root, "update", wrappers, 3, true);
+    {
+        RegistryTransaction superseded(disk);
+        receipt["superseded_packages"] = superseded.supersede_installed_packages();
+        (void)superseded.commit();
+    }
     disk.flush_hives();
     disk.flush_catalogs();
     // Never write UBR as a shortcut. The versioned payload, component

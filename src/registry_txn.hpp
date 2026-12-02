@@ -16,6 +16,8 @@ class RegistryTransaction {
                                               std::span<const uint8_t> dictionary);
 
   public:
+    // Mark older installed versions of each package family Superseded (0x50).
+    unsigned supersede_installed_packages();
     explicit RegistryTransaction(ServicingDisk &disk);
     ~RegistryTransaction();
     void stage_content(const CbsComponent &component, const std::map<std::string, uint32_t> &file_flags);

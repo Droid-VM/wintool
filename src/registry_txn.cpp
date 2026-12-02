@@ -4914,6 +4914,35 @@ uint32_t RegistryTransaction::record_package_state(const S &id, bool self_update
     impl->staged_identity = id;
     return current;
 }
+unsigned RegistryTransaction::supersede_installed_packages() {
+    auto &edit = impl->state("SOFTWARE").edit;
+    const S packages = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\Packages\\";
+    // An installed newer version of a package supersedes the older ones of the
+    // same family (name, token, architecture and language): CBS records them
+    // as Superseded (0x50) until component cleanup removes them.
+    std::map<S, std::vector<std::pair<std::array<unsigned, 4>, S>>> families;
+    for (const auto &name : edit.children(packages.substr(0, packages.size() - 1))) {
+        auto pos = name.rfind('~');
+        if (pos == S::npos || std::count(name.begin(), name.end(), '~') != 4)
+            continue;
+        auto state = edit.read(packages + name, "CurrentState");
+        if (!state || number(state) != 112)
+            continue;
+        families[folded(name.substr(0, pos))].emplace_back(parse_version(name.substr(pos + 1), 4), name);
+    }
+    unsigned superseded = 0;
+    for (auto &[family, versions] : families) {
+        if (versions.size() < 2)
+            continue;
+        std::sort(versions.begin(), versions.end());
+        for (size_t i = 0; i + 1 < versions.size(); ++i)
+            if (versions[i].first < versions.back().first) {
+                edit.set(packages + versions[i].second, "CurrentState", reg_dword(0x50));
+                ++superseded;
+            }
+    }
+    return superseded;
+}
 Json::Value RegistryTransaction::commit() {
     need(impl->previous_transports.empty(), "unverified EFI transport projection");
     // A merged CBS package can supply several INFs for a single registry

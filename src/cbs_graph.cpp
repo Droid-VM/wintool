@@ -118,7 +118,10 @@ bool installed_state(uint32_t value) {
     return value == 112 || value == 128; // CBS Installed or Permanent
 }
 Match inventory_match(uint32_t state) {
-    return installed_state(state) ? Match::installed : state == 64 ? Match::staged : Match::other;
+    // A superseded package (0x50) is still present through its newer
+    // version: parent applicability treats it as installed (the KB5129195
+    // SSU names the edition package at 10.0.26100.1).
+    return installed_state(state) || state == 0x50 ? Match::installed : state == 64 ? Match::staged : Match::other;
 }
 Match required_together(Match a, Match b) {
     if (a == Match::absent || b == Match::absent)
@@ -540,6 +543,15 @@ class OwnerUpgrades {
                    installed_state(m->second & 0xffff);
         };
         bool upgrading = independent.contains(key) && held(prior, 2);
+        // A wrapper delivers its payload root with mode 4: the predecessor
+        // owned that way by an installed wrapper (Telnet-Client-FOD 1742 by
+        // its 1742 wrapper) is upgraded by the applicable new wrapper.
+        if (!upgrading && independent.contains(key))
+            for (const auto &[owner, value] : own->second)
+                if (owner.find("-wrapper~") != S::npos && (value >> 16) == 4 && installed_state(value & 0xffff)) {
+                    upgrading = true;
+                    break;
+                }
         for (const auto &[owner, mode] : incoming[key]) {
             auto pos = owner.rfind('~');
             Identity parent{owner.substr(0, pos), owner.substr(pos + 1)};
@@ -564,7 +576,14 @@ class OwnerUpgrades {
         bool valid = !first.empty() && first.size() == second.size() &&
                      attr(old.pkg, "identifier") == attr(next.pkg, "identifier") &&
                      attr(old.pkg, "releaseType") == attr(next.pkg, "releaseType") &&
-                     nested_parents(old.pkg, inventory, {}) == Match::installed;
+                     (nested_parents(old.pkg, inventory, {}) == Match::installed ||
+                      // An installed predecessor upgraded the same way on an earlier
+                      // checkpoint (Telnet-Client-FOD 1742 over .1, then 9457 over 1742;
+                      // its Telnet-Client-Package parent stays at .1).
+                      [&] {
+                          auto it = packages.find(prior);
+                          return it != packages.end() && installed_state(it->second);
+                      }());
         for (size_t i = 0; valid && i < first.size(); ++i)
             valid = same_parent_node(first[i], second[i], from, to, 0);
         return checked.emplace(key, valid).first->second;
@@ -1404,11 +1423,24 @@ Json::Value content_graph(PackageMetadata &meta, const Versions &inventory, cons
                             pending["staged_metadata"].insert(name);
                     continue;
                 }
-                if (!is(n, "update") || xmlChildElementCount(n) != 1) {
+                // A noAutoMerge marker only keeps the child a distinct planner node
+                // (Hyper-V's Undocked-Hypervisor-* edges in KB5129195).
+                xmlNode *op = nullptr;
+                if (is(n, "update") && xmlChildElementCount(n) == 1)
+                    op = xmlFirstElementChild(n);
+                else if (is(n, "update") && xmlChildElementCount(n) == 2) {
+                    auto info = xmlFirstElementChild(n);
+                    auto markers = is(info, "customInformation") && attributes(info, {}) &&
+                                           xmlChildElementCount(info) == 1
+                                       ? children(info, "noAutoMerge")
+                                       : std::vector<xmlNode *>{};
+                    if (markers.size() == 1 && attributes(markers[0], {}) && !xmlChildElementCount(markers[0]))
+                        op = xmlNextElementSibling(info);
+                }
+                if (!op) {
                     pending["staged_update_schema"].insert(name);
                     continue;
                 }
-                auto op = xmlFirstElementChild(n);
                 if (is(op, "component") || is(op, "driver")) {
                     (void)id(one(op, "assemblyIdentity"));
                     if (action)
@@ -1678,6 +1710,11 @@ Json::Value payload_graph(PackageMetadata &meta, const Versions &inventory, cons
             } else
                 separate.insert(key);
         }
+        // A new package contained in an admitted parent (KB5129195's
+        // RecDisc-SDP-removable) may carry its own required hidden children
+        // (BootEnvironment-Dvd), like a new hidden split.
+        if (!other_package && supplied && !inventory.contains(i.family))
+            introduced.insert(key);
         if (supplied)
             work.push_back(key);
         else
@@ -1847,6 +1884,16 @@ Json::Value payload_graph(PackageMetadata &meta, const Versions &inventory, cons
                                 feature = attr(local[0], "name");
                                 if (!feature.empty()) {
                                     fixed_state = edition_features.configured(m, feature);
+                                    // An unconditional update of this package (no selectable
+                                    // or applicable: NetFx4 for AutoNgenEnable_3_5) is
+                                    // installed with the package; CBS records no state for it.
+                                    if (!fixed_state)
+                                        for (auto u : children(m.pkg, "update"))
+                                            if (attr(u, "name") == feature && children(u, "selectable").empty() &&
+                                                children(u, "applicable").empty()) {
+                                                fixed_state = 112;
+                                                retained["unconditional_local_update"].insert(key + " / " + feature);
+                                            }
                                     continue;
                                 }
                             }
@@ -2031,10 +2078,11 @@ Json::Value payload_graph(PackageMetadata &meta, const Versions &inventory, cons
     if (!waiting.empty()) {
         Versions possible = planned;
         possible[rollup.family].emplace_back(version(rollup.ver), 112);
-        for (const auto &file : meta.names(".mum")) {
-            if (file.size() <= 4 || std::count(file.begin(), file.end(), '~') != 4)
-                continue;
-            auto name = lower(file.substr(0, file.size() - 4));
+        // Planning reached a fixpoint: only the planned packages and the ones
+        // still waiting can be installed by this LCU. A MUM that no root reached
+        // (Foundation-Package 9457 on a client whose Foundation stays at .1)
+        // cannot satisfy a parent, so it does not keep a package ambiguous.
+        for (const auto &[name, waiting_mum] : waiting) {
             auto pos = name.rfind('~');
             possible[name.substr(0, pos)].emplace_back(version(name.substr(pos + 1)), 112);
         }
@@ -2172,6 +2220,10 @@ Json::Value payload_graph(PackageMetadata &meta, const Versions &inventory, cons
         auto &v = report["unresolved_rules"][kind];
         v["count"] = Json::UInt64(ids.size());
         v["example"] = *ids.begin();
+        v["packages"] = Json::Value(Json::arrayValue); // the first 64, for diagnosis
+        for (const auto &id : ids)
+            if (v["packages"].size() < 64)
+                v["packages"].append(id);
     }
     return report;
 }
