@@ -36,6 +36,8 @@ struct MofInstance {
 struct MofSource {
     std::vector<MofClass> classes;
     std::vector<MofInstance> instances;
+    // DeleteClass(name, NOFAIL) pragmas: (namespace, class).
+    std::vector<std::pair<U16, U16>> deleted_classes;
 };
 
 // UTF-16LE (with BOM) or UTF-8 text.

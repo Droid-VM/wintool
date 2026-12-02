@@ -148,6 +148,8 @@ struct RegistryTransaction::Impl {
     using Channels = std::map<S, CompiledChannel>;
     std::map<std::pair<S, S>, std::map<S, Channels>> pending_templates;
     std::set<std::pair<S, S>> pending_messages;
+    // Publisher registrations to write once their compiled template assigns ids.
+    std::map<std::pair<S, S>, EventProvider> pending_publishers;
     std::map<std::pair<S,S>,EventTemplateIndex> retained_shared_imports;
     struct PriorEventMessages {
         std::set<S> sites;
@@ -555,6 +557,93 @@ void RegistryTransaction::verify_driver(const CbsComponent &d) const {
             need(!software.read("Microsoft\\Windows\\CurrentVersion\\RunOnce", callback),
                  "media driver update has pending device setup");
     }
+}
+// Write a WINEVT publisher registration from its declaration: the publisher
+// values, its channel reference table and the channels it owns. A changed
+// declaration (Microsoft-Windows-MF 9444 renames a channel) replaces the table;
+// an owned channel the declaration no longer names is removed. A new channel
+// gets the defaults Windows writes (reference 1742 image: Application or System
+// isolation access, Admin and Operational enabled, Analytic and Debug not).
+// Deferred channel ids come from the module's compiled template.
+static void write_event_publisher(HiveEdit &edit, const EventProvider &p, const std::map<S, uint32_t> &ids) {
+    const S base = "Microsoft\\Windows\\CurrentVersion\\WINEVT\\";
+    const S pub = base + "Publishers\\" + p.guid, refs = pub + "\\ChannelReferences";
+    std::set<S> owned_before;
+    std::map<S, S> spelled;
+    if (edit.has_key(refs)) {
+        for (const auto &slot : edit.children(refs)) {
+            auto name = edit.read(refs + "\\" + slot, "");
+            if (edit.read(refs + "\\" + slot, "Flags") == reg_dword(0) && name && name->type == 1) {
+                owned_before.insert(folded(reg_text(*name)));
+                spelled[folded(reg_text(*name))] = reg_text(*name);
+            }
+        }
+        edit.retire_channel_references(p.guid);
+    }
+    edit.ensure(pub);
+    edit.set(pub, "", reg_string(p.provider));
+    edit.set(pub, "ResourceFileName", HiveValue{2, reg_utf16(p.module)});
+    edit.set(pub, "MessageFileName", HiveValue{2, reg_utf16(p.message_module.empty() ? p.module : p.message_module)});
+    if (!p.parameters.empty())
+        edit.set(pub, "ParameterFileName", HiveValue{2, reg_utf16(p.parameters)});
+    else
+        (void)edit.retire_value(pub, "ParameterFileName");
+    if (!p.channels.empty()) {
+        edit.ensure(refs);
+        edit.set(refs, "Count", reg_dword(uint32_t(p.channels.size())));
+    }
+    std::set<S> owned_now;
+    for (size_t i = 0; i < p.channels.size(); ++i) {
+        const auto &ch = p.channels[i];
+        uint32_t id = ch.id;
+        if (id == UINT32_MAX) {
+            auto assigned = ids.find(ch.name);
+            need(assigned != ids.end() && assigned->second >= 16 && assigned->second <= 255,
+                 "WINEVT channel id not assigned by the compiled template");
+            id = assigned->second;
+        }
+        const S slot = refs + "\\" + std::to_string(i);
+        edit.ensure(slot);
+        edit.set(slot, "", reg_string(ch.name));
+        edit.set(slot, "Id", reg_dword(id));
+        edit.set(slot, "Flags", reg_dword(ch.imported ? 1 : 0));
+        if (ch.imported)
+            continue;
+        owned_now.insert(folded(ch.name));
+        const S key = base + "Channels\\" + ch.name;
+        if (edit.has_key(key)) {
+            auto owner = edit.read(key, "OwningPublisher");
+            need(owner && owner->type == 1 && folded(reg_text(*owner)) == folded(p.guid),
+                 "WINEVT channel is owned by another publisher");
+        } else {
+            need(ch.isolation != 2 || !ch.access.empty(), "new custom-isolation channel has no access");
+            static const S application =
+                "O:BAG:SYD:(A;;0x2;;;S-1-15-2-1)(A;;0x2;;;S-1-15-3-1024-3153509613-960666767-3724611135-"
+                "2725662640-12138253-543910227-1950414635-4190290187)(A;;0xf0007;;;SY)(A;;0x7;;;BA)(A;;0x7;;;SO)"
+                "(A;;0x3;;;IU)(A;;0x3;;;SU)(A;;0x3;;;S-1-5-3)(A;;0x3;;;S-1-5-33)(A;;0x1;;;S-1-5-32-573)";
+            static const S system = "O:BAG:SYD:(A;;0xf0007;;;SY)(A;;0x7;;;BA)(A;;0x3;;;BO)(A;;0x5;;;SO)(A;;0x1;;;IU)"
+                                    "(A;;0x3;;;SU)(A;;0x1;;;S-1-5-3)(A;;0x2;;;S-1-5-33)(A;;0x1;;;S-1-5-32-573)";
+            edit.ensure(key);
+            edit.set(key, "OwningPublisher", reg_string(p.guid));
+            edit.set(key, "Enabled", reg_dword(ch.enabled ? uint32_t(*ch.enabled) : uint32_t(ch.type <= 1)));
+            edit.set(key, "Isolation", reg_dword(ch.isolation));
+            edit.set(key, "ChannelAccess",
+                     reg_string(!ch.access.empty() ? ch.access : ch.isolation == 1 ? system : application));
+        }
+        edit.set(key, "Type", reg_dword(ch.type));
+        edit.set(key, "Isolation", reg_dword(ch.isolation));
+        if (ch.enabled)
+            edit.set(key, "Enabled", reg_dword(uint32_t(*ch.enabled)));
+        if (!ch.access.empty())
+            edit.set(key, "ChannelAccess", reg_string(ch.access));
+        for (const auto &[name, setting] : ch.settings)
+            edit.set(key, name, reg_dword(setting));
+        for (const auto &[name, setting] : ch.text_settings)
+            edit.set(key, name, reg_string(setting));
+    }
+    for (const auto &name : owned_before)
+        if (!owned_now.contains(name) && edit.has_key(base + "Channels\\" + spelled.at(name)))
+            edit.retire_event_channel(spelled.at(name), p.guid);
 }
 void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                                           std::span<const uint8_t> dictionary,
@@ -2065,7 +2154,12 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             auto ref = refs + "\\" + std::to_string(i);
             auto id = ch.id;
             if (id == UINT32_MAX) {
-                id = number(edit.read(ref, "Id"));
+                auto stored = edit.read(ref, "Id");
+                if (!stored) {
+                    ok = false;
+                    break;
+                }
+                id = number(stored);
                 need(id >= 16 && id <= 255, "invalid custom event channel id");
                 if (expected)
                     expected->at(ch.name).id = id;
@@ -2129,8 +2223,24 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             for (const auto &[name, setting] : ch.text_settings)
                 ok = ok && text(key, name, 1, setting);
         }
-        if (!ok)
-            throw std::runtime_error("missing or different installed event channel: " + p.provider);
+        if (!ok) {
+            // A changed declaration is registered anew on install (see
+            // write_event_publisher); deferred ids wait for the compiled template.
+            if (!install)
+                throw std::runtime_error("missing or different installed event channel: " + p.provider);
+            const bool deferred_ids = std::any_of(p.channels.begin(), p.channels.end(),
+                                                  [](const auto &ch) { return ch.id == UINT32_MAX; });
+            if (deferred_ids) {
+                if (!expected)
+                    throw std::runtime_error("changed event publisher has no compiled template: " + p.provider);
+                // The old table's ids no longer bind the renamed or added channels.
+                for (const auto &ch : p.channels)
+                    if (ch.id == UINT32_MAX)
+                        expected->at(ch.name).id = UINT32_MAX;
+                impl->pending_publishers[{c.identity, p.guid}] = p;
+            } else
+                write_event_publisher(edit, p, {});
+        }
     }
     for (const auto &[file, image] : external)
         try {
@@ -2239,6 +2349,47 @@ void RegistryTransaction::project_efi_transport(const S &component, const S &nam
     impl->disk.project_efi_transport(component, name, it->second, image);
     impl->previous_transports.erase(it);
 }
+void RegistryTransaction::refresh_timezone_names(std::span<const uint8_t> mui) {
+    impl->select_control();
+    char cs[24];
+    std::snprintf(cs, sizeof cs, "ControlSet%03u", impl->control);
+    const auto &sys = impl->state("SYSTEM").edit;
+    auto language = sys.read(S(cs) + "\\Control\\Nls\\Language", "Default");
+    need(language && language->type == 1, "missing default UI language");
+    const auto hex = reg_text(*language);
+    uint32_t lcid = 0;
+    auto [end, ec] = std::from_chars(hex.data(), hex.data() + hex.size(), lcid, 16);
+    need(!hex.empty() && ec == std::errc{} && end == hex.data() + hex.size() && lcid && lcid <= 0xffff,
+         "invalid default UI language");
+    auto names = pe_string_table(mui, lcid);
+    if (names.empty())
+        return; // another language than the one the cached names are in
+    auto &sw = impl->state("SOFTWARE").edit;
+    const S root = "Microsoft\\Windows NT\\CurrentVersion\\Time Zones";
+    for (const auto &zone : sw.children(root)) {
+        const S key = root + "\\" + zone;
+        for (auto [source, cached] : {std::pair{"MUI_Display", "Display"}, std::pair{"MUI_Std", "Std"},
+                                      std::pair{"MUI_Dlt", "Dlt"}}) {
+            auto ref = sw.read(key, source);
+            if (!ref || (ref->type != 1 && ref->type != 2))
+                continue;
+            auto text = folded(reg_text(*ref));
+            constexpr std::string_view prefix = "@tzres.dll,-";
+            if (!text.starts_with(prefix))
+                continue;
+            uint32_t id = 0;
+            auto digits = text.substr(prefix.size());
+            auto [last, err] = std::from_chars(digits.data(), digits.data() + digits.size(), id);
+            need(!digits.empty() && err == std::errc{} && last == digits.data() + digits.size(),
+                 "invalid time zone name reference");
+            auto name = names.find(id);
+            if (name == names.end())
+                throw std::runtime_error("time zone name missing from tzres.dll.mui: " + zone);
+            if (sw.read(key, cached) != reg_string(name->second))
+                sw.set(key, cached, reg_string(name->second));
+        }
+    }
+}
 void RegistryTransaction::verify_event_module(const S &component, const S &filename,
                                               std::span<const uint8_t> file) {
     auto perf = impl->pending_perf_texts.find({component, folded(filename)});
@@ -2279,6 +2430,13 @@ void RegistryTransaction::verify_event_module(const S &component, const S &filen
             need(n != channels.end() && n->second.imported == want.imported &&
                      (want.id == UINT32_MAX ? n->second.id >= 16 : n->second.id == want.id),
                  "manifest and PE event channel disagree");
+        }
+        if (auto write = impl->pending_publishers.find({component, guid}); write != impl->pending_publishers.end()) {
+            std::map<S, uint32_t> ids;
+            for (const auto &[name, compiled] : channels)
+                ids.emplace(name, compiled.id);
+            write_event_publisher(impl->state("SOFTWARE").edit, write->second, ids);
+            impl->pending_publishers.erase(write);
         }
     }
     impl->pending_templates.erase(it);
@@ -3200,8 +3358,13 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             if (!svc.triggers.empty()) {
                 S root = key + "\\TriggerInfo";
                 auto existing = sys.children(root);
-                need(existing.empty() || existing.size() == svc.triggers.size(),
-                     "additional existing service triggers");
+                if (!existing.empty() && existing.size() != svc.triggers.size()) {
+                    // A changed trigger list (PrintConfigurationService 9278, the
+                    // Program Compatibility Assistant 9444) replaces the table.
+                    need(svc.alias.empty(), "additional existing service triggers");
+                    sys.retire_service_triggers(root);
+                    existing.clear();
+                }
                 for (size_t i = 0; i < svc.triggers.size(); i++) {
                     auto loc = root + "\\" + std::to_string(i);
                     auto &tr = svc.triggers[i];
@@ -4973,7 +5136,7 @@ Json::Value RegistryTransaction::commit() {
         for (const auto &[path, claims] : impl->pnp_resource_claims)
             sw.set(path, "Owners", pnp_resource_owner_list(sw.read(path, "Owners"), claims));
     }
-    need(impl->pending_templates.empty() && impl->pending_messages.empty() &&
+    need(impl->pending_templates.empty() && impl->pending_messages.empty() && impl->pending_publishers.empty() &&
              impl->prior_event_messages.empty() && impl->setup_exports.empty() && impl->retained_shared_imports.empty(),
          "unverified compiled event bindings");
     need(impl->pending_perf_texts.empty(), "unverified Perflib string resources");

@@ -354,11 +354,14 @@ class Parser {
             if (peek().kind == Token::pragma) {
                 auto word = take().text;
                 Value arg;
+                std::vector<U16> rest; // the folded tokens after the first argument
                 if (at(u"(")) {
                     take(u"(");
                     arg = literal();
-                    while (!at(u")"))
+                    while (!at(u")")) {
+                        rest.push_back(folded(peek().text));
                         take();
+                    }
                     take(u")");
                 }
                 if (word == u"namespace") {
@@ -380,6 +383,14 @@ class Parser {
                         need(!rel.empty() && rel.find(u"..") == U16::npos, "unsupported relative namespace");
                         ns = current_ns() + u"\\" + rel;
                     }
+                } else if (word == u"deleteclass") {
+                    // DeleteClass(name, NOFAIL) removes a class if present (PolicMan.mfl,
+                    // wmi-filter 8457). Only the no-op case is supported: the compiler
+                    // requires the class to be absent.
+                    need(arg.kind == Value::text && !arg.s.empty() &&
+                             std::find(rest.begin(), rest.end(), U16(u"nofail")) != rest.end(),
+                         "unsupported DeleteClass pragma");
+                    out.deleted_classes.emplace_back(current_ns(), arg.s);
                 } else
                     need(word == u"classflags" || word == u"autorecover" || word == u"locale",
                          "unsupported pragma " + narrow(word));
@@ -1064,6 +1075,11 @@ MofCompileReport compile_mof_classes(Repository &repo, const std::vector<const M
     MofCompileReport report;
     std::map<U16, std::unique_ptr<Compiler>> compilers;
     std::map<std::pair<U16, U16>, std::pair<std::string, Def>> written;
+    // A DeleteClass(…, NOFAIL) of a class this repository does not hold is a no-op.
+    for (const auto *src : sources)
+        for (const auto &[ns, name] : src->deleted_classes)
+            need(repo.keys("NS_" + name_hash(ns) + "/CD_" + name_hash(name) + ".").empty(),
+                 "MOF DeleteClass of an existing class: " + narrow(ns) + " " + narrow(name));
     for (const auto *src : sources)
         for (const auto &cls : src->classes) {
             const auto &ns = cls.name_space;

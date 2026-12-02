@@ -176,6 +176,8 @@ struct CbsComponent {
     std::optional<std::array<uint8_t, 32>> inherited_migration;
     std::optional<std::array<uint8_t, 32>> inherited_directories;
     std::map<std::string, std::array<uint8_t, 32>> inherited_xml;
+    // timezoneresourceAI: the tzres.dll.mui whose names refresh the cached Time Zones strings.
+    std::string timezone_resources;
     std::set<std::string> native_contracts;
     std::vector<NetworkProtocol> network_protocols;
     std::vector<NetworkFilter> network_filters;

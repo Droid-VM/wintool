@@ -37,5 +37,7 @@ void verify_native_arm64_dll(std::span<const uint8_t> file);
 void verify_native_arm64_executable(std::span<const uint8_t> file);
 void verify_setup_exports(std::span<const uint8_t> file, const std::set<std::string> &names,
                           bool wow_x86 = false);
+// The RT_STRING entries of one language, by string id (empty when the file has none).
+std::map<uint32_t, std::string> pe_string_table(std::span<const uint8_t> file, uint32_t lcid);
 void verify_perf_strings(std::span<const uint8_t> file, uint32_t lcid,
                          const std::map<uint32_t, std::string> &texts, bool compare_text);

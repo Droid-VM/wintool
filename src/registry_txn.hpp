@@ -47,6 +47,9 @@ class RegistryTransaction {
     void verify_carried_recovery_file(const CbsComponent &component, const ComponentFile &file,
                                       std::span<const uint8_t> bytes,
                                       std::span<const uint8_t> dictionary);
+    // timezoneresourceAI: refresh the cached Time Zones names from a tzres.dll.mui when
+    // its language is the image's default UI language.
+    void refresh_timezone_names(std::span<const uint8_t> mui);
     void verify_event_module(const std::string &component, const std::string &filename,
                              std::span<const uint8_t> image);
     void project_efi_transport(const std::string &component, const std::string &name,

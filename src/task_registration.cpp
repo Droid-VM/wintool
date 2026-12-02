@@ -1569,7 +1569,30 @@ std::string write_task_registration(HiveEdit &h, const RegisteredTask &t) {
     need(t.cache.has_value(), "unmodelled task registration");
     const S root = "Microsoft\\Windows NT\\CurrentVersion\\Schedule\\TaskCache\\", tree = root + "Tree" + t.uri;
     const S folder = tree.substr(0, tree.rfind('\\'));
-    need(h.has_key(folder), "task folder is not registered");
+    // A task in a new folder (HotPatch 9278): Task Scheduler creates the folder
+    // key with an SD value only. Sibling folders share one descriptor, whose group
+    // is machine-specific, so a new folder takes the one most of its siblings have.
+    for (S missing = folder; !h.has_key(missing);) {
+        S parent = missing.substr(0, missing.rfind('\\'));
+        need(parent.size() > tree.size() - t.uri.size() && h.has_key(parent), "task folder is not registered");
+        std::map<std::vector<uint8_t>, unsigned> shared;
+        unsigned folders = 0;
+        for (const auto &sibling : h.children(parent)) {
+            const S path = parent + "\\" + sibling;
+            if (h.read(path, "Id"))
+                continue;
+            auto sd = h.read(path, "SD");
+            ++folders;
+            if (sd && sd->type == 3)
+                ++shared[sd->bytes];
+        }
+        auto best = std::max_element(shared.begin(), shared.end(),
+                                     [](const auto &a, const auto &b) { return a.second < b.second; });
+        need(best != shared.end() && best->second * 2 > folders, "task folder has no common sibling descriptor");
+        h.ensure(missing);
+        h.set(missing, "SD", HiveValue{3, best->first});
+        missing = folder;
+    }
     // A reproducible GUID from the signed XML digest (Task Scheduler picks a
     // random one; nothing refers to it but TaskCache itself).
     char g[39];

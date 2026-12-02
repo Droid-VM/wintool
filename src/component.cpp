@@ -4188,6 +4188,14 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
             out.inherited_xml["fveUpdateAI"] = alias_hash(f, out.assembly);
             continue;
         }
+        // The time zone resource installer refreshes the cached display names
+        // (Display, Std and Dlt of each time zone) from a language's tzres.dll.mui.
+        if (is(f, asm3, "timezoneresourceAI") && only_attrs(f, {}) && !xmlChildElementCount(f) &&
+            out.assembly.arch == "arm64" && lower(out.assembly.language) != "neutral" &&
+            out.timezone_resources.empty()) {
+            out.timezone_resources = "tzres.dll.mui";
+            continue;
+        }
         if (is(f, asm3, "mvid") && only_attrs(f, {"value"}) && !xmlChildElementCount(f) &&
             (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86") &&
             lower(out.assembly.scope) == "nonsxs" &&
@@ -4672,7 +4680,10 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
             continue;
         }
         if (is(f, asm3, "networkComponents") && only_attrs(f, {}) && xmlChildElementCount(f) &&
-            only_children(f, asm3, {"netAdapterDriver", "protocolDriver", "filterDriver","clientDriver","serviceDriver"})) {
+            only_children(f, asm3, {"netAdapterDriver", "netAdapter", "protocolDriver", "filterDriver", "clientDriver",
+                                    "serviceDriver"})) {
+            // netAdapter: the virtual interfaces of Microsoft-Windows-Tunnel (Teredo, IP-HTTPS).
+            // Only the unchanged declaration is supported (retained below).
             if (out.assembly.arch == "arm64") {
                 if (auto protocols = read_network_protocols(f)) {
                     out.network_protocols = std::move(*protocols);
@@ -4719,6 +4730,22 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                 only_attrs(id, {"name", "version", "processorArchitecture", "language", "publicKeyToken", "type"}) &&
                 attr(id, "language") == "*" && lower(attr(id, "type")) == "win32" &&
                 lower(attr(id, "name")) == lower(out.assembly.name) + ".resources" &&
+                attr(id, "processorArchitecture") == out.assembly.arch &&
+                attr(id, "publicKeyToken") == out.assembly.token)
+                continue;
+        }
+        // A win32 Fusion binding in an asm.v1 manifest (IsolationAutomation ->
+        // IsolationAutomation.ProxyStub, language "*", only cmiv2:discoverable):
+        // activation-context data the loader reads from the stored manifest.
+        if (is(f, asm3, "dependency") && lower(out.assembly.type) == "win32" && f->properties &&
+            !f->properties->next && f->properties->ns &&
+            xmlStrEqual(f->properties->name, BAD_CAST "discoverable") && xmlChildElementCount(f) == 1) {
+            auto dep = xmlFirstElementChild(f);
+            auto id = dep ? xmlFirstElementChild(dep) : nullptr;
+            if (is(dep, asm3, "dependentAssembly") && only_attrs(dep, {}) && xmlChildElementCount(dep) == 1 &&
+                is(id, asm3, "assemblyIdentity") && !xmlChildElementCount(id) &&
+                only_attrs(id, {"name", "version", "processorArchitecture", "language", "publicKeyToken", "type"}) &&
+                attr(id, "language") == "*" && lower(attr(id, "type")) == "win32" &&
                 attr(id, "processorArchitecture") == out.assembly.arch &&
                 attr(id, "publicKeyToken") == out.assembly.token)
                 continue;
@@ -5265,6 +5292,7 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
         const bool system_data = attr(f, "writeableType") == "systemData" &&
                                  !xmlHasProp(f, BAD_CAST "compress") &&
                                  (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86" ||
+                                  out.assembly.arch == "x86" || // vulkan-loader 7705 (WOW64 package)
                                   out.assembly.arch == "msil") &&
                                  !attr(f, "destinationPath").empty() && plain_leaf(attr(f, "name")) &&
                                  only_attrs(f, {"name", "destinationPath", "sourceName", "sourcePath",
@@ -5275,6 +5303,7 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
             out.other_actions.insert("file_attributes");
         ComponentFile file;
         S gac_version; // managedversion of a .NET 4 GAC installation
+        S gac_culture; // managedculture of a satellite (resources) assembly in the GAC
         bool gac_msil = false; // a native component's msil module (GAC_MSIL)
         S legacy_gac_version;  // managedversion of a CLR 2 GAC installation
         if (xmlHasProp(f, BAD_CAST "attributes")) {
@@ -5352,6 +5381,20 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                      "invalid component hardlink declaration");
                 file.links.push_back(std::move(path));
                 continue;
+            }
+            // A descriptor that only waives page hashes, or names the signing Appx
+            // package family (UserExperience-AOT: MicrosoftWindows.Client.CBS), adds
+            // no catalog requirement; the manifest digest still binds the file.
+            if (is(child, asm3, "signatureInfo") && only_attrs(child, {}) && xmlChildElementCount(child) == 1) {
+                auto desc = xmlFirstElementChild(child);
+                const auto family = attr(desc, "PackageFamilyName");
+                if (is(desc, asm3, "signatureDescriptor") && !desc->children &&
+                    ((only_attrs(desc, {"pageHash"}) && attr(desc, "pageHash") == "false") ||
+                     (only_attrs(desc, {"PackageFamilyName"}) && family.size() <= 128 &&
+                      family.find('_') != S::npos &&
+                      family.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") ==
+                          S::npos)))
+                    continue;
             }
             if (is(child, asm3, "signatureInfo") && only_attrs(child, {}) &&
                 xmlChildElementCount(child) == 2) {
@@ -5442,9 +5485,16 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                                   msil_module || (gac_msil && is(child, asm3, "ngen"));
             if (is(child, asm3, "gac") &&
                 (msil_module ? only_attrs(child, {"clrversion", "managedversion", "clrarch"})
-                             : only_attrs(child, {"clrversion", "managedversion"})) &&
+                             : only_attrs(child, {"clrversion", "managedversion", "managedculture"})) &&
                 !xmlChildElementCount(child) && attr(child, "clrversion") == "4.0" && gac_arch &&
-                lower(out.assembly.language) == "neutral" && gac_version.empty()) {
+                (lower(out.assembly.language) == "neutral") == attr(child, "managedculture").empty() &&
+                gac_version.empty()) {
+                // A satellite (Appx Commands.Resources zh-CN: managedculture zh-HANS)
+                // lands in v4.0_<version>_<culture>_<token>.
+                gac_culture = attr(child, "managedculture");
+                need(gac_culture.size() <= 32 && gac_culture.find_first_not_of(
+                                                     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-") == S::npos,
+                     "invalid GAC managed culture");
                 gac_msil = msil_module;
                 gac_version = attr(child, "managedversion");
                 need(!gac_version.empty() && gac_version.size() <= 32 &&
@@ -5496,9 +5546,14 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
             need(lower(file.name).ends_with(".dll") && service_name(stem) && file.name.find('\\') == S::npos,
                  "unsupported GAC file name");
             const S dir = "$(runtime.windows)\\Microsoft.NET\\assembly\\" +
-                          S(out.assembly.arch == "msil" || gac_msil ? "GAC_MSIL" : "GAC_32") + "\\" + stem +
-                          "\\v4.0_" + gac_version + "__" + out.assembly.token + "\\";
-            if (gac_msil) {
+                          S(out.assembly.arch == "msil" || gac_msil ? "GAC_MSIL" : "GAC_32") + "\\" +
+                          // A satellite directory is named as the assembly (MiguiControls.Resources
+                          // for MIGUIControls.resources.dll in the reference).
+                          (gac_culture.empty() ? stem : out.assembly.name) +
+                          "\\v4.0_" + gac_version + "_" + gac_culture + "_" + out.assembly.token + "\\";
+            // Every file of a satellite is linked into its GAC directory as well
+            // (the reference keeps Appx.psd1 beside Commands.Resources.dll).
+            if (gac_msil || !gac_culture.empty()) {
                 need(native_gac_dir.empty(), "several GAC modules in a native component");
                 native_gac_dir = dir;
             }
@@ -5590,12 +5645,21 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
             if (f == out.files.end() || lower(f->second.destination) != "$(runtime.system32)\\")
                 out.other_actions.insert("external Sysprep module");
         }
-    // The placeholder MVID marks a component with one native System32 DLL; it
+    // The placeholder MVID marks a component with one System32 module, a DLL or
+    // an executable (ddodiag.exe 9278); it
     // may ship other files next to it (PNPXAssoc.mof in WBEM).
+    if (!out.timezone_resources.empty() &&
+        (!out.files.contains(out.timezone_resources) ||
+         lower(out.files.at(out.timezone_resources).destination) !=
+             "$(runtime.system32)\\" + lower(out.assembly.language) + "\\"))
+        out.other_actions.insert("timezoneresourceAI");
+    auto system32_modules = [&](const char *ext) {
+        return std::count_if(out.files.begin(), out.files.end(), [&](const auto &e) {
+            return e.first.ends_with(ext) && lower(e.second.destination) == "$(runtime.system32)\\";
+        });
+    };
     if (out.inherited_xml.contains("mvid") &&
-        std::count_if(out.files.begin(), out.files.end(), [](const auto &e) {
-            return e.first.ends_with(".dll") && lower(e.second.destination) == "$(runtime.system32)\\";
-        }) != 1) {
+        system32_modules(".dll") != 1 && !(system32_modules(".dll") == 0 && system32_modules(".exe") == 1)) {
         out.inherited_xml.erase("mvid");
         out.other_actions.insert("mvid");
     }

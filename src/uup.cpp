@@ -1550,6 +1550,8 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                 verify_native_arm64_executable(data);
             try {
                 registry.verify_event_module(c.identity, file.name, data);
+                if (!c.timezone_resources.empty() && lowercase(file.name) == c.timezone_resources)
+                    registry.refresh_timezone_names(data);
             } catch (const std::runtime_error &e) {
                 throw std::runtime_error("compiled registration " + c.identity + "/" + file.name + ": " +
                                          e.what());

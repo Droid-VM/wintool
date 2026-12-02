@@ -314,6 +314,12 @@ HiveValue registry_data(const RegistryEntry &e, const std::map<S, S> &runtime) {
             bytes[i] = static_cast<uint8_t>(n >> (8 * i));
         return {11, std::move(bytes)};
     }
+    // The PnP resource types are hex bytes like REG_BINARY (kernel-pnp 7019:
+    // Arbiters and SystemResources requirement lists).
+    if (e.type == "REG_RESOURCE_LIST" || e.type == "REG_FULL_RESOURCE_DESCRIPTOR" ||
+        e.type == "REG_RESOURCE_REQUIREMENTS_LIST")
+        return {e.type == "REG_RESOURCE_LIST" ? 8U : e.type == "REG_FULL_RESOURCE_DESCRIPTOR" ? 9U : 10U,
+                binary(e.value)};
     if (e.type == "REG_BINARY" || e.type == "REG_NONE" || e.type == "REG_QWORD") {
         auto bytes = binary(e.value);
         need(e.type != "REG_QWORD" || bytes.size() == 8, "invalid CBS QWORD length");

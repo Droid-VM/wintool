@@ -350,6 +350,69 @@ void HiveEdit::retire_publisher_leaf(const std::string &guid,
     impl->removed.insert(path);
     ++impl->changes;
 }
+void HiveEdit::retire_channel_references(const std::string &guid) {
+    std::array<uint8_t, 16> parsed;
+    const std::string path =
+        "Microsoft\\Windows\\CurrentVersion\\WINEVT\\Publishers\\" + guid + "\\ChannelReferences";
+    need(parse_windows_guid(guid, parsed) && has_key(path), "missing WINEVT channel references");
+    // Only the generated table: Count, and numbered slots holding a name, Id and Flags.
+    for (const auto &name : values(path))
+        need(name == "Count", "refusing to retire nonstandard WINEVT channel references");
+    for (const auto &slot : children(path)) {
+        need(!slot.empty() && slot.size() <= 3 && slot.find_first_not_of("0123456789") == std::string::npos &&
+                 children(path + "\\" + slot).empty(),
+             "refusing to retire nonstandard WINEVT channel references");
+        for (const auto &name : values(path + "\\" + slot))
+            need(name.empty() || name == "Id" || name == "Flags",
+                 "refusing to retire nonstandard WINEVT channel references");
+    }
+    auto h = impl->h.get();
+    sys(hivex_node_delete_child(h, find(h, path)) == 0, "retire WINEVT channel references");
+    forget_index(h);
+    impl->removed.insert(path);
+    ++impl->changes;
+}
+void HiveEdit::retire_event_channel(const std::string &name, const std::string &owner) {
+    const std::string path = "Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels\\" + name;
+    need(!name.empty() && name.size() <= 255 && has_key(path) && children(path).empty(),
+         "refusing to retire a nonleaf WINEVT channel");
+    auto owning = read(path, "OwningPublisher");
+    auto folded = [](std::string s) {
+        for (auto &c : s)
+            if (c >= 'A' && c <= 'Z')
+                c += 32;
+        return s;
+    };
+    need(owning && owning->type == 1 && folded(reg_text(*owning)) == folded(owner),
+         "refusing to retire another publisher's WINEVT channel");
+    auto h = impl->h.get();
+    sys(hivex_node_delete_child(h, find(h, path)) == 0, "retire WINEVT channel");
+    forget_index(h);
+    impl->removed.insert(path);
+    ++impl->changes;
+}
+void HiveEdit::retire_service_triggers(const std::string &path) {
+    need(path.size() > 12 && path.ends_with("\\TriggerInfo") && has_key(path) && values(path).empty(),
+         "refusing to retire a nonstandard service trigger table");
+    // Numbered triggers holding Type, Action, GUID and DataTypeN/DataN pairs only.
+    for (const auto &slot : children(path)) {
+        need(!slot.empty() && slot.size() <= 3 && slot.find_first_not_of("0123456789") == std::string::npos &&
+                 children(path + "\\" + slot).empty(),
+             "refusing to retire a nonstandard service trigger table");
+        for (const auto &name : values(path + "\\" + slot)) {
+            auto digits = name.starts_with("DataType") ? name.substr(8) : name.starts_with("Data") ? name.substr(4) : "";
+            need(name == "Type" || name == "Action" || name == "GUID" ||
+                     (!digits.empty() && digits.size() <= 2 &&
+                      digits.find_first_not_of("0123456789") == std::string::npos),
+                 "refusing to retire a nonstandard service trigger table");
+        }
+    }
+    auto h = impl->h.get();
+    sys(hivex_node_delete_child(h, find(h, path)) == 0, "retire service trigger table");
+    forget_index(h);
+    impl->removed.insert(path);
+    ++impl->changes;
+}
 void HiveEdit::retire_versioned_key(const std::string &path, const std::set<std::string> &names) {
     need(has_key(path) && children(path).empty(), "refusing to retire a nonleaf versioned key");
     std::set<std::string> present;

@@ -592,3 +592,27 @@ EventMessageBindings pe_event_message_bindings(View file, const S &guid, const s
         false);
     return bindings;
 }
+std::map<uint32_t, S> pe_string_table(View file, uint32_t lcid) {
+    need(lcid && lcid <= 65535);
+    std::map<uint32_t, S> out;
+    visit_resources(
+        file, [](View, uint32_t type) { return type == 6; },
+        [&](uint32_t block, uint32_t lang, View data) {
+            if (lang != lcid || !block || block > 4096)
+                return;
+            size_t pos = 0;
+            for (unsigned slot = 0; slot < 16; slot++) {
+                auto units = word(data, pos);
+                pos += 2;
+                auto value = slice(data, pos, 2 * units);
+                pos += value.size();
+                if (!units)
+                    continue;
+                std::vector<uint8_t> raw(value.begin(), value.end());
+                raw.resize(raw.size() + 2);
+                need(out.emplace((block - 1) * 16 + slot, reg_text({1, std::move(raw)})).second);
+            }
+        },
+        false);
+    return out;
+}
