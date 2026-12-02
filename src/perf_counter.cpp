@@ -123,7 +123,11 @@ bool counter_block(xmlNode *set, PerfSet &s, bool user_mode, std::map<uint32_t, 
         {"perf_counter_large_rawcount", 0x10100}, {"perf_counter_100ns_queuelen_type", 0x550500},
         {"perf_sample_fraction", 0x20c20400},     {"perf_sample_base", 0x40030401},
         {"perf_100nsec_timer", 0x20510500},       {"perf_large_raw_fraction", 0x20020500},
-        {"perf_large_raw_base", 0x40030500},      {"perf_counter_timer", 0x20410500}};
+        {"perf_large_raw_base", 0x40030500},      {"perf_counter_timer", 0x20410500},
+        // winperf.h: inverse 100ns timer, elapsed time, precision 100ns timer
+        // (Processor Information in System-Counters 4202).
+        {"perf_100nsec_timer_inv", 0x21510500},   {"perf_elapsed_time", 0x30240500},
+        {"perf_precision_100ns_timer", 0x20570500}};
     std::set<S> structs;
     std::map<uint32_t, uint32_t> counters;
     std::vector<std::pair<uint32_t, uint32_t>> bases;
@@ -177,8 +181,9 @@ bool counter_block(xmlNode *set, PerfSet &s, bool user_mode, std::map<uint32_t, 
         }
         // Kernel providers may mark a counter by reference too (fvevol.sys).
         // A user-mode bulk average may be displayed as real (umpoext.dll).
+        // A user-mode counter of any type may be hidden (Hyper-V HvStats).
         if (list && (user_mode ? (!(attributes & 1) &&
-                                  !(attributes == 2 && attr(n, "type") == "perf_average_base") &&
+                                  attributes != 2 &&
                                   !(attributes == 8 && attr(n, "type") == "perf_average_bulk"))
                                : !((attributes == 9 && attr(n, "type") == "perf_average_bulk") ||
                                    (attributes == 2 && attr(n, "type") == "perf_average_base") ||

@@ -85,7 +85,7 @@ bool read_event_providers(xmlNode *events, CbsComponent &out) {
                 return false;
         return true;
     };
-    if ((out.assembly.arch != "arm64" && out.assembly.arch != "arm64.x86") ||
+    if ((out.assembly.arch != "arm64" && out.assembly.arch != "arm64.x86" && out.assembly.arch != "x86") ||
         !is(events, evt, "events") || !schema_location_only(events))
         return false;
     auto safe = [](const S &s) {
@@ -219,25 +219,28 @@ bool read_event_providers(xmlNode *events, CbsComponent &out) {
             if (dash ? guid[i] != '-' : S("0123456789abcdef").find(guid[i]) == S::npos)
                 return false;
         }
-        constexpr std::string_view root = "%systemroot%\\system32\\";
+        // A module under System32 or Program Files, in any subdirectory
+        // (spool\tools\printbrmengine.exe, drivers\umdf\iddcx.dll, Windows Photo
+        // Viewer\PhotoAcq.dll); WINEVT stores the path as declared.
         auto system_file = [&](const S &raw) {
             S path = event_system_path(raw);
-            if (!path.starts_with(root))
+            std::string_view tail;
+            for (std::string_view root : {"%systemroot%\\system32\\", "%programfiles%\\"})
+                if (path.starts_with(root)) {
+                    tail = std::string_view(path).substr(root.size());
+                    break;
+                }
+            if (tail.empty())
                 return false;
-            auto tail = std::string_view(path).substr(root.size());
-            if (tail.starts_with("drivers\\"))
-                tail.remove_prefix(8);
-            else if (tail.starts_with("wbem\\"))
-                tail.remove_prefix(5);
-            else if (tail.starts_with("oobe\\")) // e.g. setup-component's winlgdep.dll
-                tail.remove_prefix(5);
-            else if (tail.starts_with("speech\\engines\\tts\\")) // the TTS engine (MSTTSEngine.dll)
-                tail.remove_prefix(19);
-            else if (tail.starts_with("ime\\") && tail.find('\\', 4) != std::string_view::npos) // IME subdirectories: shared, IMEJP
-                tail.remove_prefix(tail.find('\\', 4) + 1);
-            else if (tail.starts_with("speech\\speechux\\")) // Speech UX (SpeechUX.dll)
-                tail.remove_prefix(16);
-            return safe(S(tail));
+            unsigned depth = 0;
+            for (size_t pos = 0;; ++depth) {
+                auto end = tail.find('\\', pos);
+                if (depth > 6 || !label(S(tail.substr(pos, end - pos))))
+                    return false;
+                if (end == std::string_view::npos)
+                    return true;
+                pos = end + 1;
+            }
         };
         // WINEVT stores ParameterFileName as a semicolon-separated search
         // list in one REG_EXPAND_SZ. Validate each path and retain its order.
@@ -432,6 +435,13 @@ bool read_event_providers(xmlNode *events, CbsComponent &out) {
                         auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), setting);
                         if (ec != std::errc{} || end != value.data() + value.size() || !setting)
                             return false;
+                    } else if (!logging && is(opt, evt, "latency")) {
+                        // The flush latency in seconds, beside BufferSize under the same
+                        // publishing element (Remotefs-Rdbss/Diagnostic 9278: 30).
+                        key = "Latency";
+                        auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), setting);
+                        if (ec != std::errc{} || end != value.data() + value.size())
+                            return false;
                     } else if ((logging && is(opt, evt, "maxSize")) ||
                                (!logging && is(opt, evt, "bufferSize"))) {
                         key = logging ? "MaxSize" : "BufferSize";
@@ -460,7 +470,8 @@ bool read_event_providers(xmlNode *events, CbsComponent &out) {
     }
     if (!cmi || parsed.empty() || !out.event_providers.empty())
         return false;
-    if (out.assembly.arch == "arm64.x86") {
+    // A plain x86 copy (msmpeg2enc in the WOW64 codecs package) is a WOW copy too.
+    if (out.assembly.arch == "arm64.x86" || out.assembly.arch == "x86") {
         constexpr std::string_view sys = "%systemroot%\\system32\\";
         // A message table is the native winner's too (wlansvc): the WOW copy must
         // equal its declaration (native contract) and registers nothing itself.
@@ -478,7 +489,7 @@ bool read_event_providers(xmlNode *events, CbsComponent &out) {
         out.native_contracts.insert("instrumentation");
     }
     out.event_providers = std::move(parsed);
-    out.event_message_table = message_table && out.assembly.arch != "arm64.x86";
+    out.event_message_table = message_table && out.assembly.arch != "arm64.x86" && out.assembly.arch != "x86";
     return true;
 }
 bool service_name(const S &s) {
@@ -2107,6 +2118,22 @@ std::array<uint8_t, 32> alias_hash(xmlNode *dependency, const CsiIdentity &owner
     append_declaration(text, dependency, &owner);
     return digest({reinterpret_cast<const uint8_t *>(text.data()), text.size()});
 }
+// trustInfo as inherited: virtual-account trustees have no offline effect
+// (SecurityModel-Capabilities 2454 adds two capability SIDs), so they are left
+// out of the comparison.
+std::array<uint8_t, 32> trust_hash(xmlNode *trust, const CsiIdentity &owner) {
+    xmlNode *copy = xmlCopyNode(trust, 1);
+    need(copy, "out of memory");
+    if (auto security = unique(copy, asm3, "security", false))
+        if (auto access = unique(security, asm3, "accessControl", false))
+            if (auto trustees = unique(access, asm3, "trustees", false)) {
+                xmlUnlinkNode(trustees);
+                xmlFreeNode(trustees);
+            }
+    auto hash = alias_hash(copy, owner);
+    xmlFreeNode(copy);
+    return hash;
+}
 // The declaration of a file without its asmv2:hash child.
 std::array<uint8_t, 32> shape_hash(xmlNode *file, const CsiIdentity &owner) {
     auto h = unique(file, asm2, "hash", false);
@@ -2585,6 +2612,7 @@ bool same_inherited_xml(std::span<const uint8_t> raw, const CsiIdentity &expecte
         }
         auto entry = unique(root, asm3, name.c_str(), false);
         if (!entry || (name == "configuration" ? configuration_shape_hash(entry, expected)
+                       : name == "trustInfo"   ? trust_hash(entry, expected)
                                                 : alias_hash(entry, expected)) != hash)
             return false;
     }
@@ -2647,6 +2675,7 @@ std::vector<S> inherited_xml_differences(std::span<const uint8_t> raw, const Csi
         }
         auto entry = unique(root, asm3, name.c_str(), false);
         if (!entry || (name == "configuration" ? configuration_shape_hash(entry, expected)
+                       : name == "trustInfo"   ? trust_hash(entry, expected)
                                                 : alias_hash(entry, expected)) != hash)
             out.push_back(entry ? name : name + " (absent)");
     }
@@ -4098,9 +4127,26 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                 privileges_ok = privileges_ok && (attr(level, flag).empty() || attr(level, flag) == "false" ||
                                                   attr(level, flag) == "true");
         }
+        // Trustees grant capabilities to a virtual service account
+        // (SecurityModel-Capabilities: LocalService). Offline servicing leaves
+        // no trace of them: the base and the reference 1742 image have none of
+        // the SIDs in any hive, and their SECURITY hive is empty.
+        bool trustees_ok = true;
+        if (auto trustees = unique(access, asm3, "trustees", false)) {
+            trustees_ok = only_children(trustees, asm3, {"groupTrustee"});
+            for (auto g = trustees->children; trustees_ok && g; g = g->next) {
+                if (g->type != XML_ELEMENT_NODE)
+                    continue;
+                auto caps = unique(g, asm3, "capabilities", false);
+                trustees_ok = only_attrs(g, {"description", "name", "type"}) &&
+                              attr(g, "type") == "VirtualAccount" && !attr(g, "name").empty() &&
+                              only_children(g, asm3, {"capabilities"}) && caps && only_attrs(caps, {}) &&
+                              !xmlChildElementCount(caps);
+            }
+        }
         if (!only_children(t, asm3, {"security"}) ||
             !only_children(security, asm3, {"accessControl", "requestedPrivileges"}) || !privileges_ok ||
-            !only_children(access, asm3, {"securityDescriptorDefinitions"}) ||
+            !only_children(access, asm3, {"securityDescriptorDefinitions", "trustees"}) || !trustees_ok ||
             !only_children(defs, asm3, {"securityDescriptorDefinition"}))
             out.other_actions.insert("trust_policy");
         for (auto n = defs ? defs->children : nullptr; n; n = n->next)
@@ -5122,7 +5168,7 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                         "duplicate profile registry declaration");
                     if (!action.security.empty())
                         out.inherited_xml["trustInfo"] =
-                            alias_hash(unique(root, asm3, "trustInfo"), out.assembly);
+                            trust_hash(unique(root, asm3, "trustInfo"), out.assembly);
                     out.profile_actions.push_back(std::move(action));
                 } else
                     out.registry.push_back(std::move(action));
@@ -5637,7 +5683,7 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
             // Some signed DNS client manifests repeat an ACE opening
             // delimiter. This form may only verify an unchanged installed ACL.
             svc.verify_legacy_acl = true;
-            out.inherited_xml["trustInfo"] = alias_hash(unique(root, asm3, "trustInfo"), out.assembly);
+            out.inherited_xml["trustInfo"] = trust_hash(unique(root, asm3, "trustInfo"), out.assembly);
             retain_memberships();
         }
     }
@@ -5804,11 +5850,12 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
         // on another component's native module: the unchanged declaration
         // (inherited_xml) means the channels are already registered; the
         // transaction verifies them and binds the module to its native owner.
+        // Imported system channels may sit beside them, or be all there is
+        // (Hyper-V-Hypervisor, IsolatedUserMode, System-Events): an unchanged
+        // declaration registered those imports as well.
         const bool own_native = external && !external_allowed && out.assembly.arch == "arm64" && native_module &&
                                 p.control_guid.empty() && p.inherited_message_refs.empty() &&
-                                !p.channels.empty() &&
-                                std::none_of(p.channels.begin(), p.channels.end(),
-                                             [](const auto &ch) { return ch.imported; });
+                                !p.channels.empty();
         constexpr std::string_view driver_dir = "%systemroot%\\system32\\drivers\\";
         bool external_driver = external && path.starts_with(driver_dir) &&
                                service_name(path.substr(driver_dir.size())) && path.ends_with(".sys");
@@ -5821,7 +5868,8 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
         // A WOW copy that repeats the native publisher (native contract) registers
         // nothing itself: the native winner's declaration is verified instead
         // (timezone-sync's tzsyncres.dll).
-        if (out.assembly.arch == "arm64.x86" && out.native_contracts.contains("instrumentation"))
+        if ((out.assembly.arch == "arm64.x86" || out.assembly.arch == "x86") &&
+            out.native_contracts.contains("instrumentation"))
             continue;
         if (external
                 ? (!external_allowed && !native_analytic && !channel_less_native && !mixed_native && !own_native &&
@@ -5833,7 +5881,13 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
         auto leaf = lower(perf.module.substr(perf.module.rfind('\\') + 1));
         auto f = out.files.find(leaf);
         const S destination = leaf.ends_with(".sys") ? "$(runtime.drivers)\\" : "$(runtime.system32)\\";
-        if (f == out.files.end() && !perf.user_mode &&
+        // A user-mode provider of another component may name its System32 module
+        // bare (VidPerfProvider: vid.dll); Perflib keeps the name as declared.
+        const auto module = event_system_path(perf.module);
+        if (f == out.files.end() && perf.user_mode && leaf.ends_with(".dll") &&
+            (module == leaf || module == "%systemroot%\\system32\\" + leaf))
+            out.external_modules[leaf] = destination;
+        else if (f == out.files.end() && !perf.user_mode &&
             event_system_path(perf.module).starts_with("%systemroot%\\system32\\drivers\\"))
             out.external_modules[leaf] = destination;
         else if (f == out.files.end() || lower(f->second.destination) != destination)
@@ -5868,13 +5922,13 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
                 continue;
             }
             out.inherited_xml["registryKeys"] = alias_hash(unique(root, asm3, "registryKeys"), out.assembly);
-            out.inherited_xml["trustInfo"] = alias_hash(unique(root, asm3, "trustInfo"), out.assembly);
+            out.inherited_xml["trustInfo"] = trust_hash(unique(root, asm3, "trustInfo"), out.assembly);
         }
         if (sd != out.file_sddl.end() && sd->second.find(";;;LA)") != S::npos) {
             key.retain_local_admin_acl = true;
             out.inherited_xml["registryKeys"] =
                 alias_hash(unique(root, asm3, "registryKeys"), out.assembly);
-            out.inherited_xml["trustInfo"] = alias_hash(unique(root, asm3, "trustInfo"), out.assembly);
+            out.inherited_xml["trustInfo"] = trust_hash(unique(root, asm3, "trustInfo"), out.assembly);
         }
     }
     for (auto &[key, name, type] : out.registry_policies) {

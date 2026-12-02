@@ -923,7 +923,27 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         const auto &inventory = impl->state("COMPONENTS").edit;
         const auto index = active_component_families(inventory);
         const S family = index + "\\" + c.assembly.family_name();
-        need(inventory.has_key(family), "inherited declaration has no registered family");
+        if (!inventory.has_key(family)) {
+            // Name what would have to be inherited, to tell the new-family cases apart.
+            S what;
+            auto add = [&](bool on, const char *name) {
+                if (on)
+                    what += what.empty() ? name : S(", ") + name;
+            };
+            add(bool(c.os_loader_group), "os loader group");
+            add(c.inherited_migration.has_value(), "migration");
+            add(c.inherited_directories.has_value(), "directories");
+            add(c.language_pack.has_value(), "language pack");
+            add(!c.inherited_xml.empty(), "xml");
+            add(!c.tasks.empty(), "tasks");
+            add(!c.resource_aliases.empty(), "resource aliases");
+            add(bool(c.mui_cache), "mui cache");
+            add(!c.classic_counter_inis.empty() || !c.retained_counter_inis.empty(), "counters");
+            add(!c.profile_actions.empty() || !c.retained_profile_keys.empty(), "profiles");
+            add(!c.firewall.rules.empty() || !c.firewall.authenticated_execute_url.empty(), "firewall");
+            add(deferred, "deferred");
+            throw std::runtime_error("inherited declaration has no registered family (" + what + ")");
+        }
         const auto wanted = parse_version(c.assembly.version, 4);
         auto old = c.assembly;
         old.version.clear();
