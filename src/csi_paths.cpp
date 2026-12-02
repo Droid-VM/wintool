@@ -74,7 +74,9 @@ CsiPaths CsiPaths::canonical() {
     out.wow["runtime.wbem"] = "/Windows/SysWOW64/wbem";
     out.wow["runtime.programfiles"] = "/Program Files (x86)";
     out.wow["runtime.commonfiles"] = "/Program Files (x86)/Common Files";
-    out.wow.erase("runtime.drivers");
+    // The WOW drivers directory holds x86 driver resources (the reference 1742
+    // image: SysWOW64\drivers\en-US\ndiscap.sys.mui, SysWOW64\drivers\afunix.sys).
+    out.wow["runtime.drivers"] = "/Windows/SysWOW64/drivers";
     return out;
 }
 CsiPaths CsiPaths::installed(const HiveEdit &h) {
@@ -180,7 +182,7 @@ S CsiPaths::destination(const S &raw, const S &arch) const {
         need(found != roots.end(), "unsupported or unconfigured CSI path: " + raw);
         root = found->second;
         if (macro == "runtime.drivers")
-            need(arch == "arm64" || arch == "amd64", "unsupported driver architecture");
+            need(arch == "arm64" || arch == "amd64" || wow_view(arch), "unsupported driver architecture");
     }
     auto dest = root + path.substr(end + 1);
     if (dest.ends_with('/'))

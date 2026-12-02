@@ -369,7 +369,7 @@ void HiveEdit::retire_channel_references(const std::string &guid) {
     auto h = impl->h.get();
     sys(hivex_node_delete_child(h, find(h, path)) == 0, "retire WINEVT channel references");
     forget_index(h);
-    impl->removed.insert(path);
+    // The caller rewrites the table at once: it is replaced, not retired.
     ++impl->changes;
 }
 void HiveEdit::retire_event_channel(const std::string &name, const std::string &owner) {
@@ -410,7 +410,7 @@ void HiveEdit::retire_service_triggers(const std::string &path) {
     auto h = impl->h.get();
     sys(hivex_node_delete_child(h, find(h, path)) == 0, "retire service trigger table");
     forget_index(h);
-    impl->removed.insert(path);
+    // The caller rewrites the table at once: it is replaced, not retired.
     ++impl->changes;
 }
 void HiveEdit::retire_versioned_key(const std::string &path, const std::set<std::string> &names) {

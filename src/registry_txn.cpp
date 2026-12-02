@@ -1002,7 +1002,30 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         for (const auto &t : c.tasks)
             (void)write_task_registration(software, t);
     }
-    if (!new_membership_only && !new_tasks_only &&
+    // A staged component of a family new to this image (the RSAT payloads behind
+    // ServerManager-Tools, staged by default) projects nothing: there is no
+    // registered declaration to inherit and nothing to verify yet.
+    // A new language-pack deployment's selection policy (DriverVerifier-Tools
+    // zh-CN 3624) projects no registry either; its install edges carry it.
+    const bool nothing_to_inherit = [&] {
+        const auto &inventory = impl->state("COMPONENTS").edit;
+        if (inventory.has_key(active_component_families(inventory) + "\\" + c.assembly.family_name()))
+            return false;
+        // Whether nothing but the given kinds would have to be inherited.
+        auto only = [&](bool language_pack, bool aliases) {
+            return (language_pack || !c.language_pack) && (aliases || c.resource_aliases.empty()) &&
+                   !c.os_loader_group && !c.inherited_migration && !c.inherited_directories &&
+                   c.inherited_xml.empty() && c.tasks.empty() && !c.mui_cache && c.classic_counter_inis.empty() &&
+                   c.retained_counter_inis.empty() && c.profile_actions.empty() && c.retained_profile_keys.empty() &&
+                   c.firewall.rules.empty() && c.firewall.authenticated_execute_url.empty() && !deferred;
+        };
+        const bool policy_only = c.language_pack && only(true, false);
+        // A new driver's localized resource aliases (hidi3c.inf, mptfcore.inf) are
+        // checked against the staged satellites below, per UI language.
+        const bool aliases_only = !c.resource_aliases.empty() && !c.driver_inf.empty() && only(false, true);
+        return !install || policy_only || aliases_only;
+    }();
+    if (!new_membership_only && !new_tasks_only && !nothing_to_inherit &&
         (c.os_loader_group || c.inherited_migration || c.inherited_directories || c.language_pack ||
         !c.inherited_xml.empty() || !c.tasks.empty() || !c.resource_aliases.empty() ||
         c.mui_cache || !c.classic_counter_inis.empty() || !c.retained_counter_inis.empty() ||
@@ -1460,9 +1483,15 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             }
         }
         if (c.inherited_xml.contains("mvid")) {
-            auto dll = std::find_if(c.files.begin(), c.files.end(), [](const auto &e) {
-                return e.first.ends_with(".dll") && folded(e.second.destination) == "$(runtime.system32)\\";
-            });
+            // One System32 DLL, or a lone executable (ddodiag.exe 9278).
+            auto module = [&](const char *ext) {
+                return std::find_if(c.files.begin(), c.files.end(), [&](const auto &e) {
+                    return e.first.ends_with(ext) && folded(e.second.destination) == "$(runtime.system32)\\";
+                });
+            };
+            auto dll = module(".dll");
+            if (dll == c.files.end())
+                dll = module(".exe");
             need(dll != c.files.end(), "native MVID placeholder has no System32 DLL");
             const auto &leaf = dll->first;
             auto bytes = impl->disk.read("/Windows/WinSxS/" + stem + "/" + leaf, 128U << 20);
@@ -1472,7 +1501,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                      manifest_projects_file(xml, stem, leaf, "$(runtime.system32)\\", bytes, c.assembly.arch),
                  "native MVID placeholder has no signed predecessor DLL");
             if (!wow)
-                verify_native_arm64_dll(bytes);
+                leaf.ends_with(".exe") ? verify_native_arm64_executable(bytes) : verify_native_arm64_dll(bytes);
         }
         for(const auto&svc:c.services)if(install && !svc.protected_executable.empty()){
             auto &leaf=svc.protected_executable;

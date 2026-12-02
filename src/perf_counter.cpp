@@ -211,7 +211,9 @@ bool counter_block(xmlNode *set, PerfSet &s, bool user_mode, std::map<uint32_t, 
         if (base != UINT32_MAX)
             bases.emplace_back(base, type->second == types.at("perf_sample_fraction")
                                          ? types.at("perf_sample_base")
-                                     : type->second == types.at("perf_large_raw_fraction")
+                                     : type->second == types.at("perf_large_raw_fraction") ||
+                                               // a precision timer's timestamp (Hyper-V HvStats)
+                                               type->second == types.at("perf_precision_100ns_timer")
                                          ? types.at("perf_large_raw_base")
                                          : types.at("perf_average_base"));
         int32_t scale = 0;
