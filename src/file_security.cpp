@@ -140,7 +140,8 @@ uint32_t rights(S s, bool registry, bool service, bool keep_generic = false) {
         mapped |= service ? 0x20170 : registry ? 0x20019 : 0x1200a0;
     return mapped;
 }
-B acl(S s, bool audit, uint16_t &control, bool registry, bool service, bool directory) {
+B acl(S s, bool audit, uint16_t &control, bool registry, bool service, bool directory,
+      std::span<const uint8_t> owner = {}, std::span<const uint8_t> group = {}) {
     static const std::map<S, uint32_t> aceflags = {{"OI", 1},  {"CI", 2},  {"NP", 4},  {"IO", 8},
                                                    {"ID", 16}, {"SA", 64}, {"FA", 128}};
     control |= audit ? 0x10 : 4;
@@ -273,12 +274,14 @@ B acl(S s, bool audit, uint16_t &control, bool registry, bool service, bool dire
         else
             throw std::runtime_error("unsupported SDDL ACE kind");
         auto trustee = sid(f[5]);
-        auto ace = [&](unsigned flags, uint32_t mask) {
+        auto ace = [&](unsigned flags, uint32_t mask, std::span<const uint8_t> who = {}) {
+            if (who.empty())
+                who = trustee;
             append(result, type, 1);
             append(result, flags, 1);
-            append(result, 8 + trustee.size() + condition.size(), 2);
+            append(result, 8 + who.size() + condition.size(), 2);
             append(result, mask, 4);
-            result.insert(result.end(), trustee.begin(), trustee.end());
+            result.insert(result.end(), who.begin(), who.end());
             result.insert(result.end(), condition.begin(), condition.end());
             need(result.size() <= 65535 && ++count <= 4096, "excessive SDDL ACL");
         };
@@ -299,8 +302,16 @@ B acl(S s, bool audit, uint16_t &control, bool registry, bool service, bool dire
             need(!audit && (directory || (control & 0x1000)) && !(flags & ~(1 | 2 | 8)) &&
                      (type == 0 || type == 1),
                  "unsupported directory ACL inheritance form");
+            // The effective half of a CREATOR OWNER/GROUP ACE names the object's
+            // owner/group (the base Wow6432Node\Microsoft\WBEM\Scripting key holds SY
+            // for its (A;CI;GA;;;CO)); the reference hives hold almost no effective
+            // creator ACE.
+            const B creator_owner = sid("S-1-3-0"), creator_group = sid("S-1-3-1");
+            std::span<const uint8_t> effective = trustee == creator_owner ? owner
+                                                : trustee == creator_group ? group
+                                                                           : std::span<const uint8_t>{};
             if (!(flags & 8))
-                ace(0, mask);
+                ace(0, mask, effective);
             ace(flags | 8, generic);
             control |= 0x0400;
         } else if (directory && flags == 4)
@@ -477,6 +488,18 @@ static B descriptor(S text, bool registry, std::span<const uint8_t> original, bo
     if (inherit)
         need(original.size() >= 20 && original[0] == 1 && (original[3] & 0x80),
              "invalid inherited registry descriptor");
+    // The descriptor's owner and group, for the effective half of creator ACEs.
+    B owner_sid, group_sid;
+    if (fields.contains('O'))
+        owner_sid = sid(fields['O']);
+    else if (inherit)
+        if (auto p = sd_piece(original, 4); !p.empty())
+            owner_sid.assign(p.begin(), p.end());
+    if (fields.contains('G'))
+        group_sid = sid(fields['G']);
+    else if (inherit)
+        if (auto p = sd_piece(original, 8); !p.empty())
+            group_sid.assign(p.begin(), p.end());
     uint16_t control = inherit ? uint16_t(original[2] | (uint16_t(original[3]) << 8)) : uint16_t(0x8000);
     B out(20);
     out[0] = 1;
@@ -490,7 +513,7 @@ static B descriptor(S text, bool registry, std::span<const uint8_t> original, bo
             control &= ~(key == 'O' ? 0x0001 : key == 'G' ? 0x0002 : key == 'D' ? 0x150c : 0x2a30);
             encoded = (key == 'O' || key == 'G')
                           ? sid(it->second)
-                          : acl(it->second, key == 'S', control, registry, service, directory);
+                          : acl(it->second, key == 'S', control, registry, service, directory, owner_sid, group_sid);
             if (directory && inherit && key == 'D' && !(control & 0x1000)) {
                 // An unprotected directory DACL: Windows stores the explicit
                 // ACEs followed by what the parent actually propagates. The

@@ -300,8 +300,20 @@ void HiveEdit::set_security(const std::string &path, std::span<const uint8_t> sd
         auto kept = dacl(original);
         if (kept.empty() || std::none_of(declared.begin(), declared.end(), [&](const auto &d) {
                 return std::ranges::equal(dacl(d), kept) && ((d[3] ^ original[3]) & 0x10) == 0;
-            }))
-            throw std::runtime_error("conflicting registry security in transaction: " + path);
+            })) {
+            auto hex = [](std::span<const uint8_t> b) {
+                std::string s;
+                for (auto c : b) {
+                    s += "0123456789abcdef"[c >> 4];
+                    s += "0123456789abcdef"[c & 15];
+                }
+                return s;
+            };
+            std::string detail = " kept=" + hex(kept);
+            for (const auto &d : declared)
+                detail += " declared=" + hex(dacl(d));
+            throw std::runtime_error("conflicting registry security in transaction: " + path + detail);
+        }
         it->second = original;
         sd = it->second;
     }
