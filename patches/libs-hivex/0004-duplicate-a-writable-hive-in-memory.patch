@@ -1,0 +1,57 @@
+diff --git a/include/hivex.h b/include/hivex.h
+--- a/include/hivex.h
++++ b/include/hivex.h
+@@ -125,6 +125,7 @@ typedef struct hive_set_value hive_set_value;
+ 
+ /* Functions. */
+ extern hive_h *hivex_open (const char *filename, int flags);
++extern hive_h *hivex_dup (hive_h *h);
+ extern int hivex_close (hive_h *h);
+ extern hive_node_h hivex_root (hive_h *h);
+ extern int64_t hivex_last_modified (hive_h *h);
+diff --git a/lib/handle.c b/lib/handle.c
+--- a/lib/handle.c
++++ b/lib/handle.c
+@@ -457,6 +457,42 @@ hivex_open (const char *filename, int flags)
+   return NULL;
+ }
+ 
++/* A deep copy of a writable hive held in memory: a savepoint the caller can
++ * keep while it changes the original, and return to by using the copy.
++ */
++hive_h *
++hivex_dup (hive_h *h)
++{
++  if (!h->writable || h->fd >= 0) {
++    errno = EINVAL;
++    return NULL;
++  }
++  hive_h *n = malloc (sizeof *n);
++  if (n == NULL)
++    return NULL;
++  memcpy (n, h, sizeof *n);
++  n->filename = NULL;
++  n->addr = NULL;
++  n->bitmap = NULL;
++  size_t t;
++  for (t = 0; t < nr_recode_types; ++t) {
++    pthread_mutex_init (&n->iconv_cache[t].mutex, NULL);
++    n->iconv_cache[t].handle = NULL;
++  }
++  n->filename = strdup (h->filename);
++  n->addr = malloc (h->size);
++  n->bitmap = malloc (1 + h->size / 32);
++  if (n->filename == NULL || n->addr == NULL || n->bitmap == NULL) {
++    int err = errno;
++    hivex_close (n);
++    errno = err;
++    return NULL;
++  }
++  memcpy (n->addr, h->addr, h->size);
++  memcpy (n->bitmap, h->bitmap, 1 + h->size / 32);
++  return n;
++}
++
+ int
+ hivex_close (hive_h *h)
+ {

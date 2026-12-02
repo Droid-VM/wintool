@@ -2,6 +2,8 @@
 #include "windows_guid.hpp"
 #include "catalog.hpp"
 #include "csi_paths.hpp"
+#include <thread>
+#include <atomic>
 #include <libxml/parser.h>
 #include <cstring>
 #include <charconv>
@@ -4070,10 +4072,12 @@ bool read_sysprep_hooks(xmlNode *node, CbsComponent &c) {
     return true;
 }
 } // namespace
-CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t> dictionary,
+namespace {
+// The parse of one stored manifest (DCM or plain XML): a pure function of its
+// bytes, so a package's components can be parsed on several threads.
+CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_t> dictionary,
                             const S &store) {
     need(store.size() <= 255 && store.find_first_of("/\\:") == S::npos, "invalid WinSxS component name");
-    auto stored = meta.read(store + ".manifest", 32U << 20);
     std::vector<uint8_t> xml;
     bool packed = stored.size() >= 4 && !memcmp(stored.data(), "DCM\1", 4);
     if (packed)
@@ -6064,6 +6068,12 @@ CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t
         out.version_index_flags |= 0x400;
     return out;
 }
+} // namespace
+CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t> dictionary,
+                            const S &store) {
+    need(store.size() <= 255 && store.find_first_of("/\\:") == S::npos, "invalid WinSxS component name");
+    return parse_component(meta.read(store + ".manifest", 32U << 20), dictionary, store);
+}
 
 CbsPayload resolve_payload(const PackageMetadata &meta, std::span<const uint8_t> dictionary,
                            const std::string &owner, bool servicing_stack,
@@ -6191,8 +6201,45 @@ CbsPayload resolve_payload(const PackageMetadata &meta, std::span<const uint8_t>
             members.push_back(name + ".manifest");
         }
         meta.prefetch_members(members);
-        for (const auto &[k, name] : declared) {
-            auto c = read_component(meta, dictionary, name);
+        // Read the stored manifests in order (the metadata reader is not
+        // thread-safe), then parse them on several threads. Results and the
+        // first error are taken in declaration order, as a sequential parse would.
+        std::vector<std::vector<uint8_t>> stored(declared.size());
+        std::vector<std::optional<CbsComponent>> parsed(declared.size());
+        std::vector<std::exception_ptr> failed(declared.size());
+        for (size_t i = 0; i < declared.size(); ++i)
+            try {
+                const auto &name = declared[i].second;
+                need(name.size() <= 255 && name.find_first_of("/\\:") == S::npos, "invalid WinSxS component name");
+                stored[i] = meta.read(name + ".manifest", 32U << 20);
+            } catch (...) {
+                failed[i] = std::current_exception();
+            }
+        {
+            std::atomic<size_t> next{0};
+            auto work = [&] {
+                for (size_t i; (i = next.fetch_add(1)) < declared.size();)
+                    if (!failed[i]) {
+                        try {
+                            parsed[i] = parse_component(std::move(stored[i]), dictionary, declared[i].second);
+                        } catch (...) {
+                            failed[i] = std::current_exception();
+                        }
+                    }
+            };
+            const unsigned threads = std::clamp(std::thread::hardware_concurrency(), 1U, 8U);
+            std::vector<std::thread> pool;
+            for (unsigned t = 1; t < threads && t < declared.size(); ++t)
+                pool.emplace_back(work);
+            work();
+            for (auto &t : pool)
+                t.join();
+        }
+        for (size_t index = 0; index < declared.size(); ++index) {
+            const auto &[k, name] = declared[index];
+            if (failed[index])
+                std::rethrow_exception(failed[index]);
+            auto c = std::move(*parsed[index]);
             std::array<uint8_t, 32> hash{};
             const auto &s = c.manifest_sha256;
             for (unsigned i = 0; i < 32; ++i)

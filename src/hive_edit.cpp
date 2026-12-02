@@ -191,6 +191,7 @@ struct HiveEdit::Impl {
     std::map<std::string, std::vector<uint8_t>> original_descriptors;
     std::map<std::string, std::vector<std::vector<uint8_t>>> declared_descriptors;
     std::map<std::pair<std::string, std::string>, HiveValue> wanted;
+    Impl() = default;
     explicit Impl(std::span<const uint8_t> bytes) {
         header(bytes);
         MemoryFile f;
@@ -206,6 +207,15 @@ struct HiveEdit::Impl {
     }
 };
 HiveEdit::HiveEdit(std::span<const uint8_t> image) : impl(std::make_unique<Impl>(image)) {}
+HiveEdit::HiveEdit(std::unique_ptr<Impl> copy) : impl(std::move(copy)) {}
+std::unique_ptr<HiveEdit> HiveEdit::clone() const {
+    need(!impl->open_transaction, "cannot copy a hive inside a registry transaction");
+    auto copy = std::make_unique<Impl>();
+    copy->h.reset(hivex_dup(impl->h.get()));
+    sys(bool(copy->h), "copy an open registry hive");
+    copy->changes = impl->changes;
+    return std::unique_ptr<HiveEdit>(new HiveEdit(std::move(copy)));
+}
 HiveEdit::~HiveEdit() = default;
 bool HiveEdit::has_key(const std::string &key) const {
     return find(impl->h.get(), key) != 0;
@@ -480,7 +490,9 @@ bool HiveEdit::retire_value(const std::string &path, const std::string &name) {
     if (keep.empty() && hivex_node_nr_children(h, k) == 0 && path.find('\\') != std::string::npos) {
         sys(hivex_node_delete_child(h, k) == 0, "retire unowned PnP resource key");
         forget_index(h);
-        impl->removed.insert(path);
+        // An emptied key is removed as a side effect, not retired: a later write
+        // in the same transaction may create it again (UserExperience-Desktop 9457:
+        // TargetingInfo, DynamicInstalled, OSClient.sxs.arm64).
     } else {
         std::vector<HiveValue> data;
         for (const auto &n : keep)
@@ -691,7 +703,8 @@ void HiveEdit::verify_open() const {
     for (const auto &[key, id] : impl->moved)
         need(find(h, key) == id, "component index subtree changed during relocation");
     for (const auto &key : impl->removed)
-        need(!find(h, key), "old versioned index still present");
+        if (find(h, key))
+            throw std::runtime_error("old versioned index still present: " + key);
     for (const auto &[key, name] : impl->removed_values)
         need(!get(h, find(h, key), name), "retired registry value still present");
     for (const auto &path : impl->keys)
@@ -732,7 +745,8 @@ std::vector<uint8_t> HiveEdit::finish() const {
     for (const auto &[key, id] : impl->moved)
         need(index.find(key) == id, "component index subtree changed during relocation");
     for (const auto &key : impl->removed)
-        need(!index.find(key), "old versioned index still present");
+        if (index.find(key))
+            throw std::runtime_error("old versioned index still present: " + key);
     for (const auto &[key, name] : impl->removed_values)
         need(!get(verify.get(), index.find(key), name), "retired registry value still present");
     for (const auto &path : impl->keys)

@@ -16,9 +16,13 @@ struct HiveValue {
 class HiveEdit {
     struct Impl;
     std::unique_ptr<Impl> impl;
+    explicit HiveEdit(std::unique_ptr<Impl> copy);
 
   public:
     explicit HiveEdit(std::span<const uint8_t> clean_image);
+    // A deep copy of this open hive, outside a registry transaction: a savepoint
+    // the caller keeps while it changes this one.
+    std::unique_ptr<HiveEdit> clone() const;
     ~HiveEdit();
     bool has_key(const std::string &path) const;
     void require_disable_recurse(const std::string &path);
