@@ -6914,7 +6914,7 @@ CbsPayload resolve_payload(const PackageMetadata &meta, std::span<const uint8_t>
                 const auto &inf = found->second;
                 auto file = c.files.find(inf);
                 need(file != c.files.end() && file->second.inf_file,
-                     "driver not represented by a matching INF file");
+                     "driver not represented by a matching INF file: " + name + " (" + inf + ")");
                 c.driver_inf = inf;
                 c.device_install = device_installs.contains(k);
                 S active, repository;

@@ -949,16 +949,19 @@ void ServicingDisk::delta_resource(const std::string &component, const std::stri
     if (!std::ranges::equal(file_from_windows((dir + "/" + file).c_str(), psfx::max_file + 65536), data))
         throw std::runtime_error("WinSxS delta NTFS readback failed");
 }
-void ServicingDisk::versioned_file(const std::string &component, const std::string &file,
+void ServicingDisk::versioned_file(const std::string &component, const std::string &member,
                                    std::span<const uint8_t> data, std::span<const uint8_t> security) {
     auto leaf = [](const std::string &name) {
         return !name.empty() && name.size() <= 255 && !name.ends_with('.') && !name.ends_with(' ') &&
                name.find_first_of("/\\:*?\"<>|") == name.npos &&
                std::all_of(name.begin(), name.end(), [](unsigned char c) { return c >= 32 && c < 127; });
     };
+    // A staged nested member keeps its package tree in the store
+    // (UserExperience-AIX 9457: Assets\...), as projected members do.
+    const auto [subdir, file] = store_member(component, member);
     if (!leaf(component) || !leaf(file))
         throw std::runtime_error("invalid versioned component file");
-    auto dir = "/Windows/WinSxS/" + component;
+    auto dir = "/Windows/WinSxS/" + component + subdir;
     TargetScope scope(impl->layout, false);
     if (wt_store_metadata(dir.c_str(), file.c_str(), data.data(), data.size(), 1, security.data(), security.size()))
         throw std::system_error(errno, std::generic_category(),
@@ -1077,7 +1080,8 @@ bool ServicingDisk::has_directory(const std::string &dir) const {
 std::vector<uint8_t> ServicingDisk::directory_security(const std::string &dir) const {
     // /PerfLogs is the one top-level system-drive directory an inbox component
     // owns (CsiPaths::destination accepts it the same way).
-    const bool perflogs = dir == "/PerfLogs" || dir.starts_with("/PerfLogs/");
+    const bool perflogs = dir == "/PerfLogs" || dir.starts_with("/PerfLogs/") || dir == "/inetpub" ||
+                          dir.starts_with("/inetpub/"); // and the 2025 empty inetpub folder
     const bool recycle = dir == "/$Recycle.Bin"; // Explorer's boot-drive Recycle Bin root
     if ((!dir.starts_with("/Windows/") && !perflogs && !recycle &&
          (!impl->paths || !impl->paths->permits(dir))) ||
@@ -1098,7 +1102,8 @@ std::vector<uint8_t> ServicingDisk::directory_security(const std::string &dir) c
 }
 void ServicingDisk::directory(const std::string &dir, std::span<const uint8_t> security, bool owned,
                               bool uncompressed, uint32_t attributes) {
-    const bool perflogs = dir == "/PerfLogs" || dir.starts_with("/PerfLogs/");
+    const bool perflogs = dir == "/PerfLogs" || dir.starts_with("/PerfLogs/") || dir == "/inetpub" ||
+                          dir.starts_with("/inetpub/"); // and the 2025 empty inetpub folder
     const bool recycle = dir == "/$Recycle.Bin"; // Explorer's boot-drive Recycle Bin root
     if ((!dir.starts_with("/Windows/") && !perflogs && !recycle &&
          (!impl->paths || !impl->paths->permits(dir))) ||

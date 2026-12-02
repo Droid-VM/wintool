@@ -1601,9 +1601,26 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                 // table; the image digest is still required.
                 const bool fusion = c.assembly.token == "6595b64144ccf1df";
                 try {
-                    (void)verify_pe_catalog_pages(payload.catalog, data,
-                                                  file.pe_trust == PeCatalogTrust::image_and_pages && !fusion,
-                                                  file.drm_level);
+                    if (data.size() >= 2 && data[0] == 'M' && data[1] == 'Z')
+                        (void)verify_pe_catalog_pages(payload.catalog, data,
+                                                      file.pe_trust == PeCatalogTrust::image_and_pages && !fusion,
+                                                      file.drm_level);
+                    else {
+                        // A signed file that is not an image (DirectXApps_FOD.sdb):
+                        // the catalog lists its flat SHA-256.
+                        const auto want = bytes_sha256(data);
+                        const auto subjects = catalog_subjects(payload.catalog);
+                        require(std::any_of(subjects.begin(), subjects.end(),
+                                            [&](const auto &s) {
+                                                S hex;
+                                                for (auto b : s) {
+                                                    hex += "0123456789abcdef"[b >> 4];
+                                                    hex += "0123456789abcdef"[b & 15];
+                                                }
+                                                return hex == want;
+                                            }),
+                                "package catalog does not list the signed file: " + c.identity + "/" + file.name);
+                    }
                     trial.verify_package_catalog(payload.package_identity, payload.catalog);
                 } catch (const std::runtime_error &) {
                     if (!carried)

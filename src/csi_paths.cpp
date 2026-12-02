@@ -190,7 +190,9 @@ S CsiPaths::destination(const S &raw, const S &arch) const {
     validate(dest);
     // Top-level system-drive directories that inbox components own.
     const bool boot_root = macro == "runtime.bootdrive" &&
-                           (below(fold(dest), fold(S("/PerfLogs"))) || fold(dest) == "/$recycle.bin");
+                           (below(fold(dest), fold(S("/PerfLogs"))) || fold(dest) == "/$recycle.bin" ||
+                            // The empty inetpub folder the 2025 updates create (IIS servercommon).
+                            below(fold(dest), fold(S("/inetpub"))));
     need(boot_root || permits(dest), "destination outside configured Windows roots: " + raw);
     return dest;
 }
