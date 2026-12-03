@@ -34,6 +34,11 @@ struct SysprepRegistryActions {
 std::vector<uint8_t> rebind_sysprep_registry(std::span<const uint8_t> before, const CsiIdentity &old,
                                              const CsiIdentity &updated,
                                              const SysprepRegistryActions &declaration);
+// Rebind a registry-action provider whose rows changed: the entry must hold the
+// predecessor's declaration and takes the new one.
+std::vector<uint8_t> update_sysprep_registry(std::span<const uint8_t> before, const CsiIdentity &old,
+                                             const CsiIdentity &updated, const SysprepRegistryActions &prior,
+                                             const SysprepRegistryActions &declaration);
 // Append the registration of a provider its predecessor did not declare.
 std::vector<uint8_t> add_sysprep_registry(std::span<const uint8_t> before, const CsiIdentity &id,
                                           const SysprepRegistryActions &declaration);

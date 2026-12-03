@@ -439,3 +439,44 @@ void add_sysprep_hooks(ServicingDisk &disk, const CsiIdentity &id, const std::ma
         disk.replace_sysprep(name, before, {raw, size_t(len)});
     }
 }
+std::vector<uint8_t> update_sysprep_registry(std::span<const uint8_t> before, const CsiIdentity &old,
+                                             const CsiIdentity &updated, const SysprepRegistryActions &prior,
+                                             const SysprepRegistryActions &declaration) {
+    // A changed registry-action provider (SecureBoot-FirmwareUpdate 9457 sets
+    // AvailableUpdates to 0x8402): the entry must hold the predecessor's rows,
+    // then takes the new version and the new rows verbatim.
+    need(prior.groups.empty() && declaration.groups.empty() && !prior.files && !declaration.files &&
+         !prior.rows.empty() && !declaration.rows.empty() && declaration.rows.size() <= 128 &&
+         prior.stage == declaration.stage && prior.order == declaration.order);
+    auto rebound = rebind_sysprep_registry(before, old, updated, prior);
+    auto doc = action_document(rebound);
+    xmlNode *group = nullptr;
+    for (auto op = xmlFirstElementChild(xmlDocGetRootElement(doc.get())); op; op = xmlNextElementSibling(op)) {
+        if (!is(op, "imaging"))
+            continue;
+        auto id = only(op, "assemblyIdentity");
+        if (prop(id, "name") == updated.name && prop(id, "processorArchitecture") == updated.arch) {
+            need(!group);
+            group = only(op, "registryActions");
+        }
+    }
+    need(group != nullptr);
+    while (auto c = group->children) {
+        xmlUnlinkNode(c);
+        xmlFreeNode(c);
+    }
+    for (const auto &[tag, attrs] : declaration.rows) {
+        need(tag == "setValue" || tag == "deleteValue" || tag == "deleteKey");
+        need(xmlAddChild(group, xmlNewText(BAD_CAST "\n")) != nullptr);
+        auto row = xmlNewChild(group, nullptr, BAD_CAST tag.c_str(), nullptr);
+        need(row != nullptr);
+        for (const auto &[k, v] : attrs)
+            need(xmlNewProp(row, BAD_CAST k.c_str(), BAD_CAST v.c_str()) != nullptr);
+    }
+    xmlChar *raw = nullptr;
+    int len = 0;
+    xmlDocDumpMemory(doc.get(), &raw, &len);
+    std::unique_ptr<xmlChar, decltype(xmlFree)> guard(raw, xmlFree);
+    need(raw && len > 0 && len <= 4 << 20);
+    return {raw, raw + len};
+}

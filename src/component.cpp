@@ -3063,10 +3063,11 @@ bool same_native_contracts(std::span<const uint8_t> raw, const CsiIdentity &expe
     const auto declared = reference_identity(unique(root, asm3, "assemblyIdentity")).store_name();
     // The predecessor's identity hash may differ (versionScope); compare the
     // store name without it there.
-    const bool same_identity = expected.arch == "arm64.x86" ? stem(declared) == stem(expected.store_name())
-                                                            : declared == expected.store_name();
-    if ((expected.arch != "arm64" && expected.arch != "arm64.x86" && expected.arch != "x86") ||
-        (wow.assembly.arch != "arm64.x86" && wow.assembly.arch != "x86") ||
+    const bool same_identity = expected.arch == "arm64.x86" || expected.arch == "wow64"
+                                   ? stem(declared) == stem(expected.store_name())
+                                   : declared == expected.store_name();
+    if ((expected.arch != "arm64" && expected.arch != "arm64.x86" && expected.arch != "x86" && expected.arch != "wow64") ||
+        (wow.assembly.arch != "arm64.x86" && wow.assembly.arch != "x86" && wow.assembly.arch != "wow64") ||
         expected.name != wow.assembly.name || expected.token != wow.assembly.token || !same_identity)
         return false;
     for (const auto &name : wow.native_contracts) {
@@ -4642,7 +4643,11 @@ bool read_sysprep_hooks(xmlNode *node, CbsComponent &c) {
         const bool validated = !pair && unique(pr, asm3, "sysprepValidate", false);
         if (!is(pr, asm3, "sysprepProvider") || !only_attrs(pr, {"stage"}) ||
             (!pair && stage != "generalize" && stage != "cleanup" && stage != "respecialize") ||
-            xmlChildElementCount(pr) != (pair ? 3U : validated ? 3U : 2U))
+            // A specialize provider may name a third, untyped module (IE: Sysprep_Specialize_IE
+            // beside the online and offline ones); a generalize provider may only validate
+            // (BitLocker: ValidateBitLockerState).
+            (pair ? xmlChildElementCount(pr) != 3U && xmlChildElementCount(pr) != 4U
+                  : xmlChildElementCount(pr) != (validated ? 3U : 2U) && !(validated && xmlChildElementCount(pr) == 2U)))
             return false;
         auto order = unique(pr, asm3, "sysprepOrder", false);
         if (!order || !only_attrs(order, {"order"}) || xmlChildElementCount(order))
@@ -4662,7 +4667,7 @@ bool read_sysprep_hooks(xmlNode *node, CbsComponent &c) {
             const bool validate = validated && is(n, asm3, "sysprepValidate");
             if (validate) {
                 if (!only_attrs(n, {"moduleName", "methodName"}) || xmlChildElementCount(n) ||
-                    xmlNextElementSibling(n) == nullptr)
+                    (xmlNextElementSibling(n) == nullptr && xmlChildElementCount(pr) != 2U))
                     return false;
             } else if (!is(n, asm3, "sysprepModule") ||
                        !only_attrs(n, {"moduleName", "methodName", "moduleType"}) || xmlChildElementCount(n))
@@ -4864,7 +4869,8 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             continue;
         }
         if (is(f, asm3, "configuration") && !out.wcm &&
-            (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86") &&
+            (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86" ||
+             out.assembly.arch == "x86") && // a pure x86 component (IE-PDM-Configuration)
             unique(root, asm3, "configuration") == f) {
             out.opaque_wcm = true;
             out.inherited_xml["configuration"] = configuration_shape_hash(f, out.assembly);
@@ -6392,7 +6398,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         if(task.canonical_task) {
             // The WOW build repeats the native task declaration; TaskCache holds
             // the native registration. Bind the x86 copy to the native winner.
-            if (out.assembly.arch == "arm64.x86") {
+            if (out.assembly.arch == "arm64.x86" || out.assembly.arch == "wow64") { // wow64: RemoteAssistance
                 out.native_contracts.insert("taskScheduler");
                 out.inherited_xml["taskScheduler"] =
                     *installer_groups_hash(root, "taskScheduler", out.assembly); // may be several groups
@@ -7146,4 +7152,16 @@ bool mum_names_deployment(std::span<const uint8_t> bytes, const S &package, cons
 std::string component_destination(const S &path, const S &arch) {
     static const auto defaults = CsiPaths::canonical();
     return defaults.destination(path, arch);
+}
+std::optional<SysprepRegistryActions> declared_sysprep_registry(std::span<const uint8_t> manifest) {
+    auto doc = document(manifest, true);
+    auto root = xmlDocGetRootElement(doc.get());
+    auto n = unique(root, asm3, "imaging", false);
+    if (!n)
+        return {};
+    CbsComponent c;
+    c.assembly = reference_identity(unique(root, asm3, "assemblyIdentity"));
+    if (!read_sysprep_registry(n, c))
+        return {};
+    return c.sysprep_registry;
 }

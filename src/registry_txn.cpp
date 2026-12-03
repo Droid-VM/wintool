@@ -781,7 +781,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
     bool native_follows = false; // a newer native build registers the shared declarations
     Bytes native_manifest;
     if (!c.native_contracts.empty()) {
-        need(c.assembly.arch == "arm64.x86" || c.assembly.arch == "x86",
+        need(c.assembly.arch == "arm64.x86" || c.assembly.arch == "x86" || c.assembly.arch == "wow64",
              "shared native declaration on unknown architecture");
         native_peer = c.assembly;
         native_peer.arch = "arm64";
@@ -847,6 +847,18 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             // no arm64 peer either).
             need(same_as_wow_predecessor(),
                  "WOW-only component changed a declaration shared with a missing native peer");
+            native_peer = {};
+        } else if (const S pending = [&] {
+                       auto p = native_peer;
+                       p.version = ascii_sz(sw.read(branch, ""));
+                       return p.store_name();
+                   }();
+                   impl->previous_winners.contains(pending) &&
+                   !impl->state("COMPONENTS").edit.has_key("DerivedData\\Components\\" + pending)) {
+            // The native build this transaction installs (RemoteAssistance 9444):
+            // its store record comes later, and its own install registers the
+            // shared declarations.
+            native_follows = true;
             native_peer = {};
         } else {
             // The native winner may have dropped a declaration the WOW build still
@@ -1709,7 +1721,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                         continue; // a service-hosted (AppID) handler, retained unchanged
                     // A WOW copy's task runs the native program; the native winner's
                     // declaration (same_native_contracts) owns and verifies it.
-                    if (c.assembly.arch == "arm64.x86" && c.native_contracts.contains("taskScheduler"))
+                    if ((c.assembly.arch == "arm64.x86" || c.assembly.arch == "wow64") && c.native_contracts.contains("taskScheduler"))
                         continue;
                     auto owned = c.files.find(module);
                     auto check_module = [&](const Bytes &image) {
@@ -1896,6 +1908,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         // 9444 adds CIPolicies\Reserved). A staged component's directories are
         // created when it is enabled (IIS WebEngine 9457 secures inetpub\temp).
         bool new_sysprep = false;
+        std::optional<SysprepRegistryActions> prior_sysprep; // a changed registry-action provider
         if (!c.inherited_xml.empty() && !same_inherited_xml(xml, old, c)) {
             auto current = c.stored_manifest;
             if (current.size() >= 4 && !memcmp(current.data(), "DCM\1", 4))
@@ -1910,6 +1923,20 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                   c.sysprep_registry->groups.empty() && !c.sysprep_registry->files && c.sysprep_hooks.empty()))) {
                 differences.erase(it);
                 new_sysprep = true;
+            }
+            // Changed registry rows of a provider (SecureBoot-FirmwareUpdate 9457):
+            // the action file entry is checked against the predecessor's rows and
+            // takes the new ones below.
+            if (auto it = std::find(differences.begin(), differences.end(), "imaging");
+                install && it != differences.end() && c.sysprep_registry && !c.sysprep_registry->rows.empty() &&
+                c.sysprep_registry->groups.empty() && !c.sysprep_registry->files && c.sysprep_hooks.empty()) {
+                prior_sysprep = declared_sysprep_registry(xml);
+                if (prior_sysprep && !prior_sysprep->rows.empty() && prior_sysprep->groups.empty() &&
+                    !prior_sysprep->files && prior_sysprep->stage == c.sysprep_registry->stage &&
+                    prior_sysprep->order == c.sysprep_registry->order)
+                    differences.erase(it);
+                else
+                    prior_sysprep.reset();
             }
             // A WOW build's declaration shared with its native winner was checked
             // against that winner above (WinSrvExt 3624 adds its x86 publisher with
@@ -2033,8 +2060,10 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         if (c.sysprep_registry && install) {
             const auto &stage = c.sysprep_registry->stage;
             auto before = impl->disk.read("/Windows/System32/Sysprep/ActionFiles/" + stage + ".xml", 4U << 20);
-            auto updated = new_sysprep ? add_sysprep_registry(before, c.assembly, *c.sysprep_registry)
-                                       : rebind_sysprep_registry(before, old, c.assembly, *c.sysprep_registry);
+            auto updated = new_sysprep     ? add_sysprep_registry(before, c.assembly, *c.sysprep_registry)
+                           : prior_sysprep ? update_sysprep_registry(before, old, c.assembly, *prior_sysprep,
+                                                                     *c.sysprep_registry)
+                                           : rebind_sysprep_registry(before, old, c.assembly, *c.sysprep_registry);
             // A reinstalled version is verified in place; libxml would only
             // re-serialize the unchanged document.
             if (old.version != c.assembly.version)
