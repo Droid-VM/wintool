@@ -518,6 +518,13 @@ struct PE {
         }
         return !amd64_ranges.empty();
     }
+    // A plain AMD64 image: all of its executable sections hold AMD64 code.
+    bool mark_all_amd64() {
+        for (const auto &s : sections)
+            if (s.size && (s.flags & 0x20000000U))
+                amd64_ranges.push_back({s.rva, s.rva + uint32_t(std::min<uint64_t>(s.size, get(s.header + 8, 4)))});
+        return !amd64_ranges.empty();
+    }
     bool amd64_at(uint32_t rva) const {
         return std::any_of(amd64_ranges.begin(), amd64_ranges.end(),
                            [&](const auto &r) { return rva >= r.first && rva < r.second; });
@@ -527,7 +534,8 @@ struct PE {
     // (mscoree 9278, DirectML, Windows.AI.MachineLearning, onnxruntime_x64 9444):
     // inside the x64 functions, every RIP-relative operand and every E8 call
     // displacement follows the RVA map. ARM64 code is left alone.
-    void x64_code(const OffsetMap &m) {
+    // skip_imports: ARM64EC images keep operands that address an import slot.
+    void x64_code(const OffsetMap &m, bool skip_imports) {
         // The source's x64 functions, read before .pdata itself is mapped below.
         std::vector<std::pair<uint32_t, uint32_t>> functions;
         if (uint32_t va = get(dirs + 24, 4), size = get(dirs + 28, 4); va && size && size % 12 == 0) {
@@ -537,6 +545,30 @@ struct PE {
                     functions.push_back({f, e});
         }
         uint32_t image_size = get(opt + 56, 4);
+        // Each function's UNWIND_INFO: an exception or termination handler RVA, or a
+        // chained RUNTIME_FUNCTION, follows the map too (azureattestnormal_x64 9278;
+        // checked against ApplyDeltaB). Shared unwind data is mapped once.
+        if (uint32_t va = get(dirs + 24, 4), size = get(dirs + 28, 4); va && size && size % 12 == 0) {
+            auto at = offset(va, size);
+            std::set<uint32_t> seen;
+            for (size_t i = 0; i < size; i += 12) {
+                uint32_t f = get(at + i, 4), u = get(at + i + 8, 4);
+                if (!f || !amd64_at(f) || (u & 1) || !seen.insert(u).second)
+                    continue;
+                auto [ui, avail] = extent(u);
+                if (avail < 4)
+                    continue;
+                unsigned flags = b[ui] >> 3, codes = b[ui + 2];
+                size_t tail = 4 + 2 * ((codes + 1) & ~1U);
+                if ((flags & 4) && avail >= tail + 12) {
+                    for (size_t k = 0; k < 12; k += 4)
+                        if (auto v = get(ui + tail + k, 4))
+                            put(ui + tail + k, 4, m.map(v));
+                } else if ((flags & 3) && avail >= tail + 4)
+                    if (auto v = get(ui + tail, 4))
+                        put(ui + tail, 4, m.map(v));
+            }
+        }
         // The exception directory holds x64 RUNTIME_FUNCTIONs (begin, end,
         // unwind info): their RVAs follow the map (dfshim.dll 1591).
         if (uint32_t va = get(dirs + 24, 4), size = get(dirs + 28, 4); va && size) {
@@ -546,8 +578,9 @@ struct PE {
                 if (auto v = get(at + i, 4))
                     put(at + i, 4, m.map(v));
         }
-        // Import slots (the IAT and each delay-load IAT) are left to the import
-        // transform: an operand addressing one keeps its displacement.
+        // In an ARM64EC image, import slots (the IAT and each delay-load IAT) are left to the import
+        // transform: an operand addressing one keeps its displacement. A plain AMD64 image maps them
+        // like any other target (azureattestmanager_x64 9278, checked against ApplyDeltaB).
         std::vector<std::pair<uint32_t, uint32_t>> iats;
         if (uint32_t va = get(dirs + 96, 4), size = get(dirs + 100, 4); va && size)
             iats.push_back({va, va + size});
@@ -581,9 +614,9 @@ struct PE {
                     uint32_t next = lo + uint32_t(p - at + insn.length);
                     int32_t old = std::bit_cast<int32_t>(uint32_t(get(p + insn.rip_disp, 4)));
                     uint32_t target = next + uint32_t(old);
-                    if (target < image_size && std::none_of(iats.begin(), iats.end(), [&](const auto &r) {
+                    if (target < image_size && (!skip_imports || std::none_of(iats.begin(), iats.end(), [&](const auto &r) {
                             return target >= r.first && target < r.second;
-                        }))
+                        })))
                         put(p + insn.rip_disp, 4, uint32_t(m.map(target) - m.map(next)));
                 }
                 p += insn.length;
@@ -959,7 +992,11 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
                                           [](const auto &r) { return r.second == 0; });
     const bool arm64ec = type == 32 && pe.wide && pe.get(pe.nt + 4, 2) == 0x8664 && !identity_x64 &&
                          pe.read_arm64ec_code_map();
-    const bool native_tables = arm || x86 || identity_x64 || arm64ec;
+    // A plain AMD64 image (azureattestmanager_x64.dll beside its ARM64 build): every
+    // executable section is AMD64 code (checked against ApplyDeltaB on Windows).
+    const bool plain_x64 = type == 32 && pe.wide && pe.get(pe.nt + 4, 2) == 0x8664 && !identity_x64 && !arm64ec &&
+                           pe.mark_all_amd64();
+    const bool native_tables = arm || x86 || identity_x64 || arm64ec || plain_x64;
     OffsetMap from;
     from.add(0, 0);
     for (auto &s : pe.sections) {
@@ -1082,8 +1119,8 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
     }
     if (x86 && !il_only)
         pe.x86_code(changes);
-    if (arm64ec)
-        pe.x64_code(changes);
+    if (arm64ec || plain_x64)
+        pe.x64_code(changes, arm64ec);
     pe.put(pe.opt + (pe.wide ? 24 : 28), pe.wide ? 8 : 4, base);
     pe.put(pe.nt + 8, 4, timestamp);
     pe.put(pe.dirs + 8 * 8, 4, gp);
