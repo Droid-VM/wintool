@@ -2369,9 +2369,14 @@ bool same_language_pack(std::span<const uint8_t> raw, const CsiIdentity &expecte
                         const LanguagePackPolicy &next) {
     auto doc = document(raw, true);
     auto root = xmlDocGetRootElement(doc.get());
-    return reference_identity(unique(root, asm3, "assemblyIdentity")).store_name() ==
-               expected.store_name() &&
-           read_language_pack(root, expected) == next;
+    if (reference_identity(unique(root, asm3, "assemblyIdentity")).store_name() != expected.store_name())
+        return false;
+    // The first declaration (deployment020 zh-CN 8972; 26100.1 and 1000 have
+    // none): the registered UI language must already follow its sequence,
+    // which the caller checks.
+    if (!unique(root, internal_v1, "languagePack", false))
+        return true;
+    return read_language_pack(root, expected) == next;
 }
 std::vector<RegisteredTask> predecessor_tasks(std::span<const uint8_t> raw, const CsiIdentity &expected) {
     auto doc = document(raw, true);
@@ -5951,7 +5956,9 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                                                  "satelliteCategory",
                                                  // An empty element; its installer stamps HKLM\Software\Microsoft\Internet
                                                  // Explorer\Migration "IE Installed Date"; base and reference differ.
-                                                 "SetIEInstalledDateAI"};
+                                                 "SetIEInstalledDateAI",
+                                                 // An empty marker (PolicyDefinition-Start: PolicyManager defaults).
+                                                 "containsSettings"};
             const S tag = reinterpret_cast<const char *>(f->name);
             if (declarative.contains(tag) && is(f, asm3, tag.c_str()) &&
                 (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86" || out.assembly.arch == "wow64") &&
