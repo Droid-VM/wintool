@@ -321,6 +321,11 @@ S staged_localized_resource(const HiveEdit &inventory, const S &index, const Hiv
                 continue;
             registered = true;
             id.version = staged_family_version(inventory, family, wanted);
+            // A nonSxS family has one projected version; the dependency's version
+            // is a floor. A satellite newer than the request (c_generic.inf 8521
+            // with its zh-CN c_generic.inf.Resources 8972) is the one it binds to.
+            if (id.version.empty() && folded(scope) == "nonsxs")
+                id.version = staged_family_version(inventory, family, {wanted[0], wanted[1], wanted[2], ~0u});
             if (id.version.empty())
                 continue;
             need(!found, "ambiguous staged localization scope");
@@ -337,7 +342,9 @@ S staged_localized_resource(const HiveEdit &inventory, const S &index, const Hiv
             }
             return found->store_name();
         }
-        need(!registered, "registered localization family has no compatible staged version");
+        if (registered)
+            throw std::runtime_error("registered localization family has no compatible staged version: " +
+                                     request.name + " " + culture);
         auto fallback = system.read(mui + "\\" + culture, "DefaultFallback");
         if (!fallback || fallback->type != 1)
             throw std::runtime_error("staged localization dependency missing for " + request.name +
