@@ -692,9 +692,12 @@ bool matches_existing_local_admin_dacl(S text, std::span<const uint8_t> actual) 
     // Verify the already-resolved explicit ACEs. Never construct a new grant
     // from this SID, nor discard inherited ACEs on the target key.
     auto alias = text.find(";;;LA)");
-    if (!text.starts_with("D:(") || text.find(':', 2) != S::npos || alias == S::npos ||
+    // A protected declaration (SimAuth's REGKEY_IDENTITIES_SDDL "D:P(...)") is
+    // stored as declared, split like any protected container.
+    const bool protect = text.starts_with("D:P(");
+    if (!(text.starts_with("D:(") || protect) || text.find(':', 2) != S::npos || alias == S::npos ||
         text.find(";;;LA)", alias + 6) != S::npos || actual.size() < 20 || actual[0] != 1 ||
-        !(actual[2] & 4) || !(actual[3] & 0x80) || (actual[3] & 0x10))
+        !(actual[2] & 4) || !(actual[3] & 0x80) || bool(actual[3] & 0x10) != protect)
         return false;
     auto bytes = sd_piece(actual, 16);
     if (bytes.size() < 8 || bytes[0] != 2)
@@ -740,6 +743,40 @@ bool matches_existing_local_admin_dacl(S text, std::span<const uint8_t> actual) 
         return false;
     std::string resolved(text);
     resolved.replace(alias + 3, 2, trustee);
+    if (protect) {
+        // A creator-owner grant on a container is stored as an effective copy
+        // for the key's owner plus the inherit-only CO half (SimAuth: SY owns
+        // EAPSIMMethods\*\Identities): "(A;OICI;KA;;;CO)" becomes
+        // "(A;;KA;;;<owner>)(A;OICIIO;KA;;;CO)".
+        auto owner = sd_piece(actual, 4);
+        if (owner.size() < 8 || owner[0] != 1 || owner.size() != 8 + 4u * owner[1])
+            return false;
+        uint64_t authority = 0;
+        for (int i = 2; i < 8; i++)
+            authority = authority << 8 | owner[i];
+        std::string owner_sid = "S-1-" + std::to_string(authority);
+        for (unsigned i = 0; i < owner[1]; i++)
+            owner_sid += "-" + std::to_string(owner[8 + 4 * i] | uint32_t(owner[9 + 4 * i]) << 8 |
+                                              uint32_t(owner[10 + 4 * i]) << 16 |
+                                              uint32_t(owner[11 + 4 * i]) << 24);
+        for (size_t at = 0; (at = resolved.find("(A;OICI;", at)) != S::npos;) {
+            auto end = resolved.find(')', at);
+            if (end == S::npos)
+                return false;
+            auto ace = resolved.substr(at + 1, end - at - 1); // A;OICI;KA;;;CO
+            if (!ace.ends_with(";;;CO")) {
+                at = end;
+                continue;
+            }
+            auto rights = ace.substr(7, ace.size() - 7 - 5);
+            if (rights.empty() || rights.starts_with("G") || rights.find(';') != S::npos)
+                return false; // generic rights would be mapped; not modelled here
+            auto split = "(A;;" + rights + ";;;" + owner_sid + ")(A;OICIIO;" + rights + ";;;CO)";
+            resolved.replace(at, end - at + 1, split);
+            at += split.size();
+        }
+        return matches_protected_registry_dacl(resolved, actual);
+    }
     uint16_t ctl = 0;
     auto declared = acl(S(resolved).substr(2), false, ctl, true, false, false);
     return ctl == 4 && explicit_count == (declared[4] | (unsigned(declared[5]) << 8)) &&

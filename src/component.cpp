@@ -5958,7 +5958,9 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                                                  // Explorer\Migration "IE Installed Date"; base and reference differ.
                                                  "SetIEInstalledDateAI",
                                                  // An empty marker (PolicyDefinition-Start: PolicyManager defaults).
-                                                 "containsSettings"};
+                                                 "containsSettings",
+                                                 // A display-only category (Branding-Base-Client: "Base Branding Resources").
+                                                 "categoryDefinitions"};
             const S tag = reinterpret_cast<const char *>(f->name);
             if (declarative.contains(tag) && is(f, asm3, tag.c_str()) &&
                 (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86" || out.assembly.arch == "wow64") &&

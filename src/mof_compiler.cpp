@@ -782,16 +782,35 @@ class Compiler {
             // An amendment merges into the stored class: its qualifiers and
             // property qualifiers replace same-named ones; nothing is removed.
             Def merged = *old;
+            // Whether the new compilation keeps every stored property's slot.
+            const bool extends = std::all_of(old->properties.begin(), old->properties.end(), [&](const auto &x) {
+                return std::any_of(out.properties.begin(), out.properties.end(), [&](const auto &p) {
+                    return same_name(x.name, p.name) && x.index == p.index && x.offset == p.offset &&
+                           x.type == p.type && x.level == p.level;
+                });
+            });
             for (const auto &q : out.qualifiers)
                 upsert(merged.qualifiers, q);
             for (const auto &p : out.properties) {
                 auto it = std::find_if(merged.properties.begin(), merged.properties.end(),
                                        [&](const auto &x) { return same_name(x.name, p.name); });
-                need(it != merged.properties.end(),
-                     "amendment adds a property: " + narrow(p.name) + " to " + narrow(cls.name));
+                if (it == merged.properties.end()) {
+                    // A property the amended class gains (MSFT_NetConSecRule MS_804 9278:
+                    // DisplayLocalAddress, which the neutral class gains too): mofcomp's
+                    // update adds it. Only when the new compilation keeps every stored
+                    // slot where it was; a class with subclasses is refused at commit.
+                    need(extends,
+                         "amendment adds a property: " + narrow(p.name) + " to " + narrow(cls.name));
+                    merged.properties.push_back(p);
+                    if (merged.state && out.state)
+                        if (auto s = out.state->find(p.index); s != out.state->end())
+                            (*merged.state)[p.index] = s->second;
+                    continue;
+                }
                 for (const auto &q : p.qualifiers)
                     upsert(it->qualifiers, q);
             }
+            sort_by_name(merged.properties); // as compile_class keeps them
             if (!out.methods.empty())
                 merged.methods = out.methods;
             out = std::move(merged);

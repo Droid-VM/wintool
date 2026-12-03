@@ -1027,6 +1027,35 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             external.emplace(name, registered_module(name, dest, wow));
         } catch (const std::runtime_error &e) {
             if (!wow) {
+                // The x86 build repeats a kernel service whose driver no native
+                // component ships (RasBase-Core x86 4202: NdisTapi, ndistapi.sys,
+                // absent from the base and the reference 1742 image). The same
+                // service is already registered with that image path by the
+                // installed predecessor; nothing binds or changes.
+                if (S(e.what()).starts_with("external resource has no installed native projection") &&
+                    c.assembly.arch == "arm64.x86" && dest == "$(runtime.drivers)\\" &&
+                    impl->previous_winners.contains(c.identity) && [&] {
+                        try {
+                            (void)impl->disk.read("/Windows/System32/drivers/" + name, 128U << 20);
+                            return false;
+                        } catch (const std::runtime_error &) {
+                            return true;
+                        }
+                    }()) {
+                    impl->select_control();
+                    char cs[20];
+                    snprintf(cs, sizeof cs, "ControlSet%03u", impl->control);
+                    const auto &sys = impl->state("SYSTEM").edit;
+                    const bool registered = std::ranges::any_of(c.services, [&](const ServiceEntry &s) {
+                        if (folded(s.command) != "system32\\drivers\\" + folded(name))
+                            return false;
+                        auto image = sys.read(S(cs) + "\\Services\\" + s.name, "ImagePath");
+                        return image && (image->type == 1 || image->type == 2) &&
+                               folded(reg_text(*image)) == folded(s.command);
+                    });
+                    if (registered)
+                        continue;
+                }
                 // A new module another native component of this package writes
                 // (MPTF-Events-Container 7309): checked once that file is restored.
                 const auto owner = impl->package_modules.find(folded(name));
@@ -1554,6 +1583,24 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                     impl->pending_mofs.push_back({dir_path + "/" + mof, *after, c.identity + "/" + mof,
                                                   std::move(parsed.instances), std::move(parsed.deleted_instances)});
                     continue;
+                }
+                // A changed WOW source (nlmcim.mof x86 3912). CSI compiles only
+                // native sources: the autorecover lists name System32 paths alone
+                // (the WOW list is empty in the base). With no SysWOW64 entry the
+                // WOW copy was never compiled, so it needs no recompilation.
+                if (registered && c.assembly.arch == "arm64.x86" &&
+                    !manifest_projects_file(incoming, c.identity, mof, macro, bytes, c.assembly.arch) &&
+                    manifest_wbem_digest(incoming, mof, macro)) {
+                    auto names_wow = [&](const std::optional<HiveValue> &l) {
+                        if (!l)
+                            return false;
+                        S text;
+                        for (size_t i = 0; i + 1 < l->bytes.size(); i += 2)
+                            text += char(l->bytes[i] >= 'A' && l->bytes[i] <= 'Z' ? l->bytes[i] + 32 : l->bytes[i]);
+                        return text.find("syswow64\\wbem\\" + folded(mof)) != S::npos;
+                    };
+                    if (!names_wow(list) && !names_wow(sw.read("Wow6432Node\\" + cim, "Autorecover MOFs")))
+                        continue;
                 }
                 need(registered &&
                          manifest_projects_file(incoming, c.identity, mof, macro, bytes, c.assembly.arch),
@@ -4737,10 +4784,19 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 need(matches_protected_registry_dacl(def->second.substr(def->second.find("D:P(")),
                                                      edit.security(target.key)),
                      "protected offline registry DACL differs from its signed declaration");
-            else if (a.retain_local_admin_acl)
-                need(matches_existing_local_admin_dacl(def->second, edit.security(target.key)),
-                     "existing machine-relative Administrator DACL differs from the signed predecessor");
-            else if (def->second != "(inherit)")
+            else if (a.retain_local_admin_acl) {
+                if (!matches_existing_local_admin_dacl(def->second, edit.security(target.key))) {
+                    S hex;
+                    for (auto b : edit.security(target.key)) {
+                        char h[3];
+                        snprintf(h, sizeof h, "%02x", b);
+                        hex += h;
+                    }
+                    throw std::runtime_error(
+                        "existing machine-relative Administrator DACL differs from the signed predecessor: " +
+                        target.hive + "\\" + target.key + " " + hex);
+                }
+            } else if (def->second != "(inherit)")
                 edit.set_security(target.key,
                                   registry_security_descriptor(def->second, edit.security(target.key)));
         }
@@ -4955,7 +5011,9 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 folded(v.name) == "order" && v.type == "REG_MULTI_SZ") {
                 // Internet Print Provider (no hint), LanMan Print Services
                 // (prepend): each names one provider that must already be listed.
-                need(c.assembly.arch == "arm64" && (v.hint.empty() || v.hint == "prepend") &&
+                // The x86 build repeats it (SYSTEM has no WOW view; Spooler-NetworkClient x86).
+                need((c.assembly.arch == "arm64" || c.assembly.arch == "arm64.x86") &&
+                         (v.hint.empty() || v.hint == "prepend") &&
                          !v.value.empty() && v.value.find('"') == S::npos &&
                          registry_multi_items(registry_data(
                              RegistryEntry{v.name, v.type, v.value, {}, false}, impl->runtime))
