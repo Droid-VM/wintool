@@ -2387,7 +2387,8 @@ std::vector<RegisteredTask> predecessor_tasks(std::span<const uint8_t> raw, cons
     for (auto group = xmlFirstElementChild(root); group; group = xmlNextElementSibling(group))
         if (is(group, asm3, "taskScheduler"))
             need(read_registered_tasks(group, old), "unsupported task predecessor registration");
-    need(!old.empty(), "missing scheduled task predecessor");
+    // A component can declare its first task in an update (DeviceSetupManagerAPI
+    // 9278): every task is then new and is registered by the caller.
     return old;
 }
 MediaInfValues localized_media_values(std::span<const uint8_t> raw, const CsiIdentity &expected,
@@ -2636,7 +2637,10 @@ RegistryDeclarationUpdate registry_declaration_update(std::span<const uint8_t> p
             if (!now.values.contains(name)) {
                 // win32k-settings 7309 declares remote_app_windowing_apis
                 // without its default and FlagIndex values.
-                need(literal(v) && attr(v, "mutable").empty(), "dropped registry value is not a fixed value");
+                // A dropped mutable default goes too, whatever the machine set: an online
+                // x64 26100 store at 9974 has no Device Metadata PreventNetworkSearch,
+                // which DeviceMetadataRetrievalClient 5074 drops.
+                need(literal(v), "dropped registry value is not a literal declaration");
                 out.removed_values[key].insert(name);
             }
     }
