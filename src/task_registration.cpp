@@ -1688,6 +1688,18 @@ std::string write_task_registration(HiveEdit &h, const RegisteredTask &t) {
     snprintf(g, sizeof g, "{%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X}", d[0], d[1],
              d[2], d[3], d[4], d[5], (d[6] & 0x0f) | 0x40, d[7], (d[8] & 0x3f) | 0x80, d[9], d[10], d[11], d[12],
              d[13], d[14], d[15]);
+    // The same signed XML registered already in this servicing run (a WOW package
+    // repeats a task the native one rewrote; the GUID follows the digest): keep it.
+    auto current = h.read(tree, "Id");
+    if (current && current->type == 1 && current->bytes.size() == 80 && !current->bytes[78] && !current->bytes[79])
+        current->bytes.resize(78);
+    if (current && current->type == 1 && *current == reg_string(g)) {
+        const S record = root + "Tasks\\" + g;
+        need(h.read(record, "Path") == reg_string(t.uri) &&
+                 h.read(record, "Hash") == HiveValue{3, B(t.digest.begin(), t.digest.end())},
+             "registered task GUID belongs to another task");
+        return g;
+    }
     if (auto old = h.read(tree, "Id")) {
         // Re-registration: the previous record and its index links go.
         need(old->type == 1, "invalid registered task GUID");
