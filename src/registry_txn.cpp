@@ -155,6 +155,7 @@ struct RegistryTransaction::Impl {
     // Event modules of other components whose new build this transaction writes
     // (folded leaf -> the component whose publisher waits for it).
     std::map<S, S> deferred_external_modules;
+    std::map<S, S> package_modules; // package_modules()
     // Publisher registrations to write once their compiled template assigns ids.
     std::map<std::pair<S, S>, EventProvider> pending_publishers;
     std::map<std::pair<S,S>,EventTemplateIndex> retained_shared_imports;
@@ -1000,6 +1001,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         return image;
     };
     std::set<S> native_fallback; // WOW sysprep modules found only natively
+    std::set<S> later; // modules another component of this package writes (package_modules)
     for (const auto &[name, dest] : c.external_modules) {
         // A staged-only component (an optional feature such as UWF) may name
         // another component's module that this edition does not install.
@@ -1016,9 +1018,20 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         const bool wow = c.wow_setup_launchers.contains(name);
         try {
             external.emplace(name, registered_module(name, dest, wow));
-        } catch (const std::runtime_error &) {
-            if (!wow)
+        } catch (const std::runtime_error &e) {
+            if (!wow) {
+                // A new module another native component of this package writes
+                // (MPTF-Events-Container 7309): checked once that file is restored.
+                const auto owner = impl->package_modules.find(folded(name));
+                if (S(e.what()).starts_with("external resource has no installed native projection") &&
+                    dest == "$(runtime.system32)\\" && owner != impl->package_modules.end() &&
+                    !owner->second.empty() && owner->second != c.identity &&
+                    !c.external_setup_exports.contains(name)) {
+                    later.insert(folded(name));
+                    continue;
+                }
                 throw;
+            }
             external.emplace(name, registered_module(name, dest, false));
             native_fallback.insert(name);
         }
@@ -1599,14 +1612,18 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             }
         }
         if (!c.firewall.rules.empty() || !c.firewall.authenticated_execute_url.empty()) {
-            need(same_firewall_registration(xml, old, c.firewall),
-                 "firewall rules or HTTP reservation changed from their signed predecessor");
+            auto prior = registered_firewall(xml, old);
+            need(prior.has_value(), "firewall rules or HTTP reservation changed from their signed predecessor");
             if (install) {
                 impl->select_control();
                 char cs[20];
                 snprintf(cs, sizeof cs, "ControlSet%03u", impl->control);
-                verify_firewall_registration(impl->state("SYSTEM").edit, cs, c.firewall);
-            }
+                if (*prior == c.firewall)
+                    verify_firewall_registration(impl->state("SYSTEM").edit, cs, c.firewall);
+                else
+                    update_disabled_firewall_rules(impl->state("SYSTEM").edit, cs, *prior, c.firewall);
+            } else
+                need(*prior == c.firewall, "firewall rules or HTTP reservation changed from their signed predecessor");
         }
         if (c.inherited_xml.contains("mvid")) {
             // One System32 DLL, or a lone executable (ddodiag.exe 9278).
@@ -1652,11 +1669,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 folded(c.assembly.name) == "microsoft-windows-flighting-featureconfiguration-tasks";
             const bool rewritable =
                 !feature_tasks &&
-                std::ranges::all_of(c.tasks, [](const auto &t) { return t.cache.has_value(); }) &&
-                std::ranges::all_of(previous_tasks, [&](const auto &p) {
-                    return std::ranges::any_of(c.tasks,
-                                               [&](const auto &n) { return folded(n.uri) == folded(p.uri); });
-                });
+                std::ranges::all_of(c.tasks, [](const auto &t) { return t.cache.has_value(); });
             if (!unchanged && rewritable) {
                 // A changed (or added) task is registered again under a new
                 // GUID, exactly as offline CBS does (TaskCache only); an
@@ -1673,6 +1686,15 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                         impl->disk.task_rewritten(t.uri);
                     }
                 }
+                // A task the update no longer declares (PerformanceTraceHandler
+                // 9278: RequestTrace) is unregistered once its canonical
+                // registration is proven.
+                for (const auto &p : previous_tasks)
+                    if (std::ranges::none_of(c.tasks, [&](const auto &n) { return folded(n.uri) == folded(p.uri); })) {
+                        (void)impl->disk.prove_task_retention(software, p);
+                        remove_task_registration(software, p.uri);
+                        impl->disk.task_rewritten(p.uri);
+                    }
             } else if (!unchanged) {
                 need(feature_predecessor && c.assembly.arch == "arm64" &&
                          c.assembly.language == "neutral" && c.assembly.token == "31bf3856ad364e35" &&
@@ -1937,6 +1959,37 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                     differences.erase(it);
                 else
                     prior_sysprep.reset();
+            }
+            // URL reservations the update drops (RemoteConnectionManager 9444:
+            // http://+:3387/rdp/, with its RemoteDesktop-In-TCP-WS rule). Each must
+            // be registered exactly like a kept row of the same SDDL; it goes,
+            // and every kept row stays as registered.
+            if (auto it = std::find(differences.begin(), differences.end(), "HTTPAI");
+                install && it != differences.end() && c.assembly.arch == "arm64") {
+                auto before = http_reservations(xml), after = http_reservations(current);
+                if (before && after && !after->empty() && after->size() < before->size() &&
+                    std::ranges::all_of(*after, [&](const auto &r) {
+                        return std::ranges::find(*before, r) != before->end();
+                    })) {
+                    impl->select_control();
+                    char cs[20];
+                    snprintf(cs, sizeof cs, "ControlSet%03u", impl->control);
+                    const S key = S(cs) + "\\Services\\HTTP\\Parameters\\UrlAclInfo";
+                    auto &sys = impl->state("SYSTEM").edit;
+                    for (const auto &[url, sddl] : *before) {
+                        if (std::ranges::find(*after, std::pair{url, sddl}) != after->end())
+                            continue;
+                        auto kept = std::ranges::find_if(*after, [&](const auto &r) { return r.second == sddl; });
+                        need(kept != after->end(), "dropped URL reservation has no kept row of its descriptor");
+                        auto value = sys.read(key, url);
+                        need(value && value->type == 3 && value == sys.read(key, kept->first),
+                             "dropped URL reservation differs from its signed registration");
+                        need(sys.retire_value(key, url, true), "dropped URL reservation is not registered");
+                    }
+                    for (const auto &[url, _] : *after)
+                        need(sys.read(key, url).has_value(), "kept URL reservation is not registered");
+                    differences.erase(it);
+                }
             }
             // A WOW build's declaration shared with its native winner was checked
             // against that winner above (WinSrvExt 3624 adds its x86 publisher with
@@ -2403,16 +2456,17 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         // (wscui.cpl: only a message table): Windows registered the publisher
         // from the unchanged manifest (inherited_xml), so only the registry
         // entries below can be verified.
-        const bool templateless_external = !c.files.contains(leaf) && external.contains(leaf) &&
+        const bool templateless_external = !c.files.contains(leaf) && external.contains(leaf) && !later.contains(leaf) &&
                                            c.inherited_xml.contains("instrumentation") &&
                                            !has_event_template(external.at(leaf));
         // A WOW copy of the native publisher (SmartScreen: smartscreen.exe) is bound
         // to the native winner's identical declaration (native contract).
         const bool native_bound = c.native_contracts.contains("instrumentation") && !c.files.contains(leaf) &&
-                                  !external.contains(leaf);
-        if (!templateless_external && !native_bound && (deferred || p.check_template || external.contains(leaf))) {
+                                  !external.contains(leaf) && !later.contains(leaf);
+        if (!templateless_external && !native_bound &&
+            (deferred || p.check_template || external.contains(leaf) || later.contains(leaf))) {
             auto file = folded(p.module.substr(p.module.rfind('\\') + 1));
-            need(c.files.contains(file) || external.contains(file),
+            need(c.files.contains(file) || external.contains(file) || later.contains(file),
                  "custom channel import needs a verified compiled event module");
             auto &pending = impl->pending_templates[{c.identity, file}];
             if (p.compiled_message)
@@ -2558,6 +2612,9 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         }
         return false;
     };
+    for (const auto &file : later)
+        need(impl->deferred_external_modules.emplace(file, c.identity).second,
+             "two components wait for one event module");
     for (const auto &[file, image] : external)
         try {
             if (compiled_later(file, image)) {
@@ -5858,4 +5915,16 @@ Json::Value RegistryTransaction::commit() {
     }
     impl->committed = true;
     return r;
+}
+void RegistryTransaction::package_modules(const std::vector<CbsComponent> &components) {
+    impl->package_modules.clear();
+    for (const auto &c : components) {
+        if (c.assembly.arch != "arm64")
+            continue;
+        for (const auto &[name, file] : c.files)
+            if (folded(file.destination) == "$(runtime.system32)\\" && name.find('/') == S::npos)
+                // A name two components write is left out: no single owner.
+                if (!impl->package_modules.emplace(folded(name), c.identity).second)
+                    impl->package_modules[folded(name)].clear();
+    }
 }

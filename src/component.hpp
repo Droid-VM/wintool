@@ -270,6 +270,10 @@ RegistryDeclarationUpdate registry_declaration_update(std::span<const uint8_t> p
                                                       std::set<std::string> *new_defaults);
 bool same_firewall_registration(std::span<const uint8_t> manifest, const CsiIdentity &expected,
                                 const FirewallRegistration &updated);
+// The firewall rules and HTTP reservation a registered manifest declares.
+std::optional<FirewallRegistration> registered_firewall(std::span<const uint8_t> manifest, const CsiIdentity &expected);
+// The AddUrl rows (url, sddl) of a manifest's one HTTPAI element.
+std::optional<std::vector<std::pair<std::string, std::string>>> http_reservations(std::span<const uint8_t> manifest);
 std::vector<PerfProvider> registered_perf_declarations(std::span<const uint8_t> manifest);
 bool manifest_declares_override(std::span<const uint8_t> manifest, const RegistryPolicy &policy);
 // A manifest's declaration of one registry value (key and name as declared, any case).

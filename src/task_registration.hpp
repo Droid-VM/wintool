@@ -71,6 +71,8 @@ struct RegisteredTask {
 // previous Tasks record and index links are removed), exactly as offline CBS
 // does: TaskCache only, no System32\Tasks file. Returns the GUID.
 std::string write_task_registration(HiveEdit &software, const RegisteredTask &task);
+// Unregister a task its component no longer declares (TaskCache only).
+void remove_task_registration(HiveEdit &software, const std::string &uri);
 bool read_registered_tasks(xmlNode *group, std::vector<RegisteredTask> &out);
 void verify_registered_task(const HiveEdit &software, const RegisteredTask &task);
 

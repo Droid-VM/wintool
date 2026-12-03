@@ -2301,3 +2301,32 @@ void TaskBaseline::update_feature_tasks(HiveEdit &h, const std::vector<Registere
     for (const auto &[uri, _] : prior)
         need(visited.contains(uri), "removed FeatureConfig task needs explicit retirement");
 }
+void remove_task_registration(HiveEdit &h, const std::string &uri) {
+    // A task its component no longer declares (PerformanceTraceHandler 9278:
+    // RequestTrace): its TaskCache tree entry, record and index links go. An
+    // offline image keeps no System32\Tasks file for it.
+    const S root = "Microsoft\\Windows NT\\CurrentVersion\\Schedule\\TaskCache\\", tree = root + "Tree" + uri;
+    auto id = h.read(tree, "Id");
+    need(id && id->type == 1 && h.children(tree).empty(), "removed task is not registered");
+    if (id->bytes.size() == 80 && !id->bytes[78] && !id->bytes[79])
+        id->bytes.resize(78);
+    const auto previous = reg_text(*id);
+    need(guid(previous), "invalid registered task GUID");
+    for (const char *label : {"Boot", "Logon", "Plain", "Maintenance"})
+        if (h.has_key(root + label + "\\" + previous))
+            h.retire_versioned_key(root + label + "\\" + previous, {});
+    const S record = root + "Tasks\\" + previous;
+    need(h.read(record, "Path") == reg_string(uri), "registered task GUID belongs to another task");
+    auto lower_names = [&](const S &key) {
+        std::set<S> names;
+        for (auto n : h.values(key)) {
+            for (auto &c : n)
+                if (c >= 'A' && c <= 'Z')
+                    c += 32;
+            names.insert(n);
+        }
+        return names;
+    };
+    h.retire_versioned_key(record, lower_names(record));
+    h.retire_versioned_key(tree, lower_names(tree));
+}

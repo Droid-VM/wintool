@@ -3690,16 +3690,15 @@ bool same_profile_keys(std::span<const uint8_t> raw, const CsiIdentity &expected
     }
     return found == keys;
 }
-bool same_firewall_registration(std::span<const uint8_t> raw, const CsiIdentity &expected,
-                                const FirewallRegistration &updated) {
+std::optional<FirewallRegistration> registered_firewall(std::span<const uint8_t> raw, const CsiIdentity &expected) {
     auto doc = document(raw, true);
     auto root = xmlDocGetRootElement(doc.get());
     FirewallRegistration prior;
     if (reference_identity(unique(root, asm3, "assemblyIdentity")).store_name() != expected.store_name())
-        return false;
+        return {};
     for (auto n = xmlFirstElementChild(root); n; n = xmlNextElementSibling(n)) {
         if (is(n, asm3, "firewallRule") && !read_firewall_rule(n, prior))
-            return false;
+            return {};
         // Mirror the component parse: a reservation the firewall model does not
         // read (WMPNSS: two service-SID URLs) is an inherited declaration instead,
         // and only the native build registers one.
@@ -3709,7 +3708,12 @@ bool same_firewall_registration(std::span<const uint8_t> raw, const CsiIdentity 
                 prior = std::move(probe);
         }
     }
-    return prior == updated;
+    return prior;
+}
+bool same_firewall_registration(std::span<const uint8_t> raw, const CsiIdentity &expected,
+                                const FirewallRegistration &updated) {
+    auto prior = registered_firewall(raw, expected);
+    return prior && *prior == updated;
 }
 bool same_mutable_file(std::span<const uint8_t> raw, const CsiIdentity &old, const ComponentFile &file,
                        bool changed) {
@@ -7164,4 +7168,22 @@ std::optional<SysprepRegistryActions> declared_sysprep_registry(std::span<const 
     if (!read_sysprep_registry(n, c))
         return {};
     return c.sysprep_registry;
+}
+std::optional<std::vector<std::pair<std::string, std::string>>> http_reservations(std::span<const uint8_t> manifest) {
+    auto doc = document(manifest, true);
+    auto root = xmlDocGetRootElement(doc.get());
+    auto group = unique(root, asm3, "HTTPAI", false);
+    if (!group || !only_attrs(group, {}))
+        return {};
+    std::vector<std::pair<S, S>> rows;
+    for (auto n = xmlFirstElementChild(group); n; n = xmlNextElementSibling(n)) {
+        const auto url = attr(n, "url"), sddl = attr(n, "sddl");
+        if (!is(n, asm3, "AddUrl") || !only_attrs(n, {"url", "sddl"}) || xmlChildElementCount(n) ||
+            !(url.starts_with("http://+:") || url.starts_with("https://+:")) || !url.ends_with('/') ||
+            url.size() > 256 || !sddl.starts_with("D:") || rows.size() >= 16 ||
+            std::ranges::any_of(rows, [&](const auto &r) { return lower(r.first) == lower(url); }))
+            return {};
+        rows.emplace_back(url, sddl);
+    }
+    return rows;
 }

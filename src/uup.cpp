@@ -1420,6 +1420,7 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
     std::map<S, std::map<S, bool>> nested_driver_files;
     std::set<S> labels;
     size_t total = 0;
+    registry.package_modules(payload.components);
     for (auto &c : payload.components) {
         // Advanced installers run only when a component is installed (becomes
         // live). A staged component is only added to the component store, so

@@ -222,6 +222,7 @@ bool read_firewall_rule(xmlNode *n, FirewallRegistration &out) {
             return false;
         add(version->second, fields.at("ttk"));
     }
+    out.names[fold(fields["internalname"])] = fields["internalname"];
     return out.rules.emplace(fold(fields["internalname"]), std::move(encoded)).second;
 }
 bool read_http_reservation(xmlNode *n, FirewallRegistration &out) {
@@ -262,5 +263,44 @@ void verify_firewall_registration(const HiveEdit &sys, const S &control, const F
                      r.authenticated_execute_url) != expected)
             throw std::runtime_error("installed HTTP URL reservation differs from signed grant: " +
                                      r.authenticated_execute_url);
+    }
+}
+void update_disabled_firewall_rules(HiveEdit &sys, const S &control, const FirewallRegistration &prior,
+                                    const FirewallRegistration &updated) {
+    // An update that only adds or drops rules shipped disabled (FPS 3624: the
+    // SpoolWorker rules) opens no port. The firewall installer writes each to
+    // the policy and to the defaults that "restore defaults" copies back.
+    if (prior.authenticated_execute_url != updated.authenticated_execute_url)
+        throw std::runtime_error("changed HTTP reservation");
+    for (const auto &[id, encoded] : prior.rules) {
+        auto now = updated.rules.find(id);
+        if (now == updated.rules.end() ? encoded.find("|Active=FALSE|") == S::npos : now->second != encoded)
+            throw std::runtime_error("enabled firewall rule removed, or a rule changed, from its signed predecessor: " + id);
+    }
+    verify_firewall_registration(sys, control, prior);
+    const S defaults = control + "\\Services\\SharedAccess\\Defaults\\FirewallPolicy\\FirewallRules";
+    for (const auto &[id, encoded] : prior.rules)
+        if (sys.read(defaults, id) != reg_string(encoded))
+            throw std::runtime_error("default firewall policy differs from signed declaration: " + id);
+    const S policy = control + "\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\FirewallRules";
+    // A disabled rule the update drops (RemoteDesktop 7705: RemoteDesktop-In-TCP-WS)
+    // goes from both copies.
+    for (const auto &[id, encoded] : prior.rules)
+        if (!updated.rules.contains(id))
+            for (const auto &key : {policy, defaults})
+                if (!sys.retire_value(key, prior.names.at(id), true))
+                    throw std::runtime_error("removed firewall rule is not registered: " + id);
+    size_t added = 0;
+    for (const auto &[id, encoded] : updated.rules) {
+        if (prior.rules.contains(id))
+            continue;
+        if (encoded.find("|Active=FALSE|") == S::npos || ++added > 64)
+            throw std::runtime_error("new firewall rule would be enabled: " + id);
+        const auto &name = updated.names.at(id);
+        for (const auto &key : {policy, defaults}) {
+            if (!sys.has_key(key) || sys.read(key, name))
+                throw std::runtime_error("new firewall rule already registered: " + id);
+            sys.set(key, name, reg_string(encoded));
+        }
     }
 }

@@ -8,9 +8,16 @@
 struct FirewallRegistration {
     std::map<std::string, std::string> rules;
     std::string authenticated_execute_url;
-    bool operator==(const FirewallRegistration &) const = default;
+    std::map<std::string, std::string> names; // lowercase internalName -> as declared
+    // The declared spelling of a name is not part of the registration.
+    bool operator==(const FirewallRegistration &o) const {
+        return rules == o.rules && authenticated_execute_url == o.authenticated_execute_url;
+    }
 };
 bool read_firewall_rule(xmlNode *rule, FirewallRegistration &out);
 bool read_http_reservation(xmlNode *group, FirewallRegistration &out);
 void verify_firewall_registration(const HiveEdit &system, const std::string &control,
                                   const FirewallRegistration &registration);
+// Rules a component update adds or drops disabled; every other predecessor rule must be kept as is.
+void update_disabled_firewall_rules(HiveEdit &system, const std::string &control, const FirewallRegistration &prior,
+                                    const FirewallRegistration &updated);

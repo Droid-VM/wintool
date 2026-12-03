@@ -41,6 +41,11 @@ class RegistryTransaction {
     // A nonSxS prerequisite binds to its installed family: some member of the
     // same build at or below the required version is staged or installed.
     bool installed_family(const CsiIdentity &component);
+    // The native System32 modules this package's own components write (lowercase
+    // name -> component): an event module another component of the package names
+    // (MPTF-Events-Container 7309: microsoft-windows-mptf-events.dll) is verified
+    // when that component's file is restored.
+    void package_modules(const std::vector<CbsComponent> &components);
     // A mutable template its registered predecessor does not declare (Defender
     // PowerShell 7309: MSFT_MpBehavioralNetworkBlockingRules.cdxml): CSI creates
     // both the store copy and a separate working copy.
