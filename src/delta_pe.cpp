@@ -749,7 +749,10 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
         // follows the metadata root itself (verified by the target digest).
         if (!cli->mapped && to.map(changes.map(md)) != cli->directory[0]) {
             const int64_t at = cli->directory[0];
-            cli_window.add(at, int64_t(pe.offset(md, size)) - at);
+            // The anchor takes effect one byte into the root; the root's own byte keeps
+            // the preceding shift (PowerShell Commands.Management.Resources zh-CN 8972
+            // starts a match there; checked against ApplyDeltaB on Windows).
+            cli_window.add(at + 1, int64_t(pe.offset(md, size)) - at);
         }
         const auto cli_flags = pe.get(header + 16, 4);
         bool metadata_only = !has_code && !pe.get(pe.opt + 16, 4) && !(cli_flags & 0x10) &&
@@ -832,7 +835,16 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
             section_starts.insert(rva + d);
         OffsetMap merged;
         std::optional<int64_t> previous;
+        bool in_window = true;
         for (auto [pos, d] : window.entries()) {
+            // After the metadata the CLR window's last shift is in force, not the last
+            // kept section rift: the next section rift is kept when it differs from it
+            // (the mixed ARM64 assemblies msmq.runtime.interop, wms.controls, napcrypt and
+            // AdmTmplEditor 9278 keep their debug data in place; checked against ApplyDeltaB).
+            if (pos >= last && in_window && !cli_window.entries().empty()) {
+                previous = cli_window.entries().back().second;
+                in_window = false;
+            }
             if ((pos >= first && pos < last) || (previous == d && !section_starts.contains(pos)))
                 continue;
             merged.add(pos, d);

@@ -89,6 +89,7 @@ Bytes bspatch(View source, View cmds, size_t size) {
 Bytes decode(View source, View delta, bool baseless, bool envelope,
              const BasisResolver *resolver = nullptr, Bytes *reversal = nullptr) {
     need(source.size() <= max_file && delta.size() <= max_file, "delta exceeds resource limit");
+    const View whole = delta; // for WINTOOL_PA31_INPUTS
     auto prefix = take(delta, 12);
     const bool pa31 = !std::memcmp(prefix.data(), "PA31", 4);
     need(pa31 || (envelope && !std::memcmp(prefix.data(), "PA30", 4)), "unsupported delta signature");
@@ -131,6 +132,14 @@ Bytes decode(View source, View delta, bool baseless, bool envelope,
         }
     }
     const View basis = source;
+    // Diagnostics: WINTOOL_PA31_INPUTS=PREFIX writes PREFIX.basis and PREFIX.delta, the
+    // inputs of a native ApplyDeltaB run that serves as the reference output.
+    if (const char *inputs = getenv("WINTOOL_PA31_INPUTS"); pa31 && inputs && *inputs)
+        for (auto [suffix, bytes] : {std::pair{".basis", basis}, std::pair{".delta", whole}})
+            if (FILE *out = fopen((std::string(inputs) + suffix).c_str(), "wbx")) {
+                fwrite(bytes.data(), 1, bytes.size(), out);
+                fclose(out);
+            }
     auto instructions = outer.buffer();
     std::optional<PreparedPE> pe;
     if (raw)
