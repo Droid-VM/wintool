@@ -132,14 +132,6 @@ Bytes decode(View source, View delta, bool baseless, bool envelope,
         }
     }
     const View basis = source;
-    // Diagnostics: WINTOOL_PA31_INPUTS=PREFIX writes PREFIX.basis and PREFIX.delta, the
-    // inputs of a native ApplyDeltaB run that serves as the reference output.
-    if (const char *inputs = getenv("WINTOOL_PA31_INPUTS"); pa31 && inputs && *inputs)
-        for (auto [suffix, bytes] : {std::pair{".basis", basis}, std::pair{".delta", whole}})
-            if (FILE *out = fopen((std::string(inputs) + suffix).c_str(), "wbx")) {
-                fwrite(bytes.data(), 1, bytes.size(), out);
-                fclose(out);
-            }
     auto instructions = outer.buffer();
     std::optional<PreparedPE> pe;
     if (raw)
@@ -173,6 +165,23 @@ Bytes decode(View source, View delta, bool baseless, bool envelope,
                     field[j] = uint8_t(rel >> (j * 8));
             }
             pos += 5;
+        }
+    }
+    // Diagnostics: WINTOOL_PA31_INPUTS=DIR keeps the inputs of a failed target as
+    // DIR/<target SHA-256 prefix>.basis and .delta, for a native ApplyDeltaB run on
+    // Windows that serves as the reference output. Nothing else reads them.
+    if (const char *inputs = getenv("WINTOOL_PA31_INPUTS"); pa31 && inputs && *inputs) {
+        try {
+            verify(result, target_hash, "PA31 target SHA-256 mismatch");
+        } catch (const std::runtime_error &) {
+            char name[17];
+            for (int i = 0; i < 8; ++i)
+                snprintf(name + 2 * i, 3, "%02x", target_hash[i]);
+            for (auto [suffix, bytes] : {std::pair{".basis", basis}, std::pair{".delta", whole}})
+                if (FILE *out = fopen((std::string(inputs) + "/" + name + suffix).c_str(), "wbx")) {
+                    fwrite(bytes.data(), 1, bytes.size(), out);
+                    fclose(out);
+                }
         }
     }
     // Diagnostics: WINTOOL_PA31_DUMP=PATH keeps the reconstructed bytes of a

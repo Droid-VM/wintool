@@ -798,10 +798,12 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
         pe.relocations(changes, pe.get(pe.opt + (pe.wide ? 24 : 28), pe.wide ? 8 : 4), base);
     if (arm && !il_only)
         pe.arm_unwind(changes);
-    // An IL-only i386 image still takes MSDelta's E8 CALL transform (not its
-    // jumps). The IL code, metadata, managed resources and strong-name
+    // An IL-only i386 image still takes MSDelta's x86 CALL and JMP/Jcc rel32
+    // transforms. The IL code, metadata, managed resources and strong-name
     // signature are data; method EH sections are not (iisclient.dll 1591 has
-    // E8 bytes there; verified against the 26100.1742 LTSC image's copy).
+    // E8 bytes there; verified against the 26100.1742 LTSC image's copy). The
+    // jumps count too: Virtualization.Client.Wizards 9278 has an E9 in IL data
+    // whose rel32 ApplyDeltaB maps (checked against it on Windows).
     if (x86 && il_only) {
         if (!native_tables)
             pe.mark_data();
@@ -810,7 +812,7 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
         for (auto [pos, n, code] : il_data)
             for (size_t i = pos; i < std::min(pe.b.size(), pos + n); ++i)
                 pe.hint[i] |= code ? 1 : 4;
-        pe.x86_code(changes, true, 1 | 4);
+        pe.x86_code(changes, false, 1 | 4);
     }
     if (x86 && !il_only)
         pe.x86_code(changes);
