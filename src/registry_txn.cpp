@@ -53,20 +53,42 @@ struct State {
 // by several MOFs (WPP CtlGuid, EventTrace, PlugPlay) keep the last compiled
 // definition. Instances (provider registrations) were compiled with the
 // predecessor and cannot be compared this way.
-void verify_retained_mof_classes(ServicingDisk &disk, std::span<const uint8_t> source) {
+// A component's retained MOFs are compiled together in autorecover order: a class
+// two of them declare differently (MSFT_NetImPlatAdapter in MsNetImPlatform.mof
+// and NetSwitchTeam.mof) is stored as the last one compiled it.
+void verify_retained_mof_classes(ServicingDisk &disk, const std::vector<std::span<const uint8_t>> &sources) {
     const S root = "/Windows/System32/wbem/Repository/";
     auto file = [&](const char *leaf) { return disk.read(root + leaf, 256U << 20); };
     wmi::Repository repo({file("MAPPING1.MAP"), file("MAPPING2.MAP"), file("MAPPING3.MAP")}, file("INDEX.BTR"),
                          file("OBJECTS.DATA"));
-    auto mof = wmi::parse_mof(source);
-    need(!mof.instances.empty() || !mof.classes.empty(), "retained MOF declares nothing");
-    if (mof.classes.empty())
+    std::vector<wmi::MofSource> mofs;
+    for (const auto &s : sources) {
+        mofs.push_back(wmi::parse_mof(s));
+        need(!mofs.back().instances.empty() || !mofs.back().classes.empty(), "retained MOF declares nothing");
+        if (mofs.back().classes.empty())
+            mofs.pop_back();
+    }
+    if (mofs.empty())
         return;
-    auto report = wmi::compile_mof_classes(repo, {&mof}, 0);
+    // Only a class's last declaration is stored; an earlier one (MSFT_NetImPlatAdapter
+    // in MsNetImPlatform.mof, before NetSwitchTeam.mof adds NumberOfFailures) was
+    // updated by it, with its subclasses.
+    std::set<std::pair<wmi::U16, wmi::U16>> later;
+    for (auto m = mofs.rbegin(); m != mofs.rend(); ++m)
+        std::erase_if(m->classes, [&](const wmi::MofClass &cls) {
+            return !later.emplace(wmi::folded(cls.name_space), wmi::folded(cls.name)).second;
+        });
+    std::vector<const wmi::MofSource *> order;
+    for (const auto &m : mofs)
+        order.push_back(&m);
+    auto report = wmi::compile_mof_classes(repo, order, 0);
     // A MOF the image never compiled offline (EventTracingManagement.mof: none of
     // its classes is in the base repository) stays uncompiled; a partial set is not.
     need(report.added == 0 || (report.changed == 0 && report.unchanged == 0),
          "retained MOF classes are missing from the WMI repository");
+}
+void verify_retained_mof_classes(ServicingDisk &disk, std::span<const uint8_t> source) {
+    verify_retained_mof_classes(disk, std::vector<std::span<const uint8_t>>{source});
 }
 // The manifest form of a file digest: base64 of its SHA-256.
 S base64_sha256(std::span<const uint8_t> bytes) {
@@ -1547,6 +1569,25 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             if (incoming.size() >= 4 && !memcmp(incoming.data(), "DCM\1", 4))
                 incoming = decode_manifest(dictionary, incoming);
             auto maps = impl->disk.wmi_mappings();
+            std::vector<std::pair<size_t, Bytes>> retained; // retained sources, by autorecover position
+            auto autorecover_position = [&](const S &mof) {
+                // The list may hold empty items; split the UTF-16 text on NULs.
+                size_t index = 0;
+                S item;
+                for (size_t i = 0; i + 1 < list->bytes.size(); i += 2) {
+                    const char ch = char(list->bytes[i]);
+                    if (ch || list->bytes[i + 1]) {
+                        item += ch >= 'A' && ch <= 'Z' ? char(ch + 32) : ch;
+                        continue;
+                    }
+                    if (item.ends_with("\\" + folded(mof)))
+                        return index;
+                    if (!item.empty())
+                        ++index;
+                    item.clear();
+                }
+                return index + 1;
+            };
             for (const auto &mof : c.registered_mofs) {
                 // Only native sources are autorecovered: the WOW wmp.mof is
                 // absent from the list in the base and the reference.
@@ -1665,9 +1706,16 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                     } catch (const std::runtime_error &) {
                         // The narrow ETW checker rejects some valid syntax; the
                         // full compiler proves the same retention semantically.
-                        verify_retained_mof_classes(impl->disk, bytes);
+                        retained.emplace_back(autorecover_position(mof), bytes);
                     }
             }
+            // Verified together, in the order Windows compiled them.
+            std::ranges::sort(retained, {}, [](const auto &r) { return r.first; });
+            std::vector<std::span<const uint8_t>> sources;
+            for (const auto &[_, b] : retained)
+                sources.push_back(b);
+            if (!sources.empty())
+                verify_retained_mof_classes(impl->disk, sources);
         }
         if (!c.firewall.rules.empty() || !c.firewall.authenticated_execute_url.empty()) {
             auto prior = registered_firewall(xml, old);
