@@ -5996,6 +5996,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         S gac_name; // the GAC directory name a native module declares (clrarch arm64)
         bool gac_native = false; // a native component's arm64 module (GAC_Arm64)
         bool gac_msil = false; // a native component's msil module (GAC_MSIL)
+        bool gac_amd64 = false; // a native component's x64 module (GAC_64)
         S legacy_gac_version;  // managedversion of a CLR 2 GAC installation
         if (xmlHasProp(f, BAD_CAST "attributes")) {
             const S flags = attr(f, "attributes");
@@ -6203,9 +6204,15 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             // name) lands in GAC_Arm64 under its declared name; an x86 one in GAC_32.
             const bool native_module = is(child, asm3, "gac") && attr(child, "clrarch") == "arm64" &&
                                        out.assembly.arch == "arm64" && service_name(attr(child, "name"));
+            // An x64 module of a native component (GroupPolicy.Interop 7019: clrarch
+            // amd64, from x64DllsForArm64) lands in GAC_64, as KeyDistributionService
+            // .Cmdlets does in the reference 1742 image.
+            const bool amd64_module = is(child, asm3, "gac") && attr(child, "clrarch") == "amd64" &&
+                                      out.assembly.arch == "arm64";
             const bool gac_arch = out.assembly.arch == "msil" || out.assembly.arch == "arm64.x86" ||
                                   out.assembly.arch == "x86" || native_module || (gac_native && is(child, asm3, "ngen")) ||
-                                  msil_module || (gac_msil && is(child, asm3, "ngen")) ||
+                                  msil_module || (gac_msil && is(child, asm3, "ngen")) || amd64_module ||
+                                  (gac_amd64 && is(child, asm3, "ngen")) ||
                                   // A mixed-mode arm64 assembly (AdmTmplEditor 9278) lands in GAC_Arm64.
                                   (out.assembly.arch == "arm64" && is(child, asm3, "gac") &&
                                    !xmlHasProp(child, BAD_CAST "clrarch")) ||
@@ -6213,6 +6220,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             if (is(child, asm3, "gac") &&
                 (msil_module    ? only_attrs(child, {"clrversion", "managedversion", "clrarch", "managedculture"})
                  : native_module ? only_attrs(child, {"clrversion", "managedversion", "clrarch", "name"})
+                 : amd64_module  ? only_attrs(child, {"clrversion", "managedversion", "clrarch"})
                                  : only_attrs(child, {"clrversion", "managedversion", "managedculture", "parameter"})) &&
                 !xmlChildElementCount(child) && attr(child, "clrversion") == "4.0" && gac_arch &&
                 (lower(out.assembly.language) == "neutral") == attr(child, "managedculture").empty() &&
@@ -6225,6 +6233,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                      "invalid GAC managed culture");
                 gac_msil = msil_module;
                 gac_native = native_module;
+                gac_amd64 = amd64_module;
                 gac_name = native_module ? attr(child, "name") : S();
                 gac_version = attr(child, "managedversion");
                 need(!gac_version.empty() && gac_version.size() <= 32 &&
@@ -6284,9 +6293,10 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             need(lower(leaf).ends_with(".dll") && service_name(stem) && leaf.find('\\') == S::npos,
                  "unsupported GAC file name");
             const S dir = "$(runtime.windows)\\Microsoft.NET\\assembly\\" +
-                          S(out.assembly.arch == "msil" || gac_msil                     ? "GAC_MSIL"
+                          S(out.assembly.arch == "msil" || gac_msil      ? "GAC_MSIL"
+                            : gac_amd64                                  ? "GAC_64"
                             : gac_native || out.assembly.arch == "arm64" ? "GAC_Arm64"
-                                                                          : "GAC_32") +
+                                                                         : "GAC_32") +
                           "\\" +
                           // A satellite directory is named as the assembly (MiguiControls.Resources
                           // for MIGUIControls.resources.dll in the reference), a native module as

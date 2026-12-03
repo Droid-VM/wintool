@@ -1271,7 +1271,11 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 auto live = impl->disk.read(path, 16U << 20);
                 if (base64_sha256(live) != *before)
                     throw std::runtime_error("live MOF differs from its signed predecessor: " + leaf);
-                impl->pending_mofs.push_back({path, *after, c.identity + "/" + leaf, wmi::parse_mof(live).instances});
+                // Its DeleteInstance pragmas are part of that contract too (PolicMan.mof
+                // 8457 only gains a final newline; it keeps eleven).
+                auto prior = wmi::parse_mof(live);
+                impl->pending_mofs.push_back({path, *after, c.identity + "/" + leaf, std::move(prior.instances),
+                                              std::move(prior.deleted_instances)});
             }
         }
         if (!c.profile_actions.empty()) {
@@ -5868,7 +5872,36 @@ Json::Value RegistryTransaction::commit() {
             if (base64_sha256(bytes) != p.digest)
                 throw std::runtime_error("projected MOF differs from its signed source: " + p.label);
             auto source = wmi::parse_mof(bytes);
-            if (source.instances != p.instances || source.deleted_instances != p.deleted_instances)
+            // Instances are not compiled; they must stay the predecessor's. The one
+            // exception is a __namespace instance whose namespace the repository
+            // already holds (nlmcim.mfl zh-CN 8457 replaces the base stub's MS_409
+            // with MS_804): creating it is a no-op, and mofcomp never deletes one.
+            auto lower16 = [](wmi::U16 s) {
+                for (auto &ch : s)
+                    if (ch >= 'A' && ch <= 'Z')
+                        ch += 32;
+                return s;
+            };
+            auto existing_namespace = [&](const wmi::MofInstance &i, bool must_exist) {
+                if (lower16(i.class_name) != u"__namespace" || !i.alias.empty() || !i.qualifiers.empty() ||
+                    i.properties.size() != 1 || lower16(i.properties[0].first) != u"name" ||
+                    i.properties[0].second.kind != wmi::Value::text || i.properties[0].second.s.empty())
+                    return false;
+                return !must_exist ||
+                       !repo.keys("NS_" + wmi::name_hash(i.name_space + u"\\" + i.properties[0].second.s) + "/")
+                            .empty();
+            };
+            auto only_in = [](const auto &a, const auto &b) {
+                std::vector<wmi::MofInstance> out;
+                for (const auto &i : a)
+                    if (std::find(b.begin(), b.end(), i) == b.end())
+                        out.push_back(i);
+                return out;
+            };
+            const auto added = only_in(source.instances, p.instances), dropped = only_in(p.instances, source.instances);
+            if (source.deleted_instances != p.deleted_instances ||
+                !std::ranges::all_of(added, [&](const auto &i) { return existing_namespace(i, true); }) ||
+                !std::ranges::all_of(dropped, [&](const auto &i) { return existing_namespace(i, false); }))
                 throw std::runtime_error("changed MOF instances need instance compilation: " + p.label);
             sources.push_back(std::move(source));
         }
