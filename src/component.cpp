@@ -2795,6 +2795,89 @@ bool memberships_only_change_service_settings(std::span<const uint8_t> previous,
         xmlFreeNode(n);
     return same;
 }
+// The memberships differ only in the svchost group of some services (and in the
+// settings the service installer writes, such as the image path's -k group):
+// WinHTTP 9457 moves WinHttpAutoProxySvc from LocalServiceNetworkRestricted to
+// LocalServiceHttp, PrintScanBroker 9278 moves to its own group. Returns each
+// moved (old group, new group, service); empty when anything else differs.
+std::vector<ServiceGroupMove> memberships_move_service_groups(std::span<const uint8_t> previous,
+                                                              const CsiIdentity &old,
+                                                              std::span<const uint8_t> manifest,
+                                                              const CsiIdentity &next) {
+    auto a = document(previous, true), b = document(manifest, true);
+    std::vector<xmlNode *> dropped;
+    // Unlink every svchost serviceGroup entry, then instances and memberships it emptied.
+    auto take_groups = [&](xmlNode *root, std::map<S, S> &out) {
+        bool ok = true;
+        for (auto m = xmlFirstElementChild(root); m; m = xmlNextElementSibling(m)) {
+            if (!is(m, asm3, "memberships"))
+                continue;
+            for (auto cm = xmlFirstElementChild(m); cm;) {
+                auto next_cm = xmlNextElementSibling(cm);
+                auto id = xmlFirstElementChild(cm);
+                if (is(cm, asm3, "categoryMembership") && is(id, asm3, "id") &&
+                    attr(id, "name") == "Microsoft.Windows.Categories" && attr(id, "typeName") == "SvcHost") {
+                    for (auto in = xmlNextElementSibling(id); in;) {
+                        auto next_in = xmlNextElementSibling(in);
+                        for (auto n = xmlFirstElementChild(in); n;) {
+                            auto next_n = xmlNextElementSibling(n);
+                            if (is(n, asm3, "serviceGroup")) {
+                                auto service = lower(attr(n, "serviceName"));
+                                if (!out.emplace(service, attr(in, "subcategory")).second)
+                                    ok = false;
+                                xmlUnlinkNode(n);
+                                dropped.push_back(n);
+                            }
+                            n = next_n;
+                        }
+                        if (!xmlFirstElementChild(in)) {
+                            xmlUnlinkNode(in);
+                            dropped.push_back(in);
+                        }
+                        in = next_in;
+                    }
+                    if (!xmlNextElementSibling(id)) {
+                        xmlUnlinkNode(cm);
+                        dropped.push_back(cm);
+                    }
+                } else if (is(cm, asm3, "categoryMembership") && is(id, asm3, "id") &&
+                           attr(id, "name") == "Microsoft.Windows.Categories.Services" &&
+                           attr(id, "typeName") == "Service") {
+                    // A service instance's subcategory can follow its group (WinHTTP
+                    // 9457: WinHttpAutoProxySvc becomes LocalServiceHttp); it names no
+                    // registry location.
+                    for (auto in = xmlNextElementSibling(id); in; in = xmlNextElementSibling(in))
+                        if (is(in, asm3, "categoryInstance"))
+                            xmlUnsetProp(in, BAD_CAST "subcategory");
+                }
+                cm = next_cm;
+            }
+        }
+        return ok;
+    };
+    auto x = xmlDocGetRootElement(a.get()), y = xmlDocGetRootElement(b.get());
+    std::map<S, S> before, after;
+    std::vector<S> settings_before, settings_after;
+    bool ok = take_groups(x, before) && take_groups(y, after);
+    strip_service_settings(x, settings_before, dropped);
+    strip_service_settings(y, settings_after, dropped);
+    std::vector<ServiceGroupMove> moves;
+    if (ok && before.size() == after.size() &&
+        installer_groups_hash(x, "memberships", old) == installer_groups_hash(y, "memberships", next)) {
+        for (const auto &[service, group] : before) {
+            auto it = after.find(service);
+            if (it == after.end()) {
+                moves.clear();
+                break;
+            }
+            if (lower(it->second) != lower(group))
+                moves.push_back({group, it->second, service});
+        }
+    }
+    for (auto n : dropped)
+        xmlFreeNode(n);
+    return moves;
+}
 bool memberships_only_add_services(std::span<const uint8_t> previous, const CsiIdentity &old,
                                    std::span<const uint8_t> manifest, const CsiIdentity &next,
                                    bool with_service_settings) {
@@ -2948,23 +3031,35 @@ bool only_unreferenced_strings_added(std::span<const uint8_t> previous, std::spa
     auto table = [&](xmlNode *root) {
         return unique(unique(unique(root, asm3, "localization"), asm3, "resources"), asm3, "stringTable");
     };
-    std::set<S> prior;
+    std::map<S, xmlNode *> prior;
     for (auto n = xmlFirstElementChild(table(a)); n; n = xmlNextElementSibling(n))
         if (is(n, asm3, "string"))
-            prior.insert(attr(n, "id"));
-    const S text(manifest.begin(), manifest.end());
-    std::vector<xmlNode *> added;
+            prior.emplace(attr(n, "id"), n);
+    const S text(manifest.begin(), manifest.end()), old_text(previous.begin(), previous.end());
+    auto referenced = [&](const S &id) {
+        return id.empty() || text.find("$(string." + id + ")") != S::npos ||
+               old_text.find("$(string." + id + ")") != S::npos;
+    };
+    // Added strings, and strings whose text changed (WinHTTP 9457 rewords
+    // event_HttpDiagInfo and keeps the old text as event_HttpDiagInfoV0), when
+    // no declaration of either manifest references them.
+    std::vector<xmlNode *> removed;
     for (auto n = xmlFirstElementChild(table(b)); n; n = xmlNextElementSibling(n)) {
-        if (!is(n, asm3, "string") || prior.contains(attr(n, "id")))
+        if (!is(n, asm3, "string"))
             continue;
-        if (attr(n, "id").empty() || text.find("$(string." + attr(n, "id") + ")") != S::npos ||
-            added.size() >= 256)
+        auto id = attr(n, "id");
+        auto p = prior.find(id);
+        if (p != prior.end() && attr(p->second, "value") == attr(n, "value"))
+            continue;
+        if (referenced(id) || removed.size() >= 256)
             return false;
-        added.push_back(n);
+        removed.push_back(n);
+        if (p != prior.end())
+            removed.push_back(p->second);
     }
-    if (added.empty())
+    if (removed.empty())
         return false;
-    for (auto n : added) {
+    for (auto n : removed) {
         xmlUnlinkNode(n);
         xmlFreeNode(n);
     }
@@ -7037,9 +7132,19 @@ CbsPayload resolve_payload(const PackageMetadata &meta, std::span<const uint8_t>
                             }
                 }
                 auto prefix = inf + "_" + lower(c.assembly.arch) + "_";
-                need(active.starts_with(prefix) && active.size() == prefix.size() + 16 &&
-                         active.find_first_not_of("0123456789abcdef", prefix.size()) == active.npos,
-                     "invalid driver repository identity: " + name + " (" + active + ", " + c.assembly.arch + ")");
+                if (!(active.starts_with(prefix) && active.size() == prefix.size() + 16 &&
+                      active.find_first_not_of("0123456789abcdef", prefix.size()) == active.npos)) {
+                    S keys;
+                    for (const auto &key : c.registry)
+                        if (lower(key.name).find("driverdatabase") != S::npos) {
+                            keys += " [" + key.name;
+                            for (const auto &v : key.entries)
+                                keys += " " + v.name + "=" + v.value.substr(0, 60);
+                            keys += "]";
+                        }
+                    throw std::runtime_error("invalid driver repository identity: " + name + " (" + active + ", " +
+                                             c.assembly.arch + ")" + keys.substr(0, 1500));
+                }
                 for (const auto &key : c.registry)
                     if (lower(key.name) ==
                         "hkey_local_machine\\system\\driverdatabase\\driverpackages\\" + active) {

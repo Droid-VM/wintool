@@ -202,6 +202,8 @@ struct RegistryTransaction::Impl {
     std::map<S, std::map<S, RegistryEntry>> previous_registry_values; // registry_declaration_update
     // Values an updated component no longer declares, by component (lowercase key -> names).
     std::map<S, std::map<S, std::set<S>>> retired_registry_values;
+    // Services a component moves to another svchost group (memberships_move_service_groups).
+    std::map<S, std::vector<ServiceGroupMove>> service_group_moves;
     // Opaque WCM schemas whose changed declaration is recompiled (wcm_compiled_metadata).
     std::set<S> recompiled_wcm;
     struct SelectedDriverModel {
@@ -314,6 +316,22 @@ void append_service_names(HiveEdit &sw, const S &key, const S &group, const std:
 }
 void append_svchost_members(HiveEdit &sw, const S &group, const std::vector<S> &services) {
     append_service_names(sw, "Microsoft\\Windows NT\\CurrentVersion\\Svchost", group, services);
+}
+// Drop a moved service from its previous svchost group's list.
+void remove_svchost_member(HiveEdit &sw, const S &group, const S &service) {
+    const S key = "Microsoft\\Windows NT\\CurrentVersion\\Svchost";
+    auto prior = sw.read(key, group);
+    need(prior && prior->type == 7, "moved service's previous svchost group is not registered");
+    auto items = registry_multi_items(*prior);
+    auto size = items.size();
+    std::erase_if(items, [&](const Bytes &item) { return folded(reg_text({1, item})) == folded(service); });
+    need(items.size() + 1 == size, "moved service is not listed once in its previous svchost group");
+    need(!items.empty(), "moving a service empties its previous svchost group");
+    Bytes encoded;
+    for (const auto &item : items)
+        encoded.insert(encoded.end(), item.begin(), item.end());
+    encoded.resize(encoded.size() + 2);
+    sw.replace(key, group, {7, std::move(encoded)});
 }
 
 // A Chinese image can install a Chinese printer resource for one INF and
@@ -2097,6 +2115,15 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                     differences.erase(it);
                 }
             }
+            // A service moved to another svchost group: the service installer writes
+            // the new group and its image path, and the old group loses the name (an
+            // online x64 26100 store at 9974 lists WinHttpAutoProxySvc only under
+            // LocalServiceHttp and PrintScanBrokerService only under its own group).
+            if (install && std::ranges::find(differences, S("memberships")) != differences.end())
+                if (auto moves = memberships_move_service_groups(xml, old, current, c.assembly); !moves.empty()) {
+                    impl->service_group_moves[c.identity] = std::move(moves);
+                    std::erase(differences, S("memberships"));
+                }
             // A WOW build's declaration shared with its native winner was checked
             // against that winner above (WinSrvExt 3624 adds its x86 publisher with
             // the native one); the native component registers it.
@@ -2186,7 +2213,15 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                         which += (which.empty() ? "" : ", ") + n;
                     throw std::runtime_error("changed inherited declaration: " + which);
                 }
-                auto messages = added_event_messages(xml, current, old, c);
+                std::map<uint32_t, S> messages;
+                try {
+                    messages = added_event_messages(xml, current, old, c);
+                } catch (const std::runtime_error &e) {
+                    S which;
+                    for (const auto &n : differences)
+                        which += (which.empty() ? "" : ", ") + n;
+                    throw std::runtime_error(S(e.what()) + " (" + which + ")");
+                }
                 S module = folded(c.event_providers.front().module);
                 auto leaf = module.substr(module.rfind('\\') + 1);
                 need(c.files.contains(leaf) &&
@@ -4014,6 +4049,9 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
         }
         for (const auto &g : c.service_groups)
             append_svchost_members(sw, g.group, {g.service});
+        if (auto moved = impl->service_group_moves.find(c.identity); moved != impl->service_group_moves.end())
+            for (const auto &m : moved->second)
+                remove_svchost_member(sw, m.from, m.service);
     }
     // Re-key a compiled WCM schema family to this version, recompiling it from
     // wcm_compiled_metadata when asked (an opaque schema's changed declaration,
