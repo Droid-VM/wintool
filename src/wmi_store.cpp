@@ -1064,10 +1064,19 @@ void Repository::insert_key(const S &key) {
     need(!path.found, "duplicate index key");
     auto [lp, i] = path.nodes.back();
     auto p = index_page(lp);
-    need(std::all_of(p.children.begin(), p.children.end(), [](auto c) { return !c || c == unmapped; }),
-         "insertion must land in a leaf");
+    // A key goes where its descent ends: a leaf, or an internal page whose
+    // child at that slot is empty (the base root page ends with a 0 child).
+    if (p.children[i] && p.children[i] != unmapped) {
+        S detail;
+        for (size_t c = 0; c < p.children.size(); ++c)
+            detail += (c == i ? " [" : " ") + std::to_string(int64_t(p.children[c] == unmapped ? -1 : p.children[c])) +
+                      (c == i ? "]" : "");
+        throw std::runtime_error("WMI repository: insertion below an existing child: page " + std::to_string(lp) +
+                                 " children" + detail);
+    }
     p.keys.insert(p.keys.begin() + i, key);
-    p.children.insert(p.children.begin() + i, unmapped);
+    const auto empty = p.children[i]; // 0 in the base root page, unmapped in leaves
+    p.children.insert(p.children.begin() + i, empty);
     if (serialize_index_page(lp, p.keys, p.children)) {
         store_index_page(lp, std::move(p));
         return;

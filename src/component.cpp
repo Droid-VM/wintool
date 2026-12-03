@@ -2723,7 +2723,8 @@ bool same_inherited_xml(std::span<const uint8_t> raw, const CsiIdentity &expecte
     if (reference_identity(unique(root, asm3, "assemblyIdentity")).store_name() != expected.store_name())
         return false;
     for (const auto &[name, hash] : updated.inherited_xml) {
-        if (name == "memberships" || name == "mof" || name == "taskScheduler") {
+        if (name == "memberships" || name == "mof" || name == "taskScheduler" ||
+            name == "WinsockTransportOnlineInstall") {
             if (installer_groups_hash(root, name.c_str(), expected) != hash)
                 return false;
             continue;
@@ -2855,7 +2856,8 @@ std::vector<S> inherited_xml_differences(std::span<const uint8_t> raw, const Csi
     if (updated.no_event_localization && unique(root, asm3, "localization", false))
         out.push_back("localization");
     for (const auto &[name, hash] : updated.inherited_xml) {
-        if (name == "memberships" || name == "mof" || name == "taskScheduler") {
+        if (name == "memberships" || name == "mof" || name == "taskScheduler" ||
+            name == "WinsockTransportOnlineInstall") {
             if (installer_groups_hash(root, name.c_str(), expected) != hash)
                 out.push_back(name);
             continue;
@@ -3084,10 +3086,10 @@ bool same_native_contracts(std::span<const uint8_t> raw, const CsiIdentity &expe
                 return false;
             continue;
         }
-        if (name == "taskScheduler") {
+        if (name == "taskScheduler" || name == "WinsockTransportOnlineInstall") {
             // Hashed over every task group (a manifest may hold several).
             if (found == wow.inherited_xml.end() ||
-                installer_groups_hash(root, "taskScheduler", expected) != found->second)
+                installer_groups_hash(root, name.c_str(), expected) != found->second)
                 return false;
             continue;
         }
@@ -3141,7 +3143,15 @@ bool same_staged_declarations(std::span<const uint8_t> raw, const CsiIdentity &e
     CbsComponent prior;
     prior.assembly = expected;
     for (const auto &[name, hash] : updated.staged_declarations) {
-        auto n = unique(root, asm3, name.c_str(), false);
+        // Several <mof> registrations (DataCenterBridging: dcbwmi.mof, msdcbtrc.mof):
+        // the parse stages the first one that names its uninstall MOF.
+        xmlNode *n = nullptr;
+        if (name == "mof") {
+            for (auto m = xmlFirstElementChild(root); m && !n; m = xmlNextElementSibling(m))
+                if (is(m, asm3, "mof") && !attr(m, "uninstallmof").empty())
+                    n = m;
+        } else
+            n = unique(root, asm3, name.c_str(), false);
         if (!n)
             return false;
         record_staged(n, prior);
@@ -4996,8 +5006,10 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         // The x86 build repeats the native transport declaration: it must be
         // unchanged from its predecessor and equal the native one.
         if (is(f, asm3, "WinsockTransportOnlineInstall") && out.assembly.arch == "arm64.x86" &&
-            unique(root, asm3, "WinsockTransportOnlineInstall") == f && winsock_transport(f)) {
-            out.inherited_xml["WinsockTransportOnlineInstall"] = alias_hash(f, out.assembly);
+            winsock_transport(f)) {
+            // Hashed over every transport group (a WOW manifest may repeat several).
+            out.inherited_xml["WinsockTransportOnlineInstall"] =
+                *installer_groups_hash(root, "WinsockTransportOnlineInstall", out.assembly);
             out.native_contracts.insert("WinsockTransportOnlineInstall");
             continue;
         }
@@ -5893,7 +5905,10 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             // declaration (same_inherited_xml) needs no new installer run.
             static const std::set<S> declarative{"application", "feature",           "SetupMpdwAI",
                                                  "SecureBoot",  "HTTPAI",            "languageCategory",
-                                                 "satelliteCategory"};
+                                                 "satelliteCategory",
+                                                 // An empty element; its installer stamps HKLM\Software\Microsoft\Internet
+                                                 // Explorer\Migration "IE Installed Date"; base and reference differ.
+                                                 "SetIEInstalledDateAI"};
             const S tag = reinterpret_cast<const char *>(f->name);
             if (declarative.contains(tag) && is(f, asm3, tag.c_str()) &&
                 (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86" || out.assembly.arch == "wow64") &&
@@ -5984,9 +5999,19 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             if (is(child, cmf_ns, "resfile") &&
                 out.mui_cache && out.mui_cache->files.contains(lower(attr(f, "name"))))
                 continue;
-            // This is the serialized empty file dependency list, not an
-            // installer. Keep non-empty or extended lists unsupported.
-            if (is(child, asm3, "dependencies") && only_attrs(child, {}) && !child->children)
+            // The serialized file dependency list is not an installer: it is empty,
+            // or names assemblies the file's installer runs after (OfflineFiles.mof:
+            // WMI-Feature-Core and WMI-Mof) to order the work.
+            auto ordering_only = [&] {
+                for (auto d = xmlFirstElementChild(child); d; d = xmlNextElementSibling(d)) {
+                    auto id = xmlFirstElementChild(d);
+                    if (!is(d, asm3, "dependentAssembly") || !only_attrs(d, {}) || xmlChildElementCount(d) != 1 ||
+                        !is(id, asm3, "assemblyIdentity") || xmlChildElementCount(id))
+                        return false;
+                }
+                return true;
+            };
+            if (is(child, asm3, "dependencies") && only_attrs(child, {}) && (!child->children || ordering_only()))
                 continue;
             // A .NET 4 GAC member of an msil component is also projected into
             // the GAC below (a live install); NGEN stays deferred.

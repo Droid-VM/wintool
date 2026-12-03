@@ -754,7 +754,10 @@ class Compiler {
                 r.type = it == cim_types.end() ? 13 : it->second;
                 r.index = uint16_t(entries.size());
                 r.offset = off;
-                r.qualifiers.push_back({u"CIMTYPE", 3, 8, Value{Value::text, false, 0, 0, folded(m.type), {}, 0}});
+                // An unknown return type is an embedded object, as for properties
+                // (tscfgwmi.mof: "unint32 SetProgramList").
+                const U16 rtype = it == cim_types.end() ? u"object:" + m.type : folded(m.type);
+                r.qualifiers.push_back({u"CIMTYPE", 3, 8, Value{Value::text, false, 0, 0, rtype, {}, 0}});
                 r.qualifiers.push_back({u"out", 0, 11, Value{Value::boolean, true}});
                 entries.push_back(std::move(r));
             }
@@ -784,7 +787,8 @@ class Compiler {
             for (const auto &p : out.properties) {
                 auto it = std::find_if(merged.properties.begin(), merged.properties.end(),
                                        [&](const auto &x) { return same_name(x.name, p.name); });
-                need(it != merged.properties.end(), "amendment adds a property: " + narrow(p.name));
+                need(it != merged.properties.end(),
+                     "amendment adds a property: " + narrow(p.name) + " to " + narrow(cls.name));
                 for (const auto &q : p.qualifiers)
                     upsert(it->qualifiers, q);
             }
@@ -1081,10 +1085,24 @@ MofCompileReport compile_mof_classes(Repository &repo, const std::vector<const M
     std::map<U16, std::unique_ptr<Compiler>> compilers;
     std::map<std::pair<U16, U16>, std::pair<std::string, Def>> written;
     // A DeleteClass(…, NOFAIL) of a class this repository does not hold is a no-op.
+    // One the same sources declare again (tscfgwmi.mfl deletes and redeclares every
+    // localized TerminalServices class) is replaced by a fresh compilation.
+    std::set<std::pair<U16, U16>> redefined;
+    std::set<std::string> redefined_hashes; // per namespace hash: "NS/C"
     for (const auto *src : sources)
-        for (const auto &[ns, name] : src->deleted_classes)
+        for (const auto &[ns, name] : src->deleted_classes) {
+            bool again = false;
+            for (const auto *other : sources)
+                for (const auto &cls : other->classes)
+                    again = again || (same_name(cls.name_space, ns) && same_name(cls.name, name));
+            if (again) {
+                redefined.emplace(folded(ns), folded(name));
+                redefined_hashes.insert(name_hash(ns) + "/" + name_hash(name));
+                continue;
+            }
             need(repo.keys("NS_" + name_hash(ns) + "/CD_" + name_hash(name) + ".").empty(),
                  "MOF DeleteClass of an existing class: " + narrow(ns) + " " + narrow(name));
+        }
     for (const auto *src : sources)
         for (const auto &cls : src->classes) {
             const auto &ns = cls.name_space;
@@ -1105,7 +1123,8 @@ MofCompileReport compile_mof_classes(Repository &repo, const std::vector<const M
                 comp->state(cls.name);
                 before = *d;
             }
-            auto compiled = comp->compile(cls, before.has_value());
+            const bool redefine = redefined.contains(slot) && !written.contains(slot);
+            auto compiled = comp->compile(cls, before.has_value() && !redefine);
             if (before && same_definition(*before, compiled)) {
                 report.unchanged++;
                 comp->put(*before); // keep the stored definition
@@ -1127,7 +1146,14 @@ MofCompileReport compile_mof_classes(Repository &repo, const std::vector<const M
                         s[p.index] = {p.type & ~override_flag, p.offset};
                     return s;
                 };
-                need(repo.keys(cd).empty() ||
+                // Subclasses redeclared by the same sources are recompiled after it.
+                auto subclasses_redefined = [&] {
+                    for (const auto &k : repo.keys(cd))
+                        if (!redefined_hashes.contains(name_hash(ns) + "/" + k.substr(cd.size())))
+                            return false;
+                    return true;
+                };
+                need(repo.keys(cd).empty() || (redefine && subclasses_redefined()) ||
                          (layout(*before) == layout(compiled) && same_defaults(before->state, compiled.state)),
                      "changed layout or defaults of a class with subclasses: " + label);
                 for (auto &m : compiled.methods) // keep the recorded compiling server

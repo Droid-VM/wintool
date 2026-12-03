@@ -53,6 +53,8 @@ CsiPaths CsiPaths::canonical() {
                   {"runtime.systemroot", "/Windows"},
                   {"runtime.system", "/Windows/System"},
                   {"runtime.system32", "/Windows/System32"},
+                  // Named by native components too (IE-HTMLApplication 2454: mshta.exe in SysWOW64).
+                  {"runtime.syswow64", "/Windows/SysWOW64"},
                   {"runtime.wbem", "/Windows/System32/wbem"},
                   {"runtime.drivers", "/Windows/System32/drivers"},
                   {"runtime.inf", "/Windows/INF"},

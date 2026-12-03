@@ -63,7 +63,10 @@ void verify_retained_mof_classes(ServicingDisk &disk, std::span<const uint8_t> s
     if (mof.classes.empty())
         return;
     auto report = wmi::compile_mof_classes(repo, {&mof}, 0);
-    need(report.added == 0, "retained MOF classes are missing from the WMI repository");
+    // A MOF the image never compiled offline (EventTracingManagement.mof: none of
+    // its classes is in the base repository) stays uncompiled; a partial set is not.
+    need(report.added == 0 || (report.changed == 0 && report.unchanged == 0),
+         "retained MOF classes are missing from the WMI repository");
 }
 // The manifest form of a file digest: base64 of its SHA-256.
 S base64_sha256(std::span<const uint8_t> bytes) {
@@ -2169,45 +2172,48 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             auto branch = "Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners\\" +
                           c.assembly.family_name() + "\\" + std::to_string(wanted[0]) + "." +
                           std::to_string(wanted[1]);
-            need(!sw.read(branch, ""), "deferred declaration has an active component winner");
-            need(same_staged_declarations(xml, old, c), "changed staged installer declarations");
-            if (c.staged_declarations.contains("configuration")) {
-                const S prefix = "wcm://" + folded(c.assembly.name) + "?";
-                for (const auto &k : impl->state("SCHEMA").edit.children(""))
-                    need(!folded(k).starts_with(prefix), "staged service has a compiled WCM schema");
-                for (const auto &g : c.service_groups) {
-                    need(c.staged_services.contains(folded(g.service)),
-                         "shared service group is not owned by the staged service");
-                    auto members = sw.read("Microsoft\\Windows NT\\CurrentVersion\\Svchost", g.group);
-                    if (!members)
-                        continue;
-                    for (const auto &member : registry_multi_items(*members))
-                        need(folded(reg_text({1, member})) != folded(g.service),
-                             "staged service is active in a shared service group");
+            // An installed package may keep this family active (DataCenterBridging-opt
+            // stages LLDP, which the base installs): this package then only stages it.
+            if (!sw.read(branch, "")) {
+                need(same_staged_declarations(xml, old, c), "changed staged installer declarations");
+                if (c.staged_declarations.contains("configuration")) {
+                    const S prefix = "wcm://" + folded(c.assembly.name) + "?";
+                    for (const auto &k : impl->state("SCHEMA").edit.children(""))
+                        need(!folded(k).starts_with(prefix), "staged service has a compiled WCM schema");
+                    for (const auto &g : c.service_groups) {
+                        need(c.staged_services.contains(folded(g.service)),
+                             "shared service group is not owned by the staged service");
+                        auto members = sw.read("Microsoft\\Windows NT\\CurrentVersion\\Svchost", g.group);
+                        if (!members)
+                            continue;
+                        for (const auto &member : registry_multi_items(*members))
+                            need(folded(reg_text({1, member})) != folded(g.service),
+                                 "staged service is active in a shared service group");
+                    }
                 }
-            }
-            if (!c.staged_sysprep.empty())
-                verify_staged_sysprep(impl->disk, c.assembly.name, c.staged_sysprep);
-            if (!c.staged_mofs.empty()) {
-                auto current = sw.read("Microsoft\\WBEM\\CIMOM", "Autorecover MOFs");
-                need(current.has_value(), "missing WMI autorecovery inventory");
-                verify_inactive_mofs(*current, c.staged_mofs);
-            }
-            const S events = "Microsoft\\Windows\\CurrentVersion\\WINEVT\\";
-            for (const auto &guid : c.staged_publishers)
-                need(!sw.has_key(events + "Publishers\\" + guid),
-                     "staged event publisher already active");
-            for (const auto &name : c.staged_channels)
-                need(!sw.has_key(events + "Channels\\" + name), "staged event channel already active");
-            if (!c.staged_services.empty() || !c.services.empty()) {
-                impl->select_control();
-                char cs[32];
-                snprintf(cs, sizeof cs, "ControlSet%03u\\Services\\", impl->control);
-                const auto &sys = impl->state("SYSTEM").edit;
-                for (const auto &name : c.staged_services)
-                    need(!sys.has_key(cs + name), "staged network service already active");
-                for (const auto &svc : c.services)
-                    need(!sys.has_key(cs + svc.name), "staged network service already active");
+                if (!c.staged_sysprep.empty())
+                    verify_staged_sysprep(impl->disk, c.assembly.name, c.staged_sysprep);
+                if (!c.staged_mofs.empty()) {
+                    auto current = sw.read("Microsoft\\WBEM\\CIMOM", "Autorecover MOFs");
+                    need(current.has_value(), "missing WMI autorecovery inventory");
+                    verify_inactive_mofs(*current, c.staged_mofs);
+                }
+                const S events = "Microsoft\\Windows\\CurrentVersion\\WINEVT\\";
+                for (const auto &guid : c.staged_publishers)
+                    need(!sw.has_key(events + "Publishers\\" + guid),
+                         "staged event publisher already active");
+                for (const auto &name : c.staged_channels)
+                    need(!sw.has_key(events + "Channels\\" + name), "staged event channel already active");
+                if (!c.staged_services.empty() || !c.services.empty()) {
+                    impl->select_control();
+                    char cs[32];
+                    snprintf(cs, sizeof cs, "ControlSet%03u\\Services\\", impl->control);
+                    const auto &sys = impl->state("SYSTEM").edit;
+                    for (const auto &name : c.staged_services)
+                        need(!sys.has_key(cs + name), "staged network service already active");
+                    for (const auto &svc : c.services)
+                        need(!sys.has_key(cs + svc.name), "staged network service already active");
+                }
             }
         }
     }
