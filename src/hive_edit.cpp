@@ -4,6 +4,7 @@
 #include <array>
 #include <hivex.h>
 #include <iconv.h>
+#include <cctype>
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
@@ -364,6 +365,17 @@ void HiveEdit::set(const std::string &path, const std::string &name, const HiveV
     auto [it, inserted] = impl->wanted.emplace(std::pair{path, name}, value);
     if (!inserted && it->second != value)
         throw std::runtime_error("inconsistent writes to registry value: " + path + " / " + name);
+    // A value an earlier step retired (an unowned PnP resource) can be written
+    // again by a later driver of the same transaction: the write stands
+    // (BTHPort\Parameters\PnpId BTHPAN, Package0611 9457).
+    std::erase_if(impl->removed_values, [&](const auto &r) {
+        auto same = [](const std::string &a, const std::string &b) {
+            return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+                       return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
+                   });
+        };
+        return same(r.first, path) && same(r.second, name);
+    });
     if (old && *old == value)
         return;
     char empty = 0;
@@ -747,7 +759,8 @@ void HiveEdit::verify_open() const {
         if (find(h, key))
             throw std::runtime_error("old versioned index still present: " + key);
     for (const auto &[key, name] : impl->removed_values)
-        need(!get(h, find(h, key), name), "retired registry value still present");
+        if (get(h, find(h, key), name))
+            throw std::runtime_error("retired registry value still present: " + key + " : " + name);
     for (const auto &path : impl->keys)
         need(find(h, path), "registry key lost during commit");
     for (const auto &path : impl->disable_recurse) {
@@ -790,7 +803,8 @@ std::vector<uint8_t> HiveEdit::finish() const {
         if (index.find(key))
             throw std::runtime_error("old versioned index still present: " + key);
     for (const auto &[key, name] : impl->removed_values)
-        need(!get(verify.get(), index.find(key), name), "retired registry value still present");
+        if (get(verify.get(), index.find(key), name))
+            throw std::runtime_error("retired registry value still present: " + key + " : " + name);
     for (const auto &path : impl->keys)
         need(index.find(path), "registry key lost during commit");
     for (const auto &path : impl->disable_recurse) {

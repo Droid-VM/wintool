@@ -5561,7 +5561,9 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
                 if (old.version.empty()) {
                     // New in this update: the catalog that first installed it
                     // stays primary, as for the base's multi-package deployments.
-                    need(entry->second->driver_inf.empty(), "shared driver has no staged predecessor");
+                    // A new driver too: on an online x64 26100 store, hidi3c.inf
+                    // 9549 came with Package0412 and Package0419 of one update and
+                    // kept 0412, the first to install it, as primary.
                 } else {
                 auto parent = deployments + "\\" + old.deployment_name();
                 auto old_binding = "c!" + old.deployment_name();

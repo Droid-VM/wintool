@@ -7039,7 +7039,7 @@ CbsPayload resolve_payload(const PackageMetadata &meta, std::span<const uint8_t>
                 auto prefix = inf + "_" + lower(c.assembly.arch) + "_";
                 need(active.starts_with(prefix) && active.size() == prefix.size() + 16 &&
                          active.find_first_not_of("0123456789abcdef", prefix.size()) == active.npos,
-                     "invalid driver repository identity");
+                     "invalid driver repository identity: " + name + " (" + active + ", " + c.assembly.arch + ")");
                 for (const auto &key : c.registry)
                     if (lower(key.name) ==
                         "hkey_local_machine\\system\\driverdatabase\\driverpackages\\" + active) {
