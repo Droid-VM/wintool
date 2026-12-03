@@ -41,6 +41,10 @@ class RegistryTransaction {
     // A nonSxS prerequisite binds to its installed family: some member of the
     // same build at or below the required version is staged or installed.
     bool installed_family(const CsiIdentity &component);
+    // A mutable template its registered predecessor does not declare (Defender
+    // PowerShell 7309: MSFT_MpBehavioralNetworkBlockingRules.cdxml): CSI creates
+    // both the store copy and a separate working copy.
+    bool new_mutable_template(const CbsComponent &, const ComponentFile &, std::span<const uint8_t> dictionary);
     std::vector<uint8_t> mutable_template_security(const CbsComponent &, const ComponentFile &,
                                                   std::span<const uint8_t> bytes,
                                                   std::span<const uint8_t> dictionary, bool changed = false);

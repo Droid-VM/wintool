@@ -96,6 +96,9 @@ class ServicingDisk {
                             const std::string &destination) const;
     // The store template has `expected_security`, one link, and a separate
     // (or absent) working copy in `working_dir` (a resolved guest directory).
+    // The separate working copy of a mutable template new to this image.
+    void working_copy(const std::string &dir, const std::string &file, std::span<const uint8_t> data,
+                      std::span<const uint8_t> security);
     void check_mutable_template(const std::string &component, const std::string &file,
                                 std::span<const uint8_t> expected_security,
                                 const std::string &working_dir) const;

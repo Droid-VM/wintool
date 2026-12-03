@@ -1648,7 +1648,12 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
             // its recovery data in WinSxS; the live copy is not touched.
             const bool staged_template = file.mutable_system_data && !active.contains(c.identity) &&
                                          file.links.empty() && c.driver_inf.empty();
-            if (file.mutable_system_data && !staged_template) {
+            // A template its predecessor did not declare (Defender PowerShell 7309:
+            // MSFT_MpBehavioralNetworkBlockingRules.cdxml) gets its declared security on
+            // the store copy and a separate working copy.
+            const bool fresh_template = file.mutable_system_data && !staged_template && file.links.empty() &&
+                                        c.driver_inf.empty() && registry.new_mutable_template(c, file, dict);
+            if (file.mutable_system_data && !staged_template && !fresh_template) {
                 // Unchanged (kind 3), or a changed template with its PSFX
                 // recovery delta (kind 1/2): only the store copy changes.
                 // A lodctr template (INF\PERFLIB\0000\perfc.dat) changes only in the
@@ -1678,6 +1683,8 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                 trial.versioned_file(c.identity, file.name, data, sd);
             } else if (file.mutable_system_data) {
                 trial.versioned_file(c.identity, file.name, data, sd);
+                if (fresh_template)
+                    trial.working_copy(trial.destination(file.destination, c.assembly.arch), file.name, data, sd);
                 trial.check_mutable_template(c.identity, lowercase(file.name), sd,
                                              trial.destination(file.destination, c.assembly.arch));
             } else if (nested) {

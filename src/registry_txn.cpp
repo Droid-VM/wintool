@@ -1862,7 +1862,9 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         // A monthly update of the same offline OS does not run a setup
         // upgrade/data migration, changed or not. The signed manifest keeps
         // the declaration for a future Setup upgrade.
-        if (!c.resource_aliases.empty())
+        // A driver's aliases are proven below against the satellite installed for
+        // every UI language (c_generic.inf 8521 adds c_generic.inf.Resources).
+        if (!c.resource_aliases.empty() && c.driver_inf.empty())
             need(same_resource_aliases(xml, old, c), "new or changed localized resource family alias");
         if (c.mui_cache) {
             need(same_cached_mui_resources(xml, old, *c.mui_cache),
@@ -2538,6 +2540,27 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         } catch (const std::runtime_error &e) {
             throw std::runtime_error("external event module " + file + ": " + e.what());
         }
+}
+bool RegistryTransaction::new_mutable_template(const CbsComponent &c, const ComponentFile &file,
+                                               std::span<const uint8_t> dictionary) {
+    const auto &inv = impl->state("COMPONENTS").edit;
+    auto old = c.assembly;
+    auto winner = impl->previous_winners.find(c.identity);
+    if (winner != impl->previous_winners.end())
+        old.version = winner->second;
+    else
+        old.version =
+            staged_family_version(inv, active_component_families(inv) + "\\" + old.family_name(),
+                                  parse_version(c.assembly.version, 4));
+    if (old.version.empty() || old.version == c.assembly.version)
+        return false;
+    const auto stem = old.store_name();
+    verify_registered_components(inv, [&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
+                                 dictionary);
+    auto xml = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
+    if (xml.size() >= 4 && !memcmp(xml.data(), "DCM\1", 4))
+        xml = decode_manifest(dictionary, xml);
+    return !manifest_declares_file(xml, file.name);
 }
 std::vector<uint8_t>
 RegistryTransaction::mutable_template_security(const CbsComponent &c, const ComponentFile &file,
@@ -3555,7 +3578,10 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 // Only drivers (Type 1/2) use tags; a Win32 service whose group
                 // is not in ServiceGroupOrder just starts after the ordered ones.
                 const bool win32_untagged = (svc.type & 0x30) && !svc.tag;
-                if ((!ordered || svc.tag) && !retained_boot && !win32_untagged) {
+                // An existing driver in an unordered group without tags keeps none
+                // (WdBoot in Early-Launch: no Tag, no GroupOrderList entry).
+                const bool kept_untagged = existed && unchanged && !svc.tag && !tag_order && !sys.read(key, "Tag");
+                if ((!ordered || svc.tag) && !retained_boot && !win32_untagged && !kept_untagged) {
                     // Some existing SCM groups have per-driver tag order but
                     // are not in the global service group ordering list.
                     const auto &order = tag_order;

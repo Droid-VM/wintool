@@ -3544,6 +3544,14 @@ ManifestRegistry manifest_registry(std::span<const uint8_t> manifest) {
     }
     return out;
 }
+bool manifest_declares_file(std::span<const uint8_t> manifest, const S &name) {
+    auto doc = document(manifest, true);
+    auto root = xmlDocGetRootElement(doc.get());
+    for (auto f = xmlFirstElementChild(root); f; f = xmlNextElementSibling(f))
+        if (is(f, asm3, "file") && lower(attr(f, "name")) == lower(name))
+            return true;
+    return false;
+}
 std::optional<RegistryEntry> declared_registry_value(std::span<const uint8_t> manifest, const S &key, const S &name) {
     auto doc = document(manifest, true);
     auto root = xmlDocGetRootElement(doc.get());
@@ -5055,6 +5063,24 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                             out.inherited_xml["instrumentation"] = alias_hash(f, out.assembly);
                         continue;
                     }
+                    // A publisher whose module lives in ProgramData (Defender's engine:
+                    // Definition Updates\Default\MpEngine.dll) is registered already (the
+                    // base holds Microsoft-Antimalware-Engine); keep the section equal to the
+                    // predecessor's.
+                    auto programdata_only = [&] {
+                        unsigned providers = 0;
+                        for (auto p = xmlFirstElementChild(g); p; p = xmlNextElementSibling(p))
+                            if (is(p, "http://schemas.microsoft.com/win/2004/08/events", "provider")) {
+                                ++providers;
+                                if (!lower(attr(p, "resourceFileName")).starts_with("%programdata%\\"))
+                                    return false;
+                            }
+                        return providers > 0;
+                    };
+                    if (out.assembly.arch == "arm64" && programdata_only()) {
+                        out.inherited_xml["instrumentation"] = alias_hash(f, out.assembly);
+                        continue;
+                    }
                     if (!read_event_providers(g, out) && !staged_external_events(f, out))
                         out.other_actions.insert("event provider registration");
                 } else if (is(g, "http://schemas.microsoft.com/win/2005/12/counters", "counters")) {
@@ -5079,6 +5105,11 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                     // not compiled by the Perflib installer from the manifest; the
                     // provider is registered already. Keep the whole section
                     // equal to the predecessor's.
+                    out.inherited_xml["instrumentation"] = alias_hash(f, out.assembly);
+                } else if (is(g, asm3, "events") && out.assembly.arch == "arm64" && xmlChildElementCount(g)) {
+                    // An events block in the assembly namespace (OpenSSH): its publisher
+                    // is registered already (the base holds OpenSSH's). Keep the whole
+                    // section equal to the predecessor's.
                     out.inherited_xml["instrumentation"] = alias_hash(f, out.assembly);
                 } else
                     out.other_actions.insert("instrumentation");
@@ -5162,7 +5193,9 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                 owned |= is(n, asm3, "file") && lower(attr(n, "name")) == leaf &&
                          wbem_path(attr(n, "destinationPath")) == dir;
             // Or directly in System32 (psmodulediscoveryprovider.mof).
-            const bool system32 = dir == "$(runtime.system32)\\";
+            const bool system32 = dir == "$(runtime.system32)\\" ||
+                                  // or beside its provider (Defender: ProtectionManagement.mof)
+                                  dir == "$(runtime.programfiles)\\windows defender\\";
             if ((path.starts_with(wbem) ? locale : system32) && service_name(leaf) &&
                 (leaf.ends_with(".mof") || leaf.ends_with(".mfl")) && owned &&
                 out.retained_mofs.size() < 64) {
@@ -6661,7 +6694,9 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             (module == leaf || module == "%systemroot%\\system32\\" + leaf))
             out.external_modules[leaf] = destination;
         else if (f == out.files.end() && !perf.user_mode &&
-            event_system_path(perf.module).starts_with("%systemroot%\\system32\\drivers\\"))
+            (event_system_path(perf.module).starts_with("%systemroot%\\system32\\drivers\\") ||
+             // or a System32 resource module (MPTF-Counters: microsoft-windows-mptf-events.dll)
+             (leaf.ends_with(".dll") && module == "%systemroot%\\system32\\" + leaf)))
             out.external_modules[leaf] = destination;
         else if (f == out.files.end() || lower(f->second.destination) != destination)
             out.other_actions.insert("performance provider module");

@@ -273,6 +273,8 @@ bool same_firewall_registration(std::span<const uint8_t> manifest, const CsiIden
 std::vector<PerfProvider> registered_perf_declarations(std::span<const uint8_t> manifest);
 bool manifest_declares_override(std::span<const uint8_t> manifest, const RegistryPolicy &policy);
 // A manifest's declaration of one registry value (key and name as declared, any case).
+// Whether a manifest declares a file of this name (any case).
+bool manifest_declares_file(std::span<const uint8_t> manifest, const std::string &name);
 std::optional<RegistryEntry> declared_registry_value(std::span<const uint8_t> manifest, const std::string &key,
                                                     const std::string &name);
 // Declared registry keys (lowercase keyName) and their value names (lowercase).
