@@ -137,6 +137,217 @@ OffsetMap OffsetMap::window(const OffsetMap &from, const OffsetMap &changes, con
     return result;
 }
 namespace {
+// One AMD64 instruction at code[0..n): its length, and the offset of a RIP-relative
+// disp32 (0 when it has none). Returns 0 for an encoding this decoder does not
+// know, so a linear sweep can resynchronize. Covers legacy prefixes, REX,
+// one-, two- and three-byte opcodes, VEX and EVEX.
+struct X64Insn {
+    size_t length = 0, rip_disp = 0;
+};
+X64Insn x64_decode(const uint8_t *code, size_t n) {
+    size_t p = 0;
+    bool opsize = false, rex_w = false;
+    auto byte = [&](size_t i) -> int { return i < n ? code[i] : -1; };
+    for (;;) {
+        int c = byte(p);
+        if (c == 0x66) {
+            opsize = true;
+            ++p;
+        } else if (c == 0x67 || c == 0xf0 || c == 0xf2 || c == 0xf3 || c == 0x2e || c == 0x36 || c == 0x3e ||
+                   c == 0x26 || c == 0x64 || c == 0x65)
+            ++p;
+        else
+            break;
+        if (p > 14)
+            return {};
+    }
+    if (int c = byte(p); c >= 0x40 && c <= 0x4f) {
+        rex_w = c & 8;
+        ++p;
+    }
+    int op = byte(p++);
+    if (op < 0)
+        return {};
+    // map: 0 one-byte, 1 0F, 2 0F38, 3 0F3A
+    int map = 0;
+    bool vex = false;
+    if (op == 0xc4 || op == 0xc5 || op == 0x62) {
+        // In 64-bit mode these are always VEX (c4/c5) or EVEX (62) prefixes.
+        vex = true;
+        if (op == 0xc5) {
+            if (byte(p) < 0)
+                return {};
+            p += 1;
+            map = 1;
+        } else if (op == 0xc4) {
+            int b1 = byte(p);
+            if (b1 < 0 || byte(p + 1) < 0)
+                return {};
+            map = b1 & 0x1f;
+            p += 2;
+        } else {
+            int b1 = byte(p);
+            if (b1 < 0 || byte(p + 2) < 0)
+                return {};
+            map = b1 & 0x7;
+            p += 3;
+        }
+        if (map < 1 || map > 3)
+            return {};
+        op = byte(p++);
+        if (op < 0)
+            return {};
+    } else if (op == 0x0f) {
+        op = byte(p++);
+        if (op == 0x38) {
+            map = 2;
+            op = byte(p++);
+        } else if (op == 0x3a) {
+            map = 3;
+            op = byte(p++);
+        } else
+            map = 1;
+        if (op < 0)
+            return {};
+    }
+    bool modrm = false;
+    size_t imm = 0;
+    const size_t imm_z = opsize ? 2 : 4;
+    if (map == 0) {
+        if (op < 0x40 && (op & 7) < 4)
+            modrm = true;
+        else if (op < 0x40 && (op & 7) == 4)
+            imm = 1;
+        else if (op < 0x40 && (op & 7) == 5)
+            imm = imm_z;
+        else if (op < 0x40)
+            return {}; // segment pushes, BCD: invalid in 64-bit mode
+        else if (op >= 0x50 && op <= 0x5f)
+            ;
+        else if (op == 0x63)
+            modrm = true;
+        else if (op == 0x68)
+            imm = imm_z;
+        else if (op == 0x69)
+            modrm = true, imm = imm_z;
+        else if (op == 0x6a)
+            imm = 1;
+        else if (op == 0x6b)
+            modrm = true, imm = 1;
+        else if (op >= 0x6c && op <= 0x6f)
+            ;
+        else if (op >= 0x70 && op <= 0x7f)
+            imm = 1;
+        else if (op == 0x80 || op == 0x82 || op == 0x83)
+            modrm = true, imm = 1;
+        else if (op == 0x81)
+            modrm = true, imm = imm_z;
+        else if (op >= 0x84 && op <= 0x8f)
+            modrm = true;
+        else if (op >= 0x90 && op <= 0x99)
+            ;
+        else if (op >= 0x9b && op <= 0x9f)
+            ;
+        else if (op >= 0xa0 && op <= 0xa3)
+            imm = 8; // moffs64
+        else if (op >= 0xa4 && op <= 0xa7)
+            ;
+        else if (op == 0xa8)
+            imm = 1;
+        else if (op == 0xa9)
+            imm = imm_z;
+        else if (op >= 0xaa && op <= 0xaf)
+            ;
+        else if (op >= 0xb0 && op <= 0xb7)
+            imm = 1;
+        else if (op >= 0xb8 && op <= 0xbf)
+            imm = rex_w ? 8 : imm_z;
+        else if (op == 0xc0 || op == 0xc1 || op == 0xc6)
+            modrm = true, imm = 1;
+        else if (op == 0xc2 || op == 0xca)
+            imm = 2;
+        else if (op == 0xc3 || op == 0xc9 || op == 0xcb || op == 0xcc || op == 0xcf)
+            ;
+        else if (op == 0xc7)
+            modrm = true, imm = imm_z;
+        else if (op == 0xc8)
+            imm = 3;
+        else if (op == 0xcd)
+            imm = 1;
+        else if (op >= 0xd0 && op <= 0xd3)
+            modrm = true;
+        else if (op >= 0xd8 && op <= 0xdf)
+            modrm = true;
+        else if (op >= 0xe0 && op <= 0xe7)
+            imm = 1;
+        else if (op == 0xe8 || op == 0xe9)
+            imm = 4;
+        else if (op == 0xeb)
+            imm = 1;
+        else if (op >= 0xec && op <= 0xef)
+            ;
+        else if (op == 0xf1 || op == 0xf4 || op == 0xf5 || (op >= 0xf8 && op <= 0xfd))
+            ;
+        else if (op == 0xf6 || op == 0xf7) {
+            modrm = true;
+            int m = byte(p);
+            if (m < 0)
+                return {};
+            if (((m >> 3) & 7) < 2)
+                imm = op == 0xf6 ? 1 : imm_z;
+        } else if (op == 0xfe || op == 0xff)
+            modrm = true;
+        else
+            return {};
+    } else if (map == 1) {
+        if (op == 0x05 || op == 0x06 || op == 0x07 || op == 0x08 || op == 0x09 || op == 0x0b || op == 0x0e ||
+            op == 0x30 || op == 0x31 || op == 0x32 || op == 0x33 || op == 0x34 || op == 0x35 || op == 0x37 ||
+            op == 0x77 || op == 0xa0 || op == 0xa1 || op == 0xa2 || op == 0xa8 || op == 0xa9 || op == 0xaa ||
+            (op >= 0xc8 && op <= 0xcf))
+            modrm = vex; // VEX encodings of these take ModRM (vzeroupper 77 does not)
+        else if (op >= 0x80 && op <= 0x8f)
+            imm = 4;
+        else if ((op >= 0x70 && op <= 0x73) || op == 0xa4 || op == 0xac || op == 0xba || op == 0xc2 ||
+                 (op >= 0xc4 && op <= 0xc6))
+            modrm = true, imm = 1;
+        else if (op == 0x0a || op == 0x0c || op == 0x0f || op == 0x04 || op == 0x36 || op == 0x39 || op == 0x3b ||
+                 op == 0x3c || op == 0x3d || op == 0x3e || op == 0x3f || op == 0xff)
+            return {};
+        else
+            modrm = true;
+        if (vex && op == 0x77)
+            modrm = false;
+    } else if (map == 2) {
+        modrm = true;
+    } else {
+        modrm = true, imm = 1;
+    }
+    size_t rip = 0;
+    if (modrm) {
+        int m = byte(p++);
+        if (m < 0)
+            return {};
+        int mod = m >> 6, rm = m & 7;
+        if (mod != 3 && rm == 4) {
+            int sib = byte(p++);
+            if (sib < 0)
+                return {};
+            if (mod == 0 && (sib & 7) == 5)
+                p += 4;
+        }
+        if (mod == 0 && rm == 5) {
+            rip = p;
+            p += 4;
+        } else if (mod == 1)
+            p += 1;
+        else if (mod == 2)
+            p += 4;
+    }
+    p += imm;
+    if (p > n || p > 15)
+        return {};
+    return {p, rip};
+}
 struct PE {
     Bytes b, hint;
     size_t nt, opt, dirs;
@@ -311,12 +522,20 @@ struct PE {
         return std::any_of(amd64_ranges.begin(), amd64_ranges.end(),
                            [&](const auto &r) { return rva >= r.first && rva < r.second; });
     }
-    // MSDelta's AMD64 code transform, verified against Microsoft-serviced
-    // ARM64EC targets (mscoree.dll 1150, dpnet.dll 1591): inside AMD64 code
-    // only, REX.W "lea reg, [rip+disp32]" and E8 call displacements follow
-    // the RVA map. E9 jumps (the .hexpthk thunks) and ARM64 code are left
-    // alone.
+    // MSDelta's AMD64 code transform, verified against Microsoft-serviced ARM64EC
+    // targets (mscoree.dll 1150, dpnet.dll 1591) and against ApplyDeltaB output
+    // (mscoree 9278, DirectML, Windows.AI.MachineLearning, onnxruntime_x64 9444):
+    // inside the x64 functions, every RIP-relative operand and every E8 call
+    // displacement follows the RVA map. ARM64 code is left alone.
     void x64_code(const OffsetMap &m) {
+        // The source's x64 functions, read before .pdata itself is mapped below.
+        std::vector<std::pair<uint32_t, uint32_t>> functions;
+        if (uint32_t va = get(dirs + 24, 4), size = get(dirs + 28, 4); va && size && size % 12 == 0) {
+            auto at = offset(va, size);
+            for (size_t i = 0; i < size; i += 12)
+                if (uint32_t f = get(at + i, 4), e = get(at + i + 4, 4); f && e > f && amd64_at(f))
+                    functions.push_back({f, e});
+        }
         uint32_t image_size = get(opt + 56, 4);
         // The exception directory holds x64 RUNTIME_FUNCTIONs (begin, end,
         // unwind info): their RVAs follow the map (dfshim.dll 1591).
@@ -327,27 +546,47 @@ struct PE {
                 if (auto v = get(at + i, 4))
                     put(at + i, 4, m.map(v));
         }
-        for (auto &s : sections) {
-            if (!(s.flags & 0x20000000U))
-                continue;
-            auto len = std::min<uint64_t>(s.size, get(s.header + 8, 4));
-            for (size_t p = s.off; len > 7 && p + 7 <= s.off + len; ++p) {
-                uint32_t rva = s.rva + uint32_t(p - s.off);
-                // REX.W reg/mem forms with a RIP-relative operand: lea, mov,
-                // cmp, test, arithmetic (dfshim.dll: "cmp rcx, [rip+disp32]").
-                const unsigned op = b[p + 1];
-                const bool rip_op = op == 0x8d || op == 0x8b || op == 0x89 || op == 0x3b || op == 0x39 ||
-                                    op == 0x03 || op == 0x2b || op == 0x33 || op == 0x0b || op == 0x23 ||
-                                    op == 0x85 || op == 0x87;
-                if (!amd64_at(rva) || (b[p] != 0x48 && b[p] != 0x4c) || !rip_op ||
-                    (b[p + 2] & 0xc7) != 0x05)
+        // Import slots (the IAT and each delay-load IAT) are left to the import
+        // transform: an operand addressing one keeps its displacement.
+        std::vector<std::pair<uint32_t, uint32_t>> iats;
+        if (uint32_t va = get(dirs + 96, 4), size = get(dirs + 100, 4); va && size)
+            iats.push_back({va, va + size});
+        if (uint32_t va = get(dirs + 104, 4), size = get(dirs + 108, 4); va && size) {
+            auto [d, n] = extent(va);
+            for (size_t i = 0; i + 32 <= std::min<size_t>(n, size); i += 32) {
+                uint32_t iat = get(d + i + 12, 4);
+                if (!get(d + i + 4, 4) || !iat)
+                    break;
+                auto [q, left] = extent(iat);
+                uint32_t slots = 0;
+                while ((slots + 1) * 8 <= left && slots < 65536 && get(q + slots * 8, 8))
+                    ++slots;
+                iats.push_back({iat, iat + slots * 8});
+            }
+        }
+        // Each function is decoded instruction by instruction; every RIP-relative
+        // operand follows the map, whatever the instruction and wherever its target
+        // lies in the image (uninitialized data included). Code outside the functions
+        // (leaf code without unwind data) is left alone.
+        for (auto [lo, hi] : functions) {
+            auto [at, avail] = extent(lo);
+            size_t end = at + std::min<size_t>(avail, hi - lo);
+            for (size_t p = at; p < end;) {
+                auto insn = x64_decode(b.data() + p, end - p);
+                if (!insn.length) {
+                    ++p;
                     continue;
-                int32_t old = std::bit_cast<int32_t>(uint32_t(get(p + 3, 4)));
-                uint32_t next = rva + 7, target = next + uint32_t(old);
-                if (target >= image_size || !extent(target).second)
-                    continue;
-                put(p + 3, 4, uint32_t(m.map(target) - m.map(next)));
-                p += 6;
+                }
+                if (insn.rip_disp) {
+                    uint32_t next = lo + uint32_t(p - at + insn.length);
+                    int32_t old = std::bit_cast<int32_t>(uint32_t(get(p + insn.rip_disp, 4)));
+                    uint32_t target = next + uint32_t(old);
+                    if (target < image_size && std::none_of(iats.begin(), iats.end(), [&](const auto &r) {
+                            return target >= r.first && target < r.second;
+                        }))
+                        put(p + insn.rip_disp, 4, uint32_t(m.map(target) - m.map(next)));
+                }
+                p += insn.length;
             }
         }
         for (auto &s : sections) {
