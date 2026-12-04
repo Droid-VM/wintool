@@ -967,9 +967,19 @@ bool read_service_membership(xmlNode *entry, CbsComponent &out) {
         services.insert(lower(s.name));
     for (const auto &g : out.service_groups)
         groups.emplace(lower(g.group), lower(g.service));
+    std::set<S> instances;
     for (auto inst = xmlNextElementSibling(id); inst; inst = xmlNextElementSibling(inst)) {
         if (!is(inst, asm3, "categoryInstance") || !xmlFirstElementChild(inst))
             return false;
+        // An identical repeated instance (User-Choice-Protection 8737 declares
+        // its UCPD service twice) defines the service once.
+        auto dumped = [&] {
+            std::unique_ptr<xmlBuffer, decltype(&xmlBufferFree)> buf(xmlBufferCreate(), xmlBufferFree);
+            need(buf && xmlNodeDump(buf.get(), inst->doc, inst, 0, 0) >= 0, "out of memory");
+            return S(reinterpret_cast<const char *>(xmlBufferContent(buf.get())), xmlBufferLength(buf.get()));
+        };
+        if (!instances.insert(dumped()).second)
+            continue;
         for (auto n = xmlFirstElementChild(inst); n; n = xmlNextElementSibling(n)) {
             if (parsed.services.size() + parsed.service_groups.size() >= 256 ||
                 !read_service_instance(id, inst, n, parsed))

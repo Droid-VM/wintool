@@ -1181,6 +1181,33 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                    !software.has_key("Microsoft\\Windows NT\\CurrentVersion\\Schedule\\TaskCache\\Tree" + t.uri);
         });
     }();
+    // A new service component (User-Choice-Protection 8737: the UCPD filter
+    // driver) with its service keys, its scheduled task and Setup's upgrade
+    // migration rules: the service installer, the registry projection and the
+    // task registration each write their part from the declaration.
+    const bool new_service_component = [&] {
+        if (!install || c.services.empty() ||
+            !std::ranges::all_of(c.inherited_xml,
+                                 [](const auto &x) { return x.first == "memberships" || x.first == "registryKeys"; }) ||
+            c.os_loader_group || c.inherited_directories || c.language_pack || !c.resource_aliases.empty() ||
+            c.mui_cache || !c.classic_counter_inis.empty() || !c.retained_counter_inis.empty() ||
+            !c.profile_actions.empty() || !c.retained_profile_keys.empty() || !c.firewall.rules.empty() ||
+            !c.firewall.authenticated_execute_url.empty() || deferred || c.self_category)
+            return false;
+        const auto &inventory = impl->state("COMPONENTS").edit;
+        if (inventory.has_key(active_component_families(inventory) + "\\" + c.assembly.family_name()))
+            return false;
+        const auto &software = impl->state("SOFTWARE").edit;
+        return std::ranges::all_of(c.tasks, [&](const auto &t) {
+            return t.cache.has_value() &&
+                   !software.has_key("Microsoft\\Windows NT\\CurrentVersion\\Schedule\\TaskCache\\Tree" + t.uri);
+        });
+    }();
+    if (new_service_component) {
+        auto &software = impl->state("SOFTWARE").edit;
+        for (const auto &t : c.tasks)
+            (void)write_task_registration(software, t);
+    }
     if (new_tasks_only && install) {
         auto &software = impl->state("SOFTWARE").edit;
         for (const auto &t : c.tasks)
@@ -1249,7 +1276,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         return !install || policy_only || aliases_only || directories_only || migration_only || firewall_only ||
                wow_shared_only || events_only;
     }();
-    if (!new_membership_only && !new_tasks_only && !nothing_to_inherit &&
+    if (!new_membership_only && !new_tasks_only && !new_service_component && !nothing_to_inherit &&
         (c.os_loader_group || c.inherited_migration || c.inherited_directories || c.language_pack ||
         !c.inherited_xml.empty() || !c.tasks.empty() || !c.resource_aliases.empty() ||
         c.mui_cache || !c.classic_counter_inis.empty() || !c.retained_counter_inis.empty() ||
@@ -4077,10 +4104,11 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                          "installed service ACL differs from its legacy declaration");
                     continue;
                 }
-                // SCM creates an on-demand kernel service as LocalSystem.
+                // SCM creates a kernel or file system driver service (on-demand, or
+                // automatic as UCPD 8737: O:SYG:SY on an online x64 26100 store) as LocalSystem.
                 // Only supply the creator's owner/group when both access
                 // lists are explicit; never borrow another service's ACL.
-                if (!existed && !old && svc.type == 1 && svc.start == 3 && !svc.tag &&
+                if (!existed && !old && (svc.type == 1 || svc.type == 2) && (svc.start == 2 || svc.start == 3) && !svc.tag &&
                     policy.starts_with("D:") && policy.find("S:") != S::npos &&
                     policy.find("O:") == S::npos && policy.find("G:") == S::npos)
                     policy = "O:SYG:SY" + policy;
