@@ -1399,6 +1399,29 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             c.firewall.rules.empty() && c.firewall.authenticated_execute_url.empty() && !deferred;
         if (wcm_only)
             impl->new_wcm_families.insert(c.identity);
+        // A new component whose only installer is its MOF (a language resource of
+        // a WMI provider: its MFL): the MOF projection compiles and registers it.
+        const bool mof_only =
+            install && !c.inherited_xml.empty() &&
+            std::ranges::all_of(c.inherited_xml,
+                                [&](const auto &x) {
+                                    return x.first == "mof" || (x.first == "memberships" && !c.category_groups.empty() &&
+                                                                !c.self_category && c.services.empty());
+                                }) &&
+            c.event_providers.empty() && !c.language_pack && c.resource_aliases.empty() && !c.os_loader_group &&
+            !c.inherited_directories && c.tasks.empty() && !c.mui_cache && c.classic_counter_inis.empty() &&
+            c.retained_counter_inis.empty() && c.profile_actions.empty() && c.retained_profile_keys.empty() &&
+            c.firewall.rules.empty() && c.firewall.authenticated_execute_url.empty() && !deferred;
+        // Its versioned category memberships (DNS-Server-WMIv2Provider.Resources in
+        // Computer Management) are groupings with no store binding of their own.
+        if (mof_only)
+            for (const auto &[name, arch] : c.category_groups) {
+                CsiIdentity category{name, "neutral", c.assembly.version, c.assembly.token, arch, {}, {}, {}};
+                need(!inventory.has_key(active_component_families(inventory) + "\\" + category.family_name()) &&
+                         !inventory.has_key("CanonicalData\\Deployments\\" + category.deployment_name()) &&
+                         !inventory.has_key("DerivedData\\Components\\" + category.store_name()),
+                     "category needs a separate store binding");
+            }
         // A new component whose only installer is its event publisher (MPTF-Events
         // 5074): the publisher is registered from its declaration below and checked
         // against the compiled template of its module, as a changed one is.
@@ -1410,7 +1433,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             c.profile_actions.empty() && c.retained_profile_keys.empty() && c.firewall.rules.empty() &&
             c.firewall.authenticated_execute_url.empty() && !deferred;
         return !install || policy_only || aliases_only || directories_only || migration_only || firewall_only ||
-               wow_shared_only || events_only || wcm_only;
+               wow_shared_only || events_only || wcm_only || mof_only;
     }();
     if (!new_membership_only && !new_tasks_only && !new_service_component && !nothing_to_inherit &&
         (c.os_loader_group || c.inherited_migration || c.inherited_directories || c.language_pack ||

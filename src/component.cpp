@@ -5419,6 +5419,16 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                 retain_memberships();
             };
             for (auto m = xmlFirstElementChild(f); m && understood; m = xmlNextElementSibling(m)) {
+                // A bare SingleInstanceFiles membership (DNS-Client-WMIv2Provider.Resources
+                // 8457 zh-CN) names no instance and installs nothing: the base COMPONENTS,
+                // SOFTWARE and SYSTEM hives carry no trace of it.
+                if (auto id = xmlFirstElementChild(m);
+                    is(m, asm3, "categoryMembership") && only_attrs(m, {}) && xmlChildElementCount(m) == 1 &&
+                    is(id, asm3, "id") && !xmlChildElementCount(id) &&
+                    only_attrs(id, {"name", "version", "publicKeyToken", "typeName"}) &&
+                    attr(id, "name") == "Microsoft.Windows.Categories" && attr(id, "version") == "1.0.0.0" &&
+                    attr(id, "publicKeyToken") == "365143bb27e7ac8b" && attr(id, "typeName") == "SingleInstanceFiles")
+                    continue;
                 auto service_count = out.services.size();
                 if (read_service_membership(m, out)) {
                     auto id = xmlFirstElementChild(m);
@@ -5495,7 +5505,10 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                      attr(ident, "name") == "Microsoft-Windows-TransactionManager-Extension-Host") &&
                     attr(ident, "version") == out.assembly.version &&
                     attr(ident, "buildType") == "release" && attr(ident, "language") == "neutral" &&
-                    (mui_category || out.assembly.language == "neutral") && !out.assembly.scope.empty() &&
+                    // A language resource may carry one too (DNS-Server-WMIv2Provider.Resources
+                    // 8457 zh-CN in Computer Management).
+                    (mui_category || inventory_category || out.assembly.language == "neutral") &&
+                    !out.assembly.scope.empty() &&
                     attr(ident, "publicKeyToken") == "31bf3856ad364e35" &&
                     attr(ident, "publicKeyToken") == out.assembly.token &&
                     (attr(ident, "processorArchitecture") == out.assembly.arch ||
