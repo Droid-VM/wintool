@@ -163,7 +163,8 @@ hive_node_h find(hive_h *h, const std::string &path, bool create = false) {
         if (!child) {
             if (!create)
                 return 0;
-            child = hivex_node_add_child(h, k, part.c_str());
+            // The index has no child of this name: skip hivex's sibling scan.
+            child = hivex_node_add_new_child(h, k, part.c_str());
             sys(child != 0, "create registry key");
             node_index(h).added(k, part, child);
         }

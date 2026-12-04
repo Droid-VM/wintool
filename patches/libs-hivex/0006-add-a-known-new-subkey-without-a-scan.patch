@@ -1,0 +1,55 @@
+--- a/include/hivex.h	2026-12-04 21:53:51.147301267 +0800
++++ b/include/hivex.h	2026-12-04 21:53:51.173301687 +0800
+@@ -152,6 +152,7 @@
+ extern int64_t hivex_value_qword (hive_h *h, hive_value_h val);
+ extern int hivex_commit (hive_h *h, const char *filename, int flags);
+ extern hive_node_h hivex_node_add_child (hive_h *h, hive_node_h parent, const char *name);
++extern hive_node_h hivex_node_add_new_child (hive_h *h, hive_node_h parent, const char *name);
+ extern int hivex_node_delete_child (hive_h *h, hive_node_h node);
+ extern int hivex_node_set_values (hive_h *h, hive_node_h node, size_t nr_values, const hive_set_value *values, int flags);
+ extern int hivex_node_set_value (hive_h *h, hive_node_h node, const hive_set_value *val, int flags);
+--- a/lib/write.c	2026-12-04 21:53:51.144301219 +0800
++++ b/lib/write.c	2026-12-04 21:53:51.165309440 +0800
+@@ -617,8 +617,8 @@
+   return 0;
+ }
+ 
+-hive_node_h
+-hivex_node_add_child (hive_h *h, hive_node_h parent, const char *name)
++static hive_node_h
++add_child (hive_h *h, hive_node_h parent, const char *name, int check)
+ {
+   CHECK_WRITABLE (0);
+ 
+@@ -632,7 +632,7 @@
+     return 0;
+   }
+ 
+-  if (hivex_node_get_child (h, parent, name) != 0) {
++  if (check && hivex_node_get_child (h, parent, name) != 0) {
+     SET_ERRNO (EEXIST, "a child with that name exists already");
+     return 0;
+   }
+@@ -770,6 +770,22 @@
+   return nkoffset;
+ }
+ 
++hive_node_h
++hivex_node_add_child (hive_h *h, hive_node_h parent, const char *name)
++{
++  return add_child (h, parent, name, 1);
++}
++
++/* As hivex_node_add_child, for a caller that already knows no child of that
++ * name exists: the duplicate check decodes every sibling name, which dominates
++ * adding keys under nodes with tens of thousands of subkeys.
++ */
++hive_node_h
++hivex_node_add_new_child (hive_h *h, hive_node_h parent, const char *name)
++{
++  return add_child (h, parent, name, 0);
++}
++
+ /* Decrement the refcount of an sk-record, and if it reaches zero,
+  * unlink it from the chain and delete it.
+  */
