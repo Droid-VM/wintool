@@ -1236,8 +1236,18 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             c.classic_counter_inis.empty() && c.retained_counter_inis.empty() && c.profile_actions.empty() &&
             c.retained_profile_keys.empty() && c.firewall.rules.empty() &&
             c.firewall.authenticated_execute_url.empty() && !deferred;
+        // A new component whose only installer is its event publisher (MPTF-Events
+        // 5074): the publisher is registered from its declaration below and checked
+        // against the compiled template of its module, as a changed one is.
+        const bool events_only =
+            install && !c.event_providers.empty() && !c.inherited_xml.empty() &&
+            std::ranges::all_of(c.inherited_xml, [](const auto &x) { return x.first == "instrumentation"; }) &&
+            !c.language_pack && c.resource_aliases.empty() && !c.os_loader_group && !c.inherited_directories &&
+            c.tasks.empty() && !c.mui_cache && c.classic_counter_inis.empty() && c.retained_counter_inis.empty() &&
+            c.profile_actions.empty() && c.retained_profile_keys.empty() && c.firewall.rules.empty() &&
+            c.firewall.authenticated_execute_url.empty() && !deferred;
         return !install || policy_only || aliases_only || directories_only || migration_only || firewall_only ||
-               wow_shared_only;
+               wow_shared_only || events_only;
     }();
     if (!new_membership_only && !new_tasks_only && !nothing_to_inherit &&
         (c.os_loader_group || c.inherited_migration || c.inherited_directories || c.language_pack ||
@@ -1260,7 +1270,12 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             add(c.inherited_migration.has_value(), "migration");
             add(c.inherited_directories.has_value(), "directories");
             add(c.language_pack.has_value(), "language pack");
-            add(!c.inherited_xml.empty(), "xml");
+            if (!c.inherited_xml.empty()) {
+                S sections;
+                for (const auto &[name, _] : c.inherited_xml)
+                    sections += (sections.empty() ? "" : " ") + name;
+                add(true, ("xml: " + sections).c_str());
+            }
             add(!c.tasks.empty(), "tasks");
             add(!c.resource_aliases.empty(), "resource aliases");
             add(bool(c.mui_cache), "mui cache");
@@ -2488,8 +2503,34 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         auto &sw = impl->state("SOFTWARE").edit;
         if (install) {
             auto it = impl->previous_winners.find(c.identity);
-            need(it != impl->previous_winners.end(),
-                 "new performance provider requires counter range allocation");
+            auto register_strings = [&](const PerfProvider &p) {
+                const S leaf = folded(p.module.substr(p.module.rfind('\\') + 1));
+                // A provider may name another component's module (vidperf: vid.dll;
+                // HvHostSvcStats: HvHostSvc.dll). Its English strings are checked when a
+                // native package of this transaction writes it, else in the installed copy.
+                const bool owned = c.files.contains(leaf);
+                need(!leaf.empty() && (owned || leaf.find_first_of("\\/") == S::npos), "invalid Perflib resource module");
+                auto &texts = impl->pending_perf_texts[{owned ? c.identity : S("*"), leaf}];
+                for (const auto &[id, text] : p.resource_texts) {
+                    auto [i, added] = texts.emplace(id, text);
+                    need(added || i->second == text, "contradictory performance string ID");
+                }
+                if (owned)
+                    localized_modules(
+                        leaf,
+                        [&](const Bytes &image, uint32_t lcid) {
+                            verify_perf_strings(image, lcid, p.resource_texts, lcid == 1033);
+                        },
+                        leaf.ends_with(".sys"));
+            };
+            if (it == impl->previous_winners.end()) {
+                // A new component's providers (MPTF-Events 5074): each set gets a
+                // range after Last Counter, as for a changed provider.
+                for (const auto &p : c.performance) {
+                    register_strings(p);
+                    impl->perf_expansions.push_back({PerfProvider{}, p});
+                }
+            } else {
             auto old = c.assembly;
             old.version = it->second;
             auto stem = old.store_name();
@@ -2530,6 +2571,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                         },
                         leaf.ends_with(".sys"));
                 impl->perf_expansions.push_back({*prior, p});
+            }
             }
         } else
             for (const auto &p : c.performance)

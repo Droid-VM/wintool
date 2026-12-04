@@ -466,8 +466,17 @@ void register_perf_expansions(HiveEdit &sw, const HiveEdit &sys, const S &cs,
     uint64_t last = limit;
     for (const auto &change : changes) {
         const auto &p = change.after;
-        check_perf_expansion(change.before, p);
-        verify_perf_provider(sw, change.before, true);
+        const bool fresh = change.before.guid.empty();
+        if (fresh) {
+            // A new provider (MPTF-Counters 5074) gets its sets' ranges the same
+            // way, after the provider key itself is created.
+            need(!p.sets.empty() && p.sets.size() <= 512 && p.exact_texts && !p.resource_texts.empty() &&
+                     !sw.has_key(providers + "\\" + p.guid),
+                 "new performance provider already registered");
+        } else {
+            check_perf_expansion(change.before, p);
+            verify_perf_provider(sw, change.before, true);
+        }
         need(planned.insert(p.guid).second, "duplicate provider expansion in transaction");
         for (size_t i = 0; i < p.sets.size(); ++i) {
             const auto &s = p.sets[i];
@@ -481,6 +490,19 @@ void register_perf_expansions(HiveEdit &sw, const HiveEdit &sys, const S &cs,
     uint32_t cursor = limit;
     for (const auto &change : changes) {
         const S key = providers + "\\" + change.after.guid;
+        if (change.before.guid.empty()) {
+            // As an online x64 26100 store registers MPTF-Counters: the module,
+            // InstallType 1, the provider type and its name.
+            const auto &p = change.after;
+            sw.ensure(key);
+            need(same_file_security(sw.security(providers + "\\" + entries.front()), sw.security(key)),
+                 "new performance provider failed to inherit the provider security");
+            sw.set(key, "ApplicationIdentity", {2, reg_string(p.module).bytes});
+            sw.set(key, "InstallType", reg_dword(1));
+            sw.set(key, "ProviderType", reg_dword(p.user_mode ? 0 : 1));
+            if (!p.name.empty())
+                sw.set(key, "ProviderName", reg_string(p.name));
+        }
         for (size_t i = 0; i < change.after.sets.size(); ++i) {
             const auto &s = change.after.sets[i];
             auto path = key + "\\" + s.guid;

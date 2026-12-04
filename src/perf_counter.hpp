@@ -17,7 +17,7 @@ struct PerfProvider {
     std::map<uint32_t, std::string> resource_texts;
 };
 struct PerfExpansion {
-    PerfProvider before, after;
+    PerfProvider before, after; // before.guid is empty for a provider new to the image
 };
 bool read_perf_providers(xmlNode *counters, std::vector<PerfProvider> &out);
 void verify_perf_provider(const HiveEdit &software, const PerfProvider &provider, bool live);
