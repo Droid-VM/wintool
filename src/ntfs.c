@@ -180,9 +180,43 @@ int wt_format_ntfs(void) {
 /* CBS identities are normalized independently of the spelling stored in NTFS.
  * Resolve both existing files and new hardlinks with the volume's own upcase
  * table. Keep the WIM extraction mount separate so its namespace is unchanged. */
+/* Every mount reads the same $UpCase; its lowercase table (128 KiB, rebuilt by
+ * ntfs_set_ignore_case on each mount) is built once and copied while $UpCase
+ * stays byte-identical. */
+static ntfschar *wt_locase, *wt_locase_upcase;
+static u32 wt_locase_len;
+static int wt_set_ignore_case(ntfs_volume *v) {
+    if (!v->upcase)
+        return ntfs_set_ignore_case(v);
+    size_t bytes = (size_t)v->upcase_len * sizeof(ntfschar);
+    if (!wt_locase || wt_locase_len != v->upcase_len || memcmp(wt_locase_upcase, v->upcase, bytes)) {
+        if (ntfs_set_ignore_case(v))
+            return -1;
+        ntfschar *lc = malloc(bytes), *uc = malloc(bytes);
+        if (lc && uc) {
+            memcpy(lc, v->locase, bytes);
+            memcpy(uc, v->upcase, bytes);
+            free(wt_locase);
+            free(wt_locase_upcase);
+            wt_locase = lc;
+            wt_locase_upcase = uc;
+            wt_locase_len = v->upcase_len;
+        } else {
+            free(lc);
+            free(uc);
+        }
+        return 0;
+    }
+    v->locase = malloc(bytes); /* ntfs_umount frees it with free() */
+    if (!v->locase)
+        return -1;
+    memcpy(v->locase, wt_locase, bytes);
+    NVolClearCaseSensitive(v);
+    return 0;
+}
 static ntfs_volume *wt_mount_windows(void) {
     ntfs_volume *v = wt_mount_target();
-    if (v && ntfs_set_ignore_case(v)) {
+    if (v && wt_set_ignore_case(v)) {
         int saved = errno ? errno : EIO;
         ntfs_umount(v, FALSE);
         errno = saved;

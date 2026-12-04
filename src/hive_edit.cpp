@@ -87,6 +87,14 @@ class NodeIndex {
         auto hit = map.find(fold(name));
         return hit == map.end() ? 0 : hit->second;
     }
+    // A deleted key: its parent forgets it, and every node of its subtree forgets
+    // its own children (hivex may reuse their cells).
+    void removed(hive_node_h parent, hive_node_h node, const std::vector<hive_node_h> &subtree) {
+        if (auto it = kids.find(parent); it != kids.end())
+            std::erase_if(it->second, [&](const auto &e) { return e.second == node; });
+        for (auto n : subtree)
+            kids.erase(n);
+    }
     void added(hive_node_h parent, const std::string &name, hive_node_h node) {
         if (auto it = kids.find(parent); it != kids.end())
             it->second.try_emplace(fold(name), node);
@@ -101,6 +109,25 @@ NodeIndex &node_index(hive_h *h) {
 }
 void forget_index(hive_h *h) {
     node_indexes().erase(h);
+}
+// Delete a key and its subtree, keeping the rest of the lookup index.
+void delete_key(hive_h *h, hive_node_h k, const char *what) {
+    need(k != 0, "missing registry key");
+    errno = 0;
+    auto parent = hivex_node_parent(h, k);
+    sys(parent != 0, "read registry parent");
+    std::vector<hive_node_h> subtree, todo{k};
+    while (!todo.empty()) {
+        auto n = todo.back();
+        todo.pop_back();
+        subtree.push_back(n);
+        std::unique_ptr<hive_node_h, decltype(&free)> list(hivex_node_children(h, n), free);
+        sys(bool(list), "list registry subkeys");
+        for (auto p = list.get(); *p; ++p)
+            todo.push_back(*p);
+    }
+    sys(hivex_node_delete_child(h, k) == 0, what);
+    node_index(h).removed(parent, k, subtree);
 }
 void close_hive(hive_h *h) {
     forget_index(h);
@@ -397,8 +424,7 @@ void HiveEdit::retire_publisher_leaf(const std::string &guid,
     for (const auto &[name, value] : expected)
         need(read(path, name) == value, "existing publisher differs from its signed registration");
     auto h = impl->h.get();
-    sys(hivex_node_delete_child(h, find(h, path)) == 0, "retire previous generated event publisher");
-    forget_index(h);
+    delete_key(h, find(h, path), "retire previous generated event publisher");
     impl->removed.insert(path);
     ++impl->changes;
 }
@@ -419,8 +445,7 @@ void HiveEdit::retire_channel_references(const std::string &guid) {
                  "refusing to retire nonstandard WINEVT channel references");
     }
     auto h = impl->h.get();
-    sys(hivex_node_delete_child(h, find(h, path)) == 0, "retire WINEVT channel references");
-    forget_index(h);
+    delete_key(h, find(h, path), "retire WINEVT channel references");
     // The caller rewrites the table at once: it is replaced, not retired.
     ++impl->changes;
 }
@@ -429,8 +454,7 @@ void HiveEdit::retire_schema_key(const std::string &path) {
              children(path).empty(),
          "refusing to retire a nonleaf or foreign WCM schema key");
     auto h = impl->h.get();
-    sys(hivex_node_delete_child(h, find(h, path)) == 0, "retire WCM schema key");
-    forget_index(h);
+    delete_key(h, find(h, path), "retire WCM schema key");
     impl->removed.insert(path);
     ++impl->changes;
 }
@@ -448,8 +472,7 @@ void HiveEdit::retire_event_channel(const std::string &name, const std::string &
     need(owning && owning->type == 1 && folded(reg_text(*owning)) == folded(owner),
          "refusing to retire another publisher's WINEVT channel");
     auto h = impl->h.get();
-    sys(hivex_node_delete_child(h, find(h, path)) == 0, "retire WINEVT channel");
-    forget_index(h);
+    delete_key(h, find(h, path), "retire WINEVT channel");
     impl->removed.insert(path);
     ++impl->changes;
 }
@@ -470,8 +493,7 @@ void HiveEdit::retire_service_triggers(const std::string &path) {
         }
     }
     auto h = impl->h.get();
-    sys(hivex_node_delete_child(h, find(h, path)) == 0, "retire service trigger table");
-    forget_index(h);
+    delete_key(h, find(h, path), "retire service trigger table");
     // The caller rewrites the table at once: it is replaced, not retired.
     ++impl->changes;
 }
@@ -486,8 +508,7 @@ void HiveEdit::retire_versioned_key(const std::string &path, const std::set<std:
     }
     need(present == names, "superseded key differs from its signed registration");
     auto h = impl->h.get();
-    sys(hivex_node_delete_child(h, find(h, path)) == 0, "retire superseded versioned key");
-    forget_index(h);
+    delete_key(h, find(h, path), "retire superseded versioned key");
     impl->removed.insert(path);
     ++impl->changes;
 }
@@ -509,8 +530,7 @@ void HiveEdit::retire_driver_package(const std::string &repo) {
     need(text == repo.substr(0, pos + 4),
          "superseded driver package belongs to another INF");
     auto h = impl->h.get();
-    sys(hivex_node_delete_child(h, find(h, path)) == 0, "retire superseded driver package");
-    forget_index(h);
+    delete_key(h, find(h, path), "retire superseded driver package");
     impl->removed.insert(path);
     ++impl->changes;
 }
@@ -541,8 +561,7 @@ bool HiveEdit::retire_value(const std::string &path, const std::string &name, bo
         return false;
     if (!keep_empty_key && keep.empty() && hivex_node_nr_children(h, k) == 0 &&
         path.find('\\') != std::string::npos) {
-        sys(hivex_node_delete_child(h, k) == 0, "retire unowned PnP resource key");
-        forget_index(h);
+        delete_key(h, k, "retire unowned PnP resource key");
         // An emptied key is removed as a side effect, not retired: a later write
         // in the same transaction may create it again (UserExperience-Desktop 9457:
         // TargetingInfo, DynamicInstalled, OSClient.sxs.arm64).
