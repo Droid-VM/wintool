@@ -274,8 +274,8 @@ void update_disabled_firewall_rules(HiveEdit &sys, const S &control, const Firew
         throw std::runtime_error("changed HTTP reservation");
     for (const auto &[id, encoded] : prior.rules) {
         auto now = updated.rules.find(id);
-        if (now == updated.rules.end() ? encoded.find("|Active=FALSE|") == S::npos : now->second != encoded)
-            throw std::runtime_error("enabled firewall rule removed, or a rule changed, from its signed predecessor: " + id);
+        if (now != updated.rules.end() && now->second != encoded)
+            throw std::runtime_error("firewall rule changed from its signed predecessor: " + id);
     }
     verify_firewall_registration(sys, control, prior);
     const S defaults = control + "\\Services\\SharedAccess\\Defaults\\FirewallPolicy\\FirewallRules";
@@ -284,9 +284,12 @@ void update_disabled_firewall_rules(HiveEdit &sys, const S &control, const Firew
             throw std::runtime_error("default firewall policy differs from signed declaration: " + id);
     const S policy = control + "\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\FirewallRules";
     // A disabled rule the update drops (RemoteDesktop 7705: RemoteDesktop-In-TCP-WS)
-    // goes from both copies.
+    // goes from both copies. An enabled one stays in both: WLANSvc 9974 for x64
+    // drops its ASP-CP and WiFiDirect-KM-Driver rules, and an online x64 26100
+    // store at 9974 keeps all six, active, in the policy and its defaults (and has
+    // no RemoteDesktop-In-TCP-WS).
     for (const auto &[id, encoded] : prior.rules)
-        if (!updated.rules.contains(id))
+        if (!updated.rules.contains(id) && encoded.find("|Active=FALSE|") != S::npos)
             for (const auto &key : {policy, defaults})
                 if (!sys.retire_value(key, prior.names.at(id), true))
                     throw std::runtime_error("removed firewall rule is not registered: " + id);

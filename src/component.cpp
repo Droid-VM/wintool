@@ -3070,6 +3070,20 @@ bool only_unreferenced_strings_added(std::span<const uint8_t> previous, std::spa
     return alias_hash(unique(a, asm3, "localization"), old) ==
            alias_hash(unique(b, asm3, "localization"), updated.assembly);
 }
+// The message table of the instrumentation is unchanged (WLANSvc 9444 adds a
+// provider and a channel and rewords an event string, but keeps every message).
+bool same_event_message_table(std::span<const uint8_t> previous, std::span<const uint8_t> manifest,
+                              const CsiIdentity &old, const CbsComponent &updated) {
+    constexpr auto evt = "http://schemas.microsoft.com/win/2004/08/events";
+    auto before = document(previous, true), after = document(manifest, true);
+    auto table = [&](xmlNode *root) {
+        auto inst = unique(root, asm3, "instrumentation", false);
+        auto events = inst ? unique(inst, evt, "events", false) : nullptr;
+        return events ? unique(events, evt, "messageTable", false) : nullptr;
+    };
+    auto a = table(xmlDocGetRootElement(before.get())), b = table(xmlDocGetRootElement(after.get()));
+    return a && b && alias_hash(a, old) == alias_hash(b, updated.assembly);
+}
 std::map<uint32_t, S> added_event_messages(std::span<const uint8_t> previous,
                                            std::span<const uint8_t> manifest, const CsiIdentity &old,
                                            const CbsComponent &updated) {

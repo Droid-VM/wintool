@@ -2192,7 +2192,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 // after its predecessor's compilation is checked against the same
                 // model (Shell-Setup 9278 drops WindowsSpotlightDefaultContent).
                 impl->recompiled_wcm.insert(c.identity);
-            } else if (install && !c.event_providers.empty() && !c.event_message_table &&
+            } else if (install && !c.event_providers.empty() &&
+                       (!c.event_message_table || same_event_message_table(xml, current, old, c)) &&
                        std::find(differences.begin(), differences.end(), "instrumentation") != differences.end() &&
                        std::all_of(differences.begin(), differences.end(),
                                    [](const S &n) { return n == "instrumentation" || n == "localization"; }) &&
