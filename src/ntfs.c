@@ -1061,6 +1061,29 @@ int wt_replace_wmi(const char *leaf, const void *before, size_t old_size, const 
     snprintf(path, sizeof path, "/Windows/System32/wbem/Repository/%s", leaf);
     return wt_replace_checked_file(path, before, old_size, after, new_size);
 }
+// A machine-wide Start Menu shortcut or its folder's desktop.ini, below
+// ProgramData\Microsoft\Windows\Start Menu\Programs (no "." or ".." segments).
+int wt_replace_start_menu(const char *relative, const void *before, size_t old_size, const void *after,
+                          size_t new_size) {
+    static const char root[] = "/ProgramData/Microsoft/Windows/Start Menu/Programs/";
+    if (wt_readonly() || !relative || !before || !after || !old_size || !new_size || old_size > (1U << 20) ||
+        new_size > (1U << 20) || strlen(relative) > 512 || relative[0] == '/' || strstr(relative, "//") ||
+        strstr(relative, "\\") || !strcmp(relative, ".") || !strncmp(relative, "./", 2) ||
+        !strncmp(relative, "../", 3) || strstr(relative, "/./") || strstr(relative, "/../")) {
+        errno = EINVAL;
+        return -1;
+    }
+    const char *leaf = strrchr(relative, '/');
+    leaf = leaf ? leaf + 1 : relative;
+    size_t n = strlen(leaf);
+    if (!(n > 4 && !strcasecmp(leaf + n - 4, ".lnk")) && strcasecmp(leaf, "desktop.ini")) {
+        errno = EINVAL;
+        return -1;
+    }
+    char path[600];
+    snprintf(path, sizeof path, "%s%s", root, relative);
+    return wt_replace_checked_file(path, before, old_size, after, new_size);
+}
 int wt_replace_sysprep(const char *stage,const void *before, size_t old_size, const void *after, size_t new_size) {
     if (wt_readonly() || !stage || !before || !after || !old_size || !new_size || old_size > 4U << 20 ||
         new_size > 4U << 20) {

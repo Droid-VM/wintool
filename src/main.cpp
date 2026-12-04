@@ -1680,6 +1680,14 @@ void ServicingDisk::replace_wmi_file(const std::string &leaf, std::span<const ui
     if (!std::ranges::equal(read("/Windows/System32/wbem/Repository/" + leaf, 256U << 20), after))
         throw std::runtime_error("WMI repository readback mismatch: " + leaf);
 }
+void ServicingDisk::replace_start_menu(const std::string &relative, std::span<const uint8_t> before,
+                                       std::span<const uint8_t> after) {
+    TargetScope scope(impl->layout, false);
+    if (wt_replace_start_menu(relative.c_str(), before.data(), before.size(), after.data(), after.size()))
+        throw std::system_error(errno, std::generic_category(), "update Start Menu file " + relative);
+    if (!std::ranges::equal(read("/ProgramData/Microsoft/Windows/Start Menu/Programs/" + relative, 1U << 20), after))
+        throw std::runtime_error("Start Menu file readback mismatch: " + relative);
+}
 void ServicingDisk::replace_sysprep(const std::string &stage,std::span<const uint8_t> before, std::span<const uint8_t> after) {
     TargetScope scope(impl->layout, false);
     if (wt_replace_sysprep(stage.c_str(),before.data(), before.size(), after.data(), after.size()))

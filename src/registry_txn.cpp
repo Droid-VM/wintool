@@ -317,6 +317,129 @@ void append_service_names(HiveEdit &sw, const S &key, const S &group, const std:
 void append_svchost_members(HiveEdit &sw, const S &group, const std::vector<S> &services) {
     append_service_names(sw, "Microsoft\\Windows NT\\CurrentVersion\\Svchost", group, services);
 }
+// A Start Menu shortcut whose declared resource strings changed (ODBC
+// Administrator 7019 for WOW64: %systemroot%\system32\odbcint.dll instead of
+// $(runtime.system32)). The link is a file of the component, delivered with the
+// update; the installed one must carry the old declaration's strings (no ID list,
+// no link info). The folder's desktop.ini names the shortcut "@<path>,-<id>" from
+// its displayResource "<path>,<id>", written as declared: an online x64 26100
+// store has "@%systemroot%\system32\odbcint.dll,-1693" after 7019.
+void update_start_menu_shortcut(ServicingDisk &disk, const ShortcutChange &ch) {
+    auto get = [](const std::map<S, S> &m, const char *k) {
+        auto it = m.find(k);
+        return it == m.end() ? S() : it->second;
+    };
+    const S dir = get(ch.after, "destinationPath"), name = get(ch.after, "destinationName");
+    const S prefix = "$(runtime.startmenu)\\programs";
+    need(folded(dir).starts_with(prefix) && dir == get(ch.before, "destinationPath") &&
+             name == get(ch.before, "destinationName") && folded(name).ends_with(".lnk") &&
+             name.find_first_of("\\/") == S::npos,
+         "unsupported Start Menu shortcut location");
+    S folder = dir.substr(prefix.size());
+    std::replace(folder.begin(), folder.end(), '\\', '/');
+    while (folder.starts_with("/"))
+        folder.erase(0, 1);
+    const S base = "/ProgramData/Microsoft/Windows/Start Menu/Programs/";
+    const S rel = folder.empty() ? name : folder + "/" + name;
+    const auto lnk = disk.read(base + rel, 1U << 20);
+    auto u32 = [&](size_t p) {
+        need(p + 4 <= lnk.size(), "truncated shell link");
+        return uint32_t(lnk[p]) | uint32_t(lnk[p + 1]) << 8 | uint32_t(lnk[p + 2]) << 16 | uint32_t(lnk[p + 3]) << 24;
+    };
+    static const uint8_t clsid[16] = {0x01, 0x14, 0x02, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46};
+    const uint32_t flags = u32(20);
+    need(u32(0) == 0x4c && std::equal(clsid, clsid + 16, lnk.begin() + 4) && !(flags & 3) && (flags & 0x80) &&
+             (flags & 0x4) && (flags & 0x40),
+         "unsupported shell link layout");
+    // StringData: NAME, RELATIVE_PATH, WORKING_DIR, ARGUMENTS, ICON_LOCATION.
+    size_t at = 76;
+    std::map<uint32_t, S> text;
+    for (uint32_t bit : {0x4U, 0x8U, 0x10U, 0x20U, 0x40U}) {
+        if (!(flags & bit))
+            continue;
+        need(at + 2 <= lnk.size(), "truncated shell link string");
+        size_t n = lnk[at] | size_t(lnk[at + 1]) << 8;
+        need(at + 2 + 2 * n <= lnk.size(), "truncated shell link string");
+        S s;
+        for (size_t i = 0; i < n; ++i) {
+            uint16_t c = lnk[at + 2 + 2 * i] | uint16_t(lnk[at + 3 + 2 * i]) << 8;
+            need(c >= 0x20 && c < 0x7f, "unsupported shell link text");
+            s += char(c);
+        }
+        text[bit] = s;
+        at += 2 + 2 * n;
+    }
+    // The installed strings follow the old declaration, with $(runtime.system32)
+    // written as the link's working directory.
+    need(get(ch.before, "workingDirectory") == "$(runtime.system32)" &&
+             get(ch.after, "workingDirectory") == "$(runtime.system32)" && text.contains(0x10),
+         "unsupported shortcut working directory");
+    const S sys = text[0x10];
+    auto expand = [&](S v) {
+        for (size_t p; (p = folded(v).find("$(runtime.system32)")) != S::npos;)
+            v.replace(p, 19, sys);
+        return v;
+    };
+    auto icon = [&](const S &v, S &path) {
+        auto comma = v.rfind(',');
+        need(comma != S::npos && comma + 1 < v.size(), "unsupported shortcut icon location");
+        path = v.substr(0, comma);
+        return std::stoi(v.substr(comma + 1));
+    };
+    S old_icon, new_icon;
+    const int old_index = icon(get(ch.before, "iconPath"), old_icon), new_index = icon(get(ch.after, "iconPath"), new_icon);
+    need(text[0x4] == expand(get(ch.before, "description")) && text[0x40] == expand(old_icon) &&
+             int32_t(u32(56)) == old_index && new_index == old_index,
+         ("installed shortcut differs from its signed declaration: " + rel).c_str());
+    // The link itself is a file of the component, delivered in the update and
+    // projected with its other files (hard-linked into the Start Menu).
+    // desktop.ini: "<name>=@<path>,-<id>" from displayResource "<path>,<id>".
+    const S old_display = get(ch.before, "displayResource"), new_display = get(ch.after, "displayResource");
+    if (old_display == new_display)
+        return;
+    const S ini_rel = folder.empty() ? S("desktop.ini") : folder + "/desktop.ini";
+    const auto ini = disk.read(base + ini_rel, 1U << 20);
+    need(ini.size() >= 2 && ini[0] == 0xff && ini[1] == 0xfe && ini.size() % 2 == 0, "unsupported desktop.ini encoding");
+    S body;
+    for (size_t i = 2; i < ini.size(); i += 2) {
+        need(!ini[i + 1] && ini[i], "unsupported desktop.ini text");
+        body += char(ini[i]);
+    }
+    auto localized = [&](const S &display) {
+        S path;
+        int id = icon(display, path);
+        need(id > 0, "unsupported shortcut display resource");
+        return "@" + path + ",-" + std::to_string(id);
+    };
+    S old_path;
+    const int old_id = icon(old_display, old_path);
+    const S key = folded(name) + "=";
+    size_t found = S::npos, count = 0;
+    for (size_t p = 0; p < body.size();) {
+        auto end = body.find("\r\n", p);
+        auto line = body.substr(p, end == S::npos ? S::npos : end - p);
+        if (folded(line).starts_with(key)) {
+            found = p;
+            ++count;
+        }
+        if (end == S::npos)
+            break;
+        p = end + 2;
+    }
+    need(count == 1, "shortcut is not named once in its desktop.ini");
+    auto end = body.find("\r\n", found);
+    auto value = body.substr(found + key.size(), (end == S::npos ? body.size() : end) - found - key.size());
+    auto leaf = old_path.substr(old_path.rfind('\\') + 1);
+    need(value.starts_with("@") && folded(value).ends_with(folded("\\" + leaf + ",-" + std::to_string(old_id))),
+         ("desktop.ini entry differs from its signed declaration: " + name).c_str());
+    body.replace(found + key.size(), value.size(), localized(new_display));
+    Bytes out{0xff, 0xfe};
+    for (char c : body) {
+        out.push_back(uint8_t(c));
+        out.push_back(0);
+    }
+    disk.replace_start_menu(ini_rel, ini, out);
+}
 // Drop a moved service from its previous svchost group's list.
 void remove_svchost_member(HiveEdit &sw, const S &group, const S &service) {
     const S key = "Microsoft\\Windows NT\\CurrentVersion\\Svchost";
@@ -2161,6 +2284,12 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             // the new group and its image path, and the old group loses the name (an
             // online x64 26100 store at 9974 lists WinHttpAutoProxySvc only under
             // LocalServiceHttp and PrintScanBrokerService only under its own group).
+            if (install && std::ranges::find(differences, S("memberships")) != differences.end())
+                if (auto links = memberships_shortcut_changes(xml, old, current, c.assembly); !links.empty()) {
+                    for (const auto &ch : links)
+                        update_start_menu_shortcut(impl->disk, ch);
+                    std::erase(differences, S("memberships"));
+                }
             if (install && std::ranges::find(differences, S("memberships")) != differences.end())
                 if (auto moves = memberships_move_service_groups(xml, old, current, c.assembly); !moves.empty()) {
                     impl->service_group_moves[c.identity] = std::move(moves);

@@ -2892,6 +2892,64 @@ std::vector<ServiceGroupMove> memberships_move_service_groups(std::span<const ui
         xmlFreeNode(n);
     return moves;
 }
+// The memberships differ only in the resource strings of Explorer shortcuts:
+// description, displayResource and iconPath (ODBC Administrator 7019 for WOW64
+// names %systemroot%\system32\odbcint.dll instead of $(runtime.system32)). Each
+// changed shortcut is returned with its old and new attributes; empty when
+// anything else differs or a new string still needs runtime expansion.
+std::vector<ShortcutChange> memberships_shortcut_changes(std::span<const uint8_t> previous, const CsiIdentity &old,
+                                                         std::span<const uint8_t> manifest,
+                                                         const CsiIdentity &next) {
+    auto a = document(previous, true), b = document(manifest, true);
+    using Links = std::map<S, std::map<S, S>>;
+    static const std::set<S> strings{"description", "displayResource", "iconPath"};
+    auto collect = [](xmlNode *root, Links &out) {
+        for (auto m = xmlFirstElementChild(root); m; m = xmlNextElementSibling(m)) {
+            if (!is(m, asm3, "memberships"))
+                continue;
+            for (auto cm = xmlFirstElementChild(m); cm; cm = xmlNextElementSibling(cm)) {
+                auto id = xmlFirstElementChild(cm);
+                if (!is(id, asm3, "id") || attr(id, "name") != "Microsoft.Windows.Categories.Explorer" ||
+                    attr(id, "typeName") != "Shortcut")
+                    continue;
+                for (auto in = xmlNextElementSibling(id); in; in = xmlNextElementSibling(in))
+                    for (auto link = xmlFirstElementChild(in); link; link = xmlNextElementSibling(link)) {
+                        if (!is(link, asm3, "shortCut"))
+                            return false;
+                        std::map<S, S> attrs;
+                        for (auto p = link->properties; p; p = p->next)
+                            attrs[reinterpret_cast<const char *>(p->name)] = attr(link, reinterpret_cast<const char *>(p->name));
+                        auto key = lower(attrs["destinationPath"]) + "\\" + lower(attrs["destinationName"]);
+                        if (!out.emplace(key, attrs).second)
+                            return false;
+                        for (const auto &s : strings)
+                            if (xmlHasProp(link, BAD_CAST s.c_str()))
+                                xmlUnsetProp(link, BAD_CAST s.c_str());
+                    }
+            }
+        }
+        return true;
+    };
+    auto x = xmlDocGetRootElement(a.get()), y = xmlDocGetRootElement(b.get());
+    Links before, after;
+    std::vector<ShortcutChange> changes;
+    if (!collect(x, before) || !collect(y, after) || before.size() != after.size() ||
+        installer_groups_hash(x, "memberships", old) != installer_groups_hash(y, "memberships", next))
+        return changes;
+    for (const auto &[key, was] : before) {
+        auto now = after.find(key);
+        if (now == after.end())
+            return {};
+        if (was == now->second)
+            continue;
+        for (const auto &[name, value] : now->second)
+            if (strings.contains(name) && was.contains(name) && was.at(name) != value &&
+                value.find("$(") != S::npos)
+                return {};
+        changes.push_back({was, now->second});
+    }
+    return changes;
+}
 bool memberships_only_add_services(std::span<const uint8_t> previous, const CsiIdentity &old,
                                    std::span<const uint8_t> manifest, const CsiIdentity &next,
                                    bool with_service_settings) {

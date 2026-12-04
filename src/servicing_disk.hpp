@@ -127,6 +127,9 @@ class ServicingDisk {
     // Rewrite one native WMI repository file (checked against `before`, read back).
     void replace_wmi_file(const std::string &leaf, std::span<const uint8_t> before,
                           std::span<const uint8_t> after);
+    // Rewrite a machine Start Menu shortcut or desktop.ini below Start Menu\Programs.
+    void replace_start_menu(const std::string &relative, std::span<const uint8_t> before,
+                            std::span<const uint8_t> after);
     void replace_sysprep(const std::string &stage, std::span<const uint8_t> before,
                          std::span<const uint8_t> after);
     size_t changed_bytes() const;

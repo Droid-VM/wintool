@@ -94,6 +94,9 @@ struct ServiceEntry {
     std::optional<uint32_t> sid, reset, tag;
     std::vector<std::pair<uint32_t, uint32_t>> recovery;
 };
+struct ShortcutChange {
+    std::map<std::string, std::string> before, after; // shortCut attributes
+};
 struct ServiceGroupMove {
     std::string from, to, service;
 };
@@ -320,6 +323,9 @@ bool same_inherited_xml(std::span<const uint8_t> manifest, const CsiIdentity &ex
 // service groups; every previous instance is unchanged.
 bool memberships_only_change_service_settings(std::span<const uint8_t> previous, const CsiIdentity &old,
                                               std::span<const uint8_t> manifest, const CsiIdentity &next);
+std::vector<ShortcutChange> memberships_shortcut_changes(std::span<const uint8_t> previous, const CsiIdentity &old,
+                                                         std::span<const uint8_t> manifest,
+                                                         const CsiIdentity &next);
 std::vector<ServiceGroupMove> memberships_move_service_groups(std::span<const uint8_t> previous, const CsiIdentity &old,
                                                               std::span<const uint8_t> manifest,
                                                               const CsiIdentity &next);
