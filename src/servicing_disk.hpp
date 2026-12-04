@@ -111,6 +111,9 @@ class ServicingDisk {
                               const std::vector<RegisteredTask> &incoming);
     std::string prove_task_retention(const HiveEdit &software, const RegisteredTask &task) const;
     void task_rewritten(const std::string &uri) const;
+    // Whether another component of this chain registered the task anew, or proved
+    // it retained under a different declaration.
+    bool task_owned_elsewhere(const RegisteredTask &task) const;
     void use_wmi_baseline(WmiBaseline &baseline);
     void use_hive_cache(HiveCache *cache); // nullptr detaches
     HiveCache *hive_cache() const;

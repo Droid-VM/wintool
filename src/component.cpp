@@ -4036,7 +4036,7 @@ std::optional<std::pair<S, std::array<uint32_t, 4>>> inbox_own_family(const S &f
     }
     return std::make_pair(fields[0] + "_*_" + fields[2] + "_" + fields[3] + "_" + fields[4], v);
 }
-std::optional<S> inbox_package_family(const S &full, const S &version) {
+std::optional<S> inbox_package_family(const S &full, const S &version, bool any_version) {
     std::vector<S> fields;
     for (size_t p = 0;;) {
         auto q = full.find('_', p);
@@ -4061,8 +4061,9 @@ std::optional<S> inbox_package_family(const S &full, const S &version) {
     auto a = parts(fields[1]), b = parts(version);
     // A 1000.<build>.<n>.0 system app numbers its own revisions (Client.Core
     // 1000.26100.2.0 -> 1000.26100.19.0 in the Microsoft-serviced image).
-    if (a.size() != 4 || b.size() != 4 ||
-        !(fields[1] == version || (a[1] == b[2] && a[2] == b[3]) || (a[0] == "1000" && a[1] == b[2])))
+    // A new app (AIFabric.CBS.1.6 8972: 1.6.951.100) only needs its family.
+    if (!any_version && (a.size() != 4 || b.size() != 4 ||
+        !(fields[1] == version || (a[1] == b[2] && a[2] == b[3]) || (a[0] == "1000" && a[1] == b[2]))))
         return {};
     fields[1] = "*";
     return fields[0] + "_" + fields[1] + "_" + fields[2] + "_" + fields[3] + "_" + fields[4];

@@ -249,7 +249,8 @@ std::map<std::string, std::set<std::string>> inbox_app_keys(std::span<const uint
 // version belongs to a component version: equal, or the same build and
 // revision (1000.26100.1742.0 for 10.0.26100.1742). Returns the name with the
 // version replaced by "*", or nullopt.
-std::optional<std::string> inbox_package_family(const std::string &full_name, const std::string &component_version);
+std::optional<std::string> inbox_package_family(const std::string &full_name, const std::string &component_version,
+                                                bool any_version = false);
 std::optional<std::pair<std::string, std::array<uint32_t, 4>>> inbox_own_family(const std::string &full_name);
 bool same_mutable_file(std::span<const uint8_t> manifest, const CsiIdentity &owner,
                        const ComponentFile &updated, bool changed = false);

@@ -2019,16 +2019,19 @@ std::string TaskBaseline::verify(const HiveEdit &installed, const RegisteredTask
         if (now && (!original->has_key(tree) || original->read(tree, "Id") != now)) {
             t.cache ? verify_cached_registration(installed, t) : verify_registered_task(installed, t);
             auto [it, fresh] = retained.emplace(t.uri, t);
-            need(fresh || it->second.digest == t.digest, "retained task changed within servicing chain");
+            if (!fresh && it->second.digest != t.digest)
+                throw std::runtime_error("retained task changed within servicing chain: " + t.uri);
             return t.module;
         }
     }
     auto module = check_canonical_task(installed, *original, t, true);
     auto [it, fresh] = retained.emplace(t.uri, t);
-    need(fresh || it->second.digest == t.digest, "retained task changed within servicing chain");
+    if (!fresh && it->second.digest != t.digest)
+        throw std::runtime_error("retained task changed within servicing chain: " + t.uri);
     return module;
 }
 void TaskBaseline::rewritten(const std::string &uri) {
+    rewritten_uris.insert(uri);
     retained.erase(uri);
 }
 void TaskBaseline::verify_reopened(const HiveEdit &installed) {

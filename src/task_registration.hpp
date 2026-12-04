@@ -5,6 +5,7 @@
 #include <memory>
 #include <libxml/tree.h>
 #include <map>
+#include <set>
 #include <optional>
 #include <string>
 #include <vector>
@@ -86,6 +87,15 @@ class TaskBaseline {
     // A later component registered this task anew: its earlier retention no
     // longer holds (Compatibility Appraiser within one update).
     void rewritten(const std::string &uri);
+    // Whether a component of this servicing chain registered the task anew.
+    // Or retained it, verified against another declaration of the same task.
+    bool retained_otherwise(const std::string &uri, const std::array<uint8_t, 32> &digest) const {
+        auto it = retained.find(uri);
+        return it != retained.end() && it->second.digest != digest;
+    }
+    bool was_rewritten(const std::string &uri) const {
+        return rewritten_uris.contains(uri);
+    }
     void update_feature_tasks(HiveEdit &installed, const std::vector<RegisteredTask> &previous,
                               const std::vector<RegisteredTask> &incoming);
     bool used() const {
@@ -96,6 +106,7 @@ class TaskBaseline {
     std::function<std::vector<uint8_t>()> source;
     std::shared_ptr<const HiveEdit> original;
     std::map<std::string, RegisteredTask> retained;
+    std::set<std::string> rewritten_uris;
     struct Update {
         RegisteredTask task;
         std::string id;

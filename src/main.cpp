@@ -1442,6 +1442,10 @@ void ServicingDisk::task_rewritten(const std::string &uri) const {
     if (impl->task_baseline)
         impl->task_baseline->rewritten(uri);
 }
+bool ServicingDisk::task_owned_elsewhere(const RegisteredTask &t) const {
+    return impl->task_baseline &&
+           (impl->task_baseline->was_rewritten(t.uri) || impl->task_baseline->retained_otherwise(t.uri, t.digest));
+}
 std::string ServicingDisk::prove_task_retention(const HiveEdit &software,
                                                 const RegisteredTask &t) const {
     if (!impl->task_baseline)

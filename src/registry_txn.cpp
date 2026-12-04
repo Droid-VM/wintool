@@ -206,6 +206,8 @@ struct RegistryTransaction::Impl {
     std::map<S, std::vector<ServiceGroupMove>> service_group_moves;
     // Opaque WCM schemas whose changed declaration is recompiled (wcm_compiled_metadata).
     std::set<S> recompiled_wcm;
+    // Components whose WCM schema family is new to the image, compiled from scratch.
+    std::set<S> new_wcm_families;
     struct SelectedDriverModel {
         std::set<S> hardware, strings;
     };
@@ -1386,6 +1388,17 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             c.classic_counter_inis.empty() && c.retained_counter_inis.empty() && c.profile_actions.empty() &&
             c.retained_profile_keys.empty() && c.firewall.rules.empty() &&
             c.firewall.authenticated_execute_url.empty() && !deferred;
+        // A new component whose only installer is its WCM configuration (and
+        // Setup's upgrade migration rules): its schema family is compiled below.
+        const bool wcm_only =
+            install && (c.wcm || c.opaque_wcm) && !c.inherited_xml.empty() &&
+            std::ranges::all_of(c.inherited_xml, [](const auto &x) { return x.first == "configuration"; }) &&
+            c.event_providers.empty() && !c.language_pack && c.resource_aliases.empty() && !c.os_loader_group &&
+            !c.inherited_directories && c.tasks.empty() && !c.mui_cache && c.classic_counter_inis.empty() &&
+            c.retained_counter_inis.empty() && c.profile_actions.empty() && c.retained_profile_keys.empty() &&
+            c.firewall.rules.empty() && c.firewall.authenticated_execute_url.empty() && !deferred;
+        if (wcm_only)
+            impl->new_wcm_families.insert(c.identity);
         // A new component whose only installer is its event publisher (MPTF-Events
         // 5074): the publisher is registered from its declaration below and checked
         // against the compiled template of its module, as a changed one is.
@@ -1397,7 +1410,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             c.profile_actions.empty() && c.retained_profile_keys.empty() && c.firewall.rules.empty() &&
             c.firewall.authenticated_execute_url.empty() && !deferred;
         return !install || policy_only || aliases_only || directories_only || migration_only || firewall_only ||
-               wow_shared_only || events_only;
+               wow_shared_only || events_only || wcm_only;
     }();
     if (!new_membership_only && !new_tasks_only && !new_service_component && !nothing_to_inherit &&
         (c.os_loader_group || c.inherited_migration || c.inherited_directories || c.language_pack ||
@@ -2020,6 +2033,14 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                         verify_registered_task(sw, t);
                         continue;
                     }
+                    // A WOW build may declare its native peer's task differently
+                    // (SetupCleanupTask: the arm64 declaration spells out every default
+                    // setting, the arm64.x86 one does not). The registration follows the
+                    // native one: base and 1742 hold its hash d1a235..., never the WOW
+                    // declaration's. Once the peer proved or rewrote it in this chain, an
+                    // unchanged WOW declaration is not checked against it.
+                    if (c.assembly.arch != "arm64" && impl->disk.task_owned_elsewhere(t))
+                        continue;
                     // A COM handler in a System32 subdirectory (SetupCleanupTask: oobe\)
                     // comes back with it; split it into the module and its folder.
                     auto module = impl->disk.prove_task_retention(sw, t);
@@ -2284,6 +2305,12 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             // the new group and its image path, and the old group loses the name (an
             // online x64 26100 store at 9974 lists WinHttpAutoProxySvc only under
             // LocalServiceHttp and PrintScanBrokerService only under its own group).
+            // A component that gains its first WCM configuration (Setup-Unattend 9278:
+            // Verification) gets a new schema family, compiled below.
+            if (install && (c.wcm || c.opaque_wcm) && std::ranges::find(differences, S("configuration (absent)")) != differences.end()) {
+                impl->new_wcm_families.insert(c.identity);
+                std::erase(differences, S("configuration (absent)"));
+            }
             if (install && std::ranges::find(differences, S("memberships")) != differences.end())
                 if (auto links = memberships_shortcut_changes(xml, old, current, c.assembly); !links.empty()) {
                     for (const auto &ch : links)
@@ -2410,10 +2437,18 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 for (const auto &[id, _] : messages)
                     ids.insert(id);
                 localized_modules(leaf, [&](const Bytes &image, uint32_t lcid) {
-                    if (lcid == 1033)
-                        verify_event_texts(image, lcid, messages);
-                    else
-                        verify_event_ids(image, lcid, ids);
+                    try {
+                        if (lcid == 1033)
+                            verify_event_texts(image, lcid, messages);
+                        else
+                            verify_event_ids(image, lcid, ids);
+                    } catch (const std::runtime_error &e) {
+                        // Another UI language's satellite may be serviced later by its own
+                        // language package (wusa.exe zh-CN lacks the new 9278 ids here);
+                        // Windows does not check message tables when it installs.
+                        if (lcid == 1033)
+                            throw std::runtime_error(S(e.what()) + " in " + leaf + " for LCID " + std::to_string(lcid));
+                    }
                 });
             }
         }
@@ -4385,6 +4420,51 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
         }
         return true;
     };
+    // A WCM schema family new to the image (Gaming-Configuration 7019, Devices-
+    // Lights-Configuration 9278, Setup-Unattend 9278 gaining a configuration) is
+    // compiled from its declaration: the family key, its metadata as the compiler
+    // model gives it, the identity values, and every trustInfo security
+    // definition (none without trustInfo). An online x64 26100 store holds
+    // exactly this for all three families.
+    if ((c.wcm || c.opaque_wcm) && impl->new_wcm_families.contains(c.identity)) {
+        auto &schema = impl->state("SCHEMA").edit;
+        const auto &id = c.assembly;
+        need(id.type.empty() && id.type_name.empty() && !id.language.empty() && !id.scope.empty(),
+             "unsupported WCM assembly identity");
+        const S wcm_arch = id.arch == "arm64.x86" ? "x86" : id.arch;
+        const S pre = "wcm://" + id.name + "?version=",
+                post = "&language=" + id.language + "&processorArchitecture=" + wcm_arch +
+                       "&publicKeyToken=" + id.token + "&versionScope=" + id.scope + "&scope=allUsers";
+        for (const auto &k : schema.children(""))
+            need(!(k.size() > pre.size() + post.size() && folded(k).starts_with(folded(pre)) &&
+                   folded(k).ends_with(folded(post))),
+                 "new WCM schema family is already registered");
+        auto incoming = c.stored_manifest;
+        if (incoming.size() >= 4 && !memcmp(incoming.data(), "DCM\1", 4))
+            incoming = decode_manifest(dictionary, incoming);
+        auto model = wcm_compiled_metadata(incoming);
+        need(model.has_value(), "new WCM schema is outside the compiler model");
+        for (const auto &name : model->access)
+            need(model->security.contains(name), "WCM setting names an undefined security definition");
+        constexpr uint32_t string_type = 0x1000000c;
+        const S family = pre + id.version + post, m = family + "\\metadata";
+        schema.ensure(family);
+        for (const auto &[rel, values] : model->keys) { // parents sort before their subkeys
+            const auto path = rel.empty() ? m : m + "\\" + rel;
+            schema.ensure(path);
+            for (const auto &[n, v] : values)
+                schema.set(path, n, v);
+        }
+        for (const auto &[n, v] : {std::pair<const char *, S>{"@version", id.version}, {"@language", id.language},
+                                   {"@processorArchitecture", wcm_arch}, {"@publicKeyToken", id.token},
+                                   {"@versionScope", id.scope}})
+            schema.set(m, n, {string_type, reg_utf16(v)});
+        for (const auto &[name, sddl] : model->security) {
+            const S key = m + "\\securityDefinitions\\securityDefinition[@name=\"" + name + "\"]";
+            schema.ensure(key);
+            schema.set(key, "", {string_type, reg_utf16(sddl)});
+        }
+    }
     if (c.wcm) try {
         auto &schema = impl->state("SCHEMA").edit;
         const auto &id = c.assembly;
@@ -5422,11 +5502,13 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             auto after = inbox_app_keys(incoming);
             need(!after.empty(), "unexpected inbox application registrations");
             for (const auto &[leaf, values] : after) {
-                auto family = inbox_package_family(leaf, c.assembly.version);
-                need(family.has_value() && sw.has_key(root + "\\" + leaf), "new inbox application entry missing");
+                auto family = inbox_package_family(leaf, c.assembly.version, true);
+                if (!family.has_value() || !sw.has_key(root + "\\" + leaf))
+                    throw std::runtime_error("new inbox application entry missing: " + leaf +
+                                             (family ? " (not written)" : " (unparsed family)"));
                 for (const auto &other : existing)
                     need(folded(other) == folded(leaf) ||
-                             inbox_package_family(other, c.assembly.version) != family,
+                             inbox_package_family(other, c.assembly.version, true) != family,
                          "another version of a new inbox application is registered");
             }
             return;
@@ -6160,7 +6242,30 @@ Json::Value RegistryTransaction::commit() {
         try {
             verify_event_module(owner, leaf, impl->disk.read("/Windows/System32/" + leaf, 128U << 20));
         } catch (const std::runtime_error &e) {
-            throw std::runtime_error("external event module " + leaf + ": " + e.what());
+            // The installed module may not carry this publisher at all: its own
+            // component (wwansvc for wwanprotdim.dll) is serviced elsewhere, and
+            // WwanSvcEtw-Events 8737 names it first. Windows registers the signed
+            // declaration without reading the module; so do we, when no channel id
+            // waits for the template. A template that exists must still match.
+            const auto image = impl->disk.read("/Windows/System32/" + leaf, 128U << 20);
+            auto pending = impl->pending_templates.find({owner, folded(leaf)});
+            bool absent = pending != impl->pending_templates.end();
+            if (absent) {
+                EventTemplateIndex templ;
+                try {
+                    templ = event_template_index(image);
+                } catch (const std::runtime_error &) {
+                }
+                for (const auto &[guid, _] : pending->second)
+                    absent = absent && !impl->pending_publishers.contains({owner, guid}) &&
+                             std::none_of(templ.begin(), templ.end(),
+                                          [&](const auto &t) { return t.second.contains(guid); });
+            }
+            if (!absent)
+                throw std::runtime_error("external event module " + leaf + " (" + owner + "): " + e.what());
+            for (const auto &[guid, _] : pending->second)
+                impl->pending_messages.erase({owner, guid});
+            impl->pending_templates.erase(pending);
         }
     }
     need(impl->pending_templates.empty() && impl->pending_messages.empty() && impl->pending_publishers.empty() &&
