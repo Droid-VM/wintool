@@ -7,6 +7,7 @@
 #include "pe_version.hpp"
 #include "catalog.hpp"
 #include "file_security.hpp"
+#include "disk.hpp"
 #include "servicing_disk.hpp"
 #include "wmi_baseline.hpp"
 #include "task_registration.hpp"
@@ -3190,6 +3191,42 @@ J image_reserved_storage(const std::vector<S> &a) {
         }
     return out;
 }
+// DISM /Set-ReservedStorageState /State:Enabled|Disabled on an offline image:
+// ReserveManager's ShippedWithReserves (a REG_DWORD) in the image's SOFTWARE
+// hive. The hive is replaced in place and read back; the sizing policy and
+// every other value are left as they are.
+J image_set_reserved_storage(const std::vector<S> &a) {
+    require(a.size() == 3 && (a[2] == "enabled" || a[2] == "disabled"),
+            "expected image-set-reserved-storage DISK enabled|disabled");
+    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    auto raw = open_writable_disk(disk.n);
+    const auto layout = read_layout(*raw);
+    ServicingDisk image(layout);
+    const auto before = image.hive("SOFTWARE");
+    HiveEdit software(before);
+    const S key = "Microsoft\\Windows\\CurrentVersion\\ReserveManager";
+    require(software.has_key("Microsoft\\Windows\\CurrentVersion"), "image has no CurrentVersion key");
+    const uint32_t wanted = a[2] == "enabled" ? 1 : 0;
+    auto old = software.read(key, "ShippedWithReserves");
+    J out;
+    out["previous"] = old ? J(old->type == 4 && old->bytes.size() == 4 && (old->bytes[0] | old->bytes[1] |
+                                                                           old->bytes[2] | old->bytes[3])
+                                  ? 1
+                                  : 0)
+                          : J();
+    if (old == reg_dword(wanted)) {
+        out["changed"] = false;
+    } else {
+        software.ensure(key);
+        software.set(key, "ShippedWithReserves", reg_dword(wanted));
+        image.replace_hive("SOFTWARE", before, software.finish());
+        out["changed"] = true;
+    }
+    raw->sync();
+    out["reserved_storage_enabled"] = bool(wanted);
+    return out;
+}
 } // namespace
 Json::Value run_uup(const std::vector<std::string> &args, UupProgress progress) {
     auto a = args;
@@ -3200,6 +3237,8 @@ Json::Value run_uup(const std::vector<std::string> &args, UupProgress progress) 
         return image_intl(a);
     if (a[0] == "image-target-editions")
         return image_target_editions(a);
+    if (a[0] == "image-set-reserved-storage")
+        return image_set_reserved_storage(a);
     if (a[0] == "image-reserved-storage")
         return image_reserved_storage(a);
     if (a[0] == "image-appx")

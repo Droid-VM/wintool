@@ -390,6 +390,36 @@ std::unique_ptr<Disk> open_disk(int fd) {
         throw std::runtime_error("invalid QCOW2 geometry");
     return std::make_unique<ReadDisk>(fd, st.st_size, v, 65536, table, count);
 }
+namespace {
+class RawDisk final : public Disk {
+    int fd;
+
+  public:
+    RawDisk(int f, u64 n) : Disk(n), fd(f) {}
+    void read(u64 off, void *buf, size_t n) override {
+        range(off, n, size);
+        io(fd, off, buf, n, false);
+    }
+    void write(u64 off, const void *buf, size_t n) override {
+        range(off, n, size);
+        io(fd, off, const_cast<void *>(buf), n, true);
+    }
+    void sync() override {
+        if (fsync(fd))
+            throw std::system_error(errno, std::generic_category(), "sync disk");
+    }
+};
+} // namespace
+std::unique_ptr<Disk> open_writable_disk(int fd) {
+    struct stat st{};
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 512 || st.st_size % 512)
+        throw std::runtime_error("invalid disk file");
+    uint8_t magic[4];
+    io(fd, 0, magic, sizeof magic, false);
+    if (!memcmp(magic, "QFI\xfb", 4))
+        throw std::runtime_error("in-place servicing needs a raw image (qemu-img convert -O raw)");
+    return std::make_unique<RawDisk>(fd, st.st_size);
+}
 Layout read_layout(Disk &d) {
     if (d.size < 512 * 68 || d.size % 512)
         throw std::runtime_error("invalid GPT disk size");
