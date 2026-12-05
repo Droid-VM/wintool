@@ -223,6 +223,10 @@ struct CbsComponent {
     std::map<std::string, std::array<uint8_t, 32>> resource_aliases;
     std::optional<MuiCachePolicy> mui_cache;
     bool os_loader_group = false;
+    // <SecureBoot UpdateType="..."/>: offline, the Secure Boot installer
+    // (securebootai.dll BasicInstaller::Install) ignores the declaration and sets
+    // Control\SecureBoot AvailableUpdates to 0x402 (the DISM reference value).
+    bool secure_boot = false;
     std::map<std::string, std::string> category_groups; // Category name -> declared architecture.
     std::set<std::string> efi_transports;
     std::vector<RegistryKeyAction> registry;

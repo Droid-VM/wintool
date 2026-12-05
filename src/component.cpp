@@ -6275,11 +6275,17 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         if (is(f, asm3, "deployment") && (xmlChildElementCount(f) || !only_attrs(f, {})))
             out.other_actions.insert("deployment_policy");
         if (!is(f, asm3, "file")) {
+            if (is(f, asm3, "SecureBoot") && only_attrs(f, {"UpdateType"}) && !xmlChildElementCount(f) &&
+                !attr(f, "UpdateType").empty() && unique(root, asm3, "SecureBoot") == f &&
+                (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86")) {
+                out.secure_boot = true;
+                continue;
+            }
             // Declarative installers whose whole input is the declaration: an
             // update that carries the registered predecessor's identical
             // declaration (same_inherited_xml) needs no new installer run.
             static const std::set<S> declarative{"application", "feature",           "SetupMpdwAI",
-                                                 "SecureBoot",  "HTTPAI",            "languageCategory",
+                                                 "HTTPAI",            "languageCategory",
                                                  "satelliteCategory",
                                                  // An empty element; its installer stamps HKLM\Software\Microsoft\Internet
                                                  // Explorer\Migration "IE Installed Date"; base and reference differ.

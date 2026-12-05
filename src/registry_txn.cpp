@@ -2855,6 +2855,17 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             }
         }
     }
+    if (c.secure_boot && install) {
+        // The offline branch of securebootai.dll BasicInstaller::Install writes
+        // 0x402 whatever the UpdateType (SecureBoot-FirmwareUpdate 9457 and
+        // DriverRevocationList 8875 both leave 0x402 in the DISM reference).
+        impl->select_control();
+        char key[64];
+        std::snprintf(key, sizeof key, "ControlSet%03u\\Control\\SecureBoot", impl->control);
+        auto &sys = impl->state("SYSTEM").edit;
+        need(sys.has_key(key), "missing Secure Boot control key");
+        sys.set(key, "AvailableUpdates", reg_dword(0x402));
+    }
     if (!c.inherited_policies.empty()) {
         auto id = c.assembly;
         auto known = impl->previous_winners.find(c.identity);
