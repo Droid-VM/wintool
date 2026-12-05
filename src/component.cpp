@@ -2844,8 +2844,10 @@ void strip_service_settings(xmlNode *root, std::vector<S> &changes, std::vector<
             if (!is(n, asm3, "serviceData"))
                 continue;
             // The service projection writes each from the new declaration (WpnUserService
-            // 9278 starts to depend on StateRepository).
-            for (auto field : {"type", "requiredPrivileges", "imagePath", "start", "dependOnService"})
+            // 9278 starts to depend on StateRepository; WSAIFabricSvc 9457 also takes
+            // new display name and description resources, as in the DISM reference).
+            for (auto field : {"type", "requiredPrivileges", "imagePath", "start", "dependOnService", "displayName",
+                               "description"})
                 if (xmlHasProp(n, BAD_CAST field)) {
                     changes.push_back(attr(n, "name") + " " + field + "=" + attr(n, field));
                     xmlUnsetProp(n, BAD_CAST field);

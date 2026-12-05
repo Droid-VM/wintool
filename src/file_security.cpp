@@ -751,10 +751,12 @@ bool matches_existing_local_admin_dacl(S text, std::span<const uint8_t> actual) 
                            uint32_t(id[n + 3]) << 24;
                 };
                 if (word(8) == 21 && word(24) == 500) {
-                    if (!trustee.empty())
+                    // The split halves of one grant name it twice (ESCPOS2).
+                    auto sid = "S-1-5-21-" + std::to_string(word(12)) + "-" + std::to_string(word(16)) + "-" +
+                               std::to_string(word(20)) + "-500";
+                    if (!trustee.empty() && trustee != sid)
                         return false;
-                    trustee = "S-1-5-21-" + std::to_string(word(12)) + "-" + std::to_string(word(16)) +
-                              "-" + std::to_string(word(20)) + "-500";
+                    trustee = std::move(sid);
                 }
             }
         }
@@ -800,9 +802,16 @@ bool matches_existing_local_admin_dacl(S text, std::span<const uint8_t> actual) 
     }
     uint16_t ctl = 0;
     auto declared = acl(S(resolved).substr(2), false, ctl, true, false, false);
-    return ctl == 4 && explicit_count == (declared[4] | (unsigned(declared[5]) << 8)) &&
-           declared.size() <= bytes.size() &&
-           std::equal(declared.begin() + 8, declared.end(), bytes.begin() + 8);
+    if (ctl == 4 && explicit_count == (declared[4] | (unsigned(declared[5]) << 8)) &&
+        declared.size() <= bytes.size() && std::equal(declared.begin() + 8, declared.end(), bytes.begin() + 8))
+        return true;
+    // Generic container rights are stored split, as for the other unprotected
+    // offline declarations (POSPrinter\ESCPOS2 "D:AI(A;CI;GA;;;LS)(A;CI;GA;;;LA)":
+    // KA for the key, then the inherit-only GA half of each).
+    uint16_t split_ctl = 0;
+    auto split = acl("PAI" + resolved.substr(resolved.find('(')), false, split_ctl, true, false, false);
+    return explicit_count == (split[4] | (unsigned(split[5]) << 8)) && split.size() <= bytes.size() &&
+           std::equal(split.begin() + 8, split.end(), bytes.begin() + 8);
 }
 bool matches_task_dacl(std::string_view sddl, std::span<const uint8_t> actual,
                        std::span<const uint8_t> parent) {

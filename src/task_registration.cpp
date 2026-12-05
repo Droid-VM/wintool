@@ -1881,7 +1881,8 @@ void verify_registered_task(const HiveEdit &h, const RegisteredTask &t) {
 }
 
 namespace {
-void same_task_subtree(const HiveEdit &base, const HiveEdit &installed, const S &root) {
+void same_task_subtree(const HiveEdit &base, const HiveEdit &installed, const S &root,
+                       const std::set<S> &owned_values = {}) {
     std::vector<S> keys{root};
     size_t bytes = 0;
     for (size_t i = 0; i < keys.size(); ++i) {
@@ -1895,8 +1896,25 @@ void same_task_subtree(const HiveEdit &base, const HiveEdit &installed, const S 
              "unexpected values or children in canonical task registration");
         for (const auto &n : a) {
             auto value = base.read(k, n);
+            if (k == root && owned_values.contains(n)) {
+                need(installed.read(k, n).has_value(), "task AppID loses its COM security value");
+                continue;
+            }
             if (!value.has_value() || value != installed.read(k, n))
-                throw std::runtime_error("compiled task field differs from canonical registration: " + k + " " + n);
+            {
+                auto hex = [](const std::optional<HiveValue> &v) {
+                    S out = v ? std::to_string(v->type) + ":" : S("none");
+                    if (v)
+                        for (auto c : v->bytes) {
+                            char h[3];
+                            std::snprintf(h, sizeof h, "%02x", c);
+                            out += h;
+                        }
+                    return out;
+                };
+                throw std::runtime_error("compiled task field differs from canonical registration: " + k + " " + n +
+                                         " canonical " + hex(value) + " installed " + hex(installed.read(k, n)));
+            }
             bytes += value->bytes.size();
             need(bytes <= 8U << 20, "task cache comparison too large");
         }
@@ -2008,7 +2026,10 @@ S check_canonical_task(const HiveEdit &h, const HiveEdit &base, const Registered
         need(app && app->type == 1 && guid(reg_text(*app)) && h.read(clsid, "AppID") == app,
              "task handler has neither an in-process server nor an AppID");
         same_task_subtree(base, h, clsid);
-        same_task_subtree(base, h, "Classes\\AppID\\" + reg_text(*app));
+        // The AppID's COM security is its owner's declaration (WaaSMedicSvc 9278
+        // drops Everyone and Interactive from LaunchPermission, as in the DISM
+        // reference); the service it binds the task to must stay the same.
+        same_task_subtree(base, h, "Classes\\AppID\\" + reg_text(*app), {"LaunchPermission", "AccessPermission"});
         return {};
     }
     auto server = clsid + "\\InprocServer32";
