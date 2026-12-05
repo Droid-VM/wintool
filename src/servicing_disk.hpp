@@ -69,6 +69,7 @@ class ServicingDisk {
     std::vector<uint8_t> directory_security(const std::string &dir) const;
     // Remove a superseded DriverStore/FileRepository/<repository> folder (hardlinks only).
     void remove_driver_repository(const std::string &repository);
+    void remove_oem_inf(const std::string &name);
     bool has_directory(const std::string &dir) const;
     // Regular file names in a \Windows directory (read-only).
     std::vector<std::string> list_files(const std::string &dir) const;

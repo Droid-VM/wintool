@@ -14,3 +14,13 @@
 // 16 hex digits of a SHA-256 over the package's file names and contents.
 Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit &software,
                                const std::string &inf_path);
+
+// Offline DISM /Remove-Driver of one published package (oemN.inf), as the
+// reference removal does it: the DriverStore folder and Windows\INF\oemN.inf
+// go; so do DriverPackages\<package>, DriverInfFiles\oemN.inf, the package's
+// DeviceIds entries (and keys left empty), the services it alone owns with
+// their event log sources, and the global AddReg values it alone owns under
+// Setup\PnpResources (with emptied keys). OemInfMap loses the bit and
+// UpdateDate is refreshed; GroupOrderList keeps the tags.
+Json::Value remove_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit &software,
+                                  const std::string &published_name);

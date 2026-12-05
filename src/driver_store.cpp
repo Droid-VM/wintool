@@ -21,7 +21,7 @@ using Bytes = std::vector<uint8_t>;
 namespace {
 void need(bool ok, const S &why) {
     if (!ok)
-        throw std::runtime_error("add-driver: " + why);
+        throw std::runtime_error("driver: " + why);
 }
 Bytes read_host(const fs::path &p) {
     std::ifstream f(p, std::ios::binary);
@@ -77,7 +77,7 @@ fs::path host_file(const fs::path &dir, const S &name) {
     for (const auto &e : fs::directory_iterator(dir))
         if (e.is_regular_file() && inf_fold(e.path().filename().string()) == inf_fold(name))
             return e.path();
-    throw std::runtime_error("add-driver: package file missing: " + name);
+    throw std::runtime_error("driver: package file missing: " + name);
 }
 // "NTARM64.10.0...16299": architecture, then major.minor.producttype.suitemask.build.
 struct Decoration {
@@ -144,7 +144,7 @@ S install_section(const Inf &inf, const S &base) {
                 if (inf_fold(n) == inf_fold(name))
                     return n;
         }
-    throw std::runtime_error("add-driver: missing install section " + base);
+    throw std::runtime_error("driver: missing install section " + base);
 }
 std::vector<S> directive_sections(const Inf &inf, const S &section, const S &directive) {
     std::vector<S> out;
@@ -308,7 +308,7 @@ void write_global(Install &in, const RegLine &r, const S &raw_subkey) {
         hive = &in.software;
         key = path.substr(S("software\\").size());
     } else
-        throw std::runtime_error("add-driver: unsupported global AddReg key HKLM\\" + path);
+        throw std::runtime_error("driver: unsupported global AddReg key HKLM\\" + path);
     write_value(*hive, key, r);
     if (r.keyonly)
         return;
@@ -363,7 +363,7 @@ HiveValue property_value(const Install &in, uint32_t type, const S &text) {
     case 0x12: // STRING
         return {0xffff0000 | type, reg_utf16(expand(in, text))};
     default:
-        throw std::runtime_error("add-driver: unsupported AddProperty type " + std::to_string(type));
+        throw std::runtime_error("driver: unsupported AddProperty type " + std::to_string(type));
     }
 }
 S property_key(const S &fmtid, uint32_t pid) {
@@ -448,7 +448,7 @@ void add_service(Install &in, const S &config, const InfLine &line) {
     else if (inf_fold(binary).starts_with("%12%\\"))
         relative = "System32\\drivers" + binary.substr(4);
     else
-        throw std::runtime_error("add-driver: unsupported ServiceBinary " + binary);
+        throw std::runtime_error("driver: unsupported ServiceBinary " + binary);
     in.system.replace(key, "ImagePath", {2, reg_utf16(start == 0 ? relative : "\\SystemRoot\\" + relative)});
     if (auto d = get("DisplayName"); !d.empty())
         in.system.replace(key, "DisplayName", indirect_string(in, d));
@@ -784,5 +784,150 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
     for (const auto &c : configurations)
         out["configurations"].append(c);
     out["device_ids"] = Json::UInt64(device_ids.size());
+    return out;
+}
+
+namespace {
+std::vector<S> multi_sz_items(const std::optional<HiveValue> &v) {
+    std::vector<S> out;
+    if (!v || (v->type != 7 && v->type != 1))
+        return out;
+    S cur;
+    for (size_t i = 0; i + 1 < v->bytes.size(); i += 2) {
+        char16_t c = char16_t(v->bytes[i] | v->bytes[i + 1] << 8);
+        if (!c) {
+            if (!cur.empty())
+                out.push_back(cur);
+            cur.clear();
+        } else
+            cur += char(c); // package, INF and service names are ASCII
+    }
+    if (!cur.empty())
+        out.push_back(cur);
+    return out;
+}
+// Every key under `path` (relative to it, depth first, parents before children).
+void walk_keys(const HiveEdit &hive, const S &path, const S &rel, std::vector<S> &out) {
+    for (const auto &c : hive.children(path)) {
+        const S r = rel.empty() ? c : rel + "\\" + c;
+        out.push_back(r);
+        walk_keys(hive, path + "\\" + c, r, out);
+    }
+}
+// Remove `published` from a multi-sz Owners value; true when it was the only owner.
+bool drop_owner(HiveEdit &hive, const S &key, const S &published, bool &owned) {
+    auto owners = multi_sz_items(hive.read(key, "Owners"));
+    const auto before = owners.size();
+    std::erase_if(owners, [&](const S &o) { return inf_fold(o) == inf_fold(published); });
+    owned = owners.size() != before;
+    if (!owned || owners.empty())
+        return owned;
+    hive.replace(key, "Owners", multi_sz(owners));
+    return false;
+}
+} // namespace
+
+Json::Value remove_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit &software,
+                                  const std::string &name) {
+    const S published = inf_fold(name);
+    need(published.size() > 7 && published.starts_with("oem") && published.ends_with(".inf") &&
+             published.find_first_not_of("0123456789", 3) == published.size() - 4,
+         "remove-driver takes a published name such as oem0.inf, not " + name);
+    const S db = "DriverDatabase";
+    const S infkey = db + "\\DriverInfFiles\\" + published;
+    need(system.has_key(infkey), "no driver package published as " + published);
+    const auto packages = multi_sz_items(system.read(infkey, ""));
+    need(packages.size() == 1, "unexpected DriverInfFiles entry for " + published);
+    const S package = packages[0];
+    const S pkey = db + "\\DriverPackages\\" + package;
+    need(system.has_key(pkey), "missing DriverPackages\\" + package);
+    auto current = system.read("Select", "Current");
+    need(current && current->type == 4 && current->bytes.size() == 4, "image has no current control set");
+    char cs[24];
+    snprintf(cs, sizeof cs, "ControlSet%03u", unsigned(current->bytes[0] | current->bytes[1] << 8));
+    Json::Value out;
+    out["published_name"] = published;
+    out["driver_store_name"] = package;
+
+    // Services this package alone owns go, with their event log sources;
+    // shared ones only lose the owner. GroupOrderList keeps the tag (DISM).
+    out["services_removed"] = Json::Value(Json::arrayValue);
+    const S services = S(cs) + "\\Services";
+    for (const auto &svc : system.children(services, "Owners")) {
+        bool owned = false;
+        if (!drop_owner(system, services + "\\" + svc, published, owned))
+            continue;
+        system.delete_tree(services + "\\" + svc);
+        for (const auto &log : system.children(services + "\\EventLog"))
+            if (system.has_key(services + "\\EventLog\\" + log + "\\" + svc))
+                system.delete_tree(services + "\\EventLog\\" + log + "\\" + svc);
+        out["services_removed"].append(svc);
+    }
+
+    // Global AddReg values this package alone owns (Setup\PnpResources), deepest
+    // first, with the keys and ownership records that become empty.
+    const S pnp = "Microsoft\\Windows\\CurrentVersion\\Setup\\PnpResources\\Registry";
+    std::vector<S> nodes;
+    if (software.has_key(pnp))
+        walk_keys(software, pnp, "", nodes);
+    std::sort(nodes.begin(), nodes.end(), [](const S &a, const S &b) {
+        return std::count(a.begin(), a.end(), '\\') > std::count(b.begin(), b.end(), '\\');
+    });
+    size_t values_removed = 0;
+    for (const auto &node : nodes) {
+        bool owned = false;
+        if (!software.has_key(pnp + "\\" + node) || !drop_owner(software, pnp + "\\" + node, published, owned))
+            continue;
+        // node: HKLM\<hive>\<key...>\<value name>
+        const auto slash = node.rfind('\\');
+        const S value = node.substr(slash + 1);
+        const S key = node.substr(0, slash);
+        const S folded = inf_fold(key);
+        HiveEdit *hive = nullptr;
+        S target;
+        if (folded.starts_with("hklm\\system\\currentcontrolset\\")) {
+            hive = &system;
+            target = cs + key.substr(S("hklm\\system\\currentcontrolset").size());
+        } else if (folded.starts_with("hklm\\software\\")) {
+            hive = &software;
+            target = key.substr(S("hklm\\software\\").size());
+        }
+        need(hive != nullptr, "unsupported PnP resource " + node);
+        if (hive->retire_value(target, value))
+            values_removed++;
+        software.retire_value(pnp + "\\" + node, "Owners");
+        // Climb while the ownership tree empties: those keys were this package's.
+        S n = key;
+        while (n.find('\\') != S::npos && software.delete_empty_key(pnp + "\\" + n)) {
+            hive->delete_empty_key(target);
+            n = n.substr(0, n.rfind('\\'));
+            target = target.substr(0, target.rfind('\\'));
+        }
+    }
+    out["registry_values_removed"] = Json::UInt64(values_removed);
+
+    // The device ID index: this package's IDs and its class entry.
+    std::vector<S> descriptors;
+    if (system.has_key(pkey + "\\Descriptors"))
+        walk_keys(system, pkey + "\\Descriptors", "", descriptors);
+    for (const auto &id : descriptors)
+        system.retire_value(db + "\\DeviceIds\\" + id, published);
+    for (const auto &c : system.children(db + "\\DeviceIds"))
+        if (c.starts_with("{"))
+            system.retire_value(db + "\\DeviceIds\\" + c, published);
+
+    system.delete_tree(pkey);
+    system.delete_tree(infkey);
+    auto map = system.read(db, "OemInfMap");
+    const size_t index = std::stoul(published.substr(3));
+    if (map && map->bytes.size() > index / 8) {
+        Bytes b = map->bytes;
+        b[index / 8] &= uint8_t(~(0x80 >> (index % 8)));
+        system.replace(db, "OemInfMap", {3, b});
+    }
+    system.replace(db, "UpdateDate", filetime_value(filetime_now()));
+
+    image.remove_driver_repository(package);
+    image.remove_oem_inf(published);
     return out;
 }

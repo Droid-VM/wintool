@@ -1101,6 +1101,11 @@ std::vector<uint8_t> ServicingDisk::directory_security(const std::string &dir) c
     old.resize(n);
     return old;
 }
+void ServicingDisk::remove_oem_inf(const std::string &name) {
+    TargetScope scope(impl->layout, false);
+    if (wt_remove_oem_inf(name.c_str()))
+        throw std::system_error(errno, std::generic_category(), "remove Windows\\INF\\" + name);
+}
 void ServicingDisk::remove_driver_repository(const std::string &repository) {
     const auto dir = "/Windows/System32/DriverStore/FileRepository/" + repository;
     if (!has_directory(dir))
@@ -2243,6 +2248,7 @@ static int usage(bool requested = false) {
            "  image set-timezone DISK ZONE          /Set-TimeZone (\"Pacific Standard Time\")\n"
            "  image add-driver DISK INF|DIR [--recurse]\n"
            "                                        /Add-Driver /ForceUnsigned\n"
+           "  image remove-driver DISK oemN.inf...  /Remove-Driver\n"
            "  Reads and set-* take a raw or a standalone QCOW2 v2 disk (as wintool builds);\n"
            "  set-* edits the disk in place.\n"
            "\n"

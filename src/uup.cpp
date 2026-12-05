@@ -3339,6 +3339,26 @@ J image_add_driver(const std::vector<S> &a) {
     raw->sync();
     return out;
 }
+J image_remove_driver(const std::vector<S> &a) {
+    require(a.size() >= 3, "usage: wintool image remove-driver DISK oemN.inf...");
+    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    auto raw = open_writable_disk(disk.n);
+    const auto layout = read_layout(*raw);
+    ServicingDisk image(layout);
+    const auto before = image.hive("SYSTEM");
+    const auto soft_before = image.hive("SOFTWARE");
+    HiveEdit system(before);
+    HiveEdit software(soft_before);
+    J out;
+    out["removed"] = J(Json::arrayValue);
+    for (size_t i = 2; i < a.size(); i++)
+        out["removed"].append(remove_driver_package(image, system, software, a[i]));
+    image.replace_hive("SYSTEM", before, system.finish());
+    image.replace_hive("SOFTWARE", soft_before, software.finish());
+    raw->sync();
+    return out;
+}
 // `wintool image ACTION DISK ...`: DISM-style operations on a built image.
 // Reads and set-* accept a raw or a standalone QCOW2 v2 disk; set-* edits it in place.
 Json::Value run_image(const std::vector<std::string> &args) {
@@ -3354,7 +3374,8 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"reserved-storage", image_reserved_storage},
         {"set-reserved-storage", image_set_reserved_storage},
         {"set-timezone", image_set_timezone},
-        {"add-driver", image_add_driver}};
+        {"add-driver", image_add_driver},
+        {"remove-driver", image_remove_driver}};
     auto it = actions.find(args[0]);
     require(it != actions.end(), "unknown image action: " + args[0]);
     return it->second(args);

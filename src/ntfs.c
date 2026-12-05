@@ -415,6 +415,34 @@ static int remove_repo_tree(ntfs_volume *v, const char *path, int depth) {
     child[slash - path] = 0;
     return delete_repo_entry(v, child, slash + 1);
 }
+// Delete Windows\INF\oemN.inf (and its .PNF, if any) of a removed driver package.
+int wt_remove_oem_inf(const char *name) {
+    size_t n = name ? strlen(name) : 0;
+    if (wt_readonly() || n < 8 || n > 16 || strncmp(name, "oem", 3) || strcmp(name + n - 4, ".inf") ||
+        strspn(name + 3, "0123456789") != n - 7) {
+        errno = EINVAL;
+        return -1;
+    }
+    ntfs_volume *v = wt_mount_windows();
+    if (!v)
+        return -1;
+    int rc = delete_repo_entry(v, "/Windows/INF", name), saved = errno;
+    if (!rc) {
+        char pnf[24];
+        snprintf(pnf, sizeof pnf, "%.*s.PNF", (int)(n - 4), name);
+        ntfs_inode *d = ntfs_pathname_to_inode(v, NULL, "/Windows/INF");
+        u64 ref = d ? ntfs_inode_lookup_by_mbsname(d, pnf) : (u64)-1;
+        if (d)
+            ntfs_inode_close(d);
+        if (ref != (u64)-1 && delete_repo_entry(v, "/Windows/INF", pnf))
+            rc = -1, saved = errno;
+    }
+    if (ntfs_umount(v, FALSE))
+        rc = -1;
+    else
+        errno = saved;
+    return rc;
+}
 int wt_remove_driver_repository(const char *repo) {
     size_t n = repo ? strlen(repo) : 0;
     const char *inf = repo ? strstr(repo, ".inf_") : NULL, *tail = repo ? strrchr(repo, '_') : NULL;

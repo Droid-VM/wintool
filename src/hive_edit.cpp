@@ -535,6 +535,25 @@ void HiveEdit::retire_driver_package(const std::string &repo) {
     impl->removed.insert(path);
     ++impl->changes;
 }
+void HiveEdit::delete_tree(const std::string &path) {
+    auto h = impl->h.get();
+    auto k = find(h, path);
+    need(k != 0 && path.find('\\') != std::string::npos, "cannot delete registry key");
+    delete_key(h, k, "delete registry key");
+    impl->removed.insert(path);
+    ++impl->changes;
+}
+bool HiveEdit::delete_empty_key(const std::string &path) {
+    auto h = impl->h.get();
+    auto k = find(h, path);
+    if (!k || path.find('\\') == std::string::npos || hivex_node_nr_children(h, k) ||
+        hivex_node_nr_values(h, k))
+        return false;
+    delete_key(h, k, "delete emptied registry key");
+    impl->removed.insert(path);
+    ++impl->changes;
+    return true;
+}
 bool HiveEdit::retire_value(const std::string &path, const std::string &name, bool keep_empty_key) {
     auto h = impl->h.get();
     auto k = find(h, path);
