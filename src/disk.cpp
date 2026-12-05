@@ -81,6 +81,7 @@ class Qcow final : public Disk {
     u64 next = 0, l1off = 0, active = 0;
     std::vector<u64> l1, l2;
     std::vector<uint16_t> refs;
+    std::vector<u64> rblocks; // host offset of each refcount block
     std::vector<bool> dirty_refs;
     bool dirty_l2 = false;
     static u64 ceil(u64 a, u64 b) {
@@ -115,6 +116,8 @@ class Qcow final : public Disk {
             io(fd, table, l2.data(), C, false);
             active = table;
         }
+        if (be64toh(l2[j]) & (1ULL << 62))
+            throw std::runtime_error("compressed QCOW2 cluster");
         u64 data = be64toh(l2[j]) & ~COPIED;
         if (!data && create) {
             data = alloc();
@@ -158,7 +161,66 @@ class Qcow final : public Disk {
         for (size_t i = 0; i < blocks; i++)
             rt[i] = htobe64((2 + i) * C);
         put(fd, C, rt.data(), rt.size() * 8);
+        for (size_t i = 0; i < blocks; i++)
+            rblocks.push_back((2 + i) * C);
         sync();
+    }
+    // Reopen a standalone QCOW2 v2 written by this tool (or of the same shape)
+    // for in-place servicing. New clusters are appended at the end of the file;
+    // its refcount blocks must already cover them (this creator preallocates
+    // them for the whole virtual size).
+    struct Existing {};
+    static u64 header_size(int f) {
+        u64 v;
+        io(f, 24, &v, 8, false);
+        return be64toh(v);
+    }
+    Qcow(int f, Existing) : Disk(header_size(f)), fd(f), l2(N) {
+        uint8_t h[72];
+        io(fd, 0, h, sizeof h, false);
+        auto b32 = [&](size_t o) {
+            uint32_t x;
+            memcpy(&x, h + o, 4);
+            return be32toh(x);
+        };
+        auto b64 = [&](size_t o) {
+            u64 x;
+            memcpy(&x, h + o, 8);
+            return be64toh(x);
+        };
+        struct stat st{};
+        if (fstat(fd, &st) < 0)
+            sysfail("stat image");
+        const u64 host = u64(st.st_size);
+        if (b32(0) != 0x514649fb || b32(4) != 2 || b64(8) || b32(16) || b32(20) != 16 || b32(32) || b32(60))
+            throw std::runtime_error("in-place servicing supports standalone uncompressed QCOW2 v2");
+        l1.resize(b32(36));
+        l1off = b64(40);
+        const u64 rt = b64(48), rt_clusters = b32(56);
+        if (b64(24) != size || !size || size > (256ULL << 30) || host % C || l1.size() != ceil(size, C * N) || l1off % C ||
+            l1off + l1.size() * 8 > host || rt % C || !rt_clusters || rt_clusters > 16 || rt + rt_clusters * C > host)
+            throw std::runtime_error("invalid QCOW2 geometry");
+        next = host / C;
+        io(fd, l1off, l1.data(), l1.size() * 8, false);
+        std::vector<u64> table(rt_clusters * N);
+        io(fd, rt, table.data(), table.size() * 8, false);
+        for (auto e : table) {
+            e = be64toh(e);
+            if (!e)
+                break;
+            if (e % C || e + C > host)
+                throw std::runtime_error("invalid QCOW2 refcount table");
+            rblocks.push_back(e);
+        }
+        refs.resize(rblocks.size() * R);
+        dirty_refs.assign(rblocks.size(), false);
+        for (size_t i = 0; i < rblocks.size(); i++)
+            io(fd, rblocks[i], refs.data() + i * R, C, false);
+        if (next > refs.size())
+            throw std::runtime_error("QCOW2 refcount blocks do not cover the image");
+        for (u64 k = next; k < refs.size(); k++)
+            if (refs[k])
+                throw std::runtime_error("QCOW2 refcount names a cluster past the end of the file");
     }
     void read(u64 o, void *buf, size_t n) override {
         range(o, n, size);
@@ -183,6 +245,9 @@ class Qcow final : public Disk {
             auto a = addr(o / C, false);
             if (!a && std::any_of(p, p + len, [](uint8_t v) { return v != 0; }))
                 a = addr(o / C, true);
+            // In-place servicing never writes a shared (snapshot) cluster.
+            if (a && be16toh(refs.at(a / C)) != 1)
+                throw std::runtime_error("QCOW2 cluster is shared");
             if (a)
                 put(fd, a + o % C, p, len);
             o += len;
@@ -195,7 +260,7 @@ class Qcow final : public Disk {
         put(fd, l1off, l1.data(), l1.size() * 8);
         for (size_t i = 0; i < dirty_refs.size(); i++)
             if (dirty_refs[i]) {
-                put(fd, (2 + i) * C, refs.data() + i * R, C);
+                put(fd, rblocks[i], refs.data() + i * R, C);
                 dirty_refs[i] = false;
             }
         if (fsync(fd) < 0)
@@ -417,7 +482,7 @@ std::unique_ptr<Disk> open_writable_disk(int fd) {
     uint8_t magic[4];
     io(fd, 0, magic, sizeof magic, false);
     if (!memcmp(magic, "QFI\xfb", 4))
-        throw std::runtime_error("in-place servicing needs a raw image (qemu-img convert -O raw)");
+        return std::make_unique<Qcow>(fd, Qcow::Existing{});
     return std::make_unique<RawDisk>(fd, st.st_size);
 }
 Layout read_layout(Disk &d) {

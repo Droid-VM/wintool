@@ -2083,8 +2083,8 @@ Json::Value write_uup_disk(WIMStruct *image, unsigned index, const std::string &
     o.mib = size_mib;
     return build_disk(w, o, std::move(origin), servicing);
 }
-// One file of a disk image's ESP, for `wintool bcd` on a disk. Reading takes
-// a raw or wintool QCOW2 disk; writing a raw disk, in place, read back.
+// One file of a disk image's ESP, for `wintool bcd` on a disk: a raw or wintool
+// QCOW2 disk; a write is in place and read back.
 Bytes read_esp_file(const std::string &disk, const std::string &path, BcdDiskIds *ids) {
     int f = open(disk.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (f < 0)
@@ -2226,8 +2226,8 @@ static int usage(bool requested = false) {
            "  image set-reserved-storage DISK enabled|disabled\n"
            "                                        /Set-ReservedStorageState\n"
            "  image set-timezone DISK ZONE          /Set-TimeZone (\"Pacific Standard Time\")\n"
-           "  Reads take a raw or wintool QCOW2 disk. set-* edits a raw disk in place\n"
-           "  (convert a QCOW2 disk with: qemu-img convert -O raw).\n"
+           "  Reads and set-* take a raw or a standalone QCOW2 v2 disk (as wintool builds);\n"
+           "  set-* edits the disk in place.\n"
            "\n"
            "UUP (Windows Update packages to a bootable disk):\n"
            "  uup updates [--architecture ARCH] [--q TEXT] [--limit N] [--cursor TOKEN]\n"
@@ -2274,7 +2274,7 @@ static int usage(bool requested = false) {
            "  bcd default TARGET OBJECT | bcd timeout TARGET SECONDS\n"
            "  bcd displayorder TARGET OBJECT[,...] [--addfirst|--addlast|--remove]\n"
            "  bcd export TARGET NEW_FILE | bcd import TARGET FILE\n"
-           "  TARGET: a BCD hive file, or a disk image (its ESP store; writing needs raw).\n"
+           "  TARGET: a BCD hive file, or a disk image (raw or QCOW2; its ESP store).\n"
            "  OBJECT: a GUID or {bootmgr} {default} {globalsettings} {dbgsettings}\n"
            "          {bootloadersettings} {hypervisorsettings} {memdiag} ...\n"
            "\n"

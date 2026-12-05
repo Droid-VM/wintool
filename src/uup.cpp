@@ -3191,7 +3191,7 @@ J image_reserved_storage(const std::vector<S> &a) {
         }
     return out;
 }
-// An in-place edit of one machine hive of an offline raw image: `edit` changes
+// An in-place edit of one machine hive of an offline raw or QCOW2 image: `edit` changes
 // the parsed hive and returns whether it did; a change is written to NTFS,
 // read back and synced.
 template <class F> bool edit_offline_hive(const S &path, const S &name, F edit) {
@@ -3295,7 +3295,7 @@ J image_set_reserved_storage(const std::vector<S> &a) {
 }
 } // namespace
 // `wintool image ACTION DISK ...`: DISM-style operations on a built image.
-// Reads accept a raw or wintool QCOW2 disk; set-* edits a raw image in place.
+// Reads and set-* accept a raw or a standalone QCOW2 v2 disk; set-* edits it in place.
 Json::Value run_image(const std::vector<std::string> &args) {
     require(!args.empty(), "missing image action");
     static const std::map<S, J (*)(const std::vector<S> &)> actions{
