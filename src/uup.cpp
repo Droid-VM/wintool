@@ -3191,6 +3191,81 @@ J image_reserved_storage(const std::vector<S> &a) {
         }
     return out;
 }
+// An in-place edit of one machine hive of an offline raw image: `edit` changes
+// the parsed hive and returns whether it did; a change is written to NTFS,
+// read back and synced.
+template <class F> bool edit_offline_hive(const S &path, const S &name, F edit) {
+    Fd disk(open(path.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + path + " for writing");
+    auto raw = open_writable_disk(disk.n);
+    const auto layout = read_layout(*raw);
+    ServicingDisk image(layout);
+    const auto before = image.hive(name);
+    HiveEdit hive(before);
+    if (!edit(hive))
+        return false;
+    image.replace_hive(name, before, hive.finish());
+    raw->sync();
+    return true;
+}
+// DISM /Set-TimeZone on an offline image: the active control set's
+// TimeZoneInformation from the zone's REG_TZI_FORMAT (biases, then the
+// standard and daylight SYSTEMTIMEs) and its MUI names, as the base image
+// holds them for China Standard Time.
+J image_set_timezone(const std::vector<S> &a) {
+    require(a.size() == 3 && !a[2].empty() && a[2].size() <= 128 && a[2].find('\\') == S::npos,
+            "expected image-set-timezone DISK \"Time Zone Name\"");
+    J out;
+    {
+        Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+        ServicingDisk image(disk.n);
+        HiveEdit software(image.hive("SOFTWARE"));
+        const S zones = "Microsoft\\Windows NT\\CurrentVersion\\Time Zones";
+        S key;
+        for (const auto &z : software.children(zones))
+            if (lowercase(z) == lowercase(a[2]))
+                key = z;
+        require(!key.empty(), "unknown time zone: " + a[2]);
+        auto tzi = software.read(zones + "\\" + key, "TZI");
+        auto std_name = software.read(zones + "\\" + key, "MUI_Std");
+        auto dlt_name = software.read(zones + "\\" + key, "MUI_Dlt");
+        require(tzi && tzi->type == 3 && tzi->bytes.size() == 44 && std_name && std_name->type == 1 && dlt_name &&
+                    dlt_name->type == 1,
+                "incomplete time zone definition: " + key);
+        auto dword = [&](size_t at) {
+            return HiveValue{4, {tzi->bytes.begin() + at, tzi->bytes.begin() + at + 4}};
+        };
+        std::vector<std::pair<S, HiveValue>> values{
+            {"Bias", dword(0)},
+            {"StandardBias", dword(4)},
+            {"DaylightBias", dword(8)},
+            {"StandardStart", {3, {tzi->bytes.begin() + 12, tzi->bytes.begin() + 28}}},
+            {"DaylightStart", {3, {tzi->bytes.begin() + 28, tzi->bytes.begin() + 44}}},
+            {"StandardName", *std_name},
+            {"DaylightName", *dlt_name},
+            {"TimeZoneKeyName", reg_string(key)},
+            {"DynamicDaylightTimeDisabled", reg_dword(0)}};
+        out["time_zone"] = key;
+        out["changed"] = edit_offline_hive(a[1], "SYSTEM", [&](HiveEdit &system) {
+            auto current = system.read("Select", "Current");
+            require(current && current->type == 4 && current->bytes.size() == 4, "image has no current control set");
+            const unsigned n = current->bytes[0] | current->bytes[1] << 8;
+            require(n >= 1 && n <= 999, "invalid current control set");
+            char cs[24];
+            std::snprintf(cs, sizeof cs, "ControlSet%03u", n);
+            const S target = S(cs) + "\\Control\\TimeZoneInformation";
+            require(system.has_key(target), "image has no TimeZoneInformation");
+            bool changed = false;
+            for (const auto &[name, value] : values)
+                if (system.read(target, name) != value) {
+                    system.set(target, name, value);
+                    changed = true;
+                }
+            return changed;
+        });
+    }
+    return out;
+}
 // DISM /Set-ReservedStorageState /State:Enabled|Disabled on an offline image:
 // ReserveManager's ShippedWithReserves (a REG_DWORD) in the image's SOFTWARE
 // hive. The hive is replaced in place and read back; the sizing policy and
@@ -3198,32 +3273,23 @@ J image_reserved_storage(const std::vector<S> &a) {
 J image_set_reserved_storage(const std::vector<S> &a) {
     require(a.size() == 3 && (a[2] == "enabled" || a[2] == "disabled"),
             "expected image-set-reserved-storage DISK enabled|disabled");
-    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
-    auto raw = open_writable_disk(disk.n);
-    const auto layout = read_layout(*raw);
-    ServicingDisk image(layout);
-    const auto before = image.hive("SOFTWARE");
-    HiveEdit software(before);
     const S key = "Microsoft\\Windows\\CurrentVersion\\ReserveManager";
-    require(software.has_key("Microsoft\\Windows\\CurrentVersion"), "image has no CurrentVersion key");
     const uint32_t wanted = a[2] == "enabled" ? 1 : 0;
-    auto old = software.read(key, "ShippedWithReserves");
     J out;
-    out["previous"] = old ? J(old->type == 4 && old->bytes.size() == 4 && (old->bytes[0] | old->bytes[1] |
-                                                                           old->bytes[2] | old->bytes[3])
-                                  ? 1
-                                  : 0)
-                          : J();
-    if (old == reg_dword(wanted)) {
-        out["changed"] = false;
-    } else {
+    out["changed"] = edit_offline_hive(a[1], "SOFTWARE", [&](HiveEdit &software) {
+        require(software.has_key("Microsoft\\Windows\\CurrentVersion"), "image has no CurrentVersion key");
+        auto old = software.read(key, "ShippedWithReserves");
+        out["previous"] = old ? J(old->type == 4 && old->bytes.size() == 4 &&
+                                          (old->bytes[0] | old->bytes[1] | old->bytes[2] | old->bytes[3])
+                                      ? 1
+                                      : 0)
+                              : J();
+        if (old == reg_dword(wanted))
+            return false;
         software.ensure(key);
         software.set(key, "ShippedWithReserves", reg_dword(wanted));
-        image.replace_hive("SOFTWARE", before, software.finish());
-        out["changed"] = true;
-    }
-    raw->sync();
+        return true;
+    });
     out["reserved_storage_enabled"] = bool(wanted);
     return out;
 }
@@ -3237,6 +3303,8 @@ Json::Value run_uup(const std::vector<std::string> &args, UupProgress progress) 
         return image_intl(a);
     if (a[0] == "image-target-editions")
         return image_target_editions(a);
+    if (a[0] == "image-set-timezone")
+        return image_set_timezone(a);
     if (a[0] == "image-set-reserved-storage")
         return image_set_reserved_storage(a);
     if (a[0] == "image-reserved-storage")
