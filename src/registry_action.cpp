@@ -132,7 +132,9 @@ void verify_registered_mof_path(const HiveValue &autorecover, const S &file) {
         ++matches;
     });
     if (matches != 1)
-        throw std::runtime_error("missing or duplicate WMI autorecover path for " + file);
+        throw std::runtime_error("missing or duplicate WMI autorecover path for " + file + " (" +
+                                 std::to_string(matches) + " matches in " +
+                                 std::to_string(autorecover.bytes.size() / 2) + " characters)");
 }
 std::optional<uint32_t> registry_override_type(const std::string &type) {
     if (type == "REG_SZ")

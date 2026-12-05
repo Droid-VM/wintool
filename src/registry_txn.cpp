@@ -5340,6 +5340,39 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 e.retire_value(t.key, n, true);
         }
     }
+    // The registered predecessor's manifest (decoded once), for values whose
+    // declaration did not change: CSI applies the declaration's changes, and a
+    // value declared exactly as before keeps the machine's data
+    // (reg-folder-settings 9278 and its predecessor both declare an empty
+    // Autorecover MOFs list; the DISM reference keeps the MOFs registered since).
+    std::optional<Bytes> predecessor_manifest;
+    bool predecessor_read = false;
+    auto declared_before = [&](const S &key, const RegistryEntry &v) {
+        if (!predecessor_read) {
+            predecessor_read = true;
+            auto prior = impl->previous_winners.find(c.identity);
+            if (prior != impl->previous_winners.end() && prior->second != c.assembly.version) {
+                auto id = c.assembly;
+                id.version = prior->second;
+                const auto stem = id.store_name();
+                try {
+                    verify_registered_components(impl->state("COMPONENTS").edit,
+                                                 [&](const S &p) { return impl->disk.read(p, 256U << 20); },
+                                                 {stem}, dictionary);
+                    auto m = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
+                    if (m.size() >= 4 && !memcmp(m.data(), "DCM\1", 4))
+                        m = decode_manifest(dictionary, m);
+                    predecessor_manifest = std::move(m);
+                } catch (const std::runtime_error &) {
+                }
+            }
+        }
+        if (!predecessor_manifest)
+            return false;
+        auto was = declared_registry_value(*predecessor_manifest, key, v.name);
+        return was && folded(was->type) == folded(v.type) && was->hint == v.hint &&
+               registry_data(*was, impl->runtime) == registry_data(v, impl->runtime);
+    };
     for (const auto &a : c.registry) {
         if (foreign.contains(folded(a.name)))
             continue;
@@ -5465,6 +5498,9 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 continue;
             if (model && target.hive == driver_db && folded(target.key) == strings_key &&
                 !model->strings.contains(folded(v.name)))
+                continue;
+            if (v.type == "REG_MULTI_SZ" && v.hint.empty() && edit.read(target.key, v.name) &&
+                declared_before(a.name, v))
                 continue;
             need(++impl->entries <= 1000000, "excessive registry values");
             if (a.shared_provider_order) {
