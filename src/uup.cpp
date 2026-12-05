@@ -54,6 +54,7 @@
 #include <unordered_map>
 #include <utility>
 #include <unistd.h>
+#include <fstream>
 
 namespace {
 using J = Json::Value;
@@ -3359,6 +3360,67 @@ J image_remove_driver(const std::vector<S> &a) {
     raw->sync();
     return out;
 }
+// DISM /Export-Driver: copy each third-party package's DriverStore folder to
+// DEST\<driver store name>\ (all oemN.inf packages, or the ones named).
+J image_export_driver(const std::vector<S> &a) {
+    require(a.size() >= 3, "usage: wintool image export-driver DISK DEST [oemN.inf...]");
+    namespace fs = std::filesystem;
+    std::set<S> wanted;
+    for (size_t i = 3; i < a.size(); i++)
+        wanted.insert(lowercase(a[i]));
+    const auto list = image_drivers({"drivers", a[1]});
+    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    ServicingDisk image(disk.n);
+    J out;
+    out["exported"] = J(Json::arrayValue);
+    std::set<S> found;
+    for (const auto &d : list["drivers"]) {
+        const S published = lowercase(d["published_name"].asString());
+        if (!wanted.empty() && !wanted.count(published))
+            continue;
+        found.insert(published);
+        const S name = d["driver_store_name"].asString();
+        require(!name.empty() && name.find_first_of("/\\") == S::npos && name != "." && name != "..",
+                "invalid driver store name " + name);
+        const fs::path dest = fs::path(a[2]) / name;
+        require(!fs::exists(dest), dest.string() + " already exists");
+        size_t files = 0;
+        uint64_t bytes = 0;
+        // Recursive copy; package subdirectories are kept (depth-limited).
+        std::function<void(const S &, const fs::path &, int)> copy = [&](const S &dir, const fs::path &to, int depth) {
+            require(depth < 8, "driver package directory too deep: " + dir);
+            fs::create_directories(to);
+            for (const auto &entry : image.list_files(dir)) {
+                require(entry.find_first_of("/\\") == S::npos && entry != "." && entry != "..",
+                        "invalid file name in " + dir);
+                const S guest = dir + "/" + entry;
+                if (image.has_directory(guest)) {
+                    copy(guest, to / entry, depth + 1);
+                    continue;
+                }
+                const auto data = image.read(guest, 256U << 20);
+                std::ofstream f(to / entry, std::ios::binary | std::ios::trunc);
+                f.write(reinterpret_cast<const char *>(data.data()), std::streamsize(data.size()));
+                require(bool(f), "cannot write " + (to / entry).string());
+                files++;
+                bytes += data.size();
+            }
+        };
+        copy("/Windows/System32/DriverStore/FileRepository/" + name, dest, 0);
+        J e;
+        e["published_name"] = published;
+        e["driver_store_name"] = name;
+        e["original_file_name"] = d["original_file_name"];
+        e["destination"] = dest.string();
+        e["files"] = Json::UInt64(files);
+        e["bytes"] = Json::UInt64(bytes);
+        out["exported"].append(std::move(e));
+    }
+    for (const auto &w : wanted)
+        require(found.count(w), "no driver package published as " + w);
+    out["count"] = out["exported"].size();
+    return out;
+}
 // `wintool image ACTION DISK ...`: DISM-style operations on a built image.
 // Reads and set-* accept a raw or a standalone QCOW2 v2 disk; set-* edits it in place.
 Json::Value run_image(const std::vector<std::string> &args) {
@@ -3375,7 +3437,8 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"set-reserved-storage", image_set_reserved_storage},
         {"set-timezone", image_set_timezone},
         {"add-driver", image_add_driver},
-        {"remove-driver", image_remove_driver}};
+        {"remove-driver", image_remove_driver},
+        {"export-driver", image_export_driver}};
     auto it = actions.find(args[0]);
     require(it != actions.end(), "unknown image action: " + args[0]);
     return it->second(args);

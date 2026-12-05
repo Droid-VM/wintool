@@ -2249,6 +2249,8 @@ static int usage(bool requested = false) {
            "  image add-driver DISK INF|DIR [--recurse]\n"
            "                                        /Add-Driver /ForceUnsigned\n"
            "  image remove-driver DISK oemN.inf...  /Remove-Driver\n"
+           "  image export-driver DISK DEST [oemN.inf...]\n"
+           "                                        /Export-Driver\n"
            "  Reads and set-* take a raw or a standalone QCOW2 v2 disk (as wintool builds);\n"
            "  set-* edits the disk in place.\n"
            "\n"
