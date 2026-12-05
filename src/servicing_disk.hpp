@@ -103,7 +103,7 @@ class ServicingDisk {
                       std::span<const uint8_t> security);
     void check_mutable_template(const std::string &component, const std::string &file,
                                 std::span<const uint8_t> expected_security,
-                                const std::string &working_dir) const;
+                                const std::string &working_dir, const std::string &working_name = {}) const;
     std::vector<uint8_t> store_file_security(const std::string &component, const std::string &file) const;
     std::vector<uint8_t> hive(const std::string &name) const;
     std::vector<uint8_t> default_user_hive() const;

@@ -1403,18 +1403,18 @@ void ServicingDisk::working_copy(const std::string &dir, const std::string &file
 }
 void ServicingDisk::check_mutable_template(const std::string &component, const std::string &file,
                                           std::span<const uint8_t> sd,
-                                          const std::string &working_dir) const {
+                                          const std::string &working_dir, const std::string &working_name) const {
     if (!template_leaf(component) || component.find(' ') != component.npos ||
         !(component.starts_with("arm64_") || component.starts_with("arm64.x86_") || component.starts_with("msil_") ||
           component.starts_with("x86_")) || // a pure x86 template (vulkan-1.dll in SysWOW64)
-        !template_leaf(file) ||
+        !template_leaf(file) || (!working_name.empty() && !template_leaf(working_name)) ||
         sd.empty() || !working_dir.starts_with("/") || working_dir.find_first_of(":\\") != working_dir.npos)
         throw std::runtime_error("invalid writable system template");
     for (auto &p : fs::path(working_dir))
         if (p == "." || p == "..")
             throw std::runtime_error("invalid writable system template destination");
     const auto store = "/Windows/WinSxS/" + component + "/" + file;
-    const auto working = working_dir + "/" + file;
+    const auto working = working_dir + "/" + (working_name.empty() ? file : working_name);
     TargetScope scope(impl->layout, true);
     std::vector<uint8_t> actual(65536);
     int n = wt_file_descriptor(store.c_str(), actual.data(), actual.size());

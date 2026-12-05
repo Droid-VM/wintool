@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <string>
 #include <string_view>
 #include <span>
 #include <vector>
@@ -24,3 +25,18 @@ bool matches_unprotected_registry_dacl(std::string_view sddl, std::span<const ui
 bool matches_existing_local_admin_dacl(std::string_view declaration, std::span<const uint8_t> actual);
 bool matches_task_dacl(std::string_view sddl, std::span<const uint8_t> descriptor,
                        std::span<const uint8_t> parent = {});
+// The image's account domain (S-1-5-21-a-b-c) for the machine-relative SDDL
+// aliases LG and LA. Base images carry their build machine's domain in
+// existing descriptors (ProgramData\Microsoft\DeviceSync); the offline SAM and
+// SECURITY hives are empty. Resolved only while a scope is active.
+std::string account_domain_in(std::span<const uint8_t> descriptor);
+class AccountDomainScope {
+public:
+    explicit AccountDomainScope(std::string domain);
+    ~AccountDomainScope();
+    AccountDomainScope(const AccountDomainScope &) = delete;
+    AccountDomainScope &operator=(const AccountDomainScope &) = delete;
+
+private:
+    std::string previous_;
+};

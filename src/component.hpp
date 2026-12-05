@@ -22,6 +22,9 @@ struct ComponentFile {
     bool nested_print_file = false;
     uint32_t dos_attributes = 0;
     bool mutable_system_data = false;
+    // The working copy's name when the template declares another one
+    // (com-dtc-runtime: MSDTC.BIN is System32\MsDtc\MSDTC.LOG).
+    std::string live_name;
     // A Perflib base counter template (<lodctrDat/>, perfc.dat/perfh.dat): an
     // unchanged one needs no reload; a changed one would need lodctr.
     bool lodctr_dat = false;
@@ -388,6 +391,7 @@ std::optional<WcmMetadata> wcm_compiled_metadata(std::span<const uint8_t> manife
 bool same_efi_transport_action(std::span<const uint8_t> manifest, const CsiIdentity &expected,
                                const std::set<std::string> &files);
 std::set<std::string> efi_transport_files(std::span<const uint8_t> manifest, const CsiIdentity &expected);
+std::array<uint8_t, 32> declarations_hash(std::span<const uint8_t> manifest, const CsiIdentity &owner);
 std::set<std::string> added_wcm_strings(std::span<const uint8_t> raw, const CsiIdentity &expected,
                                         const WcmContract &prior);
 CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t> dictionary,

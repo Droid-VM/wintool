@@ -1427,13 +1427,18 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
         // its declarations need no native installer until it is enabled.
         const bool may_install =
             intent == CbsIntent::install && payload.live_components.contains(c.identity);
-        if (may_install && (!c.other_actions.empty() || c.specialize_policy)) {
+        // An update whose installed predecessor declares exactly the same keeps
+        // those declarations as they are, as offline DISM does (com-dtc-runtime
+        // 7920: sysprep providers, <msdtc/>, HKCR keys unchanged in the reference).
+        S retained_why;
+        if (may_install && (!c.other_actions.empty() || c.specialize_policy) &&
+            !registry.unchanged_declarations(c, dict, &retained_why)) {
             S missing;
             for (const auto &kind : c.other_actions)
                 missing += (missing.empty() ? "" : ", ") + kind;
             if (c.specialize_policy)
                 missing += missing.empty() ? "specialize" : ", specialize";
-            throw std::runtime_error("unsupported CBS actions in " + owner + " / " + c.identity + ": " +
+            throw std::runtime_error("unsupported CBS actions in " + owner + " / " + c.identity + " (" + retained_why + "): " +
                                      missing);
         }
         const bool requested =
@@ -1480,6 +1485,13 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                     require(def != c.file_sddl.end(), "missing CSI directory security");
                     if (def->second != "(inherit)") {
                         try {
+                            // LG/LA name the image's account domain, which only an
+                            // existing descriptor records (syncinfrastructure 9278:
+                            // ProgramData\Microsoft\DeviceSync, kept as is by DISM).
+                            std::optional<AccountDomainScope> domain;
+                            if ((def->second.find(";LG)") != S::npos || def->second.find(";LA)") != S::npos) &&
+                                trial.has_directory(dest))
+                                domain.emplace(account_domain_in(trial.directory_security(dest)));
                             // A partial SDDL (only D:, or O: and D: without a group, as
                             // mobsync declares for an existing Tasks folder) keeps the
                             // missing parts of the existing directory's descriptor.
@@ -1708,9 +1720,10 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
             } else if (file.mutable_system_data) {
                 trial.versioned_file(c.identity, file.name, data, sd);
                 if (fresh_template)
-                    trial.working_copy(trial.destination(file.destination, c.assembly.arch), file.name, data, sd);
+                    trial.working_copy(trial.destination(file.destination, c.assembly.arch),
+                                       file.live_name.empty() ? file.name : file.live_name, data, sd);
                 trial.check_mutable_template(c.identity, lowercase(file.name), sd,
-                                             trial.destination(file.destination, c.assembly.arch));
+                                             trial.destination(file.destination, c.assembly.arch), file.live_name);
             } else if (nested) {
                 if (!dest.empty())
                     trial.put(c.identity, file.name, dest, data, sd);

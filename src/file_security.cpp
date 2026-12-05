@@ -34,6 +34,7 @@ uint64_t num(S s, uint64_t max) {
     need(!s.empty() && e == std::errc{} && p == s.data() + s.size() && n <= max, "invalid SDDL integer");
     return n;
 }
+thread_local std::string account_domain;
 B sid(S s) {
     static const std::map<S, S> aliases = {{"WD", "S-1-1-0"},
                                            {"SY", "S-1-5-18"},
@@ -74,6 +75,11 @@ B sid(S s) {
                                            {"AA", "S-1-5-32-579"},
                                            {"RM", "S-1-5-32-580"},
                                            {"NU", "S-1-5-2"}};
+    std::string relative;
+    if ((s == "LG" || s == "LA") && !account_domain.empty()) {
+        relative = account_domain + (s == "LG" ? "-501" : "-500");
+        s = relative;
+    }
     if (auto k = aliases.find(s); k != aliases.end())
         s = k->second;
     if (!s.starts_with("S-1-")) {
@@ -861,3 +867,29 @@ bool matches_task_dacl(std::string_view sddl, std::span<const uint8_t> actual,
     return (actual[2] & 4) && ((actual[3] ^ (expected_control >> 8)) & 0x10) == 0 &&
            std::ranges::equal(sd_piece(actual, 16), expected);
 }
+std::string account_domain_in(std::span<const uint8_t> sd) {
+    // S-1-5-21-a-b-c-<500|501>: revision 1, five subauthorities, NT authority.
+    static const uint8_t head[] = {1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0};
+    std::string found;
+    for (size_t i = 0; i + 28 <= sd.size(); ++i) {
+        if (!std::equal(std::begin(head), std::end(head), sd.begin() + i))
+            continue;
+        auto u32 = [&](size_t at) {
+            return uint32_t(sd[at]) | uint32_t(sd[at + 1]) << 8 | uint32_t(sd[at + 2]) << 16 |
+                   uint32_t(sd[at + 3]) << 24;
+        };
+        const auto rid = u32(i + 24);
+        if (rid != 500 && rid != 501)
+            continue;
+        auto domain = "S-1-5-21-" + std::to_string(u32(i + 12)) + "-" + std::to_string(u32(i + 16)) + "-" +
+                      std::to_string(u32(i + 20));
+        if (!found.empty() && found != domain)
+            throw std::runtime_error("descriptor names two account domains");
+        found = domain;
+    }
+    return found;
+}
+AccountDomainScope::AccountDomainScope(std::string domain) : previous_(std::move(account_domain)) {
+    account_domain = std::move(domain);
+}
+AccountDomainScope::~AccountDomainScope() { account_domain = std::move(previous_); }

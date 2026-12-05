@@ -54,6 +54,8 @@ class RegistryTransaction {
     // PowerShell 7309: MSFT_MpBehavioralNetworkBlockingRules.cdxml): CSI creates
     // both the store copy and a separate working copy.
     bool new_mutable_template(const CbsComponent &, const ComponentFile &, std::span<const uint8_t> dictionary);
+    // The installed predecessor declares exactly this, apart from file hashes.
+    bool unchanged_declarations(const CbsComponent &, std::span<const uint8_t> dictionary, std::string *why = nullptr);
     std::vector<uint8_t> mutable_template_security(const CbsComponent &, const ComponentFile &,
                                                   std::span<const uint8_t> bytes,
                                                   std::span<const uint8_t> dictionary, bool changed = false);

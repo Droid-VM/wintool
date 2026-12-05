@@ -194,6 +194,9 @@ struct RegistryTransaction::Impl {
     // Transports an update adds (kd_02_1d0f.dll, 7309): projected by their manifest
     // only; offline DISM leaves the ESP set as it was.
     std::set<std::pair<S, S>> added_transports;
+    // Components whose unsupported declarations equal their installed
+    // predecessor's and are kept as they are (com-dtc-runtime 7920).
+    std::set<S> retained_actions;
     std::optional<CsiPaths> layout;
     std::map<S, S> previous_winners;
     std::map<S, std::vector<S>> pnp_resource_claims;
@@ -3205,6 +3208,47 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             throw std::runtime_error("external event module " + file + ": " + e.what());
         }
 }
+bool RegistryTransaction::unchanged_declarations(const CbsComponent &c, std::span<const uint8_t> dictionary, S *why) {
+    auto no = [&](const S &reason) {
+        if (why)
+            *why = reason;
+        return false;
+    };
+    // The winner before this transaction, recorded once it selects a new one.
+    S before;
+    if (auto winner = impl->previous_winners.find(c.identity); winner != impl->previous_winners.end())
+        before = winner->second;
+    else {
+        const auto wanted = parse_version(c.assembly.version, 4);
+        const S group = "Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners\\" + c.assembly.family_name() +
+                        "\\" + std::to_string(wanted[0]) + "." + std::to_string(wanted[1]);
+        if (auto selected = impl->state("SOFTWARE").edit.read(group, ""))
+            before = ascii_sz(selected);
+    }
+    if (before.empty())
+        return no("no installed predecessor");
+    if (before == c.assembly.version)
+        return no("same version installed");
+    auto old = c.assembly;
+    old.version = before;
+    const auto wanted = parse_version(c.assembly.version, 4), previous = parse_version(old.version, 4);
+    if (!std::equal(previous.begin(), previous.begin() + 3, wanted.begin()) || previous > wanted)
+        return no("predecessor " + old.version + " is from another build");
+    const auto &inv = impl->state("COMPONENTS").edit;
+    const auto stem = old.store_name();
+    verify_registered_components(inv, [&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
+                                 dictionary);
+    auto xml = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
+    if (xml.size() >= 4 && !memcmp(xml.data(), "DCM\1", 4))
+        xml = decode_manifest(dictionary, xml);
+    auto incoming = c.stored_manifest;
+    if (incoming.size() >= 4 && !memcmp(incoming.data(), "DCM\1", 4))
+        incoming = decode_manifest(dictionary, incoming);
+    if (declarations_hash(xml, old) != declarations_hash(incoming, c.assembly))
+        return no("declarations differ from " + old.version);
+    impl->retained_actions.insert(c.identity);
+    return true;
+}
 bool RegistryTransaction::new_mutable_template(const CbsComponent &c, const ComponentFile &file,
                                                std::span<const uint8_t> dictionary) {
     const auto &inv = impl->state("COMPONENTS").edit;
@@ -3281,7 +3325,8 @@ RegistryTransaction::mutable_template_security(const CbsComponent &c, const Comp
     // predecessor's template (which has one link and its own working copy).
     need(c.file_sddl.contains(file.descriptor), "unresolved mutable template descriptor");
     auto sd = impl->disk.store_file_security(stem, name);
-    impl->disk.check_mutable_template(stem, name, sd, impl->disk.destination(file.destination, c.assembly.arch));
+    impl->disk.check_mutable_template(stem, name, sd, impl->disk.destination(file.destination, c.assembly.arch),
+                                      file.live_name);
     return sd;
 }
 void RegistryTransaction::verify_carried_recovery_file(const CbsComponent &c, const ComponentFile &file,
@@ -6346,7 +6391,8 @@ void RegistryTransaction::register_installed_leaf(const CbsPayload &payload) {
     // Advanced installers run only for live components; a staged component
     // (an IIS feature's genericCommands) only enters the store.
     for (const auto &component : payload.components)
-        if (!component.other_actions.empty() && payload.live_components.contains(component.identity)) {
+        if (!component.other_actions.empty() && payload.live_components.contains(component.identity) &&
+            !impl->retained_actions.contains(component.identity)) {
             S actions;
             for (const auto &a : component.other_actions)
                 actions += (actions.empty() ? "" : ", ") + a;

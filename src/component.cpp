@@ -2197,6 +2197,30 @@ std::array<uint8_t, 32> shape_hash(xmlNode *file, const CsiIdentity &owner) {
     return out;
 }
 } // namespace
+// A manifest's whole declaration without its file hashes, same-version
+// references relative to its own identity: equal for an update that only
+// rebuilds its files (com-dtc-runtime 7920 against 26100.1).
+std::array<uint8_t, 32> declarations_hash(std::span<const uint8_t> manifest, const CsiIdentity &owner) {
+    auto doc = document(manifest, true);
+    auto root = xmlDocGetRootElement(doc.get());
+    need(root && reference_identity(unique(root, asm3, "assemblyIdentity")).store_name() == owner.store_name(),
+         "manifest belongs to another component");
+    std::vector<xmlNode *> hashes;
+    auto visit = [&](auto &self, xmlNode *n, unsigned depth) -> void {
+        need(depth < 64, "excessive declaration depth");
+        for (auto c = xmlFirstElementChild(n); c; c = xmlNextElementSibling(c))
+            if (is(c, asm2, "hash"))
+                hashes.push_back(c);
+            else
+                self(self, c, depth + 1);
+    };
+    visit(visit, root, 0);
+    for (auto h : hashes) {
+        xmlUnlinkNode(h);
+        xmlFreeNode(h);
+    }
+    return alias_hash(root, owner);
+}
 namespace {
 constexpr auto cmf_ns = "urn:schemas-microsoft-com:rescache.v1";
 std::optional<MuiCachePolicy> mui_cache_policy(xmlNode *root, const CsiIdentity &id) {
@@ -6290,7 +6314,9 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                                   out.assembly.arch == "msil") &&
                                  !attr(f, "destinationPath").empty() && plain_leaf(attr(f, "name")) &&
                                  only_attrs(f, {"name", "destinationPath", "sourceName", "sourcePath",
-                                                "importPath", "writeableType", "attributes"});
+                                                "importPath", "writeableType", "attributes", "destinationName"}) &&
+                                 // A working copy under another name (MSDTC.BIN as MSDTC.LOG).
+                                 (!xmlHasProp(f, BAD_CAST "destinationName") || plain_leaf(attr(f, "destinationName")));
         if ((!system_data && !only_attrs(f, {"name", "destinationPath", "sourceName", "sourcePath",
                                              "importPath", "compress", "attributes"})) ||
             (!attr(f, "compress").empty() && attr(f, "compress") != "false"))
@@ -6650,6 +6676,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                                          file.name + " (" + std::to_string(xmlChildElementCount(f)) +
                                          " children, " + std::to_string(file.links.size()) + " links)");
             file.mutable_system_data = true;
+            file.live_name = attr(f, "destinationName");
             file.mutable_declaration = alias_hash(f, out.assembly);
             file.mutable_shape = shape_hash(f, out.assembly);
         }
