@@ -2223,7 +2223,16 @@ void TaskBaseline::update_feature_tasks(HiveEdit &h, const std::vector<Registere
     for (const auto &t : previous)
         need(t.canonical_task && t.uri.starts_with(feature_folder) && prior.emplace(t.uri, &t).second,
              "unrecognized previous FeatureConfig task");
-    need(prior.size() == 4 && incoming.size() == 5, "unexpected FeatureConfig update extent");
+    // base -> 1742 adds the bootstrap task (4 -> 5); later updates keep all five.
+    if (!((prior.size() == 4 || prior.size() == 5) && incoming.size() == 5)) {
+        S names;
+        for (const auto &[uri, _] : prior)
+            names += " -" + uri.substr(std::string_view(feature_folder).size());
+        for (const auto &t : incoming)
+            names += " +" + t.uri.substr(std::min(t.uri.size(), std::string_view(feature_folder).size()));
+        throw std::runtime_error("unexpected FeatureConfig update extent: " + std::to_string(prior.size()) + " -> " +
+                                 std::to_string(incoming.size()) + names);
+    }
     const S prototype_uri = S(feature_folder) + "UsageDataFlushing";
     auto pi = prior.find(prototype_uri);
     need(pi != prior.end() && pi->second->feature == Mode::prototype, "missing feature task prototype");
@@ -2257,31 +2266,40 @@ void TaskBaseline::update_feature_tasks(HiveEdit &h, const std::vector<Registere
                  task_server(h, "Classes\\CLSID\\" + t.com_class + "\\InprocServer32") == "fcon.dll",
              "conflicting FeatureConfig task identity or ACL");
         if (t.feature == Mode::append_state) {
-            need(old != prior.end() && old->second->feature == Mode::append_state &&
-                     old->second->digest == t.without_last_trigger &&
-                     old->second->feature_states.size() + 1 == t.feature_states.size() &&
-                     std::equal(old->second->feature_states.begin(), old->second->feature_states.end(),
-                                t.feature_states.begin()),
-                 "changed signed task beyond an appended WNF subscription");
-            need(check_canonical_task(h, *original, *old->second) == "fcon.dll" &&
-                     binary(h, tree, "SD") == sd,
-                 "wrong existing FeatureConfig registration");
+            if (!(old != prior.end() && old->second->feature == Mode::append_state))
+                throw std::runtime_error("changed signed task beyond its WNF subscriptions: " + t.uri);
             next.id = cache_guid(h, tree);
             auto task = task_root + "Tasks\\" + next.id;
-            next.triggers = binary(h, task, "Triggers");
-            auto records = feature_packets(next.triggers, *old->second);
-            const auto &add = t.feature_states.back();
-            B record;
-            for (size_t i = 0; i < records.size(); i++) {
-                const auto &s = old->second->feature_states[i];
-                if (s.delay == add.delay && s.data == add.data) {
-                    record = records[i];
-                    break;
-                }
+            // The live registration is the predecessor's: either still the
+            // canonical image's, or the one an earlier update wrote (1742 appended
+            // a subscription to ReconcileFeatures before 8521 changes it again).
+            bool canonical = false;
+            try {
+                canonical = check_canonical_task(h, *original, *old->second) == "fcon.dll";
+            } catch (const std::runtime_error &) {
             }
-            need(!record.empty(), "missing compatible WNF record prototype");
-            std::copy(add.state.begin(), add.state.end(), record.begin() + 88);
-            next.triggers.insert(next.triggers.end(), record.begin(), record.end());
+            need(binary(h, tree, "SD") == sd &&
+                     (canonical || (binary(h, task, "Hash") == B(old->second->digest.begin(), old->second->digest.end()) &&
+                                    binary(h, task, "Actions") == feature_action(*old->second))),
+                 "wrong existing FeatureConfig registration");
+            const auto current = binary(h, task, "Triggers");
+            auto records = feature_packets(current, *old->second);
+            // Rebuild the subscriptions in the new order (8521 drops two of
+            // ReconcileFeatures' seven; 1742 appended one): each record is a
+            // compiled one of the same delay and data, with the new WNF state.
+            next.triggers.assign(current.begin(), current.begin() + 208);
+            for (const auto &add : t.feature_states) {
+                B record;
+                for (size_t i = 0; i < records.size() && record.empty(); i++) {
+                    const auto &s = old->second->feature_states[i];
+                    if (s.delay == add.delay && s.data == add.data)
+                        record = records[i];
+                }
+                if (record.empty())
+                    throw std::runtime_error("missing compatible WNF record prototype: " + t.uri);
+                std::copy(add.state.begin(), add.state.end(), record.begin() + 88);
+                next.triggers.insert(next.triggers.end(), record.begin(), record.end());
+            }
             store_number(next.triggers, 48, t.trigger_crc, 4);
             (void)feature_packets(next.triggers, t);
             need(binary(h, task, "Actions") == next.actions, "WNF update changed its action");
@@ -2331,7 +2349,14 @@ void TaskBaseline::update_feature_tasks(HiveEdit &h, const std::vector<Registere
             h.set(task, "Triggers", {3, next.triggers});
         }
         (void)verify_update(h, next);
-        need(modified.emplace(t.uri, std::move(next)).second, "duplicate FeatureConfig task update");
+        // A later update in the same chain (1742 then 8521 for ReconcileFeatures)
+        // continues the earlier one: it must start from what that one wrote.
+        if (auto it = modified.find(t.uri); it != modified.end()) {
+            need(old != prior.end() && it->second.task.digest == old->second->digest,
+                 "duplicate FeatureConfig task update");
+            it->second = std::move(next);
+        } else
+            modified.emplace(t.uri, std::move(next));
         retained.erase(t.uri);
     }
     for (const auto &[uri, _] : prior)

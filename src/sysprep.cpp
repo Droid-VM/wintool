@@ -442,6 +442,58 @@ void add_sysprep_hooks(ServicingDisk &disk, const CsiIdentity &id, const std::ma
 std::vector<uint8_t> update_sysprep_registry(std::span<const uint8_t> before, const CsiIdentity &old,
                                              const CsiIdentity &updated, const SysprepRegistryActions &prior,
                                              const SysprepRegistryActions &declaration) {
+    if (!prior.groups.empty() || !declaration.groups.empty()) {
+        // A provider with several action groups whose rows change (Management
+        // Service WinRT 9278: same fileActions, three more registryActions rows):
+        // the entry is verified against the predecessor's groups, then each
+        // group takes the new rows verbatim. Module elements may not change.
+        need(prior.groups.size() == declaration.groups.size() && declaration.groups.size() <= 8 &&
+             !prior.files && !declaration.files && prior.stage == declaration.stage &&
+             prior.order == declaration.order);
+        for (size_t i = 0; i < declaration.groups.size(); ++i) {
+            const auto &[tag, rows] = declaration.groups[i];
+            need(prior.groups[i].first == tag && !rows.empty() && rows.size() <= 128);
+            if (rows.size() == 1 && rows.front().first.empty())
+                need(prior.groups[i].second == rows);
+        }
+        auto rebound = rebind_sysprep_registry(before, old, updated, prior);
+        auto doc = action_document(rebound);
+        xmlNode *op_found = nullptr;
+        for (auto op = xmlFirstElementChild(xmlDocGetRootElement(doc.get())); op; op = xmlNextElementSibling(op)) {
+            if (!is(op, "imaging"))
+                continue;
+            auto id = only(op, "assemblyIdentity");
+            if (prop(id, "name") == updated.name && prop(id, "processorArchitecture") == updated.arch) {
+                need(!op_found);
+                op_found = op;
+            }
+        }
+        need(op_found != nullptr);
+        auto group = xmlNextElementSibling(only(op_found, "sysprepOrder"));
+        for (const auto &[tag, rows] : declaration.groups) {
+            need(group && is(group, tag.c_str()));
+            if (!(rows.size() == 1 && rows.front().first.empty())) {
+                while (auto c = group->children) {
+                    xmlUnlinkNode(c);
+                    xmlFreeNode(c);
+                }
+                for (const auto &[row_tag, attrs] : rows) {
+                    need(xmlAddChild(group, xmlNewText(BAD_CAST "\n")) != nullptr);
+                    auto row = xmlNewChild(group, nullptr, BAD_CAST row_tag.c_str(), nullptr);
+                    need(row != nullptr);
+                    for (const auto &[k, v] : attrs)
+                        need(xmlNewProp(row, BAD_CAST k.c_str(), BAD_CAST v.c_str()) != nullptr);
+                }
+            }
+            group = xmlNextElementSibling(group);
+        }
+        xmlChar *raw = nullptr;
+        int len = 0;
+        xmlDocDumpMemory(doc.get(), &raw, &len);
+        std::unique_ptr<xmlChar, decltype(xmlFree)> guard(raw, xmlFree);
+        need(raw && len > 0 && len <= 4 << 20);
+        return {raw, raw + len};
+    }
     // A changed registry-action provider (SecureBoot-FirmwareUpdate 9457 sets
     // AvailableUpdates to 0x8402): the entry must hold the predecessor's rows,
     // then takes the new version and the new rows verbatim.

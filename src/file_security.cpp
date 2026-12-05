@@ -687,6 +687,21 @@ bool stored_directory_security(std::span<const uint8_t> written, std::span<const
     return true;
 }
 bool matches_existing_local_admin_dacl(S text, std::span<const uint8_t> actual) {
+    std::string normalized; // owns text when the flags are stripped
+    // Inheritance flags before the ACEs (EapHost 9278: "D:ARAI("). AR is a
+    // request that is never stored; AI must be set on the key (0x400).
+    if (text.starts_with("D:") && text.size() > 2 && text[2] != '(' && text[2] != 'P') {
+        const auto open = text.find('(');
+        if (open == S::npos)
+            return false;
+        const auto flags = text.substr(2, open - 2);
+        if (flags != "AI" && flags != "ARAI" && flags != "AIAR")
+            return false;
+        if (actual.size() < 4 || !(actual[3] & 0x04))
+            return false;
+        normalized = "D:" + std::string(text.substr(open));
+        text = normalized;
+    }
     // A generalized install image can have an empty SAM/LSA domain and still
     // retain the original machine-relative Administrator trustee in its DACL.
     // Verify the already-resolved explicit ACEs. Never construct a new grant

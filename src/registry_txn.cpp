@@ -2098,7 +2098,20 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                     if (next.feature != RegisteredTask::FeatureSchedule::bootstrap_time)
                         continue;
                     const S clsid = "Classes\\CLSID\\" + next.com_class;
-                    need(!sw.has_key(clsid), "new FeatureConfig class already registered");
+                    // Already registered by the predecessor (1742 added the
+                    // bootstrap task; 8521 carries it): its class must still be
+                    // the fcon.dll provider.
+                    if (std::ranges::any_of(previous_tasks, [&](const auto &p) { return folded(p.uri) == folded(next.uri); })) {
+                        auto path = clsid + "\\InprocServer32";
+                        auto dll = sw.read(path, "");
+                        need(dll && (dll->type == 1 || dll->type == 2) &&
+                                 folded(reg_text(*dll)).ends_with("\\system32\\fcon.dll"),
+                             "registered bootstrap task handler is not fcon.dll");
+                        continue;
+                    }
+                    if (sw.has_key(clsid))
+                        throw std::runtime_error("new FeatureConfig class already registered: " + next.com_class + " (" +
+                                                 next.uri + ")");
                     const auto server =
                         folded("HKEY_CLASSES_ROOT\\CLSID\\" + next.com_class + "\\InProcServer32");
                     need(std::ranges::any_of(
@@ -2349,12 +2362,16 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             // the action file entry is checked against the predecessor's rows and
             // takes the new ones below.
             if (auto it = std::find(differences.begin(), differences.end(), "imaging");
-                install && it != differences.end() && c.sysprep_registry && !c.sysprep_registry->rows.empty() &&
-                c.sysprep_registry->groups.empty() && !c.sysprep_registry->files && c.sysprep_hooks.empty()) {
+                install && it != differences.end() && c.sysprep_registry &&
+                (!c.sysprep_registry->rows.empty() || !c.sysprep_registry->groups.empty()) &&
+                !c.sysprep_registry->files && c.sysprep_hooks.empty()) {
                 prior_sysprep = declared_sysprep_registry(xml);
-                if (prior_sysprep && !prior_sysprep->rows.empty() && prior_sysprep->groups.empty() &&
-                    !prior_sysprep->files && prior_sysprep->stage == c.sysprep_registry->stage &&
-                    prior_sysprep->order == c.sysprep_registry->order)
+                // Rows only, or several groups (Management Service WinRT 9278), on both sides.
+                if (prior_sysprep && !prior_sysprep->files && prior_sysprep->stage == c.sysprep_registry->stage &&
+                    prior_sysprep->order == c.sysprep_registry->order &&
+                    prior_sysprep->rows.empty() == c.sysprep_registry->rows.empty() &&
+                    prior_sysprep->groups.size() == c.sysprep_registry->groups.size() &&
+                    (!prior_sysprep->rows.empty() || !prior_sysprep->groups.empty()))
                     differences.erase(it);
                 else
                     prior_sysprep.reset();
@@ -5272,7 +5289,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                     }
                     throw std::runtime_error(
                         "existing machine-relative Administrator DACL differs from the signed predecessor: " +
-                        target.hive + "\\" + target.key + " " + hex);
+                        target.hive + "\\" + target.key + " " + hex + " declared " + def->second);
                 }
             } else if (def->second != "(inherit)")
                 edit.set_security(target.key,
@@ -5596,8 +5613,27 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             edit.set(target.key, v.name, value);
         }
     }
-    if (!feature_predecessor.empty())
-        impl->disk.update_feature_tasks(impl->state("SOFTWARE").edit, feature_predecessor, c.tasks);
+    if (!feature_predecessor.empty()) {
+        // A FeatureConfig task the predecessor did not have and that is not the
+        // bootstrap one (8521: ReconcileConfigs, GovernedFeatureUsageProcessing,
+        // SafeguardsReconciliation, all WNF-triggered COM tasks) is registered
+        // like any modelled task; the five known ones keep their dedicated update.
+        auto &software = impl->state("SOFTWARE").edit;
+        std::vector<RegisteredTask> known;
+        for (const auto &t : c.tasks) {
+            const bool existed = std::ranges::any_of(
+                feature_predecessor, [&](const auto &p) { return folded(p.uri) == folded(t.uri); });
+            if (existed || t.feature == RegisteredTask::FeatureSchedule::bootstrap_time) {
+                known.push_back(t);
+                continue;
+            }
+            if (!t.cache)
+                throw std::runtime_error("new FeatureConfig task is not modelled: " + t.uri);
+            (void)write_task_registration(software, t);
+            impl->disk.task_rewritten(t.uri);
+        }
+        impl->disk.update_feature_tasks(software, feature_predecessor, known);
+    }
     if (c.appx_inbox) {
         // Replace the predecessor's versioned InboxApplications entry with ours.
         auto prior = impl->previous_winners.find(c.identity);
