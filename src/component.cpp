@@ -6518,7 +6518,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             if (is(child, asm3, "gac") &&
                 (msil_module    ? only_attrs(child, {"clrversion", "managedversion", "clrarch", "managedculture"})
                  : native_module ? only_attrs(child, {"clrversion", "managedversion", "clrarch", "name"})
-                 : amd64_module  ? only_attrs(child, {"clrversion", "managedversion", "clrarch"})
+                 : amd64_module  ? only_attrs(child, {"clrversion", "managedversion", "clrarch", "managedculture", "name"})
                                  : only_attrs(child, {"clrversion", "managedversion", "managedculture", "parameter"})) &&
                 !xmlChildElementCount(child) && attr(child, "clrversion") == "4.0" && gac_arch &&
                 (lower(out.assembly.language) == "neutral") == attr(child, "managedculture").empty() &&
@@ -6532,7 +6532,10 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                 gac_msil = msil_module;
                 gac_native = native_module;
                 gac_amd64 = amd64_module;
-                gac_name = native_module ? attr(child, "name") : S();
+                // An x64 satellite names its GAC directory (ActiveDirectory.Management
+                // ARM64X.Resources 8115: Microsoft.ActiveDirectory.Management.Resources).
+                gac_name = native_module || amd64_module ? attr(child, "name") : S();
+                need(gac_name.empty() || service_name(gac_name), "invalid GAC directory name");
                 gac_version = attr(child, "managedversion");
                 need(!gac_version.empty() && gac_version.size() <= 32 &&
                          gac_version.find_first_not_of("0123456789.") == S::npos,
@@ -6599,7 +6602,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                           // A satellite directory is named as the assembly (MiguiControls.Resources
                           // for MIGUIControls.resources.dll in the reference), a native module as
                           // it declares.
-                          (gac_native ? gac_name : gac_culture.empty() ? stem : out.assembly.name) +
+                          (gac_native || !gac_name.empty() ? gac_name : gac_culture.empty() ? stem : out.assembly.name) +
                           "\\v4.0_" + gac_version + "_" + gac_culture + "_" + out.assembly.token + "\\";
             // Every file of a satellite is linked into its GAC directory as well
             // (the reference keeps Appx.psd1 beside Commands.Resources.dll).
@@ -6661,7 +6664,12 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
     }
     if (!native_gac_dir.empty())
         for (auto &[key, file] : out.files)
-            if (lower(file.destination) != lower(native_gac_dir)) {
+            // A file with its own destination already links into the GAC directory
+            // (IpamApi.Resources zh-CN 8457: System32\zh-HANS plus GAC_MSIL).
+            if (lower(file.destination) != lower(native_gac_dir) &&
+                std::none_of(file.links.begin(), file.links.end(), [&](const S &l) {
+                    return lower(l) == lower(native_gac_dir + file.name);
+                })) {
                 need(key.find('/') == S::npos && !file.mutable_system_data,
                      "unsupported file in a native GAC component");
                 file.links.push_back(native_gac_dir + file.name);

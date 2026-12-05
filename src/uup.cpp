@@ -1729,7 +1729,7 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                     if (!dest.empty() && lowercase(target) == lowercase(dest + "/" + file.name))
                         continue;
                     require(projected.insert(lowercase(target)).second,
-                            "conflicting component hardlink");
+                            "conflicting component hardlink: " + target + " (" + file.name + ")");
                     trial.put(c.identity, file.name, target.substr(0, slash), data, sd,
                               target.substr(slash + 1));
                 }
