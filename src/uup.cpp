@@ -1444,7 +1444,17 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                     require(registry.installed_family(*dep.prerequisite),
                             "conditional_dependency (prerequisite not installed: " + dep.identity + ")");
         if (requested && c.inf_staged_driver)
-            c.driver_repository = registry.inf_staged_repository(c);
+        {
+            // Offline DISM stages the update as a new package and removes the
+            // old one (tsprint 9278: tsprint.inf_arm64_359d9bb8fec621df replaces
+            // b69571423086e312 in the reference). Its name hash is not derivable
+            // from the package; this one is fixed by the signed manifest.
+            c.replaced_repository = registry.inf_staged_repository(c);
+            const auto digest = bytes_sha256(std::span<const uint8_t>(
+                reinterpret_cast<const uint8_t *>(c.manifest_sha256.data()), c.manifest_sha256.size()));
+            c.driver_repository = c.driver_inf + "_" + c.assembly.arch + "_" + digest.substr(0, 16);
+            require(c.driver_repository != c.replaced_repository, "INF-staged driver repository collision");
+        }
         if (requested && !c.driver_inf.empty())
             registry.require_driver_upgrade(c);
         auto winning = requested && registry.select_winner(c.assembly, native);

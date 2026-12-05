@@ -689,6 +689,8 @@ std::map<S, bool> RegistryTransaction::prepare_nested_driver(const CbsComponent 
     // Use the existing same-family subdirectory as the security template.
     const S store = "/Windows/WinSxS/", repo = "/Windows/System32/DriverStore/FileRepository/";
     disk.directory(store + c.identity + "/" + nest, disk.directory_security(store + stem + "/" + nest));
+    if (c.inf_staged_driver) // a new package folder, secured like the one it replaces
+        disk.directory(repo + c.driver_repository, disk.directory_security(repo + old_repo));
     disk.directory(repo + c.driver_repository + "/" + nest,
                    disk.directory_security(repo + old_repo + "/" + nest));
     return projections;
@@ -710,10 +712,13 @@ std::string RegistryTransaction::inf_staged_repository(const CbsComponent &d) {
 }
 void RegistryTransaction::stage_inf_driver(const CbsComponent &d, std::span<const uint8_t> inf,
                                            uint64_t file_bytes) {
-    need(d.inf_staged_driver && !d.driver_repository.empty(), "INF-staged driver has no repository");
+    need(d.inf_staged_driver && !d.driver_repository.empty() && !d.replaced_repository.empty() &&
+             d.driver_repository != d.replaced_repository,
+         "INF-staged driver has no replacement repository");
     auto &edit = impl->state(impl->driver_hive(d.driver_inf)).edit;
-    const S key = "DriverDatabase\\DriverPackages\\" + d.driver_repository;
-    auto prior = edit.read(key, "Version");
+    const S packages = "DriverDatabase\\DriverPackages\\", old_key = packages + d.replaced_repository,
+            key = packages + d.driver_repository, inf_key = "DriverDatabase\\DriverInfFiles\\" + d.driver_inf;
+    auto prior = edit.read(old_key, "Version");
     need(prior && prior->type == 3 && prior->bytes.size() == 48, "INF-staged driver has no prior version");
     auto next = driver_package_version(driver_inf_version(inf), driver_processor_architecture(d.assembly.arch));
     // Same header (architecture) and class; DriverVer may only move forward.
@@ -726,14 +731,46 @@ void RegistryTransaction::stage_inf_driver(const CbsComponent &d, std::span<cons
         return v;
     };
     need(u64(next, 32) >= u64(prior->bytes, 32), "INF-staged driver version decreases");
-    auto old_size = edit.read(key, "FileSize");
-    need(old_size && old_size->type == 11 && old_size->bytes.size() == 8, "INF-staged driver has no FileSize");
+    // The predecessor holds exactly the values a staged package gets (no
+    // Configurations or other subkeys), all of them carried but the two recomputed.
+    std::set<S> names;
+    for (const auto &n : edit.values(old_key))
+        names.insert(folded(n));
+    need(names == std::set<S>{"", "provider", "signerscore", "filesize", "statusflags", "version"} &&
+             edit.children(old_key).empty() && !edit.has_key(key),
+         "unexpected INF-staged predecessor package");
     // FileSize is the sum of the package files; the offline store has no PNF.
     std::vector<uint8_t> size(8);
     for (unsigned i = 0; i < 8; ++i)
         size[i] = uint8_t(file_bytes >> (8 * i));
+    edit.ensure(key);
+    edit.set_security(key, edit.security(old_key));
+    for (const auto *n : {"", "Provider", "SignerScore", "StatusFlags"})
+        edit.set(key, n, *edit.read(old_key, n));
     edit.set(key, "Version", HiveValue{3, std::move(next)});
     edit.set(key, "FileSize", HiveValue{11, std::move(size)});
+    // The INF's registration names the new package, which replaces the old
+    // one in its package list (as in the reference).
+    need(folded(ascii_sz(edit.read(inf_key, "Active"))) == d.replaced_repository,
+         "INF-staged driver is no longer the active package");
+    edit.set(inf_key, "Active", reg_string(d.driver_repository));
+    auto list = edit.read(inf_key, "");
+    need(list && list->type == 7, "INF-staged driver has no package list");
+    HiveValue packages_list{7, {}};
+    bool replaced = false;
+    for (const auto &item : registry_multi_items(*list)) {
+        if (folded(reg_text({1, item})) == d.replaced_repository) {
+            auto entry = reg_string(d.driver_repository);
+            packages_list.bytes.insert(packages_list.bytes.end(), entry.bytes.begin(), entry.bytes.end());
+            replaced = true;
+        } else
+            packages_list.bytes.insert(packages_list.bytes.end(), item.begin(), item.end());
+    }
+    need(replaced, "INF-staged predecessor missing from its package list");
+    packages_list.bytes.resize(packages_list.bytes.size() + 2);
+    edit.set(inf_key, "", packages_list);
+    edit.retire_driver_package(d.replaced_repository);
+    impl->disk.remove_driver_repository(d.replaced_repository);
 }
 void RegistryTransaction::verify_driver(const CbsComponent &d) const {
     auto &edit = impl->state(impl->driver_hive(d.driver_inf)).edit;
@@ -5455,9 +5492,15 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                         pruned.bytes.resize(2);
                     pruned.bytes.resize(pruned.bytes.size() + 2);
                     value = std::move(pruned);
-                    // The reference drops the replaced package's registration too.
+                    // The reference drops the replaced package's registration and folder.
                     for (const auto &name : retired)
+                    {
                         edit.retire_driver_package(name);
+                        // Its FileRepository folder goes as well: the reference keeps
+                        // only ntprint.inf_arm64_3f3acf80221b4fbb, none of its predecessors.
+                        if (impl->disk.has_directory("/Windows/System32/DriverStore/FileRepository/" + name))
+                            impl->disk.remove_driver_repository(name);
+                    }
                 }
                 edit.set(target.key, v.name, value);
                 continue;

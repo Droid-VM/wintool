@@ -1100,6 +1100,16 @@ std::vector<uint8_t> ServicingDisk::directory_security(const std::string &dir) c
     old.resize(n);
     return old;
 }
+void ServicingDisk::remove_driver_repository(const std::string &repository) {
+    const auto dir = "/Windows/System32/DriverStore/FileRepository/" + repository;
+    if (!has_directory(dir))
+        throw std::runtime_error("missing superseded driver repository: " + repository);
+    TargetScope scope(impl->layout, false);
+    if (wt_remove_driver_repository(repository.c_str()))
+        throw std::system_error(errno, std::generic_category(), "remove driver repository " + repository);
+    if (has_directory(dir))
+        throw std::runtime_error("driver repository still present after removal: " + repository);
+}
 void ServicingDisk::directory(const std::string &dir, std::span<const uint8_t> security, bool owned,
                               bool uncompressed, uint32_t attributes) {
     const bool perflogs = dir == "/PerfLogs" || dir.starts_with("/PerfLogs/") || dir == "/inetpub" ||

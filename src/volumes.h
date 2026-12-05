@@ -30,6 +30,7 @@ int wt_catalog_times(const char *path, uint64_t *created, uint64_t *modified);
 int wt_replace_catalog_db(int map, const void *before, size_t old_size, const void *after,
                           size_t new_size);
 int wt_replace_sysprep(const char *stage,const void *before, size_t old_size, const void *after, size_t new_size);
+int wt_remove_driver_repository(const char *repository);
 int wt_replace_start_menu(const char *relative, const void *before, size_t old_size, const void *after,
                           size_t new_size);
 int wt_replace_hive(const char *name, const void *before, size_t old_size, const void *after,

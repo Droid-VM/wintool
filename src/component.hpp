@@ -146,6 +146,9 @@ struct CbsComponent {
     // file destinations (tsprint.inf): the driver store entry comes from its
     // INF, and the repository is the live Active one (resolved at install).
     bool inf_staged_driver{};
+    // Its predecessor package (the live Active one); the update gets a new
+    // repository and this one is removed, as offline DISM does.
+    std::string replaced_repository;
     std::vector<uint8_t> stored_manifest;
     // (name, uninstallmof) of each <mof>, lower case (a WOW subset check).
     std::set<std::pair<std::string, std::string>> mof_entries;

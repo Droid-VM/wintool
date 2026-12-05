@@ -67,6 +67,8 @@ class ServicingDisk {
     void directory(const std::string &dir, std::span<const uint8_t> security, bool owned = true,
                    bool uncompressed = false, uint32_t attributes = 0);
     std::vector<uint8_t> directory_security(const std::string &dir) const;
+    // Remove a superseded DriverStore/FileRepository/<repository> folder (hardlinks only).
+    void remove_driver_repository(const std::string &repository);
     bool has_directory(const std::string &dir) const;
     // Regular file names in a \Windows directory (read-only).
     std::vector<std::string> list_files(const std::string &dir) const;

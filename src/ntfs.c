@@ -315,6 +315,128 @@ int wt_visit_entries(const char *path, int dirs, int (*visit)(const char *, void
     return rc;
 }
 
+// Remove a superseded DriverStore package folder (its files are hardlinks of
+// the old WinSxS component, which stays). Offline DISM drops the replaced
+// repository entirely: tsprint.inf_arm64_b695... and the older ntprint ones
+// are absent from the KB5129195 reference image.
+struct repo_names {
+    char name[64][256];
+    unsigned type[64];
+    int count, invalid;
+};
+static int collect_repo_entry(void *opaque, const ntfschar *name, const int len, const int name_type,
+                              const s64 pos, const MFT_REF ref, const unsigned type) {
+    (void)pos;
+    (void)ref;
+    struct repo_names *l = opaque;
+    if (name_type == FILE_NAME_DOS)
+        return 0;
+    if (len <= 0 || len > 255 || l->count >= 64) {
+        l->invalid = 1;
+        return -1;
+    }
+    char label[256];
+    for (int i = 0; i < len; ++i) {
+        unsigned c = le16_to_cpu(name[i]);
+        if (c < 32 || c >= 127 || c == '/' || c == '\\') {
+            l->invalid = 1;
+            return -1;
+        }
+        label[i] = (char)c;
+    }
+    label[len] = 0;
+    if (!strcmp(label, ".") || !strcmp(label, ".."))
+        return 0;
+    if (type != NTFS_DT_DIR && type != NTFS_DT_REG) {
+        l->invalid = 1;
+        return -1;
+    }
+    memcpy(l->name[l->count], label, (size_t)len + 1);
+    l->type[l->count++] = type;
+    return 0;
+}
+static int delete_repo_entry(ntfs_volume *v, const char *dir, const char *name) {
+    ntfs_inode *d = ntfs_pathname_to_inode(v, NULL, dir);
+    if (!d)
+        return -1;
+    u64 ref = ntfs_inode_lookup_by_mbsname(d, name);
+    ntfs_inode *ni = ref == (u64)-1 ? NULL : ntfs_inode_open(v, ref);
+    ntfschar *u = NULL;
+    int len = ni ? ntfs_mbstoucs(name, &u) : -1;
+    if (!ni || len <= 0 || len > 255) {
+        int saved = ni ? EINVAL : errno;
+        if (ni)
+            ntfs_inode_close(ni);
+        ntfs_inode_close(d);
+        free(u);
+        errno = saved;
+        return -1;
+    }
+    int rc = ntfs_delete(v, NULL, ni, d, u, (u8)len); // closes both inodes
+    free(u);
+    return rc;
+}
+static int remove_repo_tree(ntfs_volume *v, const char *path, int depth) {
+    if (depth > 4) {
+        errno = ELOOP;
+        return -1;
+    }
+    struct repo_names *l = calloc(1, sizeof *l);
+    if (!l)
+        return -1;
+    ntfs_inode *d = ntfs_pathname_to_inode(v, NULL, path);
+    s64 pos = 0;
+    int rc = d ? ntfs_readdir(d, &pos, l, collect_repo_entry) : -1;
+    if (d && ntfs_inode_close(d))
+        rc = -1;
+    if (!rc && l->invalid) {
+        errno = EINVAL;
+        rc = -1;
+    }
+    char child[1024];
+    for (int i = 0; !rc && i < l->count; ++i) {
+        if (snprintf(child, sizeof child, "%s/%s", path, l->name[i]) >= (int)sizeof child) {
+            errno = ENAMETOOLONG;
+            rc = -1;
+        } else if (l->type[i] == NTFS_DT_DIR)
+            rc = remove_repo_tree(v, child, depth + 1);
+        else
+            rc = delete_repo_entry(v, path, l->name[i]);
+    }
+    free(l);
+    if (rc)
+        return -1;
+    const char *slash = strrchr(path, '/');
+    if (!slash || slash == path || (size_t)(slash - path) >= sizeof child) {
+        errno = EINVAL;
+        return -1;
+    }
+    memcpy(child, path, (size_t)(slash - path));
+    child[slash - path] = 0;
+    return delete_repo_entry(v, child, slash + 1);
+}
+int wt_remove_driver_repository(const char *repo) {
+    size_t n = repo ? strlen(repo) : 0;
+    const char *inf = repo ? strstr(repo, ".inf_") : NULL, *tail = repo ? strrchr(repo, '_') : NULL;
+    if (wt_readonly() || !n || n > 200 || !inf || inf == repo || !tail || tail < inf + 4 ||
+        strlen(tail + 1) != 16 || strspn(tail + 1, "0123456789abcdef") != 16 ||
+        strspn(repo, "abcdefghijklmnopqrstuvwxyz0123456789._-") != n) {
+        errno = EINVAL;
+        return -1;
+    }
+    char path[300];
+    snprintf(path, sizeof path, "/Windows/System32/DriverStore/FileRepository/%s", repo);
+    ntfs_volume *v = wt_mount_windows();
+    if (!v)
+        return -1;
+    int rc = remove_repo_tree(v, path, 0), saved = errno;
+    if (ntfs_umount(v, FALSE))
+        rc = -1;
+    else
+        errno = saved;
+    return rc;
+}
+
 // Materialize the file, then project the *same inode* into the live namespace.
 // Caller owns a private transaction; any failure invalidates the entire layer.
 // WinSxS component directories created through projection_dir, in order.
