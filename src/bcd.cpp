@@ -10,6 +10,10 @@
 #include <regex>
 #include <stdexcept>
 #include <system_error>
+#include <cctype>
+#include <iostream>
+#include <optional>
+#include <sys/random.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -81,14 +85,20 @@ Bytes integer(uint64_t v) {
         b[i] = v >> (i * 8);
     return b;
 }
-Bytes dev(const Layout &l, const std::array<uint8_t, 16> &p) {
+Bytes dev(const std::array<uint8_t, 16> &disk, const std::array<uint8_t, 16> &p) {
     // BCD partition-device record: 16-byte parent object, 0x48-byte descriptor.
     Bytes b(0x58);
     b[0x10] = 6;
     b[0x18] = 0x48;
     std::copy(p.begin(), p.end(), b.begin() + 0x20);
-    std::copy(l.disk_id.begin(), l.disk_id.end(), b.begin() + 0x38);
+    std::copy(disk.begin(), disk.end(), b.begin() + 0x38);
     return b;
+}
+Bytes dev(const Layout &l, const std::array<uint8_t, 16> &p) {
+    return dev(l.disk_id, p);
+}
+Bytes dev(const BcdDiskIds &ids, const std::array<uint8_t, 16> &p) {
+    return dev(ids.disk_id, p);
 }
 struct Names {
     hive_node_h *ptr;
@@ -113,101 +123,730 @@ void commit(hive_h *h, int fd) {
     check(hivex_commit(h, p.c_str(), 0) == 0, "commit BCD");
 }
 } // namespace
-Json::Value list_bcd(const std::string &path) {
-    auto hive = open_h(path, false);
-    auto *h = hive.get();
-    auto objs = child(h, hivex_root(h), "Objects");
-    Names list{hivex_node_children(h, objs)};
-    check(list.ptr, "enumerate objects");
-    Json::Value result(Json::arrayValue);
-    for (auto p = list.ptr; *p; p++) {
-        Json::Value row;
-        row["id"] = name_of(h, *p);
-        row["type"] = type_of(h, *p);
-        row["elements"] = Json::arrayValue;
-        auto e = hivex_node_get_child(h, *p, "Elements");
-        if (e) {
-            Names keys{hivex_node_children(h, e)};
-            check(keys.ptr, "enumerate elements");
-            for (auto k = keys.ptr; *k; k++) {
-                auto id = name_of(h, *k);
-                row["elements"].append(id);
-                auto v = hivex_node_get_value(h, *k, "Element");
-                if (!v)
-                    continue;
-                if (id == "12000004" || id == "12000002" || id == "23000003") {
-                    std::unique_ptr<char, decltype(&free)> str(hivex_value_string(h, v), free);
-                    if (str)
-                        row[id == "12000004"   ? "description"
-                            : id == "12000002" ? "application_path"
-                                               : "default_object"] = str.get();
-                } else if (id == "25000004") {
-                    size_t n;
-                    hive_type t;
-                    std::unique_ptr<char, decltype(&free)> b(hivex_value_value(h, v, &t, &n), free);
-                    if (b && t == hive_t_binary && n == 8) {
-                        uint64_t q = 0;
-                        for (int i = 7; i >= 0; i--)
-                            q = (q << 8) | (unsigned char)b.get()[i];
-                        row["timeout"] = Json::UInt64(q);
-                    }
-                }
+namespace {
+// ---- bcdedit-style store editing -------------------------------------------
+// A BCD element ID carries its value format in bits 24-27 and its class
+// (1 library, 2 application, 3 device, 4 template) in bits 28-31.
+enum Format : unsigned { device = 1, string = 2, object = 3, object_list = 4, integer_fmt = 5, boolean = 6, integer_list = 7 };
+unsigned format_of(uint32_t id) {
+    return (id >> 24) & 0xf;
+}
+// Scope: L any object (library elements), M boot manager, O OS loader (and its
+// inherited settings).
+struct ElementName {
+    const char *name;
+    uint32_t id;
+    char scope;
+};
+const ElementName element_names[] = {
+    // Library
+    {"device", 0x11000001, 'L'}, {"path", 0x12000002, 'L'}, {"description", 0x12000004, 'L'},
+    {"locale", 0x12000005, 'L'}, {"inherit", 0x14000006, 'L'}, {"truncatememory", 0x15000007, 'L'},
+    {"recoverysequence", 0x14000008, 'L'}, {"recoveryenabled", 0x16000009, 'L'},
+    {"badmemorylist", 0x1700000a, 'L'}, {"badmemoryaccess", 0x1600000b, 'L'},
+    {"firstmegabytepolicy", 0x1500000c, 'L'}, {"bootdebug", 0x16000010, 'L'}, {"debugtype", 0x15000011, 'L'},
+    {"debugaddress", 0x15000012, 'L'}, {"debugport", 0x15000013, 'L'}, {"baudrate", 0x15000014, 'L'},
+    {"channel", 0x15000015, 'L'}, {"targetname", 0x12000016, 'L'}, {"noumex", 0x16000017, 'L'},
+    {"debugstart", 0x15000018, 'L'}, {"busparams", 0x12000019, 'L'}, {"hostip", 0x1500001a, 'L'},
+    {"port", 0x1500001b, 'L'}, {"dhcp", 0x1600001c, 'L'}, {"key", 0x1200001d, 'L'},
+    {"bootems", 0x16000020, 'L'}, {"emsport", 0x15000022, 'L'}, {"emsbaudrate", 0x15000023, 'L'},
+    {"loadoptions", 0x12000030, 'L'}, {"advancedoptions", 0x16000040, 'L'}, {"optionsedit", 0x16000041, 'L'},
+    {"graphicsmodedisabled", 0x16000046, 'L'}, {"configaccesspolicy", 0x15000047, 'L'},
+    {"nointegritychecks", 0x16000048, 'L'}, {"testsigning", 0x16000049, 'L'}, {"fontpath", 0x1200004a, 'L'},
+    {"extendedinput", 0x16000050, 'L'}, {"graphicsresolution", 0x15000052, 'L'},
+    {"restartonfailure", 0x16000053, 'L'}, {"highestmode", 0x16000054, 'L'},
+    {"isolatedcontext", 0x16000060, 'L'}, {"displaymessage", 0x15000065, 'L'},
+    {"displaymessageoverride", 0x15000066, 'L'}, {"nobootuxlogo", 0x16000067, 'L'},
+    {"nobootuxtext", 0x16000068, 'L'}, {"nobootuxprogress", 0x16000069, 'L'}, {"nobootuxfade", 0x1600006a, 'L'},
+    {"flightsigning", 0x1600007e, 'L'},
+    // Boot manager
+    {"displayorder", 0x24000001, 'M'}, {"bootsequence", 0x24000002, 'M'}, {"default", 0x23000003, 'M'},
+    {"timeout", 0x25000004, 'M'}, {"resume", 0x26000005, 'M'}, {"resumeobject", 0x23000006, 'M'},
+    {"toolsdisplayorder", 0x24000010, 'M'}, {"displaybootmenu", 0x26000020, 'M'},
+    {"noerrordisplay", 0x26000021, 'M'}, {"bcddevice", 0x21000022, 'M'}, {"bcdfilepath", 0x22000023, 'M'},
+    {"persistbootsequence", 0x26000031, 'M'},
+    // OS loader
+    {"osdevice", 0x21000001, 'O'}, {"systemroot", 0x22000002, 'O'}, {"resumeobject", 0x23000003, 'O'},
+    {"detecthal", 0x26000010, 'O'}, {"kernel", 0x22000011, 'O'}, {"hal", 0x22000012, 'O'},
+    {"dbgtransport", 0x22000013, 'O'}, {"nx", 0x25000020, 'O'}, {"pae", 0x25000021, 'O'},
+    {"winpe", 0x26000022, 'O'}, {"nocrashautoreboot", 0x26000024, 'O'}, {"lastknowngood", 0x26000025, 'O'},
+    {"nolowmem", 0x26000030, 'O'}, {"removememory", 0x25000031, 'O'}, {"increaseuserva", 0x25000032, 'O'},
+    {"vga", 0x26000040, 'O'}, {"quietboot", 0x26000041, 'O'}, {"novesa", 0x26000042, 'O'},
+    {"onecpu", 0x26000060, 'O'}, {"numproc", 0x25000061, 'O'}, {"maxproc", 0x26000062, 'O'},
+    {"usefirmwarepcisettings", 0x26000070, 'O'}, {"msi", 0x25000071, 'O'}, {"safeboot", 0x25000080, 'O'},
+    {"safebootalternateshell", 0x26000081, 'O'}, {"bootlog", 0x26000090, 'O'}, {"sos", 0x26000091, 'O'},
+    {"debug", 0x260000a0, 'O'}, {"halbreakpoint", 0x260000a1, 'O'}, {"useplatformclock", 0x260000a2, 'O'},
+    {"forcelegacyplatform", 0x260000a3, 'O'}, {"useplatformtick", 0x260000a4, 'O'},
+    {"disabledynamictick", 0x260000a5, 'O'}, {"tscsyncpolicy", 0x250000a6, 'O'}, {"ems", 0x260000b0, 'O'},
+    {"driverloadfailurepolicy", 0x250000c1, 'O'}, {"bootmenupolicy", 0x250000c2, 'O'},
+    {"onetimeadvancedoptions", 0x260000c3, 'O'}, {"bootstatuspolicy", 0x250000e0, 'O'},
+    {"disableelamdrivers", 0x260000e1, 'O'}, {"hypervisorlaunchtype", 0x250000f0, 'O'},
+    {"hypervisorpath", 0x220000f1, 'O'}, {"hypervisordebug", 0x260000f2, 'O'},
+    {"hypervisordebugtype", 0x250000f3, 'O'}, {"hypervisordebugport", 0x250000f4, 'O'},
+    {"hypervisorbaudrate", 0x250000f5, 'O'}, {"hypervisorchannel", 0x250000f6, 'O'}, {"bootux", 0x250000f7, 'O'},
+    {"hypervisordisableslat", 0x260000f8, 'O'}, {"hypervisorbusparams", 0x220000f9, 'O'},
+    {"hypervisornumproc", 0x250000fa, 'O'}, {"hypervisorrootprocpernode", 0x250000fb, 'O'},
+    {"hypervisoruselargevtlb", 0x260000fc, 'O'}, {"hypervisorhostip", 0x250000fd, 'O'},
+    {"hypervisorhostport", 0x250000fe, 'O'}, {"hypervisordebugpages", 0x250000ff, 'O'},
+    {"tpmbootentropy", 0x25000100, 'O'}, {"hypervisorusekey", 0x22000110, 'O'},
+    {"hypervisoriommupolicy", 0x25000115, 'O'}, {"hypervisorschedulertype", 0x2500011a, 'O'},
+};
+// Named values of enumerated integer elements, as bcdedit accepts them.
+struct EnumName {
+    uint32_t id;
+    const char *name;
+    uint64_t value;
+};
+const EnumName enum_names[] = {
+    {0x25000020, "optin", 0}, {0x25000020, "optout", 1}, {0x25000020, "alwaysoff", 2},
+    {0x25000020, "alwayson", 3}, {0x25000021, "default", 0}, {0x25000021, "forceenable", 1},
+    {0x25000021, "forcedisable", 2}, {0x25000080, "minimal", 0}, {0x25000080, "network", 1},
+    {0x25000080, "dsrepair", 2}, {0x250000c2, "legacy", 0}, {0x250000c2, "standard", 1},
+    {0x250000e0, "displayallfailures", 0}, {0x250000e0, "ignoreallfailures", 1},
+    {0x250000e0, "ignoreshutdownfailures", 2}, {0x250000e0, "ignorebootfailures", 3},
+    {0x250000e0, "ignorecheckpointfailures", 4}, {0x250000e0, "displayshutdownfailures", 5},
+    {0x250000e0, "displaybootfailures", 6}, {0x250000e0, "displaycheckpointfailures", 7},
+    {0x250000f0, "off", 0}, {0x250000f0, "auto", 1}, {0x15000011, "serial", 0}, {0x15000011, "1394", 1},
+    {0x15000011, "usb", 2}, {0x15000011, "net", 6}, {0x15000047, "default", 0},
+    {0x15000047, "disallowmm", 1}, {0x250000a6, "default", 0}, {0x250000a6, "legacy", 1},
+    {0x250000a6, "enhanced", 2}, {0x250000c1, "useerrorcontrol", 0}, {0x250000c1, "allowall", 1},
+    {0x25000071, "default", 0}, {0x25000071, "forcedisable", 1},
+};
+const std::pair<const char *, const char *> aliases[] = {
+    {"{bootmgr}", "{9dea862c-5cdd-4e70-acc1-f32b344d4795}"},
+    {"{fwbootmgr}", "{a5a30fa2-3d06-4e9f-b5f4-a01df9d1fcba}"},
+    {"{memdiag}", "{b2721d73-1db4-4c62-bf78-c548a880142d}"},
+    {"{ntldr}", "{466f5a88-0af2-4f76-9038-095b170dc21c}"},
+    {"{badmemory}", "{5189b25c-5558-4bf2-bca4-289b11bd29e2}"},
+    {"{dbgsettings}", "{4636856e-540f-4170-a130-a84776f4c654}"},
+    {"{emssettings}", "{0ce4991b-e6b3-4b16-b23c-5e0d9250e5d9}"},
+    {"{globalsettings}", "{7ea2e1ac-2e61-4728-aaa3-896d9d0a9f0e}"},
+    {"{bootloadersettings}", "{6efb52bf-1766-41db-a6b3-0ee5eff72bd7}"},
+    {"{hypervisorsettings}", "{7ff607e0-4395-11db-b0de-0800200c9a66}"},
+    {"{resumeloadersettings}", "{1afa9c49-16ab-4a5c-901b-212802da9460}"},
+};
+const std::pair<uint32_t, const char *> object_types[] = {
+    {0x10100001, "fwbootmgr"}, {0x10100002, "bootmgr"}, {0x10200003, "osloader"},
+    {0x10200004, "resume"}, {0x10200005, "memdiag"}, {0x10300006, "ntldr"},
+    {0x10400008, "bootsector"}, {0x20100000, "inherit"}, {0x20200003, "inherit-osloader"},
+    {0x20200004, "inherit-resume"}, {0x30000000, "device"},
+};
+const char *store_path = "EFI/Microsoft/Boot/BCD";
+
+std::string lower(std::string s) {
+    for (auto &c : s)
+        c = char(tolower((unsigned char)c));
+    return s;
+}
+char scope_of(uint32_t type) {
+    if (type == 0x10100001 || type == 0x10100002)
+        return 'M';
+    if (type == 0x10200003 || type == 0x20200003)
+        return 'O';
+    return 'L';
+}
+std::string hex_id(uint32_t id) {
+    char b[9];
+    snprintf(b, sizeof b, "%08x", id);
+    return b;
+}
+// The bcdedit name of an element on an object of `type`, or its hex ID.
+std::string element_label(uint32_t id, uint32_t type) {
+    const char scope = scope_of(type);
+    for (const auto &e : element_names)
+        if (e.id == id && (e.scope == 'L' || e.scope == scope))
+            return e.name;
+    return hex_id(id);
+}
+uint32_t element_id(const std::string &raw, uint32_t type) {
+    auto name = lower(raw);
+    auto hex = name.starts_with("0x") ? name.substr(2) : name;
+    if (hex.size() == 8 && hex.find_first_not_of("0123456789abcdef") == std::string::npos)
+        return uint32_t(std::stoul(hex, nullptr, 16));
+    const char scope = scope_of(type);
+    const ElementName *found = nullptr;
+    for (const auto &e : element_names)
+        if (name == e.name && (e.scope == 'L' || e.scope == scope) && (!found || e.scope != 'L'))
+            found = &e;
+    if (!found)
+        throw std::runtime_error("unknown BCD element for this object: " + raw);
+    return found->id;
+}
+std::string alias_of(const std::string &guid) {
+    for (const auto &[alias, id] : aliases)
+        if (lower(guid) == id)
+            return alias;
+    return {};
+}
+std::string type_name(uint32_t type) {
+    for (const auto &[t, name] : object_types)
+        if (t == type)
+            return name;
+    return hex_id(type);
+}
+
+// A BCD hive held in memory and edited through hivex.
+class Store {
+    Fd file{memfd_create("wintool-bcd-edit", MFD_CLOEXEC)};
+    Hive hive{nullptr, hivex_close};
+
+  public:
+    explicit Store(const Bytes &b, bool write) {
+        check(file.fd >= 0, "allocate memory hive");
+        check(::write(file.fd, b.data(), b.size()) == (ssize_t)b.size(), "copy BCD");
+        hive = open_h(file.path(), write);
+        child(hive.get(), hivex_root(hive.get()), "Objects");
+    }
+    hive_h *h() const {
+        return hive.get();
+    }
+    hive_node_h objects() const {
+        return child(h(), hivex_root(h()), "Objects");
+    }
+    Bytes save() const {
+        Fd out{memfd_create("wintool-bcd-out", MFD_CLOEXEC)};
+        check(out.fd >= 0, "allocate memory hive");
+        commit(h(), out.fd);
+        struct stat st{};
+        check(!fstat(out.fd, &st) && st.st_size > 0 && st.st_size <= 64 * 1024 * 1024, "BCD size");
+        Bytes b(st.st_size);
+        check(pread(out.fd, b.data(), b.size(), 0) == (ssize_t)b.size(), "read BCD");
+        return b;
+    }
+    std::vector<hive_node_h> object_nodes() const {
+        Names list{hivex_node_children(h(), objects())};
+        check(list.ptr, "enumerate objects");
+        std::vector<hive_node_h> out;
+        for (auto p = list.ptr; *p; p++)
+            out.push_back(*p);
+        return out;
+    }
+    // The raw value of an element, or nullopt.
+    std::optional<std::pair<hive_type, Bytes>> element(hive_node_h obj, uint32_t id) const {
+        auto els = hivex_node_get_child(h(), obj, "Elements");
+        auto el = els ? hivex_node_get_child(h(), els, hex_id(id).c_str()) : 0;
+        auto v = el ? hivex_node_get_value(h(), el, "Element") : 0;
+        if (!v)
+            return std::nullopt;
+        size_t n;
+        hive_type t;
+        std::unique_ptr<char, decltype(&free)> b(hivex_value_value(h(), v, &t, &n), free);
+        check(bool(b), "read BCD element");
+        return std::make_pair(t, Bytes(b.get(), b.get() + n));
+    }
+    // A GUID or alias ({default} follows the boot manager) to the object key.
+    hive_node_h resolve(const std::string &name, std::string *guid = nullptr) const {
+        auto id = lower(name);
+        if (id == "{default}") {
+            auto mgr = hivex_node_get_child(h(), objects(), manager);
+            auto def = mgr ? element(mgr, 0x23000003) : std::nullopt;
+            if (!def)
+                throw std::runtime_error("the boot manager has no default entry");
+            id = lower(text(def->second));
+        }
+        for (const auto &[alias, value] : aliases)
+            if (id == alias)
+                id = value;
+        if (!guid_name(id))
+            throw std::runtime_error("invalid BCD object: " + name);
+        for (auto n : object_nodes())
+            if (lower(name_of(h(), n)) == id) {
+                if (guid)
+                    *guid = name_of(h(), n);
+                return n;
+            }
+        throw std::runtime_error("no such BCD object: " + name);
+    }
+    static std::string text(const Bytes &b) {
+        std::string s;
+        for (size_t i = 0; i + 1 < b.size(); i += 2) {
+            char16_t c = char16_t(b[i] | b[i + 1] << 8);
+            if (!c)
+                break;
+            if (c < 0x80)
+                s += char(c);
+            else if (c < 0x800) {
+                s += char(0xc0 | c >> 6);
+                s += char(0x80 | (c & 0x3f));
+            } else {
+                s += char(0xe0 | c >> 12);
+                s += char(0x80 | (c >> 6 & 0x3f));
+                s += char(0x80 | (c & 0x3f));
             }
         }
-        result.append(row);
+        return s;
     }
-    return result;
+    static std::vector<std::string> texts(const Bytes &b) {
+        std::vector<std::string> out;
+        size_t start = 0;
+        for (size_t i = 0; i + 1 < b.size(); i += 2)
+            if (!b[i] && !b[i + 1]) {
+                if (i == start)
+                    break;
+                out.push_back(text(Bytes(b.begin() + start, b.begin() + i + 2)));
+                start = i + 2;
+            }
+        return out;
+    }
+    void set(hive_node_h obj, uint32_t id, hive_type t, const Bytes &b) {
+        put(h(), child(h(), child(h(), obj, "Elements", true), hex_id(id).c_str(), true), "Element", t, b);
+    }
+    bool remove(hive_node_h obj, uint32_t id) {
+        auto els = hivex_node_get_child(h(), obj, "Elements");
+        auto el = els ? hivex_node_get_child(h(), els, hex_id(id).c_str()) : 0;
+        if (!el)
+            return false;
+        check(hivex_node_delete_child(h(), el) == 0, "delete BCD element");
+        return true;
+    }
+};
+
+std::string ipv4(uint64_t v) {
+    return std::to_string(v & 0xff) + "." + std::to_string(v >> 8 & 0xff) + "." + std::to_string(v >> 16 & 0xff) +
+           "." + std::to_string(v >> 24 & 0xff);
 }
-void edit_bcd(const std::string &input, const std::string &output, const std::string &object,
-              const std::string &key, const std::string &value) {
-    auto hive = open_h(input, true);
-    auto *h = hive.get();
-    auto objects = child(h, hivex_root(h), "Objects");
-    if (!guid_name(object))
-        throw std::runtime_error("invalid object GUID");
-    auto obj = child(h, objects, object.c_str());
-    if (key == "description")
-        element(h, obj, "12000004", hive_t_string, wide(value));
-    else if (key == "path")
-        element(h, obj, "12000002", hive_t_string, wide(value));
-    else if (key == "timeout" && strcasecmp(object.c_str(), manager) == 0) {
-        unsigned v = 0;
-        auto [p, e] = std::from_chars(value.data(), value.data() + value.size(), v);
-        if (e != std::errc{} || p != value.data() + value.size())
-            throw std::runtime_error("invalid timeout");
-        element(h, obj, "25000004", hive_t_binary, integer(v));
-    } else if (key == "default" && strcasecmp(object.c_str(), manager) == 0) {
-        if (!guid_name(value) || type_of(h, child(h, objects, value.c_str())) != 0x10200003)
-            throw std::runtime_error("not a Windows loader");
-        element(h, obj, "23000003", hive_t_string, wide(value));
-    } else if (key == "display-order" && strcasecmp(object.c_str(), manager) == 0) {
+uint64_t number(const std::string &s) {
+    uint64_t v = 0;
+    const bool hex = s.starts_with("0x") || s.starts_with("0X");
+    auto b = s.data() + (hex ? 2 : 0), e = s.data() + s.size();
+    auto [p, ec] = std::from_chars(b, e, v, hex ? 16 : 10);
+    if (b == e || ec != std::errc{} || p != e)
+        throw std::runtime_error("invalid BCD integer: " + s);
+    return v;
+}
+
+struct Target {
+    std::string path;
+    bool disk = false;
+    BcdDiskIds ids;
+};
+Bytes load(Target &t) {
+    Fd f{open(t.path.c_str(), O_RDONLY | O_CLOEXEC)};
+    check(f.fd >= 0, "open BCD target");
+    char magic[4] = {};
+    check(pread(f.fd, magic, 4, 0) == 4, "read BCD target");
+    if (memcmp(magic, "regf", 4)) {
+        t.disk = true;
+        return read_esp_file(t.path, store_path, &t.ids);
+    }
+    struct stat st{};
+    check(!fstat(f.fd, &st) && st.st_size > 0 && st.st_size <= 64 * 1024 * 1024, "BCD size");
+    Bytes b(st.st_size);
+    check(pread(f.fd, b.data(), b.size(), 0) == (ssize_t)b.size(), "read BCD");
+    return b;
+}
+void save(const Target &t, const Bytes &b) {
+    if (t.disk) {
+        write_esp_file(t.path, store_path, b);
+        return;
+    }
+    // A hive file is replaced atomically next to itself.
+    const auto next = t.path + ".wintool-new";
+    {
+        Fd out{open(next.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600)};
+        check(out.fd >= 0, "create new BCD");
+        if (write(out.fd, b.data(), b.size()) != (ssize_t)b.size() || fsync(out.fd)) {
+            unlink(next.c_str());
+            check(false, "write new BCD");
+        }
+    }
+    if (rename(next.c_str(), t.path.c_str())) {
+        unlink(next.c_str());
+        check(false, "replace BCD");
+    }
+}
+
+Json::Value decode(const Store &s, const Target &t, uint32_t id, hive_type type, const Bytes &b) {
+    switch (format_of(id)) {
+    case string:
+        return Store::text(b);
+    case object: {
+        auto g = Store::text(b);
+        auto a = alias_of(g);
+        return a.empty() ? Json::Value(g) : Json::Value(a);
+    }
+    case object_list: {
+        Json::Value out(Json::arrayValue);
+        for (const auto &g : Store::texts(b)) {
+            auto a = alias_of(g);
+            out.append(a.empty() ? g : a);
+        }
+        return out;
+    }
+    case boolean:
+        if (type == hive_t_binary && !b.empty() && b.size() <= 8)
+            return std::any_of(b.begin(), b.end(), [](uint8_t x) { return x != 0; });
+        break;
+    case integer_fmt:
+        // Microsoft's template stores some integers short (timeout: one byte).
+        if (type == hive_t_binary && !b.empty() && b.size() <= 8) {
+            uint64_t v = 0;
+            for (int i = int(b.size()) - 1; i >= 0; i--)
+                v = v << 8 | b[i];
+            for (const auto &e : enum_names)
+                if (e.id == id && e.value == v)
+                    return e.name;
+            if (id == 0x1500001a || id == 0x250000fd)
+                return ipv4(v);
+            return Json::UInt64(v);
+        }
+        break;
+    case integer_list:
+        if (type == hive_t_binary && b.size() % 8 == 0) {
+            Json::Value out(Json::arrayValue);
+            for (size_t i = 0; i < b.size(); i += 8) {
+                uint64_t v = 0;
+                for (int k = 7; k >= 0; k--)
+                    v = v << 8 | b[i + k];
+                out.append(Json::UInt64(v));
+            }
+            return out;
+        }
+        break;
+    case device:
+        if (t.disk && b == dev(t.ids, t.ids.esp_id))
+            return "partition=esp";
+        if (t.disk && b == dev(t.ids, t.ids.os_id))
+            return "partition=windows";
+        break;
+    }
+    (void)s;
+    std::string hex = "hex:";
+    for (auto c : b) {
+        char x[3];
+        snprintf(x, sizeof x, "%02x", c);
+        hex += x;
+    }
+    return hex;
+}
+std::pair<hive_type, Bytes> encode(const Store &s, const Target &t, uint32_t id, const std::string &value) {
+    auto v = lower(value);
+    if (v.starts_with("hex:")) {
+        Bytes b;
+        auto hex = v.substr(4);
+        if (hex.size() % 2 || hex.find_first_not_of("0123456789abcdef") != std::string::npos)
+            throw std::runtime_error("invalid hex BCD value");
+        for (size_t i = 0; i < hex.size(); i += 2)
+            b.push_back(uint8_t(std::stoul(hex.substr(i, 2), nullptr, 16)));
+        return {format_of(id) == string || format_of(id) == object ? hive_t_string
+                : format_of(id) == object_list                     ? hive_t_multiple_strings
+                                                                   : hive_t_binary,
+                b};
+    }
+    switch (format_of(id)) {
+    case string:
+        return {hive_t_string, wide(value)};
+    case object: {
+        std::string guid;
+        s.resolve(value, &guid);
+        return {hive_t_string, wide(guid)};
+    }
+    case object_list: {
         Bytes out;
         size_t pos = 0;
-        for (;;) {
+        while (pos <= value.size()) {
             auto next = value.find(',', pos);
-            auto guid = value.substr(pos, next == value.npos ? next : next - pos);
-            if (!guid_name(guid))
-                throw std::runtime_error("invalid display-order GUID");
-            child(h, objects, guid.c_str());
+            std::string guid;
+            s.resolve(value.substr(pos, next == std::string::npos ? next : next - pos), &guid);
             auto b = wide(guid);
             out.insert(out.end(), b.begin(), b.end());
-            if (next == value.npos)
+            if (next == std::string::npos)
                 break;
             pos = next + 1;
         }
         out.resize(out.size() + 2);
-        element(h, obj, "24000001", hive_t_multiple_strings, out);
-    } else
-        throw std::runtime_error("unsupported BCD edit");
-    Fd out{open(output.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600)};
-    check(out.fd >= 0, "create new BCD");
-    try {
-        commit(h, out.fd);
-        check(fsync(out.fd) == 0, "sync BCD");
-    } catch (...) {
-        unlink(output.c_str());
-        throw;
+        return {hive_t_multiple_strings, out};
     }
+    case boolean:
+        if (v == "on" || v == "yes" || v == "true" || v == "1")
+            return {hive_t_binary, Bytes{1}};
+        if (v == "off" || v == "no" || v == "false" || v == "0")
+            return {hive_t_binary, Bytes{0}};
+        throw std::runtime_error("expected on|off for a boolean BCD element: " + value);
+    case integer_fmt: {
+        for (const auto &e : enum_names)
+            if (e.id == id && v == e.name)
+                return {hive_t_binary, integer(e.value)};
+        if ((id == 0x1500001a || id == 0x250000fd) && std::count(v.begin(), v.end(), '.') == 3) {
+            uint64_t ip = 0;
+            size_t pos = 0;
+            for (int i = 0; i < 4; i++) {
+                auto next = v.find('.', pos);
+                auto part = number(v.substr(pos, next == std::string::npos ? next : next - pos));
+                if (part > 255)
+                    throw std::runtime_error("invalid IPv4 address: " + value);
+                ip |= part << (8 * i);
+                pos = next + 1;
+            }
+            return {hive_t_binary, integer(ip)};
+        }
+        return {hive_t_binary, integer(number(v))};
+    }
+    case integer_list: {
+        Bytes out;
+        size_t pos = 0;
+        while (pos <= v.size()) {
+            auto next = v.find(',', pos);
+            auto b = integer(number(v.substr(pos, next == std::string::npos ? next : next - pos)));
+            out.insert(out.end(), b.begin(), b.end());
+            if (next == std::string::npos)
+                break;
+            pos = next + 1;
+        }
+        return {hive_t_binary, out};
+    }
+    case device:
+        if (v == "partition=esp" || v == "partition=windows") {
+            if (!t.disk)
+                throw std::runtime_error("partition devices need a disk target (or a hex: value)");
+            return {hive_t_binary, dev(t.ids, v == "partition=esp" ? t.ids.esp_id : t.ids.os_id)};
+        }
+        throw std::runtime_error("expected partition=esp|windows or hex: for a device element");
+    }
+    throw std::runtime_error("unsupported BCD element format: " + hex_id(id));
+}
+
+Json::Value describe(const Store &s, const Target &t, hive_node_h obj) {
+    Json::Value row;
+    const auto guid = name_of(s.h(), obj);
+    const auto type = type_of(s.h(), obj);
+    row["id"] = guid;
+    if (auto a = alias_of(guid); !a.empty())
+        row["alias"] = a;
+    row["type"] = type_name(type);
+    row["elements"] = Json::objectValue;
+    if (auto els = hivex_node_get_child(s.h(), obj, "Elements")) {
+        Names keys{hivex_node_children(s.h(), els)};
+        check(keys.ptr, "enumerate elements");
+        for (auto k = keys.ptr; *k; k++) {
+            auto name = name_of(s.h(), *k);
+            if (name.size() != 8 || name.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos)
+                continue;
+            uint32_t id = uint32_t(std::stoul(name, nullptr, 16));
+            if (auto v = s.element(obj, id))
+                row["elements"][element_label(id, type)] = decode(s, t, id, v->first, v->second);
+        }
+    }
+    return row;
+}
+// Remove `guid` from the boot manager's object lists.
+void unlist(Store &s, const std::string &guid) {
+    auto mgr = hivex_node_get_child(s.h(), s.objects(), manager);
+    if (!mgr)
+        return;
+    for (uint32_t id : {0x24000001u, 0x24000002u, 0x24000010u}) {
+        auto v = s.element(mgr, id);
+        if (!v)
+            continue;
+        Bytes out;
+        for (const auto &g : Store::texts(v->second))
+            if (lower(g) != lower(guid)) {
+                auto b = wide(g);
+                out.insert(out.end(), b.begin(), b.end());
+            }
+        out.resize(out.size() + 2);
+        s.set(mgr, id, hive_t_multiple_strings, out);
+    }
+}
+void copy_key(hive_h *h, hive_node_h src, hive_node_h dst) {
+    std::unique_ptr<hive_value_h, decltype(&free)> values(hivex_node_values(h, src), free);
+    check(bool(values), "read BCD values");
+    std::vector<hive_set_value> set;
+    std::vector<std::unique_ptr<char, decltype(&free)>> keep;
+    for (auto v = values.get(); *v; v++) {
+        hive_type t;
+        size_t n;
+        keep.emplace_back(hivex_value_key(h, *v), free);
+        char *key = keep.back().get();
+        keep.emplace_back(hivex_value_value(h, *v, &t, &n), free);
+        check(key && keep.back(), "read BCD value");
+        set.push_back({key, t, n, keep.back().get()});
+    }
+    check(hivex_node_set_values(h, dst, set.size(), set.data(), 0) == 0, "copy BCD values");
+    Names kids{hivex_node_children(h, src)};
+    check(kids.ptr, "read BCD keys");
+    for (auto k = kids.ptr; *k; k++)
+        copy_key(h, *k, child(h, dst, name_of(h, *k).c_str(), true));
+}
+std::string new_guid() {
+    uint8_t b[16];
+    check(getrandom(b, sizeof b, 0) == sizeof b, "random GUID");
+    b[6] = uint8_t((b[6] & 0x0f) | 0x40);
+    b[8] = uint8_t((b[8] & 0x3f) | 0x80);
+    char out[39];
+    snprintf(out, sizeof out, "{%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x}", b[0], b[1],
+             b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+    return out;
+}
+int bcd_usage() {
+    std::cerr << "usage: wintool bcd COMMAND TARGET ...   (TARGET: a BCD hive file or a disk image)\n"
+                 "  enum TARGET [OBJECT]\n"
+                 "  set TARGET OBJECT ELEMENT VALUE\n"
+                 "  deletevalue TARGET OBJECT ELEMENT\n"
+                 "  copy TARGET OBJECT DESCRIPTION\n"
+                 "  delete TARGET OBJECT\n"
+                 "  default TARGET OBJECT\n"
+                 "  timeout TARGET SECONDS\n"
+                 "  displayorder TARGET OBJECT[,OBJECT...] [--addfirst|--addlast|--remove]\n"
+                 "  export TARGET NEW_FILE\n"
+                 "  import TARGET FILE\n";
+    return 2;
+}
+} // namespace
+
+int bcd_command(int argc, char **argv) {
+    // argv[0] is "bcd".
+    if (argc < 3)
+        return bcd_usage();
+    const std::string cmd = argv[1];
+    std::vector<std::string> a(argv + 2, argv + argc);
+    Target t{a[0]};
+    auto bytes = load(t);
+    Json::Value out;
+    out["target"] = t.disk ? "disk" : "file";
+    auto finish = [&](Store &s) {
+        save(t, s.save());
+        std::cout << Json::writeString(Json::StreamWriterBuilder{}, out) << '\n';
+        return 0;
+    };
+    if (cmd == "enum" && a.size() <= 2) {
+        Store s(bytes, false);
+        out["objects"] = Json::arrayValue;
+        if (a.size() == 2)
+            out["objects"].append(describe(s, t, s.resolve(a[1])));
+        else
+            for (auto n : s.object_nodes())
+                out["objects"].append(describe(s, t, n));
+        std::cout << Json::writeString(Json::StreamWriterBuilder{}, out) << '\n';
+        return 0;
+    }
+    if (cmd == "export" && a.size() == 2) {
+        Store check_store(bytes, false);
+        Fd f{open(a[1].c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600)};
+        check(f.fd >= 0, "create exported BCD");
+        check(write(f.fd, bytes.data(), bytes.size()) == (ssize_t)bytes.size() && !fsync(f.fd), "write BCD");
+        out["exported"] = a[1];
+        std::cout << Json::writeString(Json::StreamWriterBuilder{}, out) << '\n';
+        return 0;
+    }
+    if (cmd == "import" && a.size() == 2) {
+        Target src{a[1]};
+        auto incoming = load(src);
+        Store s(incoming, false);
+        (void)s.resolve("{bootmgr}");
+        save(t, incoming);
+        out["imported"] = a[1];
+        std::cout << Json::writeString(Json::StreamWriterBuilder{}, out) << '\n';
+        return 0;
+    }
+    Store s(bytes, true);
+    if (cmd == "set" && a.size() == 4) {
+        std::string guid;
+        auto obj = s.resolve(a[1], &guid);
+        auto id = element_id(a[2], type_of(s.h(), obj));
+        auto [type, value] = encode(s, t, id, a[3]);
+        s.set(obj, id, type, value);
+        out["object"] = guid;
+        out["element"] = element_label(id, type_of(s.h(), obj));
+        out["value"] = decode(s, t, id, type, value);
+        return finish(s);
+    }
+    if (cmd == "deletevalue" && a.size() == 3) {
+        std::string guid;
+        auto obj = s.resolve(a[1], &guid);
+        auto id = element_id(a[2], type_of(s.h(), obj));
+        if (!s.remove(obj, id))
+            throw std::runtime_error("the object has no such element: " + a[2]);
+        out["object"] = guid;
+        out["deleted"] = element_label(id, type_of(s.h(), obj));
+        return finish(s);
+    }
+    if (cmd == "copy" && a.size() == 3) {
+        auto src = s.resolve(a[1]);
+        auto guid = new_guid();
+        copy_key(s.h(), src, child(s.h(), s.objects(), guid.c_str(), true));
+        s.set(s.resolve(guid), 0x12000004, hive_t_string, wide(a[2]));
+        out["created"] = guid;
+        return finish(s);
+    }
+    if (cmd == "delete" && a.size() == 2) {
+        std::string guid;
+        auto obj = s.resolve(a[1], &guid);
+        auto type = type_of(s.h(), obj);
+        if (type == 0x10100001 || type == 0x10100002)
+            throw std::runtime_error("refusing to delete a boot manager");
+        auto mgr = hivex_node_get_child(s.h(), s.objects(), manager);
+        if (auto def = mgr ? s.element(mgr, 0x23000003) : std::nullopt;
+            def && lower(Store::text(def->second)) == lower(guid))
+            throw std::runtime_error("refusing to delete the default entry; set another default first");
+        unlist(s, guid);
+        check(hivex_node_delete_child(s.h(), obj) == 0, "delete BCD object");
+        out["deleted"] = guid;
+        return finish(s);
+    }
+    if (cmd == "default" && a.size() == 2) {
+        std::string guid;
+        auto obj = s.resolve(a[1], &guid);
+        if (type_of(s.h(), obj) != 0x10200003)
+            throw std::runtime_error("the default must be a Windows OS loader");
+        s.set(s.resolve("{bootmgr}"), 0x23000003, hive_t_string, wide(guid));
+        out["default"] = guid;
+        return finish(s);
+    }
+    if (cmd == "timeout" && a.size() == 2) {
+        s.set(s.resolve("{bootmgr}"), 0x25000004, hive_t_binary, integer(number(a[1])));
+        out["timeout"] = Json::UInt64(number(a[1]));
+        return finish(s);
+    }
+    if (cmd == "displayorder" && (a.size() == 2 || a.size() == 3)) {
+        auto mgr = s.resolve("{bootmgr}");
+        std::vector<std::string> list;
+        if (auto v = s.element(mgr, 0x24000001))
+            list = Store::texts(v->second);
+        std::vector<std::string> given;
+        size_t pos = 0;
+        while (pos <= a[1].size()) {
+            auto next = a[1].find(',', pos);
+            std::string guid;
+            s.resolve(a[1].substr(pos, next == std::string::npos ? next : next - pos), &guid);
+            given.push_back(guid);
+            if (next == std::string::npos)
+                break;
+            pos = next + 1;
+        }
+        const std::string mode = a.size() == 3 ? a[2] : "";
+        auto without = [&](std::vector<std::string> l) {
+            std::erase_if(l, [&](const std::string &g) {
+                return std::any_of(given.begin(), given.end(), [&](const std::string &x) { return lower(x) == lower(g); });
+            });
+            return l;
+        };
+        if (mode.empty())
+            list = given;
+        else if (mode == "--addfirst") {
+            auto rest = without(list);
+            list = given;
+            list.insert(list.end(), rest.begin(), rest.end());
+        } else if (mode == "--addlast") {
+            list = without(list);
+            list.insert(list.end(), given.begin(), given.end());
+        } else if (mode == "--remove")
+            list = without(list);
+        else
+            return bcd_usage();
+        Bytes b;
+        for (const auto &g : list) {
+            auto w = wide(g);
+            b.insert(b.end(), w.begin(), w.end());
+        }
+        b.resize(b.size() + 2);
+        s.set(mgr, 0x24000001, hive_t_multiple_strings, b);
+        out["displayorder"] = Json::arrayValue;
+        for (const auto &g : list)
+            out["displayorder"].append(g);
+        return finish(s);
+    }
+    return bcd_usage();
 }
 Bytes make_bcd(const Bytes &source, const Layout &l, const std::string &description) {
     Fd src{memfd_create("wintool-bcd-template", MFD_CLOEXEC)},

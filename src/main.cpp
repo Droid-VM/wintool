@@ -2083,6 +2083,50 @@ Json::Value write_uup_disk(WIMStruct *image, unsigned index, const std::string &
     o.mib = size_mib;
     return build_disk(w, o, std::move(origin), servicing);
 }
+// One file of a disk image's ESP, for `wintool bcd` on a disk. Reading takes
+// a raw or wintool QCOW2 disk; writing a raw disk, in place, read back.
+Bytes read_esp_file(const std::string &disk, const std::string &path, BcdDiskIds *ids) {
+    int f = open(disk.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (f < 0)
+        throw std::system_error(errno, std::generic_category(), "open disk");
+    struct Close {
+        int fd;
+        ~Close() { close(fd); }
+    } closefd{f};
+    auto d = open_disk(f);
+    auto l = read_layout(*d);
+    if (ids)
+        *ids = {l.disk_id, l.esp_id, l.os_id};
+    TargetScope scope(l, true);
+    fatok(wt_fat_open());
+    void *raw = nullptr;
+    size_t size = 0;
+    int rc = wt_fat_get(path.c_str(), &raw, &size, 64U << 20);
+    std::unique_ptr<void, decltype(&free)> hold(raw, free);
+    wt_fat_close();
+    fatok(rc);
+    return Bytes(static_cast<uint8_t *>(raw), static_cast<uint8_t *>(raw) + size);
+}
+void write_esp_file(const std::string &disk, const std::string &path, const Bytes &data) {
+    int f = open(disk.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK);
+    if (f < 0)
+        throw std::system_error(errno, std::generic_category(), "open disk for writing");
+    struct Close {
+        int fd;
+        ~Close() { close(fd); }
+    } closefd{f};
+    auto d = open_writable_disk(f);
+    auto l = read_layout(*d);
+    {
+        TargetScope scope(l, false);
+        fatok(wt_fat_open());
+        int rc = wt_fat_sync(path.c_str(), data.data(), data.size());
+        int closed = wt_fat_close();
+        fatok(rc);
+        fatok(closed);
+    }
+    d->sync();
+}
 static Json::Value verify_file(const char *path, bool boot, bool verify_resources) {
     int f = open(path, O_RDONLY | O_CLOEXEC);
     if (f < 0)
@@ -2222,8 +2266,17 @@ static int usage(bool requested = false) {
            "      Reconstructs one PSFX component file.\n"
            "\n"
            "Boot configuration:\n"
-           "  bcd list HIVE\n"
-           "  bcd set INPUT NEW_OUTPUT OBJECT KEY VALUE\n"
+           "  bcd enum TARGET [OBJECT]              bcdedit /enum all /v\n"
+           "  bcd set TARGET OBJECT ELEMENT VALUE   /set (ELEMENT: bcdedit name or hex ID)\n"
+           "  bcd deletevalue TARGET OBJECT ELEMENT /deletevalue\n"
+           "  bcd copy TARGET OBJECT DESCRIPTION    /copy /d (prints the new GUID)\n"
+           "  bcd delete TARGET OBJECT              /delete /cleanup\n"
+           "  bcd default TARGET OBJECT | bcd timeout TARGET SECONDS\n"
+           "  bcd displayorder TARGET OBJECT[,...] [--addfirst|--addlast|--remove]\n"
+           "  bcd export TARGET NEW_FILE | bcd import TARGET FILE\n"
+           "  TARGET: a BCD hive file, or a disk image (its ESP store; writing needs raw).\n"
+           "  OBJECT: a GUID or {bootmgr} {default} {globalsettings} {dbgsettings}\n"
+           "          {bootloadersettings} {hypervisorsettings} {memdiag} ...\n"
            "\n"
            "WMI repository (maintenance):\n"
            "  wmi keys DIR [PREFIX]\n"
@@ -2366,10 +2419,8 @@ int main(int argc, char **argv) {
             signal(SIGINT, stop);
             signal(SIGTERM, stop);
             build(options(argc, argv, 2));
-        } else if (cmd == "bcd" && argc == 4 && std::string(argv[2]) == "list")
-            std::cout << json(list_bcd(argv[3])) << '\n';
-        else if (cmd == "bcd" && argc == 8 && std::string(argv[2]) == "set")
-            edit_bcd(argv[3], argv[4], argv[5], argv[6], argv[7]);
+        } else if (cmd == "bcd")
+            return bcd_command(argc - 1, argv + 1);
         else if (cmd == "serve" && argc == 3)
             return serve(argv[2]);
         else if (cmd == "rpc" && argc == 4)
