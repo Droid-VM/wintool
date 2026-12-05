@@ -1081,7 +1081,8 @@ std::vector<uint8_t> ServicingDisk::directory_security(const std::string &dir) c
     // /PerfLogs is the one top-level system-drive directory an inbox component
     // owns (CsiPaths::destination accepts it the same way).
     const bool perflogs = dir == "/PerfLogs" || dir.starts_with("/PerfLogs/") || dir == "/inetpub" ||
-                          dir.starts_with("/inetpub/"); // and the 2025 empty inetpub folder
+                          dir.starts_with("/inetpub/") || // and the 2025 empty inetpub folder
+                          dir == "/Recovery" || dir.starts_with("/Recovery/"); // WinRE (package06 9457)
     const bool recycle = dir == "/$Recycle.Bin"; // Explorer's boot-drive Recycle Bin root
     if ((!dir.starts_with("/Windows/") && !perflogs && !recycle &&
          (!impl->paths || !impl->paths->permits(dir))) ||
@@ -1113,7 +1114,8 @@ void ServicingDisk::remove_driver_repository(const std::string &repository) {
 void ServicingDisk::directory(const std::string &dir, std::span<const uint8_t> security, bool owned,
                               bool uncompressed, uint32_t attributes) {
     const bool perflogs = dir == "/PerfLogs" || dir.starts_with("/PerfLogs/") || dir == "/inetpub" ||
-                          dir.starts_with("/inetpub/"); // and the 2025 empty inetpub folder
+                          dir.starts_with("/inetpub/") || // and the 2025 empty inetpub folder
+                          dir == "/Recovery" || dir.starts_with("/Recovery/"); // WinRE (package06 9457)
     const bool recycle = dir == "/$Recycle.Bin"; // Explorer's boot-drive Recycle Bin root
     if ((!dir.starts_with("/Windows/") && !perflogs && !recycle &&
          (!impl->paths || !impl->paths->permits(dir))) ||

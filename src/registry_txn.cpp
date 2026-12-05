@@ -3255,7 +3255,12 @@ bool RegistryTransaction::unchanged_declarations(const CbsComponent &c, std::spa
     auto incoming = c.stored_manifest;
     if (incoming.size() >= 4 && !memcmp(incoming.data(), "DCM\1", 4))
         incoming = decode_manifest(dictionary, incoming);
-    if (declarations_hash(xml, old) != declarations_hash(incoming, c.assembly))
+    // Localized strings are text for the module's message table; a change to
+    // them alone registers nothing new (wmi-core-instrumentation 7920 adds
+    // PollingQuery_V0; the WMI publishers and the WmiprvSe counter provider
+    // are unchanged in the DISM reference).
+    if (declarations_hash(xml, old) != declarations_hash(incoming, c.assembly) &&
+        declarations_hash(xml, old, true) != declarations_hash(incoming, c.assembly, true))
         return no("declarations differ from " + old.version);
     impl->retained_actions.insert(c.identity);
     return true;

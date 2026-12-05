@@ -194,7 +194,10 @@ S CsiPaths::destination(const S &raw, const S &arch) const {
     const bool boot_root = macro == "runtime.bootdrive" &&
                            (below(fold(dest), fold(S("/PerfLogs"))) || fold(dest) == "/$recycle.bin" ||
                             // The empty inetpub folder the 2025 updates create (IIS servercommon).
-                            below(fold(dest), fold(S("/inetpub"))));
+                            below(fold(dest), fold(S("/inetpub"))) ||
+                            // WinRE's Recovery folder (package06 9457; the same, with the same
+                            // descriptor, in the base and the DISM reference).
+                            below(fold(dest), fold(S("/Recovery"))));
     need(boot_root || permits(dest), "destination outside configured Windows roots: " + raw);
     return dest;
 }

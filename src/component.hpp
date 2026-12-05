@@ -395,7 +395,8 @@ std::optional<WcmMetadata> wcm_compiled_metadata(std::span<const uint8_t> manife
 bool same_efi_transport_action(std::span<const uint8_t> manifest, const CsiIdentity &expected,
                                const std::set<std::string> &files);
 std::set<std::string> efi_transport_files(std::span<const uint8_t> manifest, const CsiIdentity &expected);
-std::array<uint8_t, 32> declarations_hash(std::span<const uint8_t> manifest, const CsiIdentity &owner);
+std::array<uint8_t, 32> declarations_hash(std::span<const uint8_t> manifest, const CsiIdentity &owner,
+                                          bool without_localization = false);
 std::set<std::string> added_wcm_strings(std::span<const uint8_t> raw, const CsiIdentity &expected,
                                         const WcmContract &prior);
 CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t> dictionary,

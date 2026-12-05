@@ -2200,7 +2200,8 @@ std::array<uint8_t, 32> shape_hash(xmlNode *file, const CsiIdentity &owner) {
 // A manifest's whole declaration without its file hashes, same-version
 // references relative to its own identity: equal for an update that only
 // rebuilds its files (com-dtc-runtime 7920 against 26100.1).
-std::array<uint8_t, 32> declarations_hash(std::span<const uint8_t> manifest, const CsiIdentity &owner) {
+std::array<uint8_t, 32> declarations_hash(std::span<const uint8_t> manifest, const CsiIdentity &owner,
+                                          bool without_localization) {
     auto doc = document(manifest, true);
     auto root = xmlDocGetRootElement(doc.get());
     need(root && reference_identity(unique(root, asm3, "assemblyIdentity")).store_name() == owner.store_name(),
@@ -2209,7 +2210,7 @@ std::array<uint8_t, 32> declarations_hash(std::span<const uint8_t> manifest, con
     auto visit = [&](auto &self, xmlNode *n, unsigned depth) -> void {
         need(depth < 64, "excessive declaration depth");
         for (auto c = xmlFirstElementChild(n); c; c = xmlNextElementSibling(c))
-            if (is(c, asm2, "hash"))
+            if (is(c, asm2, "hash") || (without_localization && depth == 0 && is(c, asm3, "localization")))
                 hashes.push_back(c);
             else
                 self(self, c, depth + 1);
