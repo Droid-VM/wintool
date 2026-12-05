@@ -3327,12 +3327,15 @@ J image_add_driver(const std::vector<S> &a) {
     const auto layout = read_layout(*raw);
     ServicingDisk image(layout);
     const auto before = image.hive("SYSTEM");
+    const auto soft_before = image.hive("SOFTWARE");
     HiveEdit system(before);
+    HiveEdit software(soft_before);
     J out;
     out["drivers"] = J(Json::arrayValue);
     for (const auto &inf : infs)
-        out["drivers"].append(add_driver_package(image, system, inf));
+        out["drivers"].append(add_driver_package(image, system, software, inf));
     image.replace_hive("SYSTEM", before, system.finish());
+    image.replace_hive("SOFTWARE", soft_before, software.finish());
     raw->sync();
     return out;
 }

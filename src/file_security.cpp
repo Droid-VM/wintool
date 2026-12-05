@@ -970,3 +970,63 @@ std::vector<uint8_t> inherited_security_descriptor(std::span<const uint8_t> pare
     out.insert(out.end(), group.begin(), group.end());
     return out;
 }
+std::vector<uint8_t> device_security_descriptor(std::string_view text) {
+    // A device's DEVPKEY_Device_Security as PnP stores it from an INF's
+    // "HKR,,Security" SDDL: a DACL only, generic rights kept as written
+    // (qcRng8750 "D:P(A;;GA;;;BA)(A;;GA;;;SY)" is control 0x9004, GA ACEs).
+    static const std::map<S, uint32_t> aceflags = {{"OI", 1},  {"CI", 2},  {"NP", 4},  {"IO", 8},
+                                                   {"ID", 16}, {"SA", 64}, {"FA", 128}};
+    need(text.starts_with("D:"), "device security must be a DACL");
+    S s = text.substr(2);
+    uint16_t control = 0x8004;
+    while (!s.empty() && s[0] != '(') {
+        if (s.starts_with("P")) {
+            control |= 0x1000;
+            s.remove_prefix(1);
+        } else if (s.starts_with("AI")) {
+            control |= 0x0400;
+            s.remove_prefix(2);
+        } else if (s.starts_with("AR")) {
+            control |= 0x0100;
+            s.remove_prefix(2);
+        } else
+            throw std::runtime_error("unsupported device DACL flags");
+    }
+    B acl(8);
+    acl[0] = 2;
+    unsigned count = 0;
+    while (!s.empty()) {
+        need(s[0] == '(', "invalid device DACL");
+        auto close = s.find(')');
+        need(close != S::npos, "unterminated device ACE");
+        S ace = s.substr(1, close - 1);
+        s.remove_prefix(close + 1);
+        std::vector<S> f;
+        size_t pos = 0;
+        while (true) {
+            auto semi = ace.find(';', pos);
+            f.push_back(ace.substr(pos, semi == S::npos ? S::npos : semi - pos));
+            if (semi == S::npos)
+                break;
+            pos = semi + 1;
+        }
+        need(f.size() == 6 && f[3].empty() && f[4].empty() && (f[0] == "A" || f[0] == "D"),
+             "unsupported device ACE");
+        auto who = sid(f[5]);
+        append(acl, f[0] == "A" ? 0 : 1, 1);
+        append(acl, values(f[1], aceflags), 1);
+        append(acl, 8 + who.size(), 2);
+        append(acl, rights(f[2], false, false, true), 4);
+        acl.insert(acl.end(), who.begin(), who.end());
+        ++count;
+    }
+    need(acl.size() <= 65535, "excessive device DACL");
+    put(acl, 2, acl.size(), 2);
+    put(acl, 4, count, 2);
+    B out(20);
+    out[0] = 1;
+    put(out, 2, control, 2);
+    put(out, 16, 20, 4);
+    out.insert(out.end(), acl.begin(), acl.end());
+    return out;
+}

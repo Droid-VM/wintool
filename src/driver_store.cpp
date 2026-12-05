@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -155,9 +156,397 @@ std::vector<S> directive_sections(const Inf &inf, const S &section, const S &dir
                         out.push_back(f);
     return out;
 }
+// ---- install expansion (DDInstall, .HW, .Services, .Wdf, AddProperty) ------
+// Where an install writes: the package's Configurations, the live control
+// set (services, global AddReg) and SOFTWARE (PnpResources ownership).
+struct Install {
+    const Inf &inf;
+    HiveEdit &system, &software;
+    S package, published, control_set; // "ControlSet001"
+    S config_key;                      // DriverPackages\<pkg>\Configurations\<cfg>
+    std::set<S> services;              // services of this package already written (folded)
+};
+// %13% and the other directory IDs as offline DISM writes them into
+// registry strings (an X: volume), %KEY% from [Strings], %% a literal '%'.
+S expand(const Install &in, const S &text, bool *dirid = nullptr) {
+    S out;
+    for (size_t i = 0; i < text.size(); i++) {
+        if (text[i] != '%') {
+            out += text[i];
+            continue;
+        }
+        auto close = text.find('%', i + 1);
+        need(close != S::npos, "unterminated %string% in: " + text);
+        auto key = text.substr(i + 1, close - i - 1);
+        i = close;
+        if (key.empty()) {
+            out += '%';
+            continue;
+        }
+        if (key.find_first_not_of("0123456789") == S::npos) {
+            static const std::map<S, S> dirs{{"10", "X:\\Windows"},
+                                             {"11", "X:\\Windows\\System32"},
+                                             {"12", "X:\\Windows\\System32\\drivers"}};
+            if (key == "13")
+                out += "X:\\Windows\\System32\\DriverStore\\FileRepository\\" + in.package;
+            else {
+                auto d = dirs.find(key);
+                need(d != dirs.end(), "unsupported directory ID %" + key + "%");
+                out += d->second;
+            }
+            if (dirid)
+                *dirid = true;
+            continue;
+        }
+        out += in.inf.string(key);
+    }
+    return out;
+}
+uint64_t number(const S &s) {
+    S t = s;
+    while (!t.empty() && (t.back() == ' ' || t.back() == '\t'))
+        t.pop_back();
+    need(!t.empty(), "empty number");
+    const bool hex = t.size() > 2 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X');
+    size_t end = 0;
+    uint64_t v = std::stoull(t, &end, hex ? 16 : 10);
+    need(end == t.size(), "invalid number: " + s);
+    return v;
+}
+// One AddReg line: root, subkey, value name, flags, data...
+struct RegLine {
+    S root, subkey, name;
+    bool keyonly = false, noclobber = false, append = false, named = false;
+    HiveValue value;
+    bool dirid = false;
+};
+RegLine reg_line(const Install &in, const InfLine &l) {
+    RegLine r;
+    need(!l.fields.empty(), "empty AddReg line");
+    auto field = [&](size_t i) { return i < l.fields.size() ? l.fields[i] : S(); };
+    r.root = inf_fold(field(0));
+    r.subkey = expand(in, field(1));
+    r.named = l.fields.size() > 2;
+    r.name = expand(in, field(2));
+    const S flag_text = field(3).empty() ? S("0") : expand(in, field(3));
+    const uint32_t flags = uint32_t(number(flag_text));
+    r.keyonly = flags & 0x10;
+    r.noclobber = flags & 0x2;
+    r.append = flags & 0x8;
+    need(!(flags & 0x4), "AddReg delete flag in an install");
+    if (r.keyonly)
+        return r;
+    std::vector<S> data(l.fields.begin() + std::min<size_t>(4, l.fields.size()), l.fields.end());
+    if (flags & 0x1) { // binary data, typed by the high word
+        const uint32_t type = flags >> 16;
+        if (flags == 0x00010001) {
+            r.value = reg_dword(uint32_t(number(expand(in, data.empty() ? S("0") : data[0]))));
+        } else if (type == 11 && data.size() <= 1) {
+            r.value = qword(number(expand(in, data.empty() ? S("0") : data[0])));
+        } else {
+            Bytes b;
+            for (const auto &d : data)
+                b.push_back(uint8_t(std::stoul(d, nullptr, 16)));
+            r.value = {type ? type : 3, b};
+        }
+    } else {
+        const uint32_t kind = flags & 0xffff0000;
+        if (kind == 0x00010000) {
+            std::vector<S> items;
+            for (const auto &d : data)
+                items.push_back(expand(in, d, &r.dirid));
+            r.value = multi_sz(items);
+        } else {
+            need(kind == 0 || kind == 0x00020000, "unsupported AddReg flags " + flag_text);
+            auto text = expand(in, data.empty() ? S() : data[0], &r.dirid);
+            r.value = {kind ? 2u : 1u, reg_utf16(text)};
+        }
+    }
+    return r;
+}
+void write_value(HiveEdit &hive, const S &key, const RegLine &r) {
+    hive.ensure(key);
+    if (r.keyonly)
+        return;
+    if (r.noclobber && hive.read(key, r.name))
+        return;
+    if (r.append && r.value.type == 7) {
+        if (auto old = hive.read(key, r.name); old && old->type == 7) {
+            Bytes merged(old->bytes.begin(), old->bytes.end() - std::min<size_t>(2, old->bytes.size()));
+            merged.insert(merged.end(), r.value.bytes.begin(), r.value.bytes.end());
+            hive.replace(key, r.name, {7, merged});
+            return;
+        }
+    }
+    hive.replace(key, r.name, r.value);
+}
+S join(const S &a, const S &b) {
+    return b.empty() ? a : a + "\\" + b;
+}
+// A global (non-HKR) AddReg line: into SYSTEM or SOFTWARE, with its owner
+// recorded under Setup\PnpResources (one key per value).
+void write_global(Install &in, const RegLine &r, const S &raw_subkey) {
+    need(r.root == "hklm", "unsupported AddReg root " + r.root);
+    S path = r.subkey;
+    HiveEdit *hive;
+    S key;
+    const S folded = inf_fold(path);
+    if (folded.starts_with("system\\currentcontrolset\\")) {
+        hive = &in.system;
+        key = in.control_set + path.substr(S("system\\currentcontrolset").size());
+    } else if (folded.starts_with("software\\")) {
+        hive = &in.software;
+        key = path.substr(S("software\\").size());
+    } else
+        throw std::runtime_error("add-driver: unsupported global AddReg key HKLM\\" + path);
+    write_value(*hive, key, r);
+    if (r.keyonly)
+        return;
+    const S owner = "Microsoft\\Windows\\CurrentVersion\\Setup\\PnpResources\\Registry\\HKLM\\" + raw_subkey + "\\" + r.name;
+    in.software.ensure(owner);
+    std::vector<S> owners;
+    if (auto v = in.software.read(owner, "Owners"); v && v->type == 7) {
+        Bytes b = v->bytes;
+        S cur;
+        for (size_t i = 0; i + 1 < b.size(); i += 2) {
+            char16_t c = char16_t(b[i] | b[i + 1] << 8);
+            if (!c) {
+                if (!cur.empty())
+                    owners.push_back(cur);
+                cur.clear();
+            } else
+                cur += char(c);
+        }
+    }
+    if (std::find(owners.begin(), owners.end(), in.published) == owners.end())
+        owners.push_back(in.published);
+    in.software.replace(owner, "Owners", multi_sz(owners));
+}
+// AddReg sections applied under `base` for HKR (base empty: HKR unsupported here).
+void apply_addreg(Install &in, const S &section, HiveEdit &hive, const S &hkr_base,
+                  const std::function<void(const RegLine &)> &hkr = {}) {
+    for (const auto &reg : directive_sections(in.inf, section, "AddReg")) {
+        auto *s = in.inf.section(reg);
+        need(s != nullptr, "missing AddReg section [" + reg + "]");
+        for (const auto &l : *s) {
+            auto r = reg_line(in, l);
+            if (r.root == "hkr") {
+                if (hkr)
+                    hkr(r);
+                else {
+                    need(!hkr_base.empty(), "HKR AddReg without a key in [" + reg + "]");
+                    write_value(hive, join(hkr_base, r.subkey), r);
+                }
+            } else
+                write_global(in, r, expand(in, l.fields.size() > 1 ? l.fields[1] : S()));
+        }
+    }
+}
+// DEVPROP_TYPE_* data of an AddProperty line.
+HiveValue property_value(const Install &in, uint32_t type, const S &text) {
+    switch (type) {
+    case 0x07: // UINT32
+        return {0xffff0000 | type, Bytes{uint8_t(number(text)), uint8_t(number(text) >> 8),
+                                         uint8_t(number(text) >> 16), uint8_t(number(text) >> 24)}};
+    case 0x11: // BOOLEAN
+        return {0xffff0000 | type, Bytes{uint8_t(number(text) ? 0xff : 0)}};
+    case 0x12: // STRING
+        return {0xffff0000 | type, reg_utf16(expand(in, text))};
+    default:
+        throw std::runtime_error("add-driver: unsupported AddProperty type " + std::to_string(type));
+    }
+}
+S property_key(const S &fmtid, uint32_t pid) {
+    char b[8];
+    snprintf(b, sizeof b, "%04x", pid);
+    return "Properties\\" + inf_fold(fmtid) + "\\" + b;
+}
+// The smallest Tag the group's GroupOrderList does not use (case-insensitive).
+uint32_t next_tag(HiveEdit &system, const S &control_set, const S &group) {
+    std::set<uint32_t> used;
+    const S gol = control_set + "\\Control\\GroupOrderList";
+    for (const auto &name : system.values(gol))
+        if (inf_fold(name) == inf_fold(group))
+            if (auto v = system.read(gol, name); v && v->bytes.size() >= 4) {
+                const auto &b = v->bytes;
+                uint32_t n = b[0] | b[1] << 8 | b[2] << 16 | uint32_t(b[3]) << 24;
+                for (uint32_t i = 0; i < n && 8 + 4 * i <= b.size(); i++)
+                    used.insert(b[4 + 4 * i] | b[5 + 4 * i] << 8 | b[6 + 4 * i] << 16 |
+                                uint32_t(b[7 + 4 * i]) << 24);
+            }
+    uint32_t tag = 1;
+    while (used.contains(tag))
+        tag++;
+    return tag;
+}
+// Allocate the group's next Tag and append it to the group's GroupOrderList
+// (DISM: Base [14,1..17] gains 18, SCSI Miniport 63 entries gains 33).
+uint32_t allocate_tag(HiveEdit &system, const S &control_set, const S &group) {
+    const uint32_t tag = next_tag(system, control_set, group);
+    const S gol = control_set + "\\Control\\GroupOrderList";
+    S name = group;
+    Bytes b{0, 0, 0, 0};
+    for (const auto &v : system.values(gol))
+        if (inf_fold(v) == inf_fold(group))
+            if (auto old = system.read(gol, v); old && old->bytes.size() >= 4) {
+                name = v;
+                b = old->bytes;
+            }
+    uint32_t n = b[0] | b[1] << 8 | b[2] << 16 | uint32_t(b[3]) << 24;
+    need(4 + 4 * size_t(n) <= b.size(), "invalid GroupOrderList entry for " + group);
+    b.resize(4 + 4 * size_t(n));
+    for (int i = 0; i < 4; i++)
+        b.push_back(uint8_t(tag >> (8 * i)));
+    n++;
+    for (int i = 0; i < 4; i++)
+        b[i] = uint8_t(n >> (8 * i));
+    system.ensure(gol);
+    system.replace(gol, name, {3, b});
+    return tag;
+}
+// "@oemN.inf,%KEY%;text" for a %KEY% display name or description, else the text.
+HiveValue indirect_string(const Install &in, const S &raw) {
+    if (raw.size() > 2 && raw.front() == '%' && raw.back() == '%' && raw.find('%', 1) == raw.size() - 1)
+        return reg_string("@" + in.published + "," + raw + ";" + in.inf.string(raw.substr(1, raw.size() - 2)));
+    return reg_string(expand(in, raw));
+}
+// One AddService: the live service key, its event log source and Wdf.
+void add_service(Install &in, const S &config, const InfLine &line) {
+    need(line.fields.size() >= 3, "AddService without an install section");
+    const S name = line.fields[0];
+    const uint32_t flags = uint32_t(number(expand(in, line.fields[1].empty() ? S("0") : line.fields[1])));
+    if (flags & 0x2)
+        in.system.set(in.config_key, "Service", reg_string(name));
+    const S section = line.fields[2];
+    need(in.inf.has_section(section), "missing service install section [" + section + "]");
+    const S key = in.control_set + "\\Services\\" + name;
+    const bool first = in.services.insert(inf_fold(name)).second;
+    in.system.ensure(key);
+    auto get = [&](const char *k) { return in.inf.value(section, k); };
+    const uint32_t start = uint32_t(number(expand(in, get("StartType"))));
+    in.system.replace(key, "Type", reg_dword(uint32_t(number(expand(in, get("ServiceType"))))));
+    in.system.replace(key, "Start", reg_dword(start));
+    in.system.replace(key, "ErrorControl", reg_dword(uint32_t(number(expand(in, get("ErrorControl"))))));
+    // A boot-start image is relative to the system root; others name \SystemRoot.
+    S binary = get("ServiceBinary");
+    S relative;
+    if (inf_fold(binary).starts_with("%13%\\"))
+        relative = "System32\\DriverStore\\FileRepository\\" + in.package + binary.substr(4);
+    else if (inf_fold(binary).starts_with("%12%\\"))
+        relative = "System32\\drivers" + binary.substr(4);
+    else
+        throw std::runtime_error("add-driver: unsupported ServiceBinary " + binary);
+    in.system.replace(key, "ImagePath", {2, reg_utf16(start == 0 ? relative : "\\SystemRoot\\" + relative)});
+    if (auto d = get("DisplayName"); !d.empty())
+        in.system.replace(key, "DisplayName", indirect_string(in, d));
+    if (auto d = get("Description"); !d.empty())
+        in.system.replace(key, "Description", indirect_string(in, d));
+    if (auto g = expand(in, get("LoadOrderGroup")); !g.empty()) {
+        in.system.replace(key, "Group", reg_string(g));
+        // One Tag per service, however many configurations install it (qcpep: five).
+        if (start <= 1 && first)
+            in.system.replace(key, "Tag", reg_dword(allocate_tag(in.system, in.control_set, g)));
+    }
+    if (auto *s = in.inf.section(section))
+        for (const auto &l : *s)
+            if (l.has_key && inf_fold(l.key) == "dependencies") {
+                std::vector<S> deps;
+                for (const auto &f : l.fields)
+                    if (!f.empty())
+                        deps.push_back(expand(in, f));
+                in.system.replace(key, "DependOnService", multi_sz(deps));
+            }
+    in.system.replace(key, "Owners", multi_sz({in.published}));
+    // The service's HKR AddReg lands on the service and is kept in the package.
+    apply_addreg(in, section, in.system, "", [&](const RegLine &r) {
+        write_value(in.system, join(key, r.subkey), r);
+        write_value(in.system, join(in.config_key + "\\Services\\" + name, r.subkey), r);
+    });
+    if (line.fields.size() >= 4 && !line.fields[3].empty()) {
+        const S type = line.fields.size() >= 5 && !line.fields[4].empty() ? line.fields[4] : S("System");
+        const S source = line.fields.size() >= 6 && !line.fields[5].empty() ? line.fields[5] : name;
+        const S log = in.control_set + "\\Services\\EventLog\\" + type + "\\" + source;
+        in.system.ensure(log);
+        apply_addreg(in, line.fields[3], in.system, log);
+    }
+}
+// One configuration: Configurations\<cfg>, its services, Wdf and global AddReg.
+void expand_configuration(Install &in, const S &config) {
+    in.system.ensure(in.config_key);
+    in.system.set(in.config_key, "ConfigFlags", reg_dword(0));
+    in.system.set(in.config_key, "ConfigScope", reg_dword(0xf7f));
+    // DDInstall: global AddReg, HKR into the driver key, AddProperty.
+    apply_addreg(in, config, in.system, in.config_key + "\\Driver");
+    for (const auto &sec : directive_sections(in.inf, config, "AddProperty")) {
+        auto *s = in.inf.section(sec);
+        need(s != nullptr, "missing AddProperty section [" + sec + "]");
+        for (const auto &l : *s) {
+            need(l.fields.size() >= 5 && l.fields[0].starts_with("{"), "unsupported AddProperty line");
+            const uint32_t pid = uint32_t(number(l.fields[1])), type = uint32_t(number(l.fields[2]));
+            auto k = in.config_key + "\\" + property_key(l.fields[0], pid);
+            in.system.ensure(k);
+            in.system.replace(k, "", property_value(in, type, l.fields[4]));
+        }
+    }
+    // DDInstall.HW: HKR is the device key; "HKR,,Security" is the device's
+    // security property. Values written with a directory ID are listed for
+    // path resolution.
+    std::map<S, std::vector<S>> resolve;
+    apply_addreg(in, config + ".HW", in.system, "", [&](const RegLine &r) {
+        if (r.subkey.empty() && inf_fold(r.name) == "security") {
+            auto k = in.config_key + "\\Properties\\{a45c254e-df1c-4efd-8020-67d146a850e0}\\0019";
+            in.system.ensure(k);
+            in.system.replace(k, "", {0xffff0013, device_security_descriptor(reg_text(r.value))});
+            return;
+        }
+        write_value(in.system, join(in.config_key + "\\Device", r.subkey), r);
+        if (r.dirid)
+            resolve[join("Device", r.subkey)].push_back(r.name);
+    });
+    // DDInstall.HW DelReg: a key delete is recorded on its parent as a value
+    // named after the key, type 0x00100000 (qcpep: HKR,HWDRIPS\Sensors).
+    for (const auto &sec : directive_sections(in.inf, config + ".HW", "DelReg")) {
+        auto *s = in.inf.section(sec);
+        need(s != nullptr, "missing DelReg section [" + sec + "]");
+        for (const auto &l : *s) {
+            need(!l.fields.empty() && inf_fold(l.fields[0]) == "hkr" && l.fields.size() <= 2,
+                 "unsupported DelReg line in [" + sec + "]");
+            const S sub = expand(in, l.fields.size() > 1 ? l.fields[1] : S());
+            need(!sub.empty(), "DelReg of the device key itself");
+            const auto slash = sub.rfind('\\');
+            const S parent = join(in.config_key + "\\Device", slash == S::npos ? S() : sub.substr(0, slash));
+            in.system.ensure(parent);
+            in.system.replace(parent, slash == S::npos ? sub : sub.substr(slash + 1), {0x00100000, {}});
+        }
+    }
+    for (const auto &[path, names] : resolve) {
+        in.system.ensure(in.config_key + "\\Setup\\ResolveFilePaths");
+        in.system.replace(in.config_key + "\\Setup\\ResolveFilePaths", path, multi_sz(names));
+    }
+    // DDInstall.Services.
+    if (auto *s = in.inf.section(config + ".Services"))
+        for (const auto &l : *s)
+            if (l.has_key && inf_fold(l.key) == "addservice")
+                add_service(in, config, l);
+    // DDInstall.Wdf: the KMDF library the service binds.
+    if (auto *s = in.inf.section(config + ".Wdf"))
+        for (const auto &l : *s)
+            if (l.has_key && inf_fold(l.key) == "kmdfservice" && l.fields.size() >= 2) {
+                const auto version = in.inf.value(l.fields[1], "KmdfLibraryVersion");
+                need(!version.empty(), "Wdf section without KmdfLibraryVersion");
+                auto dot = version.find('.');
+                const S key = in.control_set + "\\Services\\" + l.fields[0] + "\\Parameters\\Wdf";
+                in.system.ensure(key);
+                in.system.replace(key, "KmdfLibraryVersion", reg_string(version));
+                in.system.replace(key, "WdfMajorVersion", reg_dword(uint32_t(number(version.substr(0, dot)))));
+                in.system.replace(key, "WdfMinorVersion",
+                                  reg_dword(dot == S::npos ? 0 : uint32_t(number(version.substr(dot + 1)))));
+            }
+}
 } // namespace
 
-Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, const std::string &inf_path) {
+Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit &software,
+                               const std::string &inf_path) {
     const fs::path inf_file = fs::absolute(inf_path);
     const fs::path dir = inf_file.parent_path();
     const auto inf_bytes = read_host(inf_file);
@@ -169,6 +558,11 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, const std
     // ID of a model line, 2: the compatible IDs after it).
     std::vector<S> configurations;
     std::vector<std::pair<S, uint8_t>> device_ids;
+    struct ModelLine {
+        S manufacturer, description, config;
+        std::vector<S> ids;
+    };
+    std::vector<ModelLine> model_lines;
     std::optional<uint32_t> floor;
     bool any_models = false;
     if (auto *mf = inf.section("Manufacturer"))
@@ -183,6 +577,7 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, const std
                 if (line.fields.size() < 2)
                     continue;
                 auto config = install_section(inf, line.fields[0]);
+                model_lines.push_back({entry.key, line.key, config, {line.fields.begin() + 1, line.fields.end()}});
                 if (std::none_of(configurations.begin(), configurations.end(),
                                  [&](const S &c) { return inf_fold(c) == inf_fold(config); }))
                     configurations.push_back(config);
@@ -317,9 +712,52 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, const std
         system.ensure(idkey);
         system.set(idkey, published, {3, Bytes{rank, 0xff, 0, 0}});
     }
+    // The class index: DeviceIds\{ClassGuid} names every package of the class.
+    const S class_key = db + "\\DeviceIds\\" + inf_fold(version.class_guid);
+    system.ensure(class_key);
+    system.set(class_key, published, {0, {}});
     // Rewritten by every package of one session.
     system.replace(db, "OemInfMap", {3, map});
     system.replace(db, "UpdateDate", filetime_value(now));
+
+    // Install expansion: each configuration, its services, and the
+    // descriptors and strings the device picker reads.
+    auto current = system.read("Select", "Current");
+    need(current && current->type == 4 && current->bytes.size() == 4, "image has no current control set");
+    char cs[24];
+    snprintf(cs, sizeof cs, "ControlSet%03u", unsigned(current->bytes[0] | current->bytes[1] << 8));
+    Install in{inf, system, software, package, published, cs, ""};
+    for (const auto &config : configurations) {
+        in.config_key = key + "\\Configurations\\" + config;
+        expand_configuration(in, config);
+    }
+    std::map<S, S> strings;
+    auto note = [&](const S &raw) {
+        if (raw.size() > 2 && raw.front() == '%' && raw.back() == '%') {
+            auto k = raw.substr(1, raw.size() - 2);
+            strings[inf_fold(k)] = inf.string(k);
+        }
+    };
+    for (const auto &m : model_lines) {
+        note(m.manufacturer);
+        note(m.description);
+        for (const auto &id : m.ids) {
+            if (id.empty())
+                continue;
+            const auto dk = key + "\\Descriptors\\" + id;
+            if (system.has_key(dk))
+                continue; // the first model line of an ID wins
+            system.ensure(dk);
+            system.set(dk, "Configuration", reg_string(m.config));
+            system.set(dk, "Description", reg_string(inf_fold(m.description)));
+            system.set(dk, "Manufacturer", reg_string(inf_fold(m.manufacturer)));
+        }
+    }
+    if (!strings.empty()) {
+        system.ensure(key + "\\Strings");
+        for (const auto &[k, v] : strings)
+            system.set(key + "\\Strings", k, reg_string(v));
+    }
 
     Json::Value out;
     out["published_name"] = published;
