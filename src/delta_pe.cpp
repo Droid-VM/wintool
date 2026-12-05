@@ -610,6 +610,19 @@ struct PE {
                     ++p;
                     continue;
                 }
+                // CALL, JMP and Jcc rel32 inside a function follow the map as decoded
+                // instructions; the byte scan below skips function code, where an E8
+                // byte can be a ModRM (cmovle ebp,eax; mov r13d,eax)
+                // (provpackageapi.dll 9278, a mixed AMD64 C++/CLI image; checked
+                // against ApplyDeltaB on Windows).
+                if ((insn.length == 5 && (b[p] == 0xe9 || b[p] == 0xe8)) ||
+                    (insn.length == 6 && b[p] == 0x0f && (b[p + 1] & 0xf0) == 0x80)) {
+                    uint32_t next = lo + uint32_t(p - at + insn.length);
+                    int32_t old = std::bit_cast<int32_t>(uint32_t(get(p + insn.length - 4, 4)));
+                    uint32_t target = next + uint32_t(old);
+                    if (target < image_size)
+                        put(p + insn.length - 4, 4, uint32_t(m.map(target) - m.map(next)));
+                }
                 if (insn.rip_disp) {
                     uint32_t next = lo + uint32_t(p - at + insn.length);
                     int32_t old = std::bit_cast<int32_t>(uint32_t(get(p + insn.rip_disp, 4)));
@@ -630,7 +643,10 @@ struct PE {
                 continue;
             auto end = s.off + len - 5;
             for (size_t p = s.off; p < end;) {
-                if (b[p] != 0xe8 || !amd64_at(s.rva + uint32_t(p - s.off)) ||
+                const uint32_t here = s.rva + uint32_t(p - s.off);
+                if (b[p] != 0xe8 || !amd64_at(here) ||
+                    std::any_of(functions.begin(), functions.end(),
+                                [&](const auto &f) { return here >= f.first && here < f.second; }) ||
                     std::any_of(hint.begin() + p, hint.begin() + p + 5, [](uint8_t x) { return x & 1; })) {
                     ++p;
                     continue;
@@ -1045,7 +1061,8 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
             // A mixed-mode ARM64 or x86 image (iediagcmd.exe, napcrypt.dll): native code takes the
             // architecture transforms, IL bodies the CLR ones. The target digest
             // checks the result.
-            need(arm || x86, "mixed native/managed image of an unsupported architecture");
+            need(arm || x86 || arm64ec || plain_x64 || identity_x64,
+                 "mixed native/managed image of an unsupported architecture");
         cli->normalize_tables(
             pe.b, pe.offset(md, size), size, changes,
             [&](uint32_t va, size_t len) { return pe.offset(va, len); }, cli_window, &il_data);
@@ -1135,6 +1152,9 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
         // an RVA-rift boundary inside a section that repeats the previous shift
         // is no rift at all.
         const int64_t first = cli->directory[0], last = first + int64_t(cli->directory[1]);
+        // A mixed AMD64 image (provpackageapi.dll 9278, C++/CLI) keeps the section
+        // rifts after its metadata instead (checked against ApplyDeltaB on Windows).
+        const bool x64_image = arm64ec || plain_x64 || identity_x64;
         std::set<int64_t> section_starts;
         for (auto [rva, d] : to.entries())
             section_starts.insert(rva + d);
@@ -1146,7 +1166,7 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
             // kept section rift: the next section rift is kept when it differs from it
             // (the mixed ARM64 assemblies msmq.runtime.interop, wms.controls, napcrypt and
             // AdmTmplEditor 9278 keep their debug data in place; checked against ApplyDeltaB).
-            if (pos >= last && in_window && !cli_window.entries().empty()) {
+            if (pos >= last && in_window && !cli_window.entries().empty() && !x64_image) {
                 previous = cli_window.entries().back().second;
                 in_window = false;
             }
