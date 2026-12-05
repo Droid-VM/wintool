@@ -6153,14 +6153,11 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
                 auto mark = CbsSourceMark::parse(source, *data);
                 if (!mark || ++checked > 256)
                     continue;
-                if (install && live) {
-                    auto paired = source;
-                    paired[0] = 'i';
-                    if (edit.read(key, paired) != data) {
-                        rejected += " [" + mark->package + ": unpaired]";
-                        continue;
-                    }
-                }
+                // A staged-only source (s! without i!) proves the original catalog
+                // as well: the 9457 reference installs the IUM-Events language
+                // deployment through client-features-package00 while the IUM
+                // package that first supplied it stays staged. The MUM and the
+                // catalog are verified below either way.
                 try {
                     auto mum = impl->disk.package_mum(mark->package);
                     if (!mum_names_deployment(mum, mark->package, mark->update, owner)) {
