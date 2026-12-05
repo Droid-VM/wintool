@@ -387,6 +387,7 @@ struct WcmMetadata {
 std::optional<WcmMetadata> wcm_compiled_metadata(std::span<const uint8_t> manifest);
 bool same_efi_transport_action(std::span<const uint8_t> manifest, const CsiIdentity &expected,
                                const std::set<std::string> &files);
+std::set<std::string> efi_transport_files(std::span<const uint8_t> manifest, const CsiIdentity &expected);
 std::set<std::string> added_wcm_strings(std::span<const uint8_t> raw, const CsiIdentity &expected,
                                         const WcmContract &prior);
 CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t> dictionary,

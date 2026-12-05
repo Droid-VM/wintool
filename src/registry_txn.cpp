@@ -191,6 +191,9 @@ struct RegistryTransaction::Impl {
     std::map<std::pair<S, S>, std::map<uint32_t, S>> pending_perf_texts;
     std::vector<PerfExpansion> perf_expansions;
     std::map<std::pair<S, S>, Bytes> previous_transports;
+    // Transports an update adds (kd_02_1d0f.dll, 7309): projected by their manifest
+    // only; offline DISM leaves the ESP set as it was.
+    std::set<std::pair<S, S>> added_transports;
     std::optional<CsiPaths> layout;
     std::map<S, S> previous_winners;
     std::map<S, std::vector<S>> pnp_resource_claims;
@@ -1549,7 +1552,30 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         return !install || policy_only || aliases_only || directories_only || migration_only || firewall_only ||
                wow_shared_only || events_only || wcm_only || mof_only;
     }();
-    if (!new_membership_only && !new_tasks_only && !new_service_component && !nothing_to_inherit &&
+    // A new component whose only inherited declaration is its OS Loader category
+    // membership (BootEnvironment-DVD-EFISys 7019, new in KB5129195): the category
+    // is metadata without a store binding, so there is nothing to inherit. The
+    // DISM reference projects its four efisys images under Boot\DVD and Boot\DVD_EX.
+    const bool new_loader_member_only = [&] {
+        if (!install || !c.os_loader_group || c.self_category || c.inherited_migration || c.inherited_directories ||
+            c.language_pack || !c.inherited_xml.empty() || !c.tasks.empty() || !c.resource_aliases.empty() ||
+            c.mui_cache || !c.classic_counter_inis.empty() || !c.retained_counter_inis.empty() ||
+            !c.profile_actions.empty() || !c.retained_profile_keys.empty() || !c.firewall.rules.empty() ||
+            !c.firewall.authenticated_execute_url.empty() || deferred)
+            return false;
+        const auto &inventory = impl->state("COMPONENTS").edit;
+        const auto index = active_component_families(inventory);
+        if (inventory.has_key(index + "\\" + c.assembly.family_name()))
+            return false;
+        CsiIdentity category{"Microsoft-Windows-Base Technologies-OS Loader", "neutral", c.assembly.version,
+                             c.assembly.token, c.assembly.arch, {}, {}, {}};
+        need(!inventory.has_key(index + "\\" + category.family_name()) &&
+                 !inventory.has_key("CanonicalData\\Deployments\\" + category.deployment_name()) &&
+                 !inventory.has_key("DerivedData\\Components\\" + category.store_name()),
+             "category needs a separate store binding");
+        return true;
+    }();
+    if (!new_membership_only && !new_tasks_only && !new_service_component && !nothing_to_inherit && !new_loader_member_only &&
         (c.os_loader_group || c.inherited_migration || c.inherited_directories || c.language_pack ||
         !c.inherited_xml.empty() || !c.tasks.empty() || !c.resource_aliases.empty() ||
         c.mui_cache || !c.classic_counter_inis.empty() || !c.retained_counter_inis.empty() ||
@@ -2261,11 +2287,25 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         if (c.os_loader_group)
             need(manifest_declares_os_loader(xml, old), "new or changed OS Loader category declaration");
         if (!c.efi_transports.empty()) {
-            need(same_efi_transport_action(xml, old, c.efi_transports),
-                 "unsupported change in EFI transport deployment");
+            const auto before = efi_transport_files(xml, old);
+            if (!same_efi_transport_action(xml, old, c.efi_transports)) {
+                // An update may add a transport (debuggertransport-network 7309:
+                // kd_02_1d0f.dll). The reference has it in System32 and Boot\EFI
+                // but not on the ESP; a removed one is not supported.
+                S removed;
+                for (const auto &f : before)
+                    if (!c.efi_transports.contains(f))
+                        removed += " -" + f;
+                if (!removed.empty())
+                    throw std::runtime_error("unsupported change in EFI transport deployment:" + removed);
+                if (install)
+                    for (const auto &f : c.efi_transports)
+                        if (!before.contains(f))
+                            impl->added_transports.emplace(c.identity, f);
+            }
             if (install) {
                 size_t total = 0;
-                for (const auto &name : c.efi_transports) {
+                for (const auto &name : before) {
                     auto source = impl->disk.read("/Windows/WinSxS/" + stem + "/" + name, 16U << 20);
                     total += source.size();
                     need(total <= 128U << 20 &&
@@ -3284,6 +3324,8 @@ void RegistryTransaction::verify_carried_recovery_file(const CbsComponent &c, co
 }
 void RegistryTransaction::project_efi_transport(const S &component, const S &name,
                                                 std::span<const uint8_t> image) {
+    if (impl->added_transports.erase({component, name}))
+        return; // a transport the update adds is not copied to the ESP
     auto it = impl->previous_transports.find({component, name});
     need(it != impl->previous_transports.end(), "unregistered BFsvc file projection");
     impl->disk.project_efi_transport(component, name, it->second, image);

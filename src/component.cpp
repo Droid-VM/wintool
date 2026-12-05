@@ -4282,6 +4282,13 @@ bool same_efi_transport_action(std::span<const uint8_t> manifest, const CsiIdent
                expected.store_name() &&
            efi_transport_action(root, expected) == files;
 }
+std::set<S> efi_transport_files(std::span<const uint8_t> manifest, const CsiIdentity &expected) {
+    auto doc = document(manifest, true);
+    auto root = xmlDocGetRootElement(doc.get());
+    need(reference_identity(unique(root, asm3, "assemblyIdentity")).store_name() == expected.store_name(),
+         "EFI transport predecessor belongs to another manifest");
+    return efi_transport_action(root, expected);
+}
 std::optional<WcmContract> installed_wcm_contract(std::span<const uint8_t> manifest) {
     auto doc = document(manifest, true);
     return schema_contract(xmlDocGetRootElement(doc.get()));
