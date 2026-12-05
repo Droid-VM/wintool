@@ -463,6 +463,55 @@ static B inherited_for_directory(std::span<const uint8_t> parent) {
     put(acl, 4, out.size(), 2);
     return acl;
 }
+// What a new file inherits: the parent's object-inherit ACEs, marked inherited
+// (generic rights mapped to file rights), without inheritance flags.
+static B inherited_for_file(std::span<const uint8_t> parent, const B &owner, const B &group) {
+    auto file_rights = [](uint32_t m) {
+        uint32_t r = m & 0x0FFFFFFF;
+        if (m & 0x10000000)
+            r |= 0x1F01FF;
+        if (m & 0x80000000)
+            r |= 0x120089;
+        if (m & 0x40000000)
+            r |= 0x120116;
+        if (m & 0x20000000)
+            r |= 0x1200A0;
+        return r;
+    };
+    const B creator_owner = sid("S-1-3-0"), creator_group = sid("S-1-3-1");
+    B acl(8);
+    acl[0] = parent.size() >= 8 ? parent[0] : 2;
+    unsigned count_out = 0;
+    if (parent.size() >= 8) {
+        const unsigned count = parent[4] | (unsigned(parent[5]) << 8);
+        size_t pos = 8;
+        for (unsigned i = 0; i < count; ++i) {
+            need(parent.size() - pos >= 8, "truncated ACE");
+            const size_t size = parent[pos + 2] | (size_t(parent[pos + 3]) << 8);
+            need(size >= 12 && size <= parent.size() - pos, "invalid ACE size");
+            const uint8_t type = parent[pos], flags = parent[pos + 1];
+            const uint32_t mask = parent[pos + 4] | (uint32_t(parent[pos + 5]) << 8) |
+                                  (uint32_t(parent[pos + 6]) << 16) | (uint32_t(parent[pos + 7]) << 24);
+            const B id(parent.begin() + pos + 8, parent.begin() + pos + size);
+            pos += size;
+            if (!(flags & 0x01))
+                continue;
+            need(type <= 2, "unsupported inheritable ACE type");
+            // CREATOR OWNER/GROUP name the new file's owner and group.
+            const B &who = id == creator_owner ? owner : id == creator_group ? group : id;
+            append(acl, type, 1);
+            append(acl, uint8_t((flags & 0xC0) | 0x10), 1);
+            append(acl, 8 + who.size(), 2);
+            append(acl, file_rights(mask), 4);
+            acl.insert(acl.end(), who.begin(), who.end());
+            ++count_out;
+        }
+    }
+    need(acl.size() <= 65535, "excessive inherited ACL");
+    put(acl, 2, acl.size(), 2);
+    put(acl, 4, count_out, 2);
+    return acl;
+}
 static B descriptor(S text, bool registry, std::span<const uint8_t> original, bool service = false,
                     bool directory = false, bool new_directory = false) {
     need(!text.empty() && text.size() <= 65536, "invalid file SDDL length");
@@ -902,3 +951,22 @@ AccountDomainScope::AccountDomainScope(std::string domain) : previous_(std::move
     account_domain = std::move(domain);
 }
 AccountDomainScope::~AccountDomainScope() { account_domain = std::move(previous_); }
+std::vector<uint8_t> inherited_security_descriptor(std::span<const uint8_t> parent, bool directory) {
+    need(parent.size() >= 20 && parent[0] == 1 && (parent[3] & 0x80), "invalid parent descriptor");
+    // A driver store package as offline DISM creates it: owned by BA, with only
+    // what the parent propagates (DACL auto-inherited). DISM's group is the
+    // servicing host's own domain users group; SY stands in for it.
+    B owner = sid("BA"), group = sid("SY");
+    B dacl = directory ? inherited_for_directory(sd_piece(parent, 16))
+                       : inherited_for_file(sd_piece(parent, 16), owner, group);
+    B out(20);
+    out[0] = 1;
+    put(out, 2, 0x8404, 2);
+    put(out, 16, out.size(), 4);
+    out.insert(out.end(), dacl.begin(), dacl.end());
+    put(out, 4, out.size(), 4);
+    out.insert(out.end(), owner.begin(), owner.end());
+    put(out, 8, out.size(), 4);
+    out.insert(out.end(), group.begin(), group.end());
+    return out;
+}

@@ -9,6 +9,9 @@
 // rights, conditional ACEs and domain-relative SIDs are never approximated.
 std::vector<uint8_t> borrowed_directory_security_descriptor(std::string_view sddl);
 std::vector<uint8_t> new_directory_security_descriptor(std::string_view sddl, std::span<const uint8_t> parent);
+// A new file or directory under `parent` with only inherited ACEs, owned by BA
+// (group SY): what offline DISM gives a driver store package and its files.
+std::vector<uint8_t> inherited_security_descriptor(std::span<const uint8_t> parent, bool directory);
 std::vector<uint8_t> existing_directory_security_descriptor(std::string_view sddl,
                                                             std::span<const uint8_t> previous);
 std::vector<uint8_t> file_security_descriptor(std::string_view sddl);

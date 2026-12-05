@@ -8,6 +8,7 @@
 #include "catalog.hpp"
 #include "file_security.hpp"
 #include "disk.hpp"
+#include "driver_store.hpp"
 #include "servicing_disk.hpp"
 #include "wmi_baseline.hpp"
 #include "task_registration.hpp"
@@ -2986,8 +2987,8 @@ J image_drivers(const std::vector<S> &a) {
     ServicingDisk image(disk.n);
     J out;
     out["drivers"] = J(Json::arrayValue);
-    // Boot-critical packages are registered in SYSTEM\DriverDatabase, the
-    // others in the DRIVERS hive; the two sets are disjoint.
+    // Packages are registered in SYSTEM\DriverDatabase (every package offline
+    // DISM imports, and boot-critical inbox ones) or in the DRIVERS hive.
     for (const char *hive : {"SYSTEM", "DRIVERS"}) {
         HiveEdit drivers(image.hive(hive));
         const S db = "DriverDatabase";
@@ -3007,10 +3008,14 @@ J image_drivers(const std::vector<S> &a) {
             J d;
             d["driver_store_name"] = name;
             d["inbox"] = oem == published.end();
-            d["boot_critical"] = S(hive) == "SYSTEM";
+            d["registry"] = hive;
             if (oem != published.end())
                 d["published_name"] = oem->second;
-            if (auto v = drivers.read(key, ""); v && (v->type == 1 || v->type == 2))
+            // InfName holds an imported package's original name; an inbox
+            // package's default value is its INF name.
+            if (auto v = drivers.read(key, "InfName"); v && (v->type == 1 || v->type == 2))
+                d["original_file_name"] = reg_text(*v);
+            else if (auto v = drivers.read(key, ""); v && (v->type == 1 || v->type == 2))
                 d["original_file_name"] = reg_text(*v);
             if (auto v = drivers.read(key, "Provider"); v && (v->type == 1 || v->type == 2))
                 d["provider"] = reg_text(*v);
@@ -3294,6 +3299,43 @@ J image_set_reserved_storage(const std::vector<S> &a) {
     return out;
 }
 } // namespace
+// DISM /Add-Driver /Driver:INF|DIR [/Recurse] on an offline image (see
+// driver_store.cpp). The package files are written, then SYSTEM is replaced.
+J image_add_driver(const std::vector<S> &a) {
+    require(a.size() == 3 || (a.size() == 4 && a[3] == "--recurse"),
+            "usage: wintool image add-driver DISK INF|DIR [--recurse]");
+    std::vector<S> infs;
+    namespace fs = std::filesystem;
+    if (fs::is_directory(a[2])) {
+        auto visit = [&](const fs::path &p) {
+            if (p.extension().string().size() == 4 && lowercase(p.extension().string()) == ".inf")
+                infs.push_back(p.string());
+        };
+        if (a.size() == 4)
+            for (const auto &e : fs::recursive_directory_iterator(a[2]))
+                visit(e.path());
+        else
+            for (const auto &e : fs::directory_iterator(a[2]))
+                visit(e.path());
+        std::sort(infs.begin(), infs.end());
+    } else
+        infs.push_back(a[2]);
+    require(!infs.empty(), "no INF found in " + a[2]);
+    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    auto raw = open_writable_disk(disk.n);
+    const auto layout = read_layout(*raw);
+    ServicingDisk image(layout);
+    const auto before = image.hive("SYSTEM");
+    HiveEdit system(before);
+    J out;
+    out["drivers"] = J(Json::arrayValue);
+    for (const auto &inf : infs)
+        out["drivers"].append(add_driver_package(image, system, inf));
+    image.replace_hive("SYSTEM", before, system.finish());
+    raw->sync();
+    return out;
+}
 // `wintool image ACTION DISK ...`: DISM-style operations on a built image.
 // Reads and set-* accept a raw or a standalone QCOW2 v2 disk; set-* edits it in place.
 Json::Value run_image(const std::vector<std::string> &args) {
@@ -3308,7 +3350,8 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"target-editions", image_target_editions},
         {"reserved-storage", image_reserved_storage},
         {"set-reserved-storage", image_set_reserved_storage},
-        {"set-timezone", image_set_timezone}};
+        {"set-timezone", image_set_timezone},
+        {"add-driver", image_add_driver}};
     auto it = actions.find(args[0]);
     require(it != actions.end(), "unknown image action: " + args[0]);
     return it->second(args);

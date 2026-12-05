@@ -1388,6 +1388,21 @@ std::vector<uint8_t> ServicingDisk::store_file_security(const std::string &compo
     sd.resize(n);
     return sd;
 }
+void ServicingDisk::store_file(const std::string &dir, const std::string &file, std::span<const uint8_t> data,
+                               std::span<const uint8_t> security) {
+    if (!template_leaf(file) || security.empty() || data.size() > (1ULL << 30) || !dir.starts_with("/") ||
+        dir.find_first_of(":\\") != dir.npos)
+        throw std::runtime_error("invalid stored file: " + dir + "/" + file);
+    for (auto &p : fs::path(dir))
+        if (p == "." || p == "..")
+            throw std::runtime_error("invalid stored file directory: " + dir);
+    TargetScope scope(impl->layout, false);
+    if (wt_store_metadata(dir.c_str(), file.c_str(), data.data(), data.size(), 0, security.data(), security.size()))
+        throw std::system_error(errno, std::generic_category(), "write " + dir + "/" + file);
+    readonly = true;
+    if (!std::ranges::equal(file_from_windows((dir + "/" + file).c_str(), 1U << 30), data))
+        throw std::runtime_error("stored file readback mismatch: " + dir + "/" + file);
+}
 void ServicingDisk::working_copy(const std::string &dir, const std::string &file, std::span<const uint8_t> data,
                                  std::span<const uint8_t> security) {
     if (!template_leaf(file) || data.empty() || security.empty() || !dir.starts_with("/") ||
@@ -2226,6 +2241,9 @@ static int usage(bool requested = false) {
            "  image set-reserved-storage DISK enabled|disabled\n"
            "                                        /Set-ReservedStorageState\n"
            "  image set-timezone DISK ZONE          /Set-TimeZone (\"Pacific Standard Time\")\n"
+           "  image add-driver DISK INF|DIR [--recurse]\n"
+           "                                        /Add-Driver /ForceUnsigned (driver store and\n"
+           "                                        database; services and AddReg not yet)\n"
            "  Reads and set-* take a raw or a standalone QCOW2 v2 disk (as wintool builds);\n"
            "  set-* edits the disk in place.\n"
            "\n"
