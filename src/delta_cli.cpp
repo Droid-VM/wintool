@@ -259,7 +259,8 @@ void CliLayout::normalize_tables(Bytes &image, size_t start, size_t length, cons
         }
     };
     if (!(!directory[2] && uint64_t(directory[0]) + directory[1] <= max_file && start <= image.size() &&
-          length <= image.size() - start && length >= 24 && (length == directory[1] || mapped))) {
+          length <= image.size() - start && length >= 24 &&
+          (length == directory[1] || mapped || directory[1] > length))) {
         char detail[160];
         snprintf(detail, sizeof detail, " (target root %lld size %lld flag %lld, source length %zu, mapped %d)",
                  (long long)directory[0], (long long)directory[1], (long long)directory[2], length, int(mapped));
@@ -277,8 +278,16 @@ void CliLayout::normalize_tables(Bytes &image, size_t start, size_t length, cons
     need(vers > 0 && vers <= length - 20 && vers % 4 == 0, "invalid CLR version header");
     size_t p = 16 + vers;
     auto count = get(p + 2, 2);
-    need(count == directory[3] && count <= 8 && uint64_t(directory[0]) + p + 4 == directory[4],
+    const int64_t header_shift = int64_t(directory[4]) - int64_t(directory[0] + p + 4);
+    need(count == directory[3] && count <= 8 &&
+             (mapped ? !header_shift : int64_t(directory[1]) - int64_t(length) == header_shift),
          "incompatible CLR stream header");
+    // An unmapped layout whose metadata version string changed length (the
+    // IIS WebDAV resources satellite 6584 en-us: "v2.0" to "v4.0.30319") moves
+    // the stream headers and every stream by the same amount: one anchor at
+    // the stream headers (checked against ApplyDeltaB on Windows).
+    if (header_shift)
+        add(int64_t(start + p + 4), int64_t(directory[4]));
     p += 4;
     const std::map<std::string, unsigned> slots{
         {"#Strings", 5}, {"#US", 7}, {"#Blob", 9}, {"#GUID", 11}, {"#~", 13}};
@@ -297,7 +306,7 @@ void CliLayout::normalize_tables(Bytes &image, size_t start, size_t length, cons
                  directory[slot->second] >= directory[0] &&
                  uint64_t(directory[slot->second]) + directory[slot->second + 1] <=
                      uint64_t(directory[0]) + directory[1] &&
-                 (mapped || uint64_t(directory[0]) + off == directory[slot->second]) &&
+                 (mapped || int64_t(directory[0] + off) + header_shift == int64_t(directory[slot->second])) &&
                  (size == directory[slot->second + 1] || mapped) &&
                  streams.emplace(name, std::pair{off, size}).second,
              "changed or unsupported CLR stream layout");

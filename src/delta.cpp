@@ -142,7 +142,23 @@ Bytes decode(View source, View delta, bool baseless, bool envelope,
     if (raw)
         need(instructions.empty(), "unexpected preprocessing for raw delta");
     else {
-        pe = prepare_pe(source, instructions, type, flags, size);
+        try {
+            pe = prepare_pe(source, instructions, type, flags, size);
+        } catch (const std::runtime_error &) {
+            // WINTOOL_PA31_INPUTS (below) also keeps a target whose PE
+            // preprocessing is rejected, for the native ApplyDeltaB reference.
+            if (const char *inputs = getenv("WINTOOL_PA31_INPUTS"); pa31 && inputs && *inputs) {
+                char name[17];
+                for (int i = 0; i < 8; ++i)
+                    snprintf(name + 2 * i, 3, "%02x", target_hash[i]);
+                for (auto [suffix, bytes] : {std::pair{".basis", basis}, std::pair{".delta", whole}})
+                    if (FILE *out = fopen((std::string(inputs) + "/" + name + suffix).c_str(), "wbx")) {
+                        fwrite(bytes.data(), 1, bytes.size(), out);
+                        fclose(out);
+                    }
+            }
+            throw;
+        }
         source = pe->bytes;
     }
     auto patch = outer.buffer();
