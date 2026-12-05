@@ -16,3 +16,5 @@ struct UupBuildError : std::runtime_error {
 
 using UupProgress = void (*)(const char *, uint64_t, uint64_t);
 Json::Value run_uup(const std::vector<std::string> &args, UupProgress progress);
+// `wintool image ACTION DISK ...` (see run_image in uup.cpp).
+Json::Value run_image(const std::vector<std::string> &args);

@@ -1574,7 +1574,8 @@ int wmi_command(int argc, char **argv) {
         }
         return 0;
     }
-    std::cerr << "usage: wintool wmi keys DIR [PREFIX] | roundtrip DIR | compile DIR OUT MOF...\n";
+    std::cerr << "usage: wintool wmi keys DIR [PREFIX] | roundtrip DIR | compile DIR OUT MOF... |\n"
+                 "       rewrite DIR OUT NAMESPACE CLASS raw|class|methods\n";
     return 2;
 }
 } // namespace wmi

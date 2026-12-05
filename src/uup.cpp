@@ -2871,7 +2871,7 @@ namespace {
 // DISM /Get-Packages for an offline image: the visible CBS packages of the
 // image's SOFTWARE hive with their state and install time (read-only).
 J image_packages(const std::vector<S> &a) {
-    require(a.size() == 2, "expected image-packages DISK");
+    require(a.size() == 2, "usage: wintool image packages DISK");
     Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
     ServicingDisk image(disk.n);
     HiveEdit software(image.hive("SOFTWARE"));
@@ -2917,7 +2917,7 @@ J image_packages(const std::vector<S> &a) {
 // DISM /Get-CurrentEdition and the version summary of /Get-ImageInfo for an
 // offline image (read-only).
 J image_info(const std::vector<S> &a) {
-    require(a.size() == 2, "expected image-info DISK");
+    require(a.size() == 2, "usage: wintool image info DISK");
     Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
     ServicingDisk image(disk.n);
     HiveEdit software(image.hive("SOFTWARE"));
@@ -2940,7 +2940,7 @@ J image_info(const std::vector<S> &a) {
 J image_package_info(const std::vector<S> &a) {
     require(a.size() == 3 && !a[2].empty() && a[2].size() <= 256 &&
                 a[2].find_first_of("/\\") == S::npos && a[2].find("..") == S::npos,
-            "expected image-package-info DISK PACKAGE_IDENTITY");
+            "usage: wintool image package-info DISK PACKAGE_IDENTITY");
     Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
     ServicingDisk image(disk.n);
     auto mum = image.read("/Windows/servicing/Packages/" + a[2] + ".mum", 16U << 20);
@@ -2981,7 +2981,7 @@ J image_package_info(const std::vector<S> &a) {
 // DISM /Get-Drivers [/All] for an offline image: the driver store packages of
 // the DRIVERS hive. Third-party packages are the ones published as oemN.inf.
 J image_drivers(const std::vector<S> &a) {
-    require(a.size() == 2 || (a.size() == 3 && a[2] == "--all"), "expected image-drivers DISK [--all]");
+    require(a.size() == 2 || (a.size() == 3 && a[2] == "--all"), "usage: wintool image drivers DISK [--all]");
     Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
     ServicingDisk image(disk.n);
     J out;
@@ -3042,7 +3042,7 @@ J image_drivers(const std::vector<S> &a) {
 // provisioned packages (AppxAllUserStore\Applications), plus the inbox system
 // apps that AppX registers for every user (InboxApplications).
 J image_appx(const std::vector<S> &a) {
-    require(a.size() == 2, "expected image-appx DISK");
+    require(a.size() == 2, "usage: wintool image appx DISK");
     Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
     ServicingDisk image(disk.n);
     HiveEdit software(image.hive("SOFTWARE"));
@@ -3079,7 +3079,7 @@ J image_appx(const std::vector<S> &a) {
 // installed UI languages, system locale and time zone (SYSTEM), and the
 // default user's locale and keyboard layouts (DEFAULT).
 J image_intl(const std::vector<S> &a) {
-    require(a.size() == 2, "expected image-intl DISK");
+    require(a.size() == 2, "usage: wintool image intl DISK");
     Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
     ServicingDisk image(disk.n);
     HiveEdit system(image.hive("SYSTEM"));
@@ -3117,7 +3117,7 @@ J image_intl(const std::vector<S> &a) {
 // DISM /Get-TargetEditions: the edition packages staged in the image
 // (\Windows\servicing\Editions\<ID>Edition.xml) other than the current one.
 J image_target_editions(const std::vector<S> &a) {
-    require(a.size() == 2, "expected image-target-editions DISK");
+    require(a.size() == 2, "usage: wintool image target-editions DISK");
     Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
     ServicingDisk image(disk.n);
     HiveEdit software(image.hive("SOFTWARE"));
@@ -3171,7 +3171,7 @@ J image_target_editions(const std::vector<S> &a) {
 // (absent on the UUP-built base and on the Microsoft-serviced image) plus the
 // reserve sizing policy (REG_QWORD byte counts).
 J image_reserved_storage(const std::vector<S> &a) {
-    require(a.size() == 2, "expected image-reserved-storage DISK");
+    require(a.size() == 2, "usage: wintool image reserved-storage DISK");
     Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
     ServicingDisk image(disk.n);
     HiveEdit software(image.hive("SOFTWARE"));
@@ -3214,7 +3214,7 @@ template <class F> bool edit_offline_hive(const S &path, const S &name, F edit) 
 // holds them for China Standard Time.
 J image_set_timezone(const std::vector<S> &a) {
     require(a.size() == 3 && !a[2].empty() && a[2].size() <= 128 && a[2].find('\\') == S::npos,
-            "expected image-set-timezone DISK \"Time Zone Name\"");
+            "usage: wintool image set-timezone DISK \"Time Zone Name\"");
     J out;
     {
         Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
@@ -3272,7 +3272,7 @@ J image_set_timezone(const std::vector<S> &a) {
 // every other value are left as they are.
 J image_set_reserved_storage(const std::vector<S> &a) {
     require(a.size() == 3 && (a[2] == "enabled" || a[2] == "disabled"),
-            "expected image-set-reserved-storage DISK enabled|disabled");
+            "usage: wintool image set-reserved-storage DISK enabled|disabled");
     const S key = "Microsoft\\Windows\\CurrentVersion\\ReserveManager";
     const uint32_t wanted = a[2] == "enabled" ? 1 : 0;
     J out;
@@ -3294,29 +3294,28 @@ J image_set_reserved_storage(const std::vector<S> &a) {
     return out;
 }
 } // namespace
+// `wintool image ACTION DISK ...`: DISM-style operations on a built image.
+// Reads accept a raw or wintool QCOW2 disk; set-* edits a raw image in place.
+Json::Value run_image(const std::vector<std::string> &args) {
+    require(!args.empty(), "missing image action");
+    static const std::map<S, J (*)(const std::vector<S> &)> actions{
+        {"packages", image_packages},
+        {"package-info", image_package_info},
+        {"info", image_info},
+        {"intl", image_intl},
+        {"drivers", image_drivers},
+        {"appx", image_appx},
+        {"target-editions", image_target_editions},
+        {"reserved-storage", image_reserved_storage},
+        {"set-reserved-storage", image_set_reserved_storage},
+        {"set-timezone", image_set_timezone}};
+    auto it = actions.find(args[0]);
+    require(it != actions.end(), "unknown image action: " + args[0]);
+    return it->second(args);
+}
 Json::Value run_uup(const std::vector<std::string> &args, UupProgress progress) {
     auto a = args;
     require(!a.empty(), "missing UUP command");
-    if (a[0] == "image-packages")
-        return image_packages(a);
-    if (a[0] == "image-intl")
-        return image_intl(a);
-    if (a[0] == "image-target-editions")
-        return image_target_editions(a);
-    if (a[0] == "image-set-timezone")
-        return image_set_timezone(a);
-    if (a[0] == "image-set-reserved-storage")
-        return image_set_reserved_storage(a);
-    if (a[0] == "image-reserved-storage")
-        return image_reserved_storage(a);
-    if (a[0] == "image-appx")
-        return image_appx(a);
-    if (a[0] == "image-drivers")
-        return image_drivers(a);
-    if (a[0] == "image-package-info")
-        return image_package_info(a);
-    if (a[0] == "image-info")
-        return image_info(a);
     if (a[0] == "verify-stack")
         return verify_stack_projection(a, progress);
     if (a[0] == "verify-package")

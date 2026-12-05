@@ -2159,44 +2159,84 @@ static Json::Value partition_estimate(unsigned mib) {
     add("windows-ntfs", 277ULL << 20, uint64_t(mib - 278) << 20);
     return a;
 }
-static int usage() {
-    std::cerr
-        << "wintool inspect SOURCE\nwintool plan|build SOURCE [--index N] [--size-mib N] "
-           "[--format raw|qcow2] --output FILE [--data-only]\n"
-           "wintool verify DISK [--data-only]\nwintool bcd list HIVE | bcd set INPUT NEW_OUTPUT "
-           "OBJECT KEY VALUE\nwintool serve SOCKET | rpc SOCKET JSON\n"
-           "wintool uup updates [--architecture ARCH] [--q TEXT] [--limit N] [--cursor TOKEN]\n"
-           "wintool uup variants UUID REV [--cache-dir DIR [--offline] [--allow-http]]\n"
-           "wintool uup packages UUID REV [--language LANG] [--edition SKU] [--limit N] [--cursor "
-           "TOKEN]\n"
-           "wintool uup plan UUID REV NEW_CATALOG [--language LANG] [--edition SKU]\n"
-           "wintool uup build [CATALOG LOCK] --cache-dir DIR --language LANG --edition SKU\n"
-           "    --output NEW.qcow2 [--architecture arm64|amd64] [--catalog-build BUILD.REVISION]\n"
-           "    [--size-mib N] [--offline] [--base-only] [--allow-http]\n"
-           "  Without a catalog, pin the most recently listed matching update (default: arm64) in DIR.\n"
-           "  --base-only: deploy the CompDB OSVersion, without slipstreaming a newer catalog update.\n"
-           "wintool uup servicing-plan [CATALOG LOCK] [--disk DISK] --cache-dir DIR --language LANG "
-           "--edition SKU\n"
-           "    [--architecture arm64|amd64] [--catalog-build BUILD.REVISION] [--offline] "
-           "[--allow-http]\n"
-           "wintool uup verify-stack MSU SHA256 VERSION [MSU SHA256 VERSION ...] --from-disk DISK\n"
-           "wintool uup verify-package [--stage-only] MSU CBS_PACKAGE [MSU CBS_PACKAGE ...] --from-disk DISK\n"
-           "wintool uup apply-file MSU FORWARD_MEMBER [--from-disk DISK] BASIS NEW_FILE\n"
-           "wintool uup apply-file MSU FORWARD_MEMBER --from-disk DISK NEW_FILE (find WinSxS basis)\n"
-           "wintool uup apply-file MSU COMPONENT/FILE --from-disk DISK NEW_FILE (use CBS manifest)\n"
-           "wintool uup apply-file MSU BASELESS_OR_COMPLETE_MEMBER NEW_FILE\n"
-           "  Reconstruct one PSFX component file; does not install a CBS package.\n"
-           "wintool uup check-image CATALOG LOCK CACHE_DIR METADATA_SHA256 INDEX\n"
-           "wintool uup fetch CATALOG LOCK CACHE_DIR [PACKAGE_SHA256] [--allow-http]\n"
-           "  --allow-http: permit publisher-issued HTTP for public packages; requires an HTTPS "
-           "v1 lock and SHA-256.\n"
-           "wintool uup list CATALOG | files CATALOG LOCK\n"
-           "Catalog endpoint: WINTOOL_UUP_API (default https://api.classfun.cn/uup/v1)\n"
-           "Direct WU: scan ARCH CLIENT_BUILD NEW_CATALOG | import-sync ARCH CLIENT_BUILD "
-           "SOAP_XML NEW_CATALOG\n"
-           "Offline: compdb XML | select CATALOG LOCK NEW_CATALOG COMPDB_XML...\n"
-           "         fetch-resolved CATALOG LOCK CACHE_DIR LOCATIONS_XML [PACKAGE_SHA256]\n";
-    return 2;
+static int usage(bool requested = false) {
+    auto &out = requested ? std::cout : std::cerr;
+    out << "Usage: wintool COMMAND ...\n"
+           "\n"
+           "Windows image (WIM, ESD or ISO to a bootable disk):\n"
+           "  inspect SOURCE                        list the images of a source\n"
+           "  plan SOURCE [OPTIONS]                 check a build without writing it\n"
+           "  build SOURCE --output FILE [OPTIONS]  write a disk\n"
+           "      OPTIONS: --index N  --size-mib N  --format raw|qcow2  --data-only\n"
+           "  verify DISK [--data-only]             check GPT, NTFS, BCD and boot files\n"
+           "\n"
+           "Offline image (DISM equivalents):\n"
+           "  image packages DISK                   /Get-Packages\n"
+           "  image package-info DISK PACKAGE       /Get-PackageInfo\n"
+           "  image info DISK                       /Get-CurrentEdition (edition, version, UBR)\n"
+           "  image drivers DISK [--all]            /Get-Drivers\n"
+           "  image appx DISK                       /Get-ProvisionedAppxPackages\n"
+           "  image intl DISK                       /Get-Intl\n"
+           "  image target-editions DISK            /Get-TargetEditions\n"
+           "  image reserved-storage DISK           /Get-ReservedStorageState\n"
+           "  image set-reserved-storage DISK enabled|disabled\n"
+           "                                        /Set-ReservedStorageState\n"
+           "  image set-timezone DISK ZONE          /Set-TimeZone (\"Pacific Standard Time\")\n"
+           "  Reads take a raw or wintool QCOW2 disk. set-* edits a raw disk in place\n"
+           "  (convert a QCOW2 disk with: qemu-img convert -O raw).\n"
+           "\n"
+           "UUP (Windows Update packages to a bootable disk):\n"
+           "  uup updates [--architecture ARCH] [--q TEXT] [--limit N] [--cursor TOKEN]\n"
+           "  uup variants UUID REV [--cache-dir DIR [--offline] [--allow-http]]\n"
+           "  uup packages UUID REV [--language LANG] [--edition SKU] [--limit N] [--cursor TOKEN]\n"
+           "  uup plan UUID REV NEW_CATALOG [--language LANG] [--edition SKU]\n"
+           "  uup build [CATALOG LOCK] --cache-dir DIR --language LANG --edition SKU\n"
+           "      --output NEW.qcow2 [--architecture arm64|amd64] [--catalog-build BUILD.REVISION]\n"
+           "      [--size-mib N] [--offline] [--base-only] [--allow-http]\n"
+           "      Without a catalog, the most recently listed matching update in DIR is pinned\n"
+           "      (default arm64). --base-only deploys the CompDB OSVersion without a newer update.\n"
+           "  uup servicing-plan [CATALOG LOCK] [--disk DISK] --cache-dir DIR --language LANG\n"
+           "      --edition SKU [--architecture arm64|amd64] [--catalog-build BUILD.REVISION]\n"
+           "      [--offline] [--allow-http]\n"
+           "  uup fetch CATALOG LOCK CACHE_DIR [PACKAGE_SHA256] [--allow-http]\n"
+           "      --allow-http accepts publisher HTTP for public packages (HTTPS v1 lock, SHA-256).\n"
+           "  uup check-image CATALOG LOCK CACHE_DIR METADATA_SHA256 INDEX\n"
+           "  uup list CATALOG\n"
+           "  uup files CATALOG LOCK\n"
+           "  Catalog service: WINTOOL_UUP_API (default https://api.classfun.cn/uup/v1)\n"
+           "\n"
+           "UUP without the catalog service:\n"
+           "  uup scan ARCH CLIENT_BUILD NEW_CATALOG             query Windows Update\n"
+           "  uup import-sync ARCH CLIENT_BUILD SOAP_XML NEW_CATALOG\n"
+           "  uup compdb XML\n"
+           "  uup select CATALOG LOCK NEW_CATALOG COMPDB_XML...\n"
+           "  uup fetch-resolved CATALOG LOCK CACHE_DIR LOCATIONS_XML [PACKAGE_SHA256]\n"
+           "\n"
+           "UUP servicing diagnostics (nothing is installed):\n"
+           "  uup verify-stack MSU SHA256 VERSION [MSU SHA256 VERSION ...] --from-disk DISK\n"
+           "  uup verify-package [--stage-only] MSU CBS_PACKAGE [MSU CBS_PACKAGE ...] --from-disk DISK\n"
+           "  uup apply-file MSU MEMBER [--from-disk DISK] BASIS NEW_FILE\n"
+           "  uup apply-file MSU MEMBER --from-disk DISK NEW_FILE           (WinSxS basis)\n"
+           "  uup apply-file MSU COMPONENT/FILE --from-disk DISK NEW_FILE   (CBS manifest basis)\n"
+           "  uup apply-file MSU BASELESS_OR_COMPLETE_MEMBER NEW_FILE\n"
+           "      Reconstructs one PSFX component file.\n"
+           "\n"
+           "Boot configuration:\n"
+           "  bcd list HIVE\n"
+           "  bcd set INPUT NEW_OUTPUT OBJECT KEY VALUE\n"
+           "\n"
+           "WMI repository (maintenance):\n"
+           "  wmi keys DIR [PREFIX]\n"
+           "  wmi roundtrip DIR\n"
+           "  wmi compile DIR OUT MOF...\n"
+           "  wmi rewrite DIR OUT NAMESPACE CLASS raw|class|methods\n"
+           "\n"
+           "Job service:\n"
+           "  serve SOCKET\n"
+           "  rpc SOCKET JSON\n"
+           "\n"
+           "  help, --help, -h                      show this text\n";
+    return requested ? 0 : 2;
 }
 int main(int argc, char **argv) {
     setlocale(LC_ALL, "");
@@ -2206,6 +2246,8 @@ int main(int argc, char **argv) {
         if (argc < 2)
             return usage();
         std::string cmd = argv[1];
+        if (cmd == "help" || cmd == "--help" || cmd == "-h")
+            return usage(true);
         if (cmd == "wmi")
             return wmi::wmi_command(argc - 1, argv + 1);
         bool uup_build = cmd == "uup" && argc > 2 && std::string_view(argv[2]) == "build";
@@ -2231,8 +2273,7 @@ int main(int argc, char **argv) {
         };
         if (cmd == "uup" && (argc == 2 || (argc == 3 && (std::string_view(argv[2]) == "--help" ||
                                                          std::string_view(argv[2]) == "-h")))) {
-            usage();
-            return argc == 2 ? 2 : 0;
+            return usage(argc == 3);
         }
         if ((cmd == "uup" && !uup_build) || cmd == "--uup-worker") {
             auto progress = +[](const char *name, uint64_t done, uint64_t total) {
@@ -2257,6 +2298,12 @@ int main(int argc, char **argv) {
                 v["host_write_bytes"] = Json::UInt64(host_write_bytes() - before);
             }
             result(std::move(v));
+        } else if (cmd == "image") {
+            if (argc == 2)
+                return usage();
+            if (std::string_view(argv[2]) == "--help" || std::string_view(argv[2]) == "-h")
+                return usage(true);
+            result(run_image({argv + 2, argv + argc}));
         } else if ((cmd == "inspect" || cmd == "--inspect-worker") && argc == 3) {
             Source s(argv[2]);
             Wim w(s);
