@@ -258,9 +258,13 @@ void CliLayout::normalize_tables(Bytes &image, size_t start, size_t length, cons
                 add(src + (pos - first) * unit, target + (pos - first + delta) * unit);
         }
     };
-    need(!directory[2] && uint64_t(directory[0]) + directory[1] <= max_file && start <= image.size() &&
-             length <= image.size() - start && length >= 24 && (length == directory[1] || mapped),
-         "incompatible CLR metadata extent");
+    if (!(!directory[2] && uint64_t(directory[0]) + directory[1] <= max_file && start <= image.size() &&
+          length <= image.size() - start && length >= 24 && (length == directory[1] || mapped))) {
+        char detail[160];
+        snprintf(detail, sizeof detail, " (target root %lld size %lld flag %lld, source length %zu, mapped %d)",
+                 (long long)directory[0], (long long)directory[1], (long long)directory[2], length, int(mapped));
+        throw std::runtime_error(std::string("incompatible CLR metadata extent") + detail);
+    }
     auto get = [&](size_t pos, unsigned width) {
         need(pos <= length && width <= length - pos, "truncated CLR metadata");
         uint32_t value = 0;
