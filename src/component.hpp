@@ -203,6 +203,8 @@ struct CbsComponent {
     // Non-live NetSetup and publisher declarations are retained by CSI in the
     // versioned manifest. Never use them to synthesize live registrations.
     std::map<std::string, std::array<uint8_t, 32>> staged_declarations;
+    // Deferred MSIL directories: (destinationPath, securityDescriptor name).
+    std::vector<std::pair<std::string, std::string>> deferred_directories;
     std::set<std::string> staged_services, staged_publishers, staged_channels;
     std::string staged_container_config;
     std::set<std::string> staged_mofs;

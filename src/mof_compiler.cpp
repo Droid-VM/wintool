@@ -1124,6 +1124,7 @@ MofCompileReport compile_mof_classes(Repository &repo, const std::vector<const M
         }
     for (const auto *src : sources)
         for (const auto &cls : src->classes) {
+        try {
             const auto &ns = cls.name_space;
             auto &comp = compilers[folded(ns)];
             if (!comp)
@@ -1172,9 +1173,28 @@ MofCompileReport compile_mof_classes(Repository &repo, const std::vector<const M
                             return false;
                     return true;
                 };
-                need(repo.keys(cd).empty() || (redefine && subclasses_redefined()) ||
-                         (layout(*before) == layout(compiled) && same_defaults(before->state, compiled.state)),
-                     "changed layout or defaults of a class with subclasses: " + label);
+                if (!(repo.keys(cd).empty() || (redefine && subclasses_redefined()))) {
+                    const auto a = layout(*before), b = layout(compiled);
+                    const bool defaults = same_defaults(before->state, compiled.state);
+                    if (!(a == b && defaults)) {
+                        std::string detail = " (" + std::to_string(repo.keys(cd).size()) + " subclasses, slots";
+                        for (const auto &[i, v] : b) {
+                            auto it = a.find(i);
+                            if (it == a.end())
+                                detail += " +" + std::to_string(i);
+                            else if (it->second != v)
+                                detail += " ~" + std::to_string(i) + ":" + std::to_string(it->second.first) + "/" +
+                                          std::to_string(it->second.second) + "->" + std::to_string(v.first) + "/" +
+                                          std::to_string(v.second);
+                        }
+                        for (const auto &[i, _] : a)
+                            if (!b.contains(i))
+                                detail += " -" + std::to_string(i);
+                        detail += defaults ? ", same defaults)" : ", defaults differ)";
+                        throw std::runtime_error("changed layout or defaults of a class with subclasses: " + label +
+                                                 detail);
+                    }
+                }
                 for (auto &m : compiled.methods) // keep the recorded compiling server
                     for (const auto &b : before->methods)
                         if (m.server.empty() && same_name(m.name, b.name))
@@ -1198,6 +1218,9 @@ MofCompileReport compile_mof_classes(Repository &repo, const std::vector<const M
                 report.lines.push_back("new " + label);
             }
             written[slot] = {prefix + address, compiled};
+        } catch (const std::runtime_error &e) {
+            throw std::runtime_error(std::string(e.what()) + " [" + narrow(cls.name_space) + " " + narrow(cls.name) + "]");
+        }
         }
     return report;
 }

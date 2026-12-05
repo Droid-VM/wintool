@@ -945,7 +945,26 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             // predecessor: that install created them, nothing new applies.
             if (kind == "directories" && c.assembly.arch == "msil") {
                 auto prev = impl->previous_winners.find(c.identity);
-                need(prev != impl->previous_winners.end(), "new MSIL directory has no live installer");
+                if (prev == impl->previous_winners.end()) {
+                    // A new MSIL assembly (IdentityServer Deployment.Core.Resources
+                    // zh-CN 8457): CSI creates its declared directories. The DISM
+                    // reference has Windows\ADFS\zh-HANS with the resources DLL.
+                    need(!c.deferred_directories.empty(), "new MSIL directory has no live installer");
+                    for (const auto &[path, descriptor] : c.deferred_directories) {
+                        std::vector<uint8_t> sd;
+                        if (!descriptor.empty()) {
+                            auto def = c.file_sddl.find(descriptor);
+                            need(def != c.file_sddl.end() && !def->second.empty() && def->second != "(inherit)",
+                                 "unresolved MSIL directory security descriptor");
+                            sd = file_security_descriptor(def->second);
+                        }
+                        const auto dir = impl->disk.destination(path, c.assembly.arch);
+                        need(dir.starts_with("/Windows/") && dir.find("/WinSxS") == S::npos,
+                             "new MSIL directory outside the Windows tree");
+                        impl->disk.directory(dir, sd);
+                    }
+                    continue;
+                }
                 CsiIdentity old = c.assembly;
                 old.version = prev->second;
                 const auto stem = old.store_name();

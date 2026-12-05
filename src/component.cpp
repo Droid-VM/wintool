@@ -5935,6 +5935,11 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                     !attr(d, "destinationPath").empty() &&
                     only_children(d, asm3, {"securityDescriptor"})) {
                     deferred = true;
+                    {
+                        auto sd = xmlFirstElementChild(d);
+                        out.deferred_directories.emplace_back(attr(d, "destinationPath"),
+                                                              sd ? attr(sd, "name") : S{});
+                    }
                     continue;
                 }
                 unsigned attributes = 0;
