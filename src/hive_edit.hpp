@@ -31,7 +31,9 @@ class HiveEdit {
     // The existing key must not be virtualized (REG_KEY_DONT_VIRTUALIZE).
     void require_disable_virtualization(const std::string &path);
     void carry_driver_config(const std::string &old_repository, const std::string &new_repository,
-                             const std::string &configuration);
+                             const std::string &configuration,
+                             const std::set<std::string> &rewritten = {},
+                             const std::set<std::string> &skipped = {});
     std::vector<std::string> children(const std::string &path, const std::string &with_value = {}) const;
     std::vector<std::string> values(const std::string &path) const;
     std::optional<HiveValue> read(const std::string &path, const std::string &name) const;

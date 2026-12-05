@@ -1560,6 +1560,18 @@ S sid_text(const B &sid) {
 // folder's object-inheritable ACEs (CREATOR OWNER/GROUP resolved), as
 // matches_task_dacl() verifies.
 B task_tree_security(const S &sddl, std::span<const uint8_t> folder) {
+    // An explicit owner and group with a protected DACL are kept as written
+    // (O:BAG:BA in tpm-tasks 9444; the 1742 image registers nine such tasks,
+    // e.g. Diagnosis\Scheduled, with owner and group BA and control 0x9c04).
+    if (sddl.starts_with("O:")) {
+        const auto g = sddl.find("G:"), d = sddl.find("D:P(");
+        if (!(g != S::npos && d != S::npos && g < d && sddl.find(':', d + 2) == S::npos))
+            throw std::runtime_error("unmodelled task security descriptor: " + sddl.substr(0, 300));
+        auto sd = file_security_descriptor(sddl);
+        sd[2] = 0x04;
+        sd[3] = 0x9c;
+        return sd;
+    }
     const B owner = sid_of("S-1-5-32-544"), group = sd_sid(folder, 8);
     if (sddl.starts_with("D:P(")) {
         auto sd = file_security_descriptor("O:BAG:" + sid_text(group) + sddl);
@@ -1576,7 +1588,8 @@ B task_tree_security(const S &sddl, std::span<const uint8_t> folder) {
     B acl{2, 0, 0, 0, 0, 0, 0, 0};
     unsigned count = 0;
     if (!sddl.empty()) {
-        need(sddl.starts_with("D:(") && sddl.find(':', 2) == S::npos, "unmodelled task security descriptor");
+        if (!(sddl.starts_with("D:(") && sddl.find(':', 2) == S::npos))
+            throw std::runtime_error("unmodelled task security descriptor: " + sddl.substr(0, 300));
         auto own = file_security_descriptor("O:BAG:" + sid_text(group) + sddl);
         uint32_t at = own[16] | own[17] << 8 | own[18] << 16 | uint32_t(own[19]) << 24;
         need(at && at + 8 <= own.size(), "invalid task DACL");
@@ -1796,6 +1809,10 @@ bool read_registered_tasks(xmlNode *group, std::vector<RegisteredTask> &out) {
             RegisteredTask task;
             try {
                 task = parse(t);
+                try {
+                    task.canonical_form = std::make_shared<RegisteredTask>(canonical_task(t));
+                } catch (const std::runtime_error &) {
+                }
             } catch (const std::runtime_error &) {
                 task = canonical_task(t);
             }
@@ -1917,7 +1934,11 @@ S check_canonical_task(const HiveEdit &h, const HiveEdit &base, const Registered
                        bool retained = false) {
     const S root = "Microsoft\\Windows NT\\CurrentVersion\\Schedule\\TaskCache\\",
             tree = root + "Tree" + t.uri;
-    need(t.canonical_task && base.has_key(tree), "task has no canonical system registration");
+    if (!t.canonical_task && t.canonical_form)
+        return check_canonical_task(h, base, *t.canonical_form, retained);
+    if (!t.canonical_task || !base.has_key(tree))
+        throw std::runtime_error("task has no canonical system registration: " + t.uri +
+                                 (t.canonical_task ? " (absent from the canonical image)" : " (not a canonical task)"));
     same_task_subtree(base, h, tree);
     const S parent = tree.substr(0, tree.rfind('\\'));
     need(h.read(parent, "SD") == base.read(parent, "SD"),

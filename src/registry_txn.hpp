@@ -37,6 +37,10 @@ class RegistryTransaction {
     std::map<std::string, bool> prepare_nested_driver(const CbsComponent &driver,
                                                       std::span<const uint8_t> dictionary);
     void verify_driver(const CbsComponent &driver) const;
+    // INF-staged drivers (CbsComponent::inf_staged_driver): the live Active
+    // repository, and its Version/FileSize recomputed from the new INF and files.
+    std::string inf_staged_repository(const CbsComponent &driver);
+    void stage_inf_driver(const CbsComponent &driver, std::span<const uint8_t> inf, uint64_t file_bytes);
     bool select_winner(const CsiIdentity &component, const std::string &native_arch);
     // A nonSxS prerequisite binds to its installed family: some member of the
     // same build at or below the required version is staged or installed.

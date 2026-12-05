@@ -1443,6 +1443,8 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                 if (dep.installed_prerequisite)
                     require(registry.installed_family(*dep.prerequisite),
                             "conditional_dependency (prerequisite not installed: " + dep.identity + ")");
+        if (requested && c.inf_staged_driver)
+            c.driver_repository = registry.inf_staged_repository(c);
         if (requested && !c.driver_inf.empty())
             registry.require_driver_upgrade(c);
         auto winning = requested && registry.select_winner(c.assembly, native);
@@ -1571,6 +1573,8 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
     for (auto &c : payload.components) {
         try {
         std::map<S, uint32_t> file_flags;
+        std::vector<uint8_t> staged_inf;
+        uint64_t staged_bytes = 0;
         for (auto &[name, file] : c.files) {
             const bool new_attributed =
                 file.dos_attributes &&
@@ -1635,6 +1639,15 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                             ? S{}
                             : trial.destination(file.destination, c.assembly.arch);
             const bool nested = name.find('/') != S::npos;
+            // An INF-staged driver keeps its flat files in its repository, as a
+            // declared driver's destination would; nested ones are aliased below.
+            if (c.inf_staged_driver && active.contains(c.identity)) {
+                staged_bytes += data.size();
+                if (file.inf_file)
+                    staged_inf = data;
+                if (!nested)
+                    dest = "/Windows/System32/DriverStore/FileRepository/" + c.driver_repository;
+            }
             // The projected name is the last path segment (a driver's
             // "arm64\x.dll" or an app's "Pkg\Assets\x.png" under its full
             // destination directory).
@@ -1766,6 +1779,10 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
             file_flags.emplace(name, flags);
             bytes += data.size();
             progress("verify_ntfs_projection", ++files, total);
+        }
+        if (c.inf_staged_driver && active.contains(c.identity)) {
+            require(!staged_inf.empty(), "INF-staged driver has no INF payload: " + c.identity);
+            registry.stage_inf_driver(c, staged_inf, staged_bytes);
         }
         if (!c.driver_inf.empty() && active.contains(c.identity))
             registry.verify_driver(c);

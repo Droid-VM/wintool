@@ -2442,7 +2442,8 @@ MediaInfValues localized_media_values(std::span<const uint8_t> raw, const CsiIde
 bool same_selected_driver_configurations(std::span<const uint8_t> previous,
                                          std::span<const uint8_t> updated, const CsiIdentity &old,
                                          const CsiIdentity &next, const S &old_repo, const S &new_repo,
-                                         const std::set<S> &selected) {
+                                         const std::set<S> &selected, std::set<S> *refreshed,
+                                         std::set<S> *dropped) {
     auto contracts = [&](auto bytes, const CsiIdentity &id, const S &repo) {
         auto doc = document(bytes, true);
         auto root = xmlDocGetRootElement(doc.get());
@@ -2485,7 +2486,42 @@ bool same_selected_driver_configurations(std::span<const uint8_t> previous,
             need(records.contains(name), "selected configuration was removed");
         return records;
     };
-    return contracts(previous, old, old_repo) == contracts(updated, next, new_repo);
+    const auto before = contracts(previous, old, old_repo), after = contracts(updated, next, new_repo);
+    if (before == after)
+        return true;
+    // Name what changed: added (+), removed (-) or rewritten (~) declarations.
+    S changes;
+    for (const auto &[key, hash] : before) {
+        auto it = after.find(key);
+        if (it == after.end()) {
+            // A declaration the new INF no longer compiles (wdma_usb 9457:
+            // USBAudio\Driver\PowerSettings, also absent from an updated x64 store).
+            if (dropped && !key.starts_with("@"))
+                dropped->insert(key);
+            else
+                changes += " -" + key;
+        } else if (it->second != hash) {
+            // A device property of a selected model (hdaudio 9278:
+            // HdAudModel\Properties\{cf73bb51-...}\0007) is recompiled from the
+            // new INF; the caller rewrites it over the carried configuration.
+            auto slash = key.find('\\');
+            const auto rest = slash == S::npos ? S{} : key.substr(slash + 1);
+            const bool property = rest.size() == 11 + 38 + 1 + 4 && rest.starts_with("properties\\{") &&
+                                  rest[11 + 37] == '}' && rest[11 + 38] == '\\' &&
+                                  rest.find_first_not_of("0123456789abcdef", 11 + 39) == S::npos;
+            if (refreshed && property)
+                refreshed->insert(key);
+            else
+                changes += " ~" + key;
+        }
+    }
+    for (const auto &[key, _] : after)
+        if (!before.contains(key))
+            changes += " +" + key;
+    if (changes.empty())
+        return true;
+    throw std::runtime_error("selected consumer model configuration changed beyond a repository rebind:" +
+                             changes.substr(0, 1500));
 }
 bool same_driver_resource_keys(std::span<const uint8_t> prior, std::span<const uint8_t> next,
                                const CsiIdentity &old, const CsiIdentity &updated,
@@ -3007,6 +3043,64 @@ bool memberships_only_add_services(std::span<const uint8_t> previous, const CsiI
         ++added;
     }
     return added && std::ranges::all_of(before, [&](const auto &e) { return after.contains(e.first); });
+}
+bool memberships_only_drop_duplicate_services(std::span<const uint8_t> previous, const CsiIdentity &old,
+                                              std::span<const uint8_t> manifest, const CsiIdentity &next) {
+    // TerminalServices-USBRedirectorClient 2894 drops its legacy second
+    // <memberships> (Microsoft.Windows.Categories, TSUSBFLT) whose serviceData
+    // restates the TsUsbFlt service of the remaining Services category.
+    using Entry = std::pair<std::array<uint8_t, 32>, std::array<uint8_t, 32>>;
+    auto collect = [](xmlNode *root, const CsiIdentity &owner, std::map<Entry, xmlNode *> &out) {
+        for (auto m = xmlFirstElementChild(root); m; m = xmlNextElementSibling(m)) {
+            if (!is(m, asm3, "memberships"))
+                continue;
+            if (m->properties)
+                return false;
+            for (auto cm = xmlFirstElementChild(m); cm; cm = xmlNextElementSibling(cm)) {
+                auto id = xmlFirstElementChild(cm);
+                if (!is(cm, asm3, "categoryMembership") || cm->properties || !is(id, asm3, "id"))
+                    return false;
+                const auto key = alias_hash(id, owner);
+                for (auto in = xmlNextElementSibling(id); in; in = xmlNextElementSibling(in))
+                    if (!is(in, asm3, "categoryInstance") || !out.emplace(Entry{key, alias_hash(in, owner)}, in).second)
+                        return false;
+            }
+        }
+        return true;
+    };
+    auto a = document(previous, true), b = document(manifest, true);
+    std::map<Entry, xmlNode *> before, after;
+    if (!collect(xmlDocGetRootElement(a.get()), old, before) || !collect(xmlDocGetRootElement(b.get()), next, after))
+        return false;
+    if (!std::ranges::all_of(after, [&](const auto &e) { return before.contains(e.first); }))
+        return false;
+    // Every remaining service declaration, by folded name.
+    std::map<S, xmlNode *> services;
+    for (const auto &[_, node] : after)
+        for (auto x = xmlFirstElementChild(node); x; x = xmlNextElementSibling(x))
+            if (is(x, asm3, "serviceData") && !services.emplace(lower(attr(x, "name")), x).second)
+                return false;
+    size_t dropped = 0;
+    for (const auto &[entry, node] : before) {
+        if (after.contains(entry))
+            continue;
+        if (!xmlFirstElementChild(node))
+            return false;
+        for (auto x = xmlFirstElementChild(node); x; x = xmlNextElementSibling(x)) {
+            auto kept = is(x, asm3, "serviceData") && !xmlChildElementCount(x)
+                            ? services.find(lower(attr(x, "name")))
+                            : services.end();
+            if (kept == services.end())
+                return false;
+            for (auto p = x->properties; p; p = p->next) {
+                const S name = reinterpret_cast<const char *>(p->name);
+                if (p->ns || !xmlHasProp(kept->second, p->name) || lower(attr(x, name.c_str())) != lower(attr(kept->second, name.c_str())))
+                    return false;
+            }
+        }
+        ++dropped;
+    }
+    return dropped != 0;
 }
 std::vector<S> inherited_xml_differences(std::span<const uint8_t> raw, const CsiIdentity &expected,
                                          const CbsComponent &updated) {
@@ -4700,7 +4794,9 @@ bool read_sysprep_registry(xmlNode *n, CbsComponent &c) {
             }
         }
     }
-    if (!wof && !tpm) {
+    // TPM-Driver-WMI uses the row-verified path too: 9278 changes its rows
+    // (OsBootCount, the HealthCert store), which only that path can rebind.
+    if (!wof) {
         // The servicing stack keeps its dedicated declaration (it is installed
         // without the manifest dictionary that predecessor verification needs).
         if (c.assembly.name == "Microsoft-Windows-ServicingStack")
@@ -7231,31 +7327,44 @@ CbsPayload resolve_payload(const PackageMetadata &meta, std::span<const uint8_t>
                                 active = lower(v.value);
                             }
                 }
-                auto prefix = inf + "_" + lower(c.assembly.arch) + "_";
-                if (!(active.starts_with(prefix) && active.size() == prefix.size() + 16 &&
-                      active.find_first_not_of("0123456789abcdef", prefix.size()) == active.npos)) {
-                    S keys;
-                    for (const auto &key : c.registry)
-                        if (lower(key.name).find("driverdatabase") != S::npos) {
-                            keys += " [" + key.name;
-                            for (const auto &v : key.entries)
-                                keys += " " + v.name + "=" + v.value.substr(0, 60);
-                            keys += "]";
-                        }
-                    throw std::runtime_error("invalid driver repository identity: " + name + " (" + active + ", " +
-                                             c.assembly.arch + ")" + keys.substr(0, 1500));
-                }
+                bool declares_database = false;
                 for (const auto &key : c.registry)
-                    if (lower(key.name) ==
-                        "hkey_local_machine\\system\\driverdatabase\\driverpackages\\" + active) {
-                        for (const auto &v : key.entries)
-                            if (v.name.empty() && v.type == "REG_SZ")
-                                repository = lower(v.value);
+                    declares_database |= lower(key.name).find("driverdatabase") != S::npos;
+                if (active.empty() && !declares_database) {
+                    // tsprint.inf (base and 9278) declares neither DriverDatabase keys
+                    // nor destinations: its store entry is derived from the INF.
+                    need(c.assembly.type == "dualModeDriver" &&
+                             std::all_of(c.files.begin(), c.files.end(),
+                                         [](const auto &f) { return f.second.destination.empty(); }),
+                         "driver without DriverDatabase registration is not INF-staged: " + name);
+                    c.inf_staged_driver = true;
+                } else {
+                    auto prefix = inf + "_" + lower(c.assembly.arch) + "_";
+                    if (!(active.starts_with(prefix) && active.size() == prefix.size() + 16 &&
+                          active.find_first_not_of("0123456789abcdef", prefix.size()) == active.npos)) {
+                        S keys;
+                        for (const auto &key : c.registry)
+                            if (lower(key.name).find("driverdatabase") != S::npos) {
+                                keys += " [" + key.name;
+                                for (const auto &v : key.entries)
+                                    keys += " " + v.name + "=" + v.value.substr(0, 60);
+                                keys += "]";
+                            }
+                        throw std::runtime_error("invalid driver repository identity: " + name + " (" + active + ", " +
+                                                 c.assembly.arch + ")" + keys.substr(0, 1500));
                     }
-                auto expected = "$(runtime.system32)\\driverstore\\filerepository\\" + active + "\\";
-                need(repository == inf && lower(file->second.destination) == expected,
-                     "INF path and driver database do not agree");
-                c.driver_repository = std::move(active);
+                    for (const auto &key : c.registry)
+                        if (lower(key.name) ==
+                            "hkey_local_machine\\system\\driverdatabase\\driverpackages\\" + active) {
+                            for (const auto &v : key.entries)
+                                if (v.name.empty() && v.type == "REG_SZ")
+                                    repository = lower(v.value);
+                        }
+                    auto expected = "$(runtime.system32)\\driverstore\\filerepository\\" + active + "\\";
+                    need(repository == inf && lower(file->second.destination) == expected,
+                         "INF path and driver database do not agree");
+                    c.driver_repository = std::move(active);
+                }
             }
             for (auto &dep : c.dependencies) {
                 if (dep.install)

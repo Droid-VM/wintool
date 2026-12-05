@@ -20,6 +20,7 @@
 #include <tuple>
 #include <array>
 #include <openssl/evp.h>
+#include "driver_inf.hpp"
 #include <stdexcept>
 
 namespace {
@@ -210,6 +211,11 @@ struct RegistryTransaction::Impl {
     std::set<S> new_wcm_families;
     struct SelectedDriverModel {
         std::set<S> hardware, strings;
+        // Configuration keys (model\properties\{guid}\nnnn, folded) whose new
+        // declaration replaces the carried value.
+        std::set<S> refreshed;
+        // Configuration keys the new INF no longer declares: not carried.
+        std::set<S> dropped;
     };
     std::map<S, SelectedDriverModel> selected_driver_models;
     unsigned control = 0;
@@ -520,6 +526,11 @@ S staged_localized_resource(const HiveEdit &inventory, const S &index, const Hiv
 } // namespace
 void RegistryTransaction::require_driver_upgrade(const CbsComponent &d) {
     need(!d.driver_inf.empty() && !d.driver_repository.empty(), "incomplete driver metadata");
+    if (d.inf_staged_driver) {
+        // No manifest version to compare: stage_inf_driver checks the new INF.
+        need(!d.device_install, "INF-staged driver with a device installation");
+        return;
+    }
     if (d.device_install) {
         // A factory image can require publishing the INF without having a
         // device instance to reconfigure. Never report completion if an
@@ -658,6 +669,11 @@ std::map<S, bool> RegistryTransaction::prepare_nested_driver(const CbsComponent 
     for (const auto &[relative, f] : c.files) {
         if (relative.find('/') == S::npos)
             continue;
+        if (c.inf_staged_driver && !f.nested_print_file) {
+            // tsprint.inf: arm64\tsprint.dll lives only in WinSxS and its repository.
+            projections.emplace(relative, false);
+            continue;
+        }
         if (!f.nested_print_file)
             throw std::runtime_error("unsupported nested member: " + relative);
         auto flags = number(cs.read("DerivedData\\Components\\" + stem, csi_file_reference(f.name)));
@@ -676,6 +692,48 @@ std::map<S, bool> RegistryTransaction::prepare_nested_driver(const CbsComponent 
     disk.directory(repo + c.driver_repository + "/" + nest,
                    disk.directory_security(repo + old_repo + "/" + nest));
     return projections;
+}
+std::string RegistryTransaction::inf_staged_repository(const CbsComponent &d) {
+    need(d.inf_staged_driver && !d.driver_inf.empty(), "not an INF-staged driver");
+    auto &edit = impl->state(impl->driver_hive(d.driver_inf)).edit;
+    auto active = edit.read("DriverDatabase\\DriverInfFiles\\" + d.driver_inf, "Active");
+    if (!active)
+        throw std::runtime_error("INF-staged driver has no active repository: " + d.driver_inf);
+    const auto repo = folded(ascii_sz(active));
+    const auto prefix = d.driver_inf + "_" + d.assembly.arch + "_";
+    if (!(repo.starts_with(prefix) && repo.size() == prefix.size() + 16 &&
+          repo.find_first_not_of("0123456789abcdef", prefix.size()) == S::npos))
+        throw std::runtime_error("invalid active repository for INF-staged driver: " + repo);
+    need(folded(ascii_sz(edit.read("DriverDatabase\\DriverPackages\\" + repo, ""))) == d.driver_inf,
+         "INF-staged driver repository registration mismatch");
+    return repo;
+}
+void RegistryTransaction::stage_inf_driver(const CbsComponent &d, std::span<const uint8_t> inf,
+                                           uint64_t file_bytes) {
+    need(d.inf_staged_driver && !d.driver_repository.empty(), "INF-staged driver has no repository");
+    auto &edit = impl->state(impl->driver_hive(d.driver_inf)).edit;
+    const S key = "DriverDatabase\\DriverPackages\\" + d.driver_repository;
+    auto prior = edit.read(key, "Version");
+    need(prior && prior->type == 3 && prior->bytes.size() == 48, "INF-staged driver has no prior version");
+    auto next = driver_package_version(driver_inf_version(inf), driver_processor_architecture(d.assembly.arch));
+    // Same header (architecture) and class; DriverVer may only move forward.
+    need(std::equal(next.begin(), next.begin() + 24, prior->bytes.begin()),
+         "INF-staged driver class or architecture changed");
+    auto u64 = [](const std::vector<uint8_t> &b, size_t at) {
+        uint64_t v = 0;
+        for (unsigned i = 0; i < 8; ++i)
+            v |= uint64_t(b[at + i]) << (8 * i);
+        return v;
+    };
+    need(u64(next, 32) >= u64(prior->bytes, 32), "INF-staged driver version decreases");
+    auto old_size = edit.read(key, "FileSize");
+    need(old_size && old_size->type == 11 && old_size->bytes.size() == 8, "INF-staged driver has no FileSize");
+    // FileSize is the sum of the package files; the offline store has no PNF.
+    std::vector<uint8_t> size(8);
+    for (unsigned i = 0; i < 8; ++i)
+        size[i] = uint8_t(file_bytes >> (8 * i));
+    edit.set(key, "Version", HiveValue{3, std::move(next)});
+    edit.set(key, "FileSize", HiveValue{11, std::move(size)});
 }
 void RegistryTransaction::verify_driver(const CbsComponent &d) const {
     auto &edit = impl->state(impl->driver_hive(d.driver_inf)).edit;
@@ -1918,7 +1976,15 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                                       std::set<S>{"DllGetClassObject"})
                              .second,
                          "duplicate TPM provider module verification");
-                    impl->disk.prove_wmi_retention(mof, bytes);
+                    try {
+                        impl->disk.prove_wmi_retention(mof, bytes);
+                    } catch (const std::runtime_error &) {
+                        // Earlier MOF compilations in this transaction or a prior
+                        // update changed the repository (887 after KB5043080):
+                        // byte identity with the canonical image no longer holds,
+                        // so the full compiler proves retention semantically.
+                        retained.emplace_back(autorecover_position(mof), bytes);
+                    }
                 } else if (!never_compiled)
                     try {
                         verify_etw_mof(bytes, maps, read_page);
@@ -2401,7 +2467,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             } else if (install && differences == std::vector<S>{"memberships"} &&
                        (memberships_only_add_services(xml, old, current, c.assembly) ||
                         memberships_only_change_service_settings(xml, old, current, c.assembly) ||
-                        memberships_only_add_services(xml, old, current, c.assembly, true))) {
+                        memberships_only_add_services(xml, old, current, c.assembly, true) ||
+                        memberships_only_drop_duplicate_services(xml, old, current, c.assembly))) {
                 // Only new services or service groups were added, or only a
                 // service's type or triggers changed (StorSvc, WPDBusEnum); the
                 // service installer creates them from the signed declaration.
@@ -3412,6 +3479,12 @@ bool RegistryTransaction::prepare_media_consumer(const CbsComponent &c,
             need(includes.contains(k) && wanted.insert(k).second,
                  "selected model needs a different installer");
         }
+    // No enabled model: the package lists every model its INF offers
+    // (modemcsa: FULLDUPLEX.NT and HALFDUPLEX.NT in the base, 1742 and an x64
+    // 9457 install, with no DriverInfFiles Configurations). Nothing compiled
+    // needs rebinding; the ordinary inbox update carries those configurations.
+    if (wanted.empty())
+        return false;
     const S old_root = pkg + prev + "\\Configurations",
             new_root = pkg + c.driver_repository + "\\Configurations";
     if (drv.has_key(old_root)) {
@@ -3489,7 +3562,8 @@ bool RegistryTransaction::prepare_media_consumer(const CbsComponent &c,
             return b.size() >= 4 && !memcmp(b.data(), "DCM\1", 4) ? decode_manifest(dictionary, b) : b;
         };
         need(same_selected_driver_configurations(unpack(xml), unpack(c.stored_manifest), old, c.assembly,
-                                                 prev, c.driver_repository, wanted),
+                                                 prev, c.driver_repository, wanted, &selected.refreshed,
+                                                 &selected.dropped),
              "selected consumer model configuration changed beyond a repository rebind");
         for (const auto &name : drv.children(old_root)) {
             const auto key = old_root + "\\" + name;
@@ -3512,7 +3586,16 @@ bool RegistryTransaction::prepare_media_consumer(const CbsComponent &c,
             for (const auto &[event, _] : contract.device_notifications)
                 need(drv.read(key + "\\Services\\swenum\\Notify", event) == reg_string("ks.inf"),
                      "selected model is missing an inherited device notification");
-            drv.carry_driver_config(prev, c.driver_repository, name);
+            std::set<S> rewritten;
+            const auto model_prefix = folded(name) + "\\";
+            for (const auto &key : selected.refreshed)
+                if (key.starts_with(model_prefix))
+                    rewritten.insert(key.substr(model_prefix.size()));
+            std::set<S> skipped;
+            for (const auto &key : selected.dropped)
+                if (key.starts_with(model_prefix))
+                    skipped.insert(key.substr(model_prefix.size()));
+            drv.carry_driver_config(prev, c.driver_repository, name, rewritten, skipped);
         }
     }
     return true;
@@ -5123,8 +5206,14 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 continue;
         }
         if (retained_configuration && target.hive == driver_db &&
-            (folded(target.key) == driver_configs || folded(target.key).starts_with(driver_configs + "\\")))
-            continue; // The including devices own these sections, not the library INF.
+            (folded(target.key) == driver_configs || folded(target.key).starts_with(driver_configs + "\\"))) {
+            // The including devices own these sections, not the library INF;
+            // only a recompiled property of a selected model is rewritten.
+            const auto key = folded(target.key);
+            if (!(model && key.size() > driver_configs.size() &&
+                  model->refreshed.contains(key.substr(driver_configs.size() + 1))))
+                continue;
+        }
         if (retained_configuration && target.hive == driver_db) {
             auto path = folded(target.key);
             if (path == descriptor_root || path.starts_with(descriptor_root + "\\")) {
@@ -5606,7 +5695,7 @@ void RegistryTransaction::stage_content(const CbsComponent &c, const std::map<S,
         // full name, as in the Microsoft-serviced image
         // (f!lkg.accountsservice_accou_<hash>).
         need((relative.size() <= 255 && relative.find('/') == S::npos) ||
-                 (file.nested_print_file && !c.driver_inf.empty() && !c.boot_recovery) ||
+                 ((file.nested_print_file || c.inf_staged_driver) && !c.driver_inf.empty() && !c.boot_recovery) ||
                  (c.driver_inf.empty() && !c.boot_recovery && file.name.size() <= 1024),
              "unsupported CSI file reference form");
         auto flags = file_flags.at(relative);

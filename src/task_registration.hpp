@@ -67,6 +67,10 @@ struct RegisteredTask {
         bool maintenance = false;
     };
     std::optional<Cache> cache;
+    // A modeled task's XML read as a canonical one too (when it qualifies):
+    // a retained registration still equal to the canonical image's is
+    // compared with that image (Tpm-Maintenance in tpm-tasks 9444).
+    std::shared_ptr<const RegisteredTask> canonical_form;
 };
 // Register a new task, or re-register a changed one under a new GUID (the
 // previous Tasks record and index links are removed), exactly as offline CBS

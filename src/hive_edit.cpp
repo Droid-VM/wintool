@@ -583,7 +583,8 @@ bool HiveEdit::retire_value(const std::string &path, const std::string &name, bo
     return true;
 }
 void HiveEdit::carry_driver_config(const std::string &old_repo, const std::string &new_repo,
-                                   const std::string &cfg) {
+                                   const std::string &cfg, const std::set<std::string> &rewritten,
+                                   const std::set<std::string> &skipped) {
     auto family = [](const std::string &repo) {
         auto pos = repo.find(".inf_arm64_");
         need(pos != std::string::npos && pos > 0 && repo.size() == pos + 11 + 16 && repo.size() <= 255 &&
@@ -617,6 +618,14 @@ void HiveEdit::carry_driver_config(const std::string &old_repo, const std::strin
     size_t values_seen = 0, bytes = 0;
     for (size_t i = 0; i < todo.size(); ++i) {
         const auto [relative, depth] = todo[i];
+        {
+            // A key the new INF no longer declares is left out with its subtree.
+            std::string key = relative.empty() ? relative : relative.substr(1);
+            for (auto &ch : key)
+                ch = char(std::tolower(static_cast<unsigned char>(ch)));
+            if (!key.empty() && skipped.contains(key))
+                continue;
+        }
         auto before = source + relative, after = dest + relative;
         auto names = values(before), subs = children(before);
         need(depth <= 32 && todo.size() + subs.size() <= 4096 && values_seen + names.size() <= 32768,
@@ -632,6 +641,15 @@ void HiveEdit::carry_driver_config(const std::string &old_repo, const std::strin
         } else {
             ensure(after);
             set_security(after, sd);
+        }
+        // A key whose values the new manifest declares (a recompiled device
+        // property) keeps its security here; its values are written by the caller.
+        std::string folded_relative = relative.empty() ? relative : relative.substr(1);
+        for (auto &ch : folded_relative)
+            ch = char(std::tolower(static_cast<unsigned char>(ch)));
+        if (rewritten.contains(folded_relative)) {
+            need(subs.empty(), "rewritten driver configuration key has subkeys");
+            continue;
         }
         for (const auto &name : names) {
             auto v = read(before, name);

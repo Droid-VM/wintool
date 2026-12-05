@@ -142,6 +142,10 @@ struct CbsComponent {
     std::string identity, manifest_sha256;
     CsiIdentity assembly;
     std::string driver_inf, driver_repository;
+    // A dualModeDriver whose manifest declares no DriverDatabase keys and no
+    // file destinations (tsprint.inf): the driver store entry comes from its
+    // INF, and the repository is the live Active one (resolved at install).
+    bool inf_staged_driver{};
     std::vector<uint8_t> stored_manifest;
     // (name, uninstallmof) of each <mof>, lower case (a WOW subset check).
     std::set<std::pair<std::string, std::string>> mof_entries;
@@ -313,7 +317,9 @@ bool same_selected_driver_configurations(std::span<const uint8_t> previous,
                                          const CsiIdentity &old, const CsiIdentity &next,
                                          const std::string &old_repository,
                                          const std::string &new_repository,
-                                         const std::set<std::string> &selected);
+                                         const std::set<std::string> &selected,
+                                         std::set<std::string> *refreshed = nullptr,
+                                         std::set<std::string> *dropped = nullptr);
 bool same_driver_resource_keys(std::span<const uint8_t> previous, std::span<const uint8_t> updated,
                                const CsiIdentity &old, const CsiIdentity &next,
                                const std::set<std::string> &keys);
@@ -335,6 +341,10 @@ bool memberships_only_add_services(std::span<const uint8_t> previous, const CsiI
                                    bool with_service_settings = false); // also changed settings (SENS)
 std::vector<std::string> inherited_xml_differences(std::span<const uint8_t> manifest, const CsiIdentity &expected,
                                                    const CbsComponent &updated);
+// Only a categoryInstance that restates a still-declared service was removed
+// (TerminalServices-USBRedirectorClient 2894's legacy TSUSBFLT membership).
+bool memberships_only_drop_duplicate_services(std::span<const uint8_t> previous, const CsiIdentity &old,
+                                              std::span<const uint8_t> manifest, const CsiIdentity &next);
 bool same_native_contracts(std::span<const uint8_t> manifest, const CsiIdentity &expected,
                            const CbsComponent &wow);
 std::map<std::string, HiveValue> registered_time_zone_values(std::span<const uint8_t> manifest,
