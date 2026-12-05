@@ -186,7 +186,12 @@ S expand(const Install &in, const S &text, bool *dirid = nullptr) {
         if (key.find_first_not_of("0123456789") == S::npos) {
             static const std::map<S, S> dirs{{"10", "X:\\Windows"},
                                              {"11", "X:\\Windows\\System32"},
-                                             {"12", "X:\\Windows\\System32\\drivers"}};
+                                             {"12", "X:\\Windows\\System32\\drivers"},
+                                             {"17", "X:\\Windows\\INF"},
+                                             {"20", "X:\\Windows\\Fonts"},
+                                             {"24", "X:"},
+                                             {"16419", "X:\\ProgramData"},
+                                             {"16422", "X:\\Program Files"}};
             if (key == "13")
                 out += "X:\\Windows\\System32\\DriverStore\\FileRepository\\" + in.package;
             else {
@@ -226,6 +231,11 @@ RegLine reg_line(const Install &in, const InfLine &l) {
     auto field = [&](size_t i) { return i < l.fields.size() ? l.fields[i] : S(); };
     r.root = inf_fold(field(0));
     r.subkey = expand(in, field(1));
+    // "QCASD\" (qcasd_ext_piano8750): stray separators name the same key.
+    while (!r.subkey.empty() && r.subkey.back() == '\\')
+        r.subkey.pop_back();
+    while (!r.subkey.empty() && r.subkey.front() == '\\')
+        r.subkey.erase(0, 1);
     r.named = l.fields.size() > 2;
     r.name = expand(in, field(2));
     const S flag_text = field(3).empty() ? S("0") : expand(in, field(3));
@@ -412,6 +422,9 @@ HiveValue indirect_string(const Install &in, const S &raw) {
 }
 // One AddService: the live service key, its event log source and Wdf.
 void add_service(Install &in, const S &config, const InfLine &line) {
+    // "AddService = ,0x2": the device has no service (a null driver).
+    if (!line.fields.empty() && line.fields[0].empty())
+        return;
     need(line.fields.size() >= 3, "AddService without an install section");
     const S name = line.fields[0];
     const uint32_t flags = uint32_t(number(expand(in, line.fields[1].empty() ? S("0") : line.fields[1])));
@@ -594,6 +607,8 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
 
     // Package files: the INF, its catalog and SourceDisksFiles.
     S catalog = inf.value("Version", "CatalogFile.NTARM64");
+    if (catalog.empty())
+        catalog = inf.value("Version", "CatalogFile.NT"); // qcbtfmuart_hsp8750
     if (catalog.empty())
         catalog = inf.value("Version", "CatalogFile");
     need(!catalog.empty(), "no CatalogFile in " + inf_name);
