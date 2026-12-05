@@ -80,6 +80,9 @@ struct EmbeddedObject {
     uint8_t flags = 0;
     U16 server, name_space;
     std::vector<std::pair<ClassPart, std::vector<Method>>> parts;
+    // The object as stored, written back verbatim (with its spare heap space)
+    // when a class record is re-encoded around it unchanged.
+    Bytes raw;
 };
 struct Method {
     U16 name;

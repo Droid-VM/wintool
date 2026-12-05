@@ -493,6 +493,10 @@ struct MethodDef {
     std::vector<Qualifier> qualifiers;
     std::optional<std::vector<Property>> in, out;
     U16 server;
+    uint32_t flags = 0; // as stored (0x20 on an amended class's inherited method)
+    // The stored parameter objects: reused as they are while the parameters are
+    // unchanged (their recorded namespace spelling and heap are not rebuilt).
+    std::optional<EmbeddedObject> stored_in, stored_out;
 };
 struct Def {
     U16 name, superclass;
@@ -632,6 +636,8 @@ class Compiler {
     Repository &repo;
     U16 ns;
     std::map<U16, Def> cache; // folded name -> overlay definition
+    std::set<U16> preloaded;           // classes whose descendants are decoded
+    std::map<U16, Slots> old_slots;    // layouts before this compilation changed them
 
   public:
     Compiler(Repository &r, U16 n) : repo(r), ns(std::move(n)) {}
@@ -654,7 +660,7 @@ class Compiler {
         d.qualifiers = rec.part.qualifiers;
         d.properties = rec.part.properties;
         for (auto &m : rec.methods) {
-            MethodDef md{m.name, m.origin, m.qualifiers, std::nullopt, std::nullopt, {}};
+            MethodDef md{m.name, m.origin, m.qualifiers, std::nullopt, std::nullopt, {}, m.flags, m.in, m.out};
             for (auto [side, target] : {std::pair{&m.in, &md.in}, {&m.out, &md.out}})
                 if (*side) {
                     need(!(*side)->parts.empty(), "parameter object without parts");
@@ -698,6 +704,132 @@ class Compiler {
         return *d.state;
     }
     void put(Def d) { cache[folded(d.name)] = std::move(d); }
+    // Direct subclasses, by name (repository CR_<parent>/C_<child> keys).
+    std::vector<U16> subclasses(const U16 &name) {
+        std::vector<U16> out;
+        const auto nsh = "NS_" + name_hash(ns);
+        const auto cr = nsh + "/CR_" + name_hash(name) + "/C_";
+        for (const auto &k : repo.keys(cr)) {
+            const auto pre = nsh + "/CD_" + k.substr(cr.size()) + ".";
+            auto cd = repo.keys(pre);
+            need(cd.size() == 1, "subclass without one definition in " + narrow(ns));
+            auto rec = decode_class(repo.record(cd[0].substr(pre.size())));
+            need(same_name(rec.superclass, name), "subclass key names another parent");
+            out.push_back(*rec.part.name);
+        }
+        return out;
+    }
+    // Every descendant, parents before children.
+    std::vector<U16> descendants(const U16 &name) {
+        std::vector<U16> out, level{name};
+        while (!level.empty()) {
+            std::vector<U16> next;
+            for (const auto &n : level)
+                for (auto &c : subclasses(n)) {
+                    need(out.size() < 4096, "class hierarchy too large");
+                    out.push_back(c);
+                    next.push_back(std::move(c));
+                }
+            level = std::move(next);
+        }
+        return out;
+    }
+    // Before a class with subclasses is recompiled, decode its descendants and
+    // keep their layouts: a changed parent invalidates how their stored defaults
+    // decode (CIM_ManagedSystemElement MS_804 9278 gains five properties).
+    void preload(const U16 &name) {
+        if (preloaded.contains(folded(name)))
+            return;
+        old_slots.emplace(folded(name), slots(name));
+        for (const auto &d : descendants(name)) {
+            state(d);
+            old_slots.emplace(folded(d), slots(d));
+        }
+        preloaded.insert(folded(name));
+    }
+    // Rebuild a stored subclass on its parent's new layout, as WMI does on a
+    // class update: own slots move by the parent's growth, inherited defaults are
+    // the parent's, and local qualifiers follow the new propagated order. The
+    // MS_804 reference records of all 220 descendants match this shape.
+    // The layout a class has once this compilation rewrote it (or its parent).
+    void settled(const U16 &name) { old_slots[folded(name)] = slots(name); }
+    Def rederive(const U16 &name) {
+        Def d = record(name);
+        need(d.state.has_value(), "subclass defaults were not preloaded: " + narrow(name));
+        auto old_parent = old_slots.find(folded(d.superclass));
+        need(old_parent != old_slots.end(), "subclass parent layout was not preloaded: " + narrow(name));
+        auto extent = [](const Slots &s) {
+            uint32_t index = 0, offset = 0;
+            for (const auto &[i, v] : s) {
+                index = std::max<uint32_t>(index, i + 1U);
+                offset = std::max(offset, v.second + value_size(v.first & ~override_flag));
+            }
+            return std::pair{index, offset};
+        };
+        const auto [old_index, old_offset] = extent(old_parent->second);
+        const auto [new_index, new_offset] = extent(slots(d.superclass));
+        need(new_index >= old_index && new_offset >= old_offset, "parent layout shrinks under " + narrow(name));
+        auto parents = chain(d.superclass);
+        std::vector<Qualifier> propagated;
+        for (auto it = parents.rbegin(); it != parents.rend(); ++it)
+            for (const auto &q : (*it)->qualifiers)
+                if (q.flavor & flavor_to_subclass)
+                    upsert(propagated, q);
+        d.qualifiers = local_qualifiers(d.qualifiers, propagated, true);
+        DefaultState st;
+        for (const auto &[i, sv] : state(d.superclass))
+            st[i] = {uint8_t(sv.first | 2), sv.second};
+        std::map<uint16_t, uint16_t> moved; // old index -> new index
+        auto inherited = [&](const U16 &n) -> const Property * {
+            for (auto it = parents.rbegin(); it != parents.rend(); ++it)
+                for (const auto &x : (*it)->properties)
+                    if (same_name(x.name, n))
+                        return &x;
+            return nullptr;
+        };
+        std::vector<Property *> own;
+        for (auto &p : d.properties) {
+            // An overridden property, or one the parent now declares too
+            // (Win32_ClassicCOMClass.Name once CIM_ManagedSystemElement has Name),
+            // takes the inherited slot.
+            if (auto *base = inherited(p.name)) {
+                need((base->type & ~override_flag) == (p.type & ~override_flag),
+                     "inherited property changes its type: " + narrow(p.name));
+                moved[p.index] = base->index;
+                p.type |= override_flag;
+                p.index = base->index;
+                p.offset = base->offset;
+                p.level = base->level;
+                continue;
+            }
+            need(!(p.type & override_flag), "overridden property has no parent: " + narrow(p.name));
+            need(p.index >= old_index && p.offset >= old_offset, "own slot inside the parent layout: " + narrow(p.name));
+            own.push_back(&p);
+        }
+        // WMI lays the own slots out again in name order after the parent's.
+        std::stable_sort(own.begin(), own.end(), [](auto *a, auto *b) { return folded(a->name) < folded(b->name); });
+        uint32_t next = new_index, at = new_offset;
+        for (auto *p : own) {
+            need(next <= 0xffff, "too many properties");
+            moved[p->index] = uint16_t(next);
+            p->index = uint16_t(next++);
+            p->offset = at;
+            at += value_size(p->type);
+        }
+        for (const auto &[i, sv] : *d.state) {
+            if (auto m = moved.find(i); m != moved.end()) {
+                // An overridden inherited default keeps the subclass's own value.
+                if (!(sv.first & 2) || i >= old_index)
+                    st[m->second] = sv;
+                continue;
+            }
+            need(i < old_index && (sv.first & 2), "subclass default outside its layout: " + narrow(name));
+        }
+        d.state = std::move(st);
+        d.stored.reset();
+        put(d);
+        return d;
+    }
 
     static std::vector<Qualifier> local_qualifiers(const std::vector<Qualifier> &local,
                                                    const std::vector<Qualifier> &propagated, bool update) {
@@ -789,8 +921,16 @@ class Compiler {
                            x.type == p.type && x.level == p.level;
                 });
             });
-            for (const auto &q : out.qualifiers)
-                upsert(merged.qualifiers, q);
+            // Class qualifiers take the amendment's order; ones only the stored
+            // class has follow (CIM_LogicalElement MS_804 9278: Description,
+            // DisplayName, AMENDMENT, LOCALE in the reference).
+            {
+                auto quals = out.qualifiers;
+                for (const auto &q : merged.qualifiers)
+                    if (std::none_of(quals.begin(), quals.end(), [&](const auto &x) { return same_name(x.name, q.name); }))
+                        quals.push_back(q);
+                merged.qualifiers = std::move(quals);
+            }
             for (const auto &p : out.properties) {
                 auto it = std::find_if(merged.properties.begin(), merged.properties.end(),
                                        [&](const auto &x) { return same_name(x.name, p.name); });
@@ -807,12 +947,53 @@ class Compiler {
                             (*merged.state)[p.index] = s->second;
                     continue;
                 }
-                for (const auto &q : p.qualifiers)
-                    upsert(it->qualifiers, q);
+                // Property qualifiers take the amendment's order too; stored-only
+                // ones follow (Win32_Account MS_804: CIMTYPE, key, Description).
+                {
+                    auto quals = p.qualifiers;
+                    for (const auto &q : it->qualifiers)
+                        if (std::none_of(quals.begin(), quals.end(), [&](const auto &x) { return same_name(x.name, q.name); }))
+                            quals.push_back(q);
+                    it->qualifiers = std::move(quals);
+                }
             }
             sort_by_name(merged.properties); // as compile_class keeps them
-            if (!out.methods.empty())
-                merged.methods = out.methods;
+            // Methods merge like properties: the stored method (its origin, flags
+            // and parameter objects) takes the amendment's qualifiers.
+            for (const auto &m : out.methods) {
+                auto it = std::find_if(merged.methods.begin(), merged.methods.end(),
+                                       [&](const auto &x) { return same_name(x.name, m.name); });
+                if (it == merged.methods.end()) {
+                    merged.methods.push_back(m);
+                    continue;
+                }
+                // A parameter set the stored method lacks (CIM_EnabledLogicalElement
+                // root\Hardware MS_804: Job) takes the amendment's method instead.
+                bool covered = true;
+                for (auto [src, dst] : {std::pair{&m.in, &it->in}, std::pair{&m.out, &it->out}})
+                    if (*src)
+                        for (const auto &p : **src)
+                            covered = covered && dst->has_value() &&
+                                      std::any_of((*dst)->begin(), (*dst)->end(),
+                                                  [&](const auto &x) { return same_name(x.name, p.name); });
+                if (!covered) {
+                    *it = m;
+                    continue;
+                }
+                for (const auto &q : m.qualifiers)
+                    upsert(it->qualifiers, q);
+                for (auto [src, dst] : {std::pair{&m.in, &it->in}, std::pair{&m.out, &it->out}}) {
+                    if (!*src)
+                        continue;
+                    for (const auto &p : **src) {
+                        auto pi = std::find_if((*dst)->begin(), (*dst)->end(),
+                                               [&](const auto &x) { return same_name(x.name, p.name); });
+                        for (const auto &q : p.qualifiers)
+                            if (!same_name(q.name, u"CIMTYPE") && !same_name(q.name, u"ID"))
+                                upsert(pi->qualifiers, q);
+                    }
+                }
+            }
             out = std::move(merged);
         }
         put(out);
@@ -1051,8 +1232,13 @@ Bytes encode(Compiler &comp, const Def &d, const U16 &ns, uint64_t timestamp) {
     U16 decorated = u"ROOT" + ns.substr(4);
     for (const auto &m : d.methods) {
         auto server = m.server.empty() ? U16(u"WINTOOL") : m.server;
-        r.methods.push_back({m.name, 0, m.origin, m.qualifiers, params_object(m.in, server, decorated),
-                             params_object(m.out, server, decorated)});
+        auto side = [&](const std::optional<std::vector<Property>> &params,
+                        const std::optional<EmbeddedObject> &stored) -> std::optional<EmbeddedObject> {
+            if (stored && params && !stored->parts.empty() && stored->parts.back().first.properties == *params)
+                return stored;
+            return params_object(params, server, decorated);
+        };
+        r.methods.push_back({m.name, m.flags, m.origin, m.qualifiers, side(m.in, m.stored_in), side(m.out, m.stored_out)});
     }
     return encode_class(r);
 }
@@ -1143,6 +1329,10 @@ MofCompileReport compile_mof_classes(Repository &repo, const std::vector<const M
                 comp->state(cls.name);
                 before = *d;
             }
+            // Decode the stored subclasses while the old layout still applies.
+            if (before && !repo.keys("NS_" + name_hash(ns) + "/CR_" + name_hash(cls.name) + "/C_").empty())
+                comp->preload(cls.name);
+            std::vector<U16> rederived;
             const bool redefine = redefined.contains(slot) && !written.contains(slot);
             auto compiled = comp->compile(cls, before.has_value() && !redefine);
             if (before && same_definition(*before, compiled)) {
@@ -1176,24 +1366,10 @@ MofCompileReport compile_mof_classes(Repository &repo, const std::vector<const M
                 if (!(repo.keys(cd).empty() || (redefine && subclasses_redefined()))) {
                     const auto a = layout(*before), b = layout(compiled);
                     const bool defaults = same_defaults(before->state, compiled.state);
-                    if (!(a == b && defaults)) {
-                        std::string detail = " (" + std::to_string(repo.keys(cd).size()) + " subclasses, slots";
-                        for (const auto &[i, v] : b) {
-                            auto it = a.find(i);
-                            if (it == a.end())
-                                detail += " +" + std::to_string(i);
-                            else if (it->second != v)
-                                detail += " ~" + std::to_string(i) + ":" + std::to_string(it->second.first) + "/" +
-                                          std::to_string(it->second.second) + "->" + std::to_string(v.first) + "/" +
-                                          std::to_string(v.second);
-                        }
-                        for (const auto &[i, _] : a)
-                            if (!b.contains(i))
-                                detail += " -" + std::to_string(i);
-                        detail += defaults ? ", same defaults)" : ", defaults differ)";
-                        throw std::runtime_error("changed layout or defaults of a class with subclasses: " + label +
-                                                 detail);
-                    }
+                    // A changed layout or default reaches every stored descendant:
+                    // each is rebuilt on the new layout once this record is written.
+                    if (!(a == b && defaults))
+                        rederived = comp->descendants(cls.name);
                 }
                 for (auto &m : compiled.methods) // keep the recorded compiling server
                     for (const auto &b : before->methods)
@@ -1218,6 +1394,24 @@ MofCompileReport compile_mof_classes(Repository &repo, const std::vector<const M
                 report.lines.push_back("new " + label);
             }
             written[slot] = {prefix + address, compiled};
+            for (const auto &dn : rederived) {
+                auto d = comp->rederive(dn);
+                const auto dpre = "NS_" + name_hash(ns) + "/CD_" + name_hash(dn) + ".";
+                auto keys = repo.keys(dpre);
+                need(keys.size() == 1, "ambiguous subclass " + narrow(dn));
+                auto at = repo.add_object(encode(*comp, d, ns, timestamp));
+                repo.remove_object(keys[0].substr(dpre.size()));
+                repo.replace_key(keys[0], dpre + at);
+                if (auto w = written.find({folded(ns), folded(dn)}); w != written.end())
+                    w->second = {dpre + at, d};
+                report.changed++;
+                report.lines.push_back("rederived " + narrow(ns) + " " + narrow(dn));
+            }
+            // Old layouts serve only the cascade above; later rewrites start here.
+            for (const auto &dn : rederived)
+                comp->settled(dn);
+            if (!rederived.empty())
+                comp->settled(cls.name);
         } catch (const std::runtime_error &e) {
             throw std::runtime_error(std::string(e.what()) + " [" + narrow(cls.name_space) + " " + narrow(cls.name) + "]");
         }

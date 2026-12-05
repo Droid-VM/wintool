@@ -432,6 +432,7 @@ std::optional<EmbeddedObject> read_object(View b, size_t p) {
     }
     // The length leaves out the final method part's empty heap marker.
     need(q == p + total || (q == p + total + 4 && u32(b, q - 4) == 0x80000000), "embedded object length");
+    o.raw.assign(b.begin() + p, b.begin() + q);
     return o;
 }
 std::vector<Method> read_method_part(View b, size_t p, size_t &end) {
@@ -465,6 +466,8 @@ std::vector<Method> read_method_part(View b, size_t p, size_t &end) {
 
 Bytes write_method_part(const std::vector<Method> &methods);
 Bytes write_object(const EmbeddedObject &o) {
+    if (!o.raw.empty())
+        return o.raw;
     Bytes body{0x05};
     auto server = encoded_string(o.server), ns = encoded_string(o.name_space);
     body.insert(body.end(), server.begin(), server.end());
