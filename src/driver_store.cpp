@@ -983,3 +983,44 @@ Json::Value remove_driver_package(ServicingDisk &image, HiveEdit &system, HiveEd
     image.remove_oem_inf(published);
     return out;
 }
+
+Json::Value add_root_device(HiveEdit &system, const std::string &hardware_id) {
+    const S prefix = "root\\";
+    need(hardware_id.size() > prefix.size() && inf_fold(hardware_id.substr(0, prefix.size())) == prefix,
+         "not a root-enumerated hardware ID (ROOT\\NAME): " + hardware_id);
+    const S name = hardware_id.substr(prefix.size());
+    need(name.size() <= 200 && std::all_of(name.begin(), name.end(), [](char c) {
+             return c > ' ' && c < 0x7f && c != '\\' && c != ',' && c != '*';
+         }),
+         "invalid root device name in " + hardware_id);
+    const S ids = "DriverDatabase\\DeviceIds\\" + hardware_id;
+    std::vector<S> offered;
+    if (system.has_key(ids))
+        for (const auto &v : system.values(ids))
+            if (!v.empty())
+                offered.push_back(v);
+    need(!offered.empty(), "no driver package in the image offers " + hardware_id + "; add its driver first");
+    auto current = system.read("Select", "Current");
+    need(current && current->type == 4 && current->bytes.size() == 4, "image has no current control set");
+    char cs[24];
+    snprintf(cs, sizeof cs, "ControlSet%03u", unsigned(current->bytes[0] | current->bytes[1] << 8));
+    const S root = S(cs) + "\\Enum\\ROOT", device = root + "\\" + name;
+    need(system.has_key(root), "image has no " + root);
+    // One node per name, as the DroidVM devnode script checks ROOT\<NAME>\*.
+    if (system.has_key(device))
+        for (const auto &instance : system.children(device))
+            throw std::runtime_error("driver: the image already has ROOT\\" + name + "\\" + instance);
+    // New keys take the security of Enum\ROOT, as ROOT\VID\0000 has it.
+    const S instance = device + "\\0000";
+    system.ensure(instance);
+    system.set(instance, "HardwareID", multi_sz({hardware_id}));
+    system.set(instance, "ConfigFlags", reg_dword(0x20)); // CONFIGFLAG_REINSTALL
+    Json::Value out;
+    out["instance_id"] = "ROOT\\" + name + "\\0000";
+    out["hardware_id"] = hardware_id;
+    out["control_set"] = cs;
+    out["offered_by"] = Json::Value(Json::arrayValue);
+    for (const auto &p : offered)
+        out["offered_by"].append(p);
+    return out;
+}

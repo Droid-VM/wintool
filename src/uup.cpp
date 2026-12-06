@@ -3373,6 +3373,23 @@ J image_remove_driver(const std::vector<S> &a) {
     raw->sync();
     return out;
 }
+// Offline `devcon install HARDWARE-ID`: the root device node a root-enumerated
+// driver binds to (DroidVM's pvmpower: ROOT\PVMPOWER), for PnP to install from
+// the driver store at first boot (see driver_store.hpp).
+J image_add_root_device(const std::vector<S> &a) {
+    require(a.size() == 3, "usage: wintool image add-root-device DISK HARDWARE-ID");
+    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    auto raw = open_writable_disk(disk.n);
+    const auto layout = read_layout(*raw);
+    ServicingDisk image(layout);
+    const auto before = image.hive("SYSTEM");
+    HiveEdit system(before);
+    J out = add_root_device(system, a[2]);
+    image.replace_hive("SYSTEM", before, system.finish());
+    raw->sync();
+    return out;
+}
 // DISM /Export-Driver: copy each third-party package's DriverStore folder to
 // DEST\<driver store name>\ (all oemN.inf packages, or the ones named).
 J image_export_driver(const std::vector<S> &a) {
@@ -3524,6 +3541,7 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"set-timezone", image_set_timezone},
         {"add-driver", image_add_driver},
         {"remove-driver", image_remove_driver},
+        {"add-root-device", image_add_root_device},
         {"export-driver", image_export_driver},
         {"set-unattend", image_set_unattend}};
     auto it = actions.find(args[0]);

@@ -15,6 +15,14 @@
 Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit &software,
                                const std::string &inf_path);
 
+// Offline `devcon install`'s device node: the root-enumerated instance
+// ROOT\<NAME>\0000 of HARDWARE_ID (ROOT\<NAME>), with only its HardwareID and
+// ConfigFlags CONFIGFLAG_REINSTALL, the state generalize leaves every other
+// root device of an install image in (ROOT\VID, ROOT\UMBUS ...). PnP installs
+// it from the driver store at first boot, so a staged package must offer the
+// ID; INF staging (DISM /Add-Driver) never creates such a node.
+Json::Value add_root_device(HiveEdit &system, const std::string &hardware_id);
+
 // Offline DISM /Remove-Driver of one published package (oemN.inf), as the
 // reference removal does it: the DriverStore folder and Windows\INF\oemN.inf
 // go; so do DriverPackages\<package>, DriverInfFiles\oemN.inf, the package's

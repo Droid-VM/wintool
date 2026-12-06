@@ -2270,6 +2270,8 @@ static int usage(bool requested = false) {
            "  image add-driver DISK INF|DIR [--recurse]\n"
            "                                        /Add-Driver /ForceUnsigned\n"
            "  image remove-driver DISK oemN.inf...  /Remove-Driver\n"
+           "  image add-root-device DISK HWID       devcon install: ROOT\\NAME\\0000 for HWID ROOT\\NAME,\n"
+           "                                        which PnP binds to a staged driver at first boot\n"
            "  image export-driver DISK DEST [oemN.inf...]\n"
            "                                        /Export-Driver\n"
            "  image set-unattend DISK FILE          \\Windows\\Panther\\unattend.xml, read at first boot\n"
