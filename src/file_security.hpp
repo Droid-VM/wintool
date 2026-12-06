@@ -10,8 +10,10 @@
 std::vector<uint8_t> borrowed_directory_security_descriptor(std::string_view sddl);
 std::vector<uint8_t> new_directory_security_descriptor(std::string_view sddl, std::span<const uint8_t> parent);
 // A new file or directory under `parent` with only inherited ACEs, owned by BA
+// unless another owner is named (Setup creates \Windows\Panther as SY)
 // (group SY): what offline DISM gives a driver store package and its files.
-std::vector<uint8_t> inherited_security_descriptor(std::span<const uint8_t> parent, bool directory);
+std::vector<uint8_t> inherited_security_descriptor(std::span<const uint8_t> parent, bool directory,
+                                                  std::string_view owner_sid = "BA");
 // DEVPKEY_Device_Security from an INF "HKR,,Security" SDDL: a DACL with the
 // generic rights kept, no owner or group.
 std::vector<uint8_t> device_security_descriptor(std::string_view sddl);

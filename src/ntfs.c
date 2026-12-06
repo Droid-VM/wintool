@@ -1281,6 +1281,15 @@ int wt_replace_sysprep(const char *stage,const void *before, size_t old_size, co
     if(!path){errno=EINVAL;return -1;}
     return wt_replace_checked_file(path,before,old_size,after,new_size);
 }
+// Setup's implicit answer file for the first boot, %WINDIR%\Panther\unattend.xml.
+int wt_replace_unattend(const void *before, size_t old_size, const void *after, size_t new_size) {
+    if (wt_readonly() || !before || !after || !old_size || !new_size || old_size > 4U << 20 ||
+        new_size > 4U << 20) {
+        errno = EINVAL;
+        return -1;
+    }
+    return wt_replace_checked_file("/Windows/Panther/unattend.xml", before, old_size, after, new_size);
+}
 
 // Version-addressed metadata is immutable. Reuse an existing identical blob;
 // never truncate or repair an existing manifest or package catalog in place.

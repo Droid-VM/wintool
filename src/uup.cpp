@@ -3421,6 +3421,79 @@ J image_export_driver(const std::vector<S> &a) {
     out["count"] = out["exported"].size();
     return out;
 }
+// Setup's implicit answer file, %WINDIR%\Panther\unattend.xml: the image's first
+// boot reads it for the specialize and oobeSystem passes (local accounts, OOBE,
+// computer name, first-logon commands). DISM /Apply-Unattend instead applies only
+// the offlineServicing pass to the image; that pass, and windowsPE, are not run
+// from this file, and the output lists them as not applied.
+J image_set_unattend(const std::vector<S> &a) {
+    require(a.size() == 3, "usage: wintool image set-unattend DISK FILE");
+    std::ifstream in(a[2], std::ios::binary);
+    require(bool(in), "cannot read " + a[2]);
+    const std::vector<uint8_t> xml((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    require(!xml.empty() && xml.size() <= (4U << 20), "the answer file is empty or larger than 4 MiB");
+    static const std::set<S> known{"windowsPE",   "offlineServicing", "generalize", "specialize",
+                                   "auditSystem", "auditUser",        "oobeSystem"};
+    std::set<S> passes;
+    {
+        std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)> doc(
+            xmlReadMemory(reinterpret_cast<const char *>(xml.data()), int(xml.size()), "unattend.xml", nullptr,
+                          XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING),
+            xmlFreeDoc);
+        require(bool(doc), a[2] + " is not well-formed XML");
+        const auto root = xmlDocGetRootElement(doc.get());
+        require(root && root->ns && xmlStrEqual(root->name, BAD_CAST "unattend") &&
+                    xmlStrEqual(root->ns->href, BAD_CAST "urn:schemas-microsoft-com:unattend"),
+                a[2] + " is not an answer file (no unattend root in urn:schemas-microsoft-com:unattend)");
+        for (auto n = root->children; n; n = n->next) {
+            if (n->type != XML_ELEMENT_NODE || !xmlStrEqual(n->name, BAD_CAST "settings"))
+                continue;
+            auto *p = xmlGetProp(n, BAD_CAST "pass");
+            const S pass = p ? reinterpret_cast<const char *>(p) : "";
+            xmlFree(p);
+            require(known.count(pass), "unknown configuration pass \"" + pass + "\" in " + a[2]);
+            passes.insert(pass);
+        }
+    }
+    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    auto raw = open_writable_disk(disk.n);
+    const auto layout = read_layout(*raw);
+    ServicingDisk image(layout);
+    const S dir = "/Windows/Panther", path = dir + "/unattend.xml";
+    J out;
+    out["path"] = "\\Windows\\Panther\\unattend.xml";
+    out["bytes"] = Json::UInt64(xml.size());
+    out["created_directory"] = false;
+    if (!image.has_directory(dir)) {
+        // As Setup creates it: owned by SY, DACL inherited from \Windows (Windows 11 26200).
+        image.directory(dir, inherited_security_descriptor(image.directory_security("/Windows"), true, "SY"));
+        out["created_directory"] = true;
+    }
+    std::optional<std::vector<uint8_t>> before;
+    for (const auto &f : image.list_files(dir))
+        if (lowercase(f) == "unattend.xml")
+            before = image.read(path, 4U << 20);
+    if (!before) {
+        image.store_file(dir, "unattend.xml", xml,
+                         inherited_security_descriptor(image.directory_security(dir), false));
+        out["action"] = "created";
+    } else if (*before == xml)
+        out["action"] = "unchanged";
+    else {
+        image.replace_unattend(*before, xml);
+        out["action"] = "replaced";
+    }
+    raw->sync();
+    out["passes"] = J(Json::arrayValue);
+    out["not_applied"] = J(Json::arrayValue);
+    for (const auto &p : passes) {
+        out["passes"].append(p);
+        if (p == "windowsPE" || p == "offlineServicing")
+            out["not_applied"].append(p);
+    }
+    return out;
+}
 // `wintool image ACTION DISK ...`: DISM-style operations on a built image.
 // Reads and set-* accept a raw or a standalone QCOW2 v2 disk; set-* edits it in place.
 Json::Value run_image(const std::vector<std::string> &args) {
@@ -3438,7 +3511,8 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"set-timezone", image_set_timezone},
         {"add-driver", image_add_driver},
         {"remove-driver", image_remove_driver},
-        {"export-driver", image_export_driver}};
+        {"export-driver", image_export_driver},
+        {"set-unattend", image_set_unattend}};
     auto it = actions.find(args[0]);
     require(it != actions.end(), "unknown image action: " + args[0]);
     return it->second(args);

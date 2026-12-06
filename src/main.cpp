@@ -1084,7 +1084,7 @@ std::vector<uint8_t> ServicingDisk::directory_security(const std::string &dir) c
                           dir.starts_with("/inetpub/") || // and the 2025 empty inetpub folder
                           dir == "/Recovery" || dir.starts_with("/Recovery/"); // WinRE (package06 9457)
     const bool recycle = dir == "/$Recycle.Bin"; // Explorer's boot-drive Recycle Bin root
-    if ((!dir.starts_with("/Windows/") && !perflogs && !recycle &&
+    if ((!dir.starts_with("/Windows/") && dir != "/Windows" && !perflogs && !recycle &&
          (!impl->paths || !impl->paths->permits(dir))) ||
         dir.find_first_of(recycle ? ":\\" : ":$\\") != dir.npos)
         throw std::runtime_error("invalid CSI directory security path: " + dir);
@@ -1732,6 +1732,13 @@ void ServicingDisk::replace_sysprep(const std::string &stage,std::span<const uin
                             after))
         throw std::runtime_error("Sysprep registration readback mismatch");
 }
+void ServicingDisk::replace_unattend(std::span<const uint8_t> before, std::span<const uint8_t> after) {
+    TargetScope scope(impl->layout, false);
+    if (wt_replace_unattend(before.data(), before.size(), after.data(), after.size()))
+        throw std::system_error(errno, std::generic_category(), "update the offline answer file");
+    if (!std::ranges::equal(read("/Windows/Panther/unattend.xml", 4U << 20), after))
+        throw std::runtime_error("answer file readback mismatch");
+}
 void ServicingDisk::put(const std::string &component, const std::string &member, const std::string &dir,
                         std::span<const uint8_t> data, std::span<const uint8_t> security,
                         const std::string &target_name) {
@@ -2251,6 +2258,9 @@ static int usage(bool requested = false) {
            "  image remove-driver DISK oemN.inf...  /Remove-Driver\n"
            "  image export-driver DISK DEST [oemN.inf...]\n"
            "                                        /Export-Driver\n"
+           "  image set-unattend DISK FILE          \\Windows\\Panther\\unattend.xml, read at first boot\n"
+           "                                        (specialize, oobeSystem; not /Apply-Unattend's\n"
+           "                                        offlineServicing pass)\n"
            "  Reads and set-* take a raw or a standalone QCOW2 v2 disk (as wintool builds);\n"
            "  set-* edits the disk in place.\n"
            "\n"

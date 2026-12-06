@@ -951,12 +951,13 @@ AccountDomainScope::AccountDomainScope(std::string domain) : previous_(std::move
     account_domain = std::move(domain);
 }
 AccountDomainScope::~AccountDomainScope() { account_domain = std::move(previous_); }
-std::vector<uint8_t> inherited_security_descriptor(std::span<const uint8_t> parent, bool directory) {
+std::vector<uint8_t> inherited_security_descriptor(std::span<const uint8_t> parent, bool directory,
+                                                  std::string_view owner_sid) {
     need(parent.size() >= 20 && parent[0] == 1 && (parent[3] & 0x80), "invalid parent descriptor");
     // A driver store package as offline DISM creates it: owned by BA, with only
     // what the parent propagates (DACL auto-inherited). DISM's group is the
     // servicing host's own domain users group; SY stands in for it.
-    B owner = sid("BA"), group = sid("SY");
+    B owner = sid(S(owner_sid)), group = sid("SY");
     B dacl = directory ? inherited_for_directory(sd_piece(parent, 16))
                        : inherited_for_file(sd_piece(parent, 16), owner, group);
     B out(20);

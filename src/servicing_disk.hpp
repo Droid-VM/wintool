@@ -142,5 +142,7 @@ class ServicingDisk {
                             std::span<const uint8_t> after);
     void replace_sysprep(const std::string &stage, std::span<const uint8_t> before,
                          std::span<const uint8_t> after);
+    // Setup's first-boot answer file, \Windows\Panther\unattend.xml (checked replacement, read back).
+    void replace_unattend(std::span<const uint8_t> before, std::span<const uint8_t> after);
     size_t changed_bytes() const;
 };
