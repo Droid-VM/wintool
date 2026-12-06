@@ -915,18 +915,20 @@ Json::Value verify_bcd(const Bytes &data, const Layout &l) {
     check(write(fd.fd, data.data(), data.size()) == (ssize_t)data.size(), "copy hive");
     auto hive = open_h(fd.path(), false);
     auto *h = hive.get();
-    // System and TreatAsSystem make a store the system store. KeyName is not
-    // checked: it is the registry key the store was last loaded under
-    // (BCD00000001 when Setup edits the target's store from WinPE), and
-    // Boot Manager does not read it.
+    // The Description key is registry bookkeeping, not boot data: KeyName is
+    // the key the store was last loaded under (BCD00000001 when Setup edits
+    // the target's store from WinPE), and the System/TreatAsSystem flags are
+    // absent from a store Windows Setup wrote that boots. Boot Manager reads
+    // neither, so they are reported, not required.
     auto meta = child(h, hivex_root(h), "Description");
+    bool system_store = true;
     for (const char *flag : {"System", "TreatAsSystem"}) {
         auto v = hivex_node_get_value(h, meta, flag);
         hive_type type;
         size_t size;
         if (!v || hivex_value_type(h, v, &type, &size) || type != hive_t_dword || size != 4 ||
             hivex_value_dword(h, v) != 1)
-            throw std::runtime_error(std::string("missing or invalid BCD system store flag: ") + flag);
+            system_store = false;
     }
     auto objs = child(h, hivex_root(h), "Objects");
     auto mgr = child(h, objs, manager);
@@ -979,7 +981,7 @@ Json::Value verify_bcd(const Bytes &data, const Layout &l) {
     Json::Value result;
     result["default_loader"] = id;
     result["loader_description"] = label.get();
-    result["system_store"] = true;
+    result["system_store"] = system_store;
     result["partition_references"] = "match";
     return result;
 }
