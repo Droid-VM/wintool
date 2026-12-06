@@ -915,11 +915,11 @@ Json::Value verify_bcd(const Bytes &data, const Layout &l) {
     check(write(fd.fd, data.data(), data.size()) == (ssize_t)data.size(), "copy hive");
     auto hive = open_h(fd.path(), false);
     auto *h = hive.get();
+    // System and TreatAsSystem make a store the system store. KeyName is not
+    // checked: it is the registry key the store was last loaded under
+    // (BCD00000001 when Setup edits the target's store from WinPE), and
+    // Boot Manager does not read it.
     auto meta = child(h, hivex_root(h), "Description");
-    auto key_name = hivex_node_get_value(h, meta, "KeyName");
-    std::unique_ptr<char, decltype(&free)> name(key_name ? hivex_value_string(h, key_name) : nullptr, free);
-    if (!name || strcmp(name.get(), "BCD00000000"))
-        throw std::runtime_error("invalid BCD system store KeyName");
     for (const char *flag : {"System", "TreatAsSystem"}) {
         auto v = hivex_node_get_value(h, meta, flag);
         hive_type type;
@@ -959,11 +959,22 @@ Json::Value verify_bcd(const Bytes &data, const Layout &l) {
     std::unique_ptr<char, decltype(&free)> label(entry ? hivex_value_string(h, entry) : nullptr, free);
     if (!label || !*label)
         throw std::runtime_error("default Windows loader needs a non-empty description (BCD 12000004)");
+    // Paths on NTFS are case-insensitive: bcdboot writes \Windows\system32\winload.efi.
+    auto same_path = [](Bytes a, Bytes b) {
+        auto fold = [](Bytes &x) {
+            for (size_t i = 0; i + 1 < x.size(); i += 2)
+                if (!x[i + 1] && x[i] >= 'A' && x[i] <= 'Z')
+                    x[i] += 'a' - 'A';
+        };
+        fold(a);
+        fold(b);
+        return a == b;
+    };
     if (type_of(h, loader) != 0x10200003 ||
         value(loader, "11000001", hive_t_binary) != dev(l, l.os_id) ||
         value(loader, "21000001", hive_t_binary) != dev(l, l.os_id) ||
         value(mgr, "11000001", hive_t_binary) != dev(l, l.esp_id) ||
-        value(loader, "12000002", hive_t_string) != wide("\\Windows\\System32\\winload.efi"))
+        !same_path(value(loader, "12000002", hive_t_string), wide("\\Windows\\System32\\winload.efi")))
         throw std::runtime_error("BCD boot devices or loader path do not match the disk");
     Json::Value result;
     result["default_loader"] = id;
