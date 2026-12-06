@@ -1430,11 +1430,13 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
     // driver) with its service keys, its scheduled task and Setup's upgrade
     // migration rules: the service installer, the registry projection and the
     // task registration each write their part from the declaration.
+    // Its own directories are created from the declaration as well (Devices-Midi2
+    // 9457: midisrv and its ProgramData/Microsoft/MIDI folder).
     const bool new_service_component = [&] {
         if (!install || c.services.empty() ||
             !std::ranges::all_of(c.inherited_xml,
                                  [](const auto &x) { return x.first == "memberships" || x.first == "registryKeys"; }) ||
-            c.os_loader_group || c.inherited_directories || c.language_pack || !c.resource_aliases.empty() ||
+            c.os_loader_group || c.language_pack || !c.resource_aliases.empty() ||
             c.mui_cache || !c.classic_counter_inis.empty() || !c.retained_counter_inis.empty() ||
             !c.profile_actions.empty() || !c.retained_profile_keys.empty() || !c.firewall.rules.empty() ||
             !c.firewall.authenticated_execute_url.empty() || deferred || c.self_category)

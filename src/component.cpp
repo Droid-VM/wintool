@@ -221,13 +221,15 @@ bool read_event_providers(xmlNode *events, CbsComponent &out) {
             if (dash ? guid[i] != '-' : S("0123456789abcdef").find(guid[i]) == S::npos)
                 return false;
         }
-        // A module under System32 or Program Files, in any subdirectory
-        // (spool\tools\printbrmengine.exe, drivers\umdf\iddcx.dll, Windows Photo
-        // Viewer\PhotoAcq.dll); WINEVT stores the path as declared.
+        // A module under System32, SystemApps or Program Files, in any
+        // subdirectory (spool\tools\printbrmengine.exe, drivers\umdf\iddcx.dll,
+        // Windows Photo Viewer\PhotoAcq.dll, MicrosoftWindows.Client.CBS_cw5n1h2txyewy\
+        // ApplicationLogMessages.dll); WINEVT stores the path as declared.
         auto system_file = [&](const S &raw) {
             S path = event_system_path(raw);
             std::string_view tail;
-            for (std::string_view root : {"%systemroot%\\system32\\", "%programfiles%\\"})
+            for (std::string_view root :
+                 {"%systemroot%\\system32\\", "%systemroot%\\systemapps\\", "%programfiles%\\"})
                 if (path.starts_with(root)) {
                     tail = std::string_view(path).substr(root.size());
                     break;
@@ -278,7 +280,9 @@ bool read_event_providers(xmlNode *events, CbsComponent &out) {
         // WINEVT stores both names as declared; they may spell the same file
         // differently (%windir% for messages, %SystemRoot% for resources).
         const auto message_file = attr(p, "messageFileName");
-        if (!label(provider.provider) || !safe(attr(p, "symbol")) ||
+        // The symbol only names the provider for the message compiler; it may be
+        // absent (AgenticPlatform-IsoEnvBroker 9278).
+        if (!label(provider.provider) || (xmlHasProp(p, BAD_CAST "symbol") && !safe(attr(p, "symbol"))) ||
             (!system_file(provider.module) && !local_dll) ||
             event_system_path(message_file) != event_system_path(provider.module) ||
             (!provider.parameters.empty() && !parameter_files(provider.parameters)))
@@ -6953,10 +6957,16 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         auto path = event_system_path(p.module);
         auto file = out.files.find(path.substr(path.rfind('\\') + 1));
         const bool external = file == out.files.end();
+        // A system app's own message DLL (AgenticPlatform 8972:
+        // SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\ApplicationLogMessages.dll)
+        // ships in the app package, not in a component; DISM registers its
+        // Admin channels as declared, next to the Operational ones.
+        const bool system_app = path.starts_with("%systemroot%\\systemapps\\");
         const bool external_allowed =
             path.find('\\') != S::npos && !p.channels.empty() &&
-            std::all_of(p.channels.begin(), p.channels.end(),
-                        [](const auto &ref) { return !ref.imported && ref.type == 1; });
+            std::all_of(p.channels.begin(), p.channels.end(), [&](const auto &ref) {
+                return !ref.imported && (ref.type == 1 || (system_app && ref.type == 0));
+            });
         bool correct_path = false;
         if (!external) {
             auto start = path.find('\\');
@@ -7263,12 +7273,13 @@ CbsPayload resolve_payload(const PackageMetadata &meta, std::span<const uint8_t>
                     matches = product.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") ==
                               product.npos;
                 }
-                need(only_attrs(driver, {"inf", "ranking"}) && attr(driver, "ranking") == "normal" &&
+                need(only_attrs(driver, {"inf", "ranking"}) && (attr(driver, "ranking") == "normal" || attr(driver, "ranking") == "force") &&
                          inf.ends_with(".inf") &&
                          only_children(driver, asm3, {"assemblyIdentity", "driverExtended"}) &&
                          attr(ref, "type") == "dualModeDriver" && matches && inf.size() <= 128 &&
                          inf.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789._-") == inf.npos,
-                     "unsupported or ambiguous inbox driver declaration");
+                     "unsupported or ambiguous inbox driver declaration (inf " + inf + ", name " + declared +
+                         ", type " + attr(ref, "type") + ", ranking " + attr(driver, "ranking") + ")");
                 if (auto extra = unique(driver, asm3, "driverExtended", false)) {
                     need(only_attrs(extra, {"deviceInstallRequired"}) && !xmlChildElementCount(extra) &&
                              attr(extra, "deviceInstallRequired") == "true",
