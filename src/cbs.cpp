@@ -25,7 +25,7 @@ void need(bool ok, const char *why) {
 Hive hive_from(const std::vector<uint8_t> &raw) {
     need(raw.size() >= 4096 && !memcmp(raw.data(), "regf", 4) &&
              !memcmp(raw.data() + 4, raw.data() + 8, 4),
-         "dirty or invalid offline registry hive (log replay is not supported)");
+         "dirty or invalid offline registry hive");
     struct Temp {
         int fd;
         ~Temp() {

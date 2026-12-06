@@ -13,6 +13,7 @@
 #include "catdb.hpp"
 #include "csi_paths.hpp"
 #include "hive_edit.hpp"
+#include "hive_log.hpp"
 #include "update_metadata.hpp"
 #include <map>
 #include <set>
@@ -792,6 +793,9 @@ struct ServicingDisk::Impl {
     // package verifies its catalog once per signed file otherwise.
     std::map<std::string, std::vector<uint8_t>> verified_catalogs;
     CatalogBindings bindings;
+    // Hives recovered from their transaction logs, by lowercase path: the
+    // dirty bytes on disk and the recovered hive read in their place.
+    std::map<std::string, std::pair<Bytes, Bytes>> replayed;
     explicit Impl(int fd)
         : base(open_disk(fd)), overlay(std::make_unique<ChangedSectors>(*base)),
           layout(read_layout(*overlay)) {}
@@ -1545,6 +1549,51 @@ std::vector<uint8_t> ServicingDisk::default_user_hive() const {
     return file_from_windows((profile + "/NTUSER.DAT").c_str(), 128U << 20);
 }
 namespace {
+std::string ascii_lower(std::string s) {
+    for (auto &c : s)
+        if (c >= 'A' && c <= 'Z')
+            c = char(c - 'A' + 'a');
+    return s;
+}
+// "/Windows/System32/config/<NAME>": a hive file, not a log or a subdirectory.
+bool config_hive_path(const std::string &path) {
+    constexpr std::string_view prefix = "/windows/system32/config/";
+    auto lower = ascii_lower(path);
+    return lower.size() > prefix.size() && lower.starts_with(prefix) &&
+           lower.find_first_of("/.", prefix.size()) == lower.npos;
+}
+// A hive Windows did not close cleanly (a hard reset, a watchdog) holds its
+// newest data in .LOG1/.LOG2. It is recovered here as the kernel would when
+// loading it; the disk keeps the dirty file until a write replaces it with the
+// recovered hive, whose sequence numbers are past every logged entry, so
+// Windows ignores the old logs. Needs a read-only TargetScope.
+Bytes config_hive_file(const std::string &path, size_t limit,
+                       std::map<std::string, std::pair<Bytes, Bytes>> &replayed) {
+    auto bytes = file_from_windows(path.c_str(), limit);
+    if (!hive_log::dirty(bytes))
+        return bytes;
+    const auto slash = path.rfind('/');
+    const auto dir = path.substr(0, slash), leaf = path.substr(slash + 1);
+    auto log = [&](const char *ext) {
+        // Absent is an empty log; an unreadable one is never taken for absent.
+        const int state = wt_regular_file_state(dir.c_str(), (leaf + ext).c_str());
+        if (state < 0)
+            throw std::runtime_error("cannot read the transaction log " + path + ext);
+        return state ? file_from_windows((path + ext).c_str(), limit) : Bytes();
+    };
+    hive_log::Replay r;
+    try {
+        r = hive_log::replay(bytes, log(".LOG1"), log(".LOG2"));
+    } catch (const std::exception &e) {
+        throw std::runtime_error(path + " was not closed cleanly: " + e.what());
+    }
+    auto &slot = replayed[ascii_lower(path)];
+    if (slot.second != r.hive)
+        fprintf(stderr, "wintool: %s was not closed cleanly; replayed %u transaction log entr%s (sequence %u-%u, %s)\n",
+                path.c_str(), r.entries, r.entries == 1 ? "y" : "ies", r.first, r.last, r.logs.c_str());
+    slot = {std::move(bytes), r.hive};
+    return std::move(r.hive);
+}
 // "/Windows/System32/config/<NAME>" of a cacheable machine hive, any case.
 std::string cached_hive_name(const std::string &path) {
     constexpr std::string_view prefix = "/windows/system32/config/";
@@ -1630,6 +1679,8 @@ std::vector<uint8_t> ServicingDisk::read(const std::string &path, size_t limit) 
             }
         }
     TargetScope scope(impl->layout, true);
+    if (config_hive_path(path))
+        return config_hive_file(path, limit, impl->replayed);
     return file_from_windows(path.c_str(), limit);
 }
 std::vector<uint8_t> ServicingDisk::hive(const std::string &name) const {
@@ -1641,15 +1692,19 @@ std::vector<uint8_t> ServicingDisk::hive(const std::string &name) const {
         if (auto it = impl->hives->current.find(name); it != impl->hives->current.end())
             return *it->second;
     }
+    const std::string path = "/Windows/System32/config/" + name;
     std::vector<uint8_t> bytes;
     {
         TargetScope scope(impl->layout, true);
-        bytes = file_from_windows(("/Windows/System32/config/" + name).c_str(), 256U << 20);
+        bytes = config_hive_file(path, 256U << 20, impl->replayed);
     }
     if (impl->hives) {
         auto shared = std::make_shared<const std::vector<uint8_t>>(bytes);
         impl->hives->current[name] = shared;
-        impl->hives->on_disk[name] = shared;
+        // A replayed hive differs from the file on disk, so flush_hives() writes it.
+        auto it = impl->replayed.find(ascii_lower(path));
+        impl->hives->on_disk[name] =
+            it == impl->replayed.end() ? shared : std::make_shared<const std::vector<uint8_t>>(it->second.first);
     }
     return bytes;
 }
@@ -1683,9 +1738,16 @@ void ServicingDisk::replace_hive(const std::string &name, std::span<const uint8_
         it->second = std::make_shared<const std::vector<uint8_t>>(std::move(next));
         return;
     }
+    // A hive read through its transaction logs replaces the dirty file on disk.
+    std::span<const uint8_t> stored = before;
+    auto replayed = impl->replayed.find(ascii_lower("/Windows/System32/config/" + name));
+    if (replayed != impl->replayed.end() && std::ranges::equal(replayed->second.second, before))
+        stored = replayed->second.first;
     TargetScope scope(impl->layout, false);
-    if (wt_replace_hive(name.c_str(), before.data(), before.size(), after.data(), after.size()))
+    if (wt_replace_hive(name.c_str(), stored.data(), stored.size(), after.data(), after.size()))
         throw std::system_error(errno, std::generic_category(), "replace offline " + name + " hive");
+    if (replayed != impl->replayed.end())
+        impl->replayed.erase(replayed);
     if (!std::ranges::equal(hive(name), after))
         throw std::runtime_error("NTFS hive readback mismatch: " + name);
 }
@@ -1712,6 +1774,7 @@ void ServicingDisk::flush_hives() {
             if (wt_replace_hive(name.c_str(), stored->data(), stored->size(), current->data(), current->size()))
                 throw std::system_error(errno, std::generic_category(), "replace offline " + name + " hive");
         }
+        impl->replayed.erase(ascii_lower("/Windows/System32/config/" + name));
         TargetScope scope(impl->layout, true);
         if (!std::ranges::equal(file_from_windows(("/Windows/System32/config/" + name).c_str(), 256U << 20),
                                 *current))
