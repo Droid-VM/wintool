@@ -664,6 +664,10 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
     // reaches (DDInstall, DDInstall.HW, the AddService install sections:
     // qcpep's pep_Service_Inst writes Control\Power and a WMI autologger).
     bool global_reg = false;
+    // Service images in System32\drivers (%12%): offline DISM copies them there,
+    // since a boot-start driver (rdmapool) loads before PnP could install its
+    // device. Folded name -> the package file's name.
+    std::map<S, S> system_drivers;
     for (const auto &config : configurations) {
         std::vector<S> reached{config, config + ".HW"};
         for (const auto &svc_line : *([&]() -> const std::vector<InfLine> * {
@@ -671,8 +675,19 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
                  auto *s = inf.section(config + ".Services");
                  return s ? s : &none;
              }()))
-            if (svc_line.has_key && inf_fold(svc_line.key) == "addservice" && svc_line.fields.size() >= 3)
+            if (svc_line.has_key && inf_fold(svc_line.key) == "addservice" && svc_line.fields.size() >= 3) {
                 reached.push_back(svc_line.fields[2]);
+                const S binary = inf.value(svc_line.fields[2], "ServiceBinary");
+                if (svc_line.fields[0].empty() || !inf_fold(binary).starts_with("%12%\\"))
+                    continue;
+                const S leaf = binary.substr(5);
+                need(!leaf.empty() && leaf.find_first_of("\\/:") == S::npos && leaf != "." && leaf != "..",
+                     "driver: unsupported ServiceBinary " + binary);
+                auto it = std::find_if(data.begin(), data.end(),
+                                       [&](const auto &d) { return inf_fold(d.first) == inf_fold(leaf); });
+                need(it != data.end(), "driver: service binary " + leaf + " is not a file of " + inf_name);
+                system_drivers.emplace(inf_fold(leaf), it->first);
+            }
         for (const auto &sec : reached)
             for (const auto &reg : directive_sections(inf, sec, "AddReg"))
                 if (auto *s = inf.section(reg))
@@ -687,6 +702,13 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
     const auto dir_sd = inherited_security_descriptor(repo_sd, true);
     const auto file_sd = inherited_security_descriptor(repo_sd, false);
     const auto inf_sd = inherited_security_descriptor(image.directory_security("/Windows/INF"), false);
+    const S drivers = "/Windows/System32/drivers";
+    const auto drivers_sd = system_drivers.empty()
+                                ? Bytes()
+                                : inherited_security_descriptor(image.directory_security(drivers), false);
+    // An identical file already there is kept; a different one is an error.
+    for (const auto &[folded, name] : system_drivers)
+        image.store_file(drivers, name, data.at(name), drivers_sd);
     image.directory(repository + "/" + package, dir_sd);
     for (const auto &[name, b] : data)
         image.store_file(repository + "/" + package, name, b, file_sd);
@@ -784,6 +806,9 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
     for (const auto &c : configurations)
         out["configurations"].append(c);
     out["device_ids"] = Json::UInt64(device_ids.size());
+    out["system_drivers"] = Json::arrayValue;
+    for (const auto &[folded, name] : system_drivers)
+        out["system_drivers"].append(name);
     return out;
 }
 
@@ -853,10 +878,18 @@ Json::Value remove_driver_package(ServicingDisk &image, HiveEdit &system, HiveEd
     // shared ones only lose the owner. GroupOrderList keeps the tag (DISM).
     out["services_removed"] = Json::Value(Json::arrayValue);
     const S services = S(cs) + "\\Services";
+    std::vector<S> service_images; // System32\drivers leaves of the removed services
     for (const auto &svc : system.children(services, "Owners")) {
         bool owned = false;
         if (!drop_owner(system, services + "\\" + svc, published, owned))
             continue;
+        if (auto v = system.read(services + "\\" + svc, "ImagePath"); v && (v->type == 1 || v->type == 2)) {
+            const S path = reg_text(*v);
+            for (const S prefix : {S("system32\\drivers\\"), S("\\systemroot\\system32\\drivers\\")})
+                if (inf_fold(path).starts_with(prefix) && path.find('\\', prefix.size()) == S::npos &&
+                    path.size() > prefix.size())
+                    service_images.push_back(path.substr(prefix.size()));
+        }
         system.delete_tree(services + "\\" + svc);
         for (const auto &log : system.children(services + "\\EventLog"))
             if (system.has_key(services + "\\EventLog\\" + log + "\\" + svc))
@@ -927,6 +960,25 @@ Json::Value remove_driver_package(ServicingDisk &image, HiveEdit &system, HiveEd
     }
     system.replace(db, "UpdateDate", filetime_value(filetime_now()));
 
+    out["system_drivers_removed"] = Json::Value(Json::arrayValue);
+    if (!service_images.empty()) {
+        const S repo = "/Windows/System32/DriverStore/FileRepository/" + package;
+        const S drivers = "/Windows/System32/drivers";
+        const auto in_repo = image.list_files(repo), installed = image.list_files(drivers);
+        auto find = [](const std::vector<S> &names, const S &leaf) {
+            auto it = std::find_if(names.begin(), names.end(),
+                                   [&](const S &n) { return inf_fold(n) == inf_fold(leaf); });
+            return it == names.end() ? S() : *it;
+        };
+        for (const auto &leaf : service_images) {
+            const S mine = find(in_repo, leaf), there = find(installed, leaf);
+            if (mine.empty() || there.empty() ||
+                image.read(repo + "/" + mine, 64U << 20) != image.read(drivers + "/" + there, 64U << 20))
+                continue;
+            image.remove_driver_binary(there);
+            out["system_drivers_removed"].append(there);
+        }
+    }
     image.remove_driver_repository(package);
     image.remove_oem_inf(published);
     return out;

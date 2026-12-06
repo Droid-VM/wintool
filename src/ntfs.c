@@ -443,6 +443,22 @@ int wt_remove_oem_inf(const char *name) {
         errno = saved;
     return rc;
 }
+int wt_remove_driver_binary(const char *name) {
+    size_t n = name ? strlen(name) : 0;
+    if (wt_readonly() || !n || n > 255 || strpbrk(name, "/\\:") || !strcmp(name, ".") || !strcmp(name, "..")) {
+        errno = EINVAL;
+        return -1;
+    }
+    ntfs_volume *v = wt_mount_windows();
+    if (!v)
+        return -1;
+    int rc = delete_repo_entry(v, "/Windows/System32/drivers", name), saved = errno;
+    if (ntfs_umount(v, FALSE))
+        rc = -1;
+    else
+        errno = saved;
+    return rc;
+}
 int wt_remove_driver_repository(const char *repo) {
     size_t n = repo ? strlen(repo) : 0;
     const char *inf = repo ? strstr(repo, ".inf_") : NULL, *tail = repo ? strrchr(repo, '_') : NULL;
