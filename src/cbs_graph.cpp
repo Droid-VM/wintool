@@ -229,8 +229,6 @@ bool same_declaration(xmlNode *a, xmlNode *b, unsigned depth = 0, bool server_te
     }
     return !x && !y;
 }
-// These declarations describe the feature's UI or the targeted OS partition.
-// The MUM itself retains them. None is authority to enable a Windows feature.
 // A package's <localizedStrings> (28000 FOD and language-feature packages) is
 // display text per language, read from the manifest when packages are listed.
 // Microsoft's serviced 28000.2269 image keeps none of it in SOFTWARE, so it
@@ -255,6 +253,8 @@ bool localized_strings(xmlNode *n) {
     }
     return strings > 0;
 }
+// These declarations describe the feature's UI or the targeted OS partition.
+// The MUM itself retains them. None is authority to enable a Windows feature.
 bool desktop_metadata(xmlNode *n) {
     if (is(n, "FodInformation")) {
         auto id = attr(n, "Id");
