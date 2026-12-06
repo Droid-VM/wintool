@@ -2023,6 +2023,11 @@ static Json::Value build_disk(Wim &w, const Options &o, Json::Value origin = Jso
     std::set<std::string> efi_transports;
     {
         auto disk = create_disk(dst.fd, uint64_t(o.mib) << 20, o.format);
+        // Every NTFS operation remounts the volume and its unmount syncs the disk:
+        // a fsync per file operation dominated a serviced build (most of 85 min on
+        // btrfs). The O_TMPFILE output is discarded on any failure, so sync for
+        // durability once, before verification and publishing.
+        disk->deferred_durability = true;
         phase("partition");
         auto layout = partition_disk(*disk);
         TargetScope disk_scope(layout, false);
@@ -2049,6 +2054,7 @@ static Json::Value build_disk(Wim &w, const Options &o, Json::Value origin = Jso
             install_boot(w, o.index, layout);
         }
         phase("verify");
+        disk->deferred_durability = false;
         disk->sync();
     }
     auto self = "/proc/self/fd/" + std::to_string(dst.fd);

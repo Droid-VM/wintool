@@ -69,7 +69,7 @@ class Raw final : public Disk {
         put(fd, o, p, n);
     }
     void sync() override {
-        if (fsync(fd) < 0)
+        if (!deferred_durability && fsync(fd) < 0)
             sysfail("sync RAW");
     }
 };
@@ -263,7 +263,7 @@ class Qcow final : public Disk {
                 put(fd, rblocks[i], refs.data() + i * R, C);
                 dirty_refs[i] = false;
             }
-        if (fsync(fd) < 0)
+        if (!deferred_durability && fsync(fd) < 0)
             sysfail("sync QCOW2");
     }
 };

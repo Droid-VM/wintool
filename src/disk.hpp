@@ -13,6 +13,10 @@ class Disk {
     virtual void read(uint64_t, void *, size_t) = 0;
     virtual void write(uint64_t, const void *, size_t) = 0;
     virtual void sync() = 0;
+    // An image still being created in an unnamed temporary file needs no
+    // intermediate durability: a crash discards it. Each sync() then only writes
+    // buffered metadata, and the caller syncs once before publishing.
+    bool deferred_durability = false;
 };
 struct Slice {
     Disk &disk;
