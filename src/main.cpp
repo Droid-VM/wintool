@@ -2353,7 +2353,12 @@ int main(int argc, char **argv) {
         if (background) {
             struct rlimit lim{};
             if (!getrlimit(RLIMIT_AS, &lim)) {
-                lim.rlim_cur = std::min<rlim_t>(lim.rlim_cur, 2ULL << 30);
+                // A serviced build (--uup-worker) holds the canonical image's CBS
+                // state, two hives' working copies and, for a large parent package
+                // (client-desktop-required-package0610 of 26100.9457), every
+                // declared component at once: its address space peaked at 4.6 GiB.
+                const rlim_t cap = cmd == "--uup-worker" ? 6ULL << 30 : 2ULL << 30;
+                lim.rlim_cur = std::min<rlim_t>(lim.rlim_cur, cap);
                 if (setrlimit(RLIMIT_AS, &lim))
                     throw std::runtime_error("worker memory limit failed");
             }
