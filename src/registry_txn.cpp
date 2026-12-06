@@ -5461,6 +5461,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             std::all_of(a.entries.begin(), a.entries.end(),
                         [](const auto &v) { return v.mutable_default; }))
             continue;
+        const bool new_key = !edit.has_key(target.key);
         edit.ensure(target.key);
         if (!a.security.empty()) {
             auto def = c.file_sddl.find(a.security);
@@ -5485,9 +5486,15 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                         "existing machine-relative Administrator DACL differs from the signed predecessor: " +
                         target.hive + "\\" + target.key + " " + hex + " declared " + def->second);
                 }
-            } else if (def->second != "(inherit)")
+            } else if (def->second != "(inherit)") {
+                // A new key's cell is borrowed from its parent; inherit from the
+                // parent itself (a new top-level key keeps the borrowed root cell).
+                const auto cut = target.key.rfind('\\');
+                const auto parent = new_key && cut != S::npos ? edit.security(target.key.substr(0, cut))
+                                                              : std::vector<uint8_t>();
                 edit.set_security(target.key,
-                                  registry_security_descriptor(def->second, edit.security(target.key)));
+                                  registry_security_descriptor(def->second, edit.security(target.key), parent));
+            }
         }
         for (const auto &v : a.entries) {
             if (unowned_values.contains({folded(a.name), folded(v.name)}))

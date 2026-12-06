@@ -20,10 +20,18 @@ std::vector<uint8_t> device_security_descriptor(std::string_view sddl);
 std::vector<uint8_t> existing_directory_security_descriptor(std::string_view sddl,
                                                             std::span<const uint8_t> previous);
 std::vector<uint8_t> file_security_descriptor(std::string_view sddl);
+// A component file projected into `parent`: an unprotected DACL also gets
+// what that directory propagates to files (a protected one is unchanged).
+std::vector<uint8_t> inherited_file_security_descriptor(std::string_view sddl,
+                                                        std::span<const uint8_t> parent);
 std::vector<uint8_t> service_security_descriptor(std::string_view sddl,
                                                  std::span<const uint8_t> previous = {});
+// `inherited`: the key's current descriptor. For a key this transaction
+// creates, `new_key_parent` is its parent's descriptor: an unprotected DACL
+// then gets what the parent propagates instead of the key's borrowed cell.
 std::vector<uint8_t> registry_security_descriptor(std::string_view sddl,
-                                                  std::span<const uint8_t> inherited);
+                                                  std::span<const uint8_t> inherited,
+                                                  std::span<const uint8_t> new_key_parent = {});
 bool same_file_security(std::span<const uint8_t> a, std::span<const uint8_t> b);
 // A directory descriptor read back after writing: *_AUTO_INHERIT_REQ bits are not
 // stored, and NTFS appends inherited ACEs to an unprotected DACL.

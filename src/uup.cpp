@@ -1716,8 +1716,19 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                 auto def = c.file_sddl.find(file.descriptor);
                 require(def != c.file_sddl.end() && !def->second.empty(),
                         "unresolved component file security descriptor");
-                if (def->second != "(inherit)")
+                // An unprotected declaration inherits from the directory the
+                // file is projected into (its first link when it has no
+                // destination of its own); a WinSxS-only copy keeps it as declared.
+                S parent = dest;
+                if (parent.empty() && active.contains(c.identity) && !file.links.empty()) {
+                    const auto target = trial.destination(file.links.front(), c.assembly.arch);
+                    parent = target.substr(0, target.rfind('/'));
+                }
+                if (def->second != "(inherit)") {
                     sd = file_security_descriptor(def->second);
+                    if (!parent.empty() && !(sd[3] & 0x10)) // unprotected DACL (SE_DACL_PROTECTED clear)
+                        sd = inherited_file_security_descriptor(def->second, trial.directory_security(parent));
+                }
             }
             if (staged_template) {
                 trial.versioned_file(c.identity, file.name, data, sd);

@@ -386,7 +386,7 @@ static B inherit_existing_aces(const B &explicit_acl, std::span<const uint8_t> e
 // - CREATOR OWNER/GROUP: only the inherit-only copy.
 // - A plain copy equal to an earlier one appears once (a SACL that holds an
 //   explicit and an inherited copy of one audit ACE).
-static B inherited_for_directory(std::span<const uint8_t> parent) {
+static B inherited_for_directory(std::span<const uint8_t> parent, bool registry = false) {
     struct Ace {
         uint8_t type, flags;
         uint32_t mask;
@@ -394,16 +394,16 @@ static B inherited_for_directory(std::span<const uint8_t> parent) {
         bool operator==(const Ace &) const = default;
     };
     std::vector<Ace> out;
-    auto file_rights = [](uint32_t m) {
+    auto file_rights = [registry](uint32_t m) {
         uint32_t r = m & 0x0FFFFFFF;
         if (m & 0x10000000)
-            r |= 0x1F01FF;
+            r |= registry ? 0xF003F : 0x1F01FF;
         if (m & 0x80000000)
-            r |= 0x120089;
+            r |= registry ? 0x20019 : 0x120089;
         if (m & 0x40000000)
-            r |= 0x120116;
+            r |= registry ? 0x20006 : 0x120116;
         if (m & 0x20000000)
-            r |= 0x1200A0;
+            r |= registry ? 0x20019 : 0x1200A0;
         return r;
     };
     const B creator_owner = sid("S-1-3-0"), creator_group = sid("S-1-3-1");
@@ -512,8 +512,44 @@ static B inherited_for_file(std::span<const uint8_t> parent, const B &owner, con
     put(acl, 4, count_out, 2);
     return acl;
 }
+// The ACEs of an SDDL ACL body ("(A;..)(A;..)") without those flagged ID: a
+// manifest's copied inherited entries (heatcore's WRP_REGKEY_DWM_ACCESS
+// "(A;CIIOID;GA;;;SY)") are not written; the key's real inherited ACEs follow.
+static std::string without_inherited_aces(S body) {
+    std::string out;
+    for (size_t i = 0; i < body.size();) {
+        need(body[i] == '(', "invalid SDDL ACE");
+        size_t j = i;
+        int depth = 0;
+        bool quoted = false;
+        for (; j < body.size(); ++j) {
+            const char ch = body[j];
+            if (quoted)
+                quoted = ch != '"';
+            else if (ch == '"')
+                quoted = true;
+            else if (ch == '(')
+                ++depth;
+            else if (ch == ')' && --depth == 0)
+                break;
+        }
+        need(j < body.size(), "invalid SDDL ACE");
+        const S ace = body.substr(i, j - i + 1);
+        const auto f1 = ace.find(';'), f2 = f1 == S::npos ? S::npos : ace.find(';', f1 + 1);
+        need(f2 != S::npos, "truncated SDDL ACE");
+        const S flags = ace.substr(f1 + 1, f2 - f1 - 1);
+        bool inherited = false;
+        for (size_t k = 0; k + 1 < flags.size(); k += 2)
+            inherited |= flags.substr(k, 2) == "ID";
+        if (!inherited)
+            out += ace;
+        i = j + 1;
+    }
+    return out;
+}
 static B descriptor(S text, bool registry, std::span<const uint8_t> original, bool service = false,
-                    bool directory = false, bool new_directory = false) {
+                    bool directory = false, bool new_directory = false,
+                    std::span<const uint8_t> new_key_parent = {}) {
     need(!text.empty() && text.size() <= 65536, "invalid file SDDL length");
     std::map<char, S> fields;
     size_t pos = 0;
@@ -569,6 +605,29 @@ static B descriptor(S text, bool registry, std::span<const uint8_t> original, bo
             encoded = (key == 'O' || key == 'G')
                           ? sid(it->second)
                           : acl(it->second, key == 'S', control, registry, service, directory, owner_sid, group_sid);
+            if (registry && inherit && key == 'D' && !(control & 0x1000)) {
+                // An unprotected key DACL ("D:AI(...)", "D:(...)", or "D:AI"
+                // alone): CSI stores the declared ACEs split like a protected
+                // container's (concrete rights, then the inherit-only generic
+                // half), followed by what the parent key propagates -- see
+                // matches_unprotected_registry_dacl. Writing the declared ACEs
+                // alone dropped SYSTEM from Session Manager\Memory Management
+                // (smss then fails with STATUS_ACCESS_DENIED, bug check
+                // 0xC000021A) and left the MMC NodeTypes keys an empty DACL.
+                // An existing key keeps its own inherited ACEs; a key new to
+                // the image inherits from its parent.
+                const auto open = it->second.find('(');
+                uint16_t split_control = 0;
+                const std::string declared =
+                    "PAI" + without_inherited_aces(open == S::npos ? S() : it->second.substr(open));
+                B split = acl(declared, false, split_control, true, service, false, owner_sid, group_sid);
+                B parent_aces = new_key_parent.empty() ? B()
+                                                       : inherited_for_directory(sd_piece(new_key_parent, 16), true);
+                encoded = inherit_existing_aces(
+                    split, new_key_parent.empty() ? sd_piece(original, 16) : std::span<const uint8_t>(parent_aces));
+                // Inheritance was applied; the *_AUTO_INHERIT_REQ bits are not stored.
+                control = uint16_t((control | 0x0400) & ~0x0300);
+            }
             if (directory && inherit && key == 'D' && !(control & 0x1000)) {
                 // An unprotected directory DACL: Windows stores the explicit
                 // ACEs followed by what the parent actually propagates. The
@@ -600,6 +659,36 @@ static B descriptor(S text, bool registry, std::span<const uint8_t> original, bo
 }
 std::vector<uint8_t> file_security_descriptor(S text) {
     return descriptor(text, false, {});
+}
+std::vector<uint8_t> inherited_file_security_descriptor(S text, std::span<const uint8_t> parent) {
+    B declared = descriptor(text, false, {});
+    const uint16_t control = declared[2] | (uint16_t(declared[3]) << 8);
+    if (control & 0x1000)
+        return declared;
+    // An unprotected file DACL (SHORTCUT_FILE_DEFAULT_SDDL "O:SYG:SYD:AIS:AI")
+    // holds its explicit ACEs followed by what the destination directory
+    // propagates to files. The base Start Menu shortcuts carry the four ACEs
+    // inherited from their folder, control 0x8004 and no SACL; writing the
+    // declaration alone left 127 component files with an empty DACL.
+    need(parent.size() >= 20 && parent[0] == 1 && (parent[3] & 0x80), "invalid parent directory descriptor");
+    const B owner(sd_piece(declared, 4).begin(), sd_piece(declared, 4).end());
+    const B group(sd_piece(declared, 8).begin(), sd_piece(declared, 8).end());
+    const B explicit_dacl(sd_piece(declared, 16).begin(), sd_piece(declared, 16).end());
+    const B dacl = inherit_existing_aces(explicit_dacl, inherited_for_file(sd_piece(parent, 16), owner, group));
+    auto sacl = sd_piece(declared, 12);
+    const bool audit = sacl.size() >= 8 && (sacl[4] || sacl[5]);
+    B out(20);
+    out[0] = 1;
+    put(out, 2, 0x8004 | (audit ? (control & 0x2810) : 0), 2);
+    for (auto [field, piece] : {std::pair{4, std::span<const uint8_t>(owner)}, {8, std::span<const uint8_t>(group)},
+                                {12, audit ? sacl : std::span<const uint8_t>{}},
+                                {16, std::span<const uint8_t>(dacl)}}) {
+        if (piece.empty())
+            continue;
+        put(out, field, out.size(), 4);
+        out.insert(out.end(), piece.begin(), piece.end());
+    }
+    return out;
 }
 std::vector<uint8_t> borrowed_directory_security_descriptor(S text) {
     return descriptor(text, false, {}, false, true);
@@ -635,8 +724,9 @@ std::vector<uint8_t> new_directory_security_descriptor(S text, std::span<const u
 std::vector<uint8_t> service_security_descriptor(S text, std::span<const uint8_t> previous) {
     return descriptor(text, false, previous, true);
 }
-std::vector<uint8_t> registry_security_descriptor(S text, std::span<const uint8_t> inherited) {
-    return descriptor(text, true, inherited);
+std::vector<uint8_t> registry_security_descriptor(S text, std::span<const uint8_t> inherited,
+                                                  std::span<const uint8_t> new_key_parent) {
+    return descriptor(text, true, inherited, false, false, false, new_key_parent);
 }
 bool matches_protected_registry_dacl(S sddl, std::span<const uint8_t> actual) {
     if (!sddl.starts_with("D:P(") || sddl.find(':', 2) != sddl.npos || actual.size() < 20 ||
