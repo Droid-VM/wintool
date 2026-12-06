@@ -665,7 +665,8 @@ struct PE {
     }
     // position_mask: hint bits that keep a CALL/JMP opcode itself from the
     // transform; a target is only checked against data (bit 0).
-    void x86_code(const OffsetMap &m, bool calls_only = false, uint8_t position_mask = 1) {
+    void x86_code(const OffsetMap &m, bool calls_only = false, uint8_t position_mask = 1,
+                  uint8_t call_mask = 0) {
         uint32_t base = get(opt + 28, 4), image_size = get(opt + 56, 4);
         auto [cfg, z] = extent(get(dirs + 80, 4));
         if (z >= 36 && get(cfg + 32, 4)) {
@@ -696,8 +697,9 @@ struct PE {
                     }
                     if (jcc && hint[p++] & 1)
                         continue;
+                    const uint8_t mask = position_mask | (calls ? call_mask : 0);
                     if (std::any_of(hint.begin() + p, hint.begin() + p + 5,
-                                    [position_mask](uint8_t x) { return x & position_mask; })) {
+                                    [mask](uint8_t x) { return x & mask; })) {
                         ++p;
                         continue;
                     }
@@ -1059,7 +1061,7 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
     OffsetMap cli_window;
     // Data for the E8 transform of an IL-only image: IL bodies, the metadata,
     // the managed resources and the strong-name signature (file extents).
-    std::vector<std::tuple<size_t, size_t, bool>> il_data; // (offset, length, IL code)
+    std::vector<std::tuple<size_t, size_t, uint8_t>> il_data; // (offset, length, x86 hint bits)
     if (cli) {
         auto header = pe.offset(pe.get(pe.dirs + 14 * 8, 4), 72);
         need(pe.get(pe.dirs + 14 * 8 + 4, 4) >= 72 && pe.get(header, 4) == 72,
@@ -1099,10 +1101,10 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
         cli->normalize_tables(
             pe.b, pe.offset(md, size), size, changes,
             [&](uint32_t va, size_t len) { return pe.offset(va, len); }, cli_window, &il_data);
-        il_data.emplace_back(pe.offset(md, size), size, false);
+        il_data.emplace_back(pe.offset(md, size), size, 4);
         for (unsigned at : {24U, 32U}) // managed resources, strong-name signature
             if (auto va = uint32_t(pe.get(header + at, 4)), n = uint32_t(pe.get(header + at + 4, 4)); va && n)
-                il_data.emplace_back(pe.offset(va, n), n, false);
+                il_data.emplace_back(pe.offset(va, n), n, 4);
     }
     for (unsigned n = 0; n < 16; ++n)
         // Without CLR transforms in the delta the managed metadata is copied
@@ -1135,10 +1137,11 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
             pe.mark_data();
         // IL code is data for the CALL and its target; the metadata and other
         // managed data only keep a CALL out (a target there still counts).
-        for (auto [pos, n, code] : il_data)
+        // A catch clause's class token (8) keeps out only a CALL.
+        for (auto [pos, n, bits] : il_data)
             for (size_t i = pos; i < std::min(pe.b.size(), pos + n); ++i)
-                pe.hint[i] |= code ? 1 : 4;
-        pe.x86_code(changes, false, 1 | 4);
+                pe.hint[i] |= bits;
+        pe.x86_code(changes, false, 1 | 4, 8);
     }
     // An i386 image without relocations (the .mun resource images of shell32 and
     // wininet 9444): MSDelta maps every dword that holds a VA inside the image, at

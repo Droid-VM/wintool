@@ -21,6 +21,7 @@ struct CliLayout {
     void normalize_tables(Bytes &image, size_t source_offset, size_t length, const OffsetMap &rvas,
                           const std::function<size_t(uint32_t, size_t)> &locate,
                           OffsetMap &window,
-                          std::vector<std::tuple<size_t, size_t, bool>> *bodies = nullptr) const; // (offset, length, IL code)
+                          std::vector<std::tuple<size_t, size_t, uint8_t>> *bodies = nullptr) const;
+    // bodies: (offset, length, x86 hint bits): 1 IL code, 8 a catch clause's class token
 };
 } // namespace psfx::detail

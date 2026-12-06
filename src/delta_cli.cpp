@@ -238,7 +238,7 @@ void map_il(Bytes &image, uint32_t va, const std::function<size_t(uint32_t, size
 } // namespace
 void CliLayout::normalize_tables(Bytes &image, size_t start, size_t length, const OffsetMap &rvas,
                                  const std::function<size_t(uint32_t, size_t)> &locate,
-                                 OffsetMap &window, std::vector<std::tuple<size_t, size_t, bool>> *bodies) const {
+                                 OffsetMap &window, std::vector<std::tuple<size_t, size_t, uint8_t>> *bodies) const {
     size_t anchor_budget = 1U << 20;
     auto add = [&](int64_t src, int64_t dst) {
         need(anchor_budget > 0, "excessive managed file offset map");
@@ -523,12 +523,12 @@ void CliLayout::normalize_tables(Bytes &image, size_t start, size_t length, cons
                         if (t == 6 && field == 0 && bodies && !(get(at + row * stride + 4, 2) & 3)) {
                             auto head = locate(uint32_t(v), 1);
                             if ((image[head] & 3) == 2)
-                                bodies->emplace_back(head, 1 + (image[head] >> 2), true);
+                                bodies->emplace_back(head, 1 + (image[head] >> 2), 1);
                             else {
                                 head = locate(uint32_t(v), 12);
                                 size_t code = image[head + 4] | size_t(image[head + 5]) << 8 |
                                               size_t(image[head + 6]) << 16 | size_t(image[head + 7]) << 24;
-                                bodies->emplace_back(head, 4 * size_t(image[head + 1] >> 4) + code, true);
+                                bodies->emplace_back(head, 4 * size_t(image[head + 1] >> 4) + code, 1);
                             // Catch clause class tokens in the EH sections are data as
                             // well (System.Management.Automation 1591); a finally
                             // clause holds no token (iisclient.dll's E8 bytes there
@@ -551,8 +551,11 @@ void CliLayout::normalize_tables(Bytes &image, size_t start, size_t length, cons
                                         size_t flags = fat ? (image[p] | size_t(image[p + 1]) << 8 |
                                                               size_t(image[p + 2]) << 16 | size_t(image[p + 3]) << 24)
                                                            : (image[p] | size_t(image[p + 1]) << 8);
+                                        // A catch token keeps an E8 CALL out, but not the rel32 of an
+                                        // E9 or Jcc byte before it (S.M.A 9457: "0f 81" made of
+                                        // TryLength 15 and HandlerOffset 0x81; checked with ApplyDeltaB).
                                         if (flags == 0)
-                                            bodies->emplace_back(p + token, 4, false);
+                                            bodies->emplace_back(p + token, 4, 8);
                                     }
                                     if (!(kind & 0x80))
                                         break;
