@@ -46,7 +46,10 @@ class Signature {
             return a;
         if (a < 0xc0)
             return uint32_t(a & 0x3f) << 8 | next();
-        need(a < 0xe0, "invalid CLR compressed integer");
+        // An invalid lead byte (an inferred relocation can write one) ends the
+        // traversal too (Windows.ApplicationModel.winmd 1591, checked with ApplyDeltaB).
+        if (a >= 0xe0)
+            throw BlobEnd{};
         uint32_t v = a & 0x1f;
         for (unsigned i = 0; i < 3; ++i)
             v = (v << 8) | next();
@@ -162,11 +165,15 @@ class Signature {
             type();
             return;
         }
+        // A parameter count rewritten by an inferred relocation can be huge
+        // (Windows.Devices.winmd 9278); the traversal still stops at the blob end.
         unsigned n = integer();
-        need(n <= 65535, "excessive CLR signature arity");
         if (table == 23 ? !type() : !param())
             return;
-        while (n-- && param()) {
+        // A VOID or TYPEDBYREF parameter is not consumed: once a parameter leaves
+        // the position unchanged, the remaining ones would only repeat it (a huge
+        // relocated count in Windows.Devices.winmd 9278).
+        for (size_t before = pos; n-- && param() && pos != before; before = pos) {
             need(budget, "excessive CLR parameter traversal");
             --budget;
         }
@@ -176,7 +183,10 @@ void normalize_signatures(std::span<uint8_t> heap, const std::map<uint32_t, unsi
                           const std::array<OffsetMap, 68> &maps) {
     uint64_t budget = 8 * uint64_t(heap.size()) + 1024;
     for (auto [offset, table] : list) {
-        need(offset < heap.size(), "CLR signature outside blob heap");
+        // A blob index rewritten by an inferred relocation can point past the heap
+        // (Microsoft.Management.Infrastructure.Native 9278): there is no blob to visit.
+        if (offset >= heap.size())
+            continue;
         try {
             Signature(heap.subspan(offset), maps, budget).apply(table);
         } catch (const BlobEnd &) {
@@ -590,10 +600,11 @@ void CliLayout::normalize_tables(Bytes &image, size_t start, size_t length, cons
                     } else {
                         const auto &kind = coded[c - TypeRef];
                         auto tag = v & ((1U << kind.bits) - 1);
-                        need(tag < kind.tables.size() && kind.tables[tag] < 64,
-                             "invalid CLR coded token");
-                        next =
-                            indices[4 + kind.tables[tag]].map(v >> kind.bits) * (1U << kind.bits) + tag;
+                        // A tag with no table (an inferred relocation can write one:
+                        // Windows.UI 9278) keeps its value, as in MSDelta's coded-index
+                        // mapper (UpdateCompression.dll: tag >= count or table 0x40).
+                        if (tag < kind.tables.size() && kind.tables[tag] < 64)
+                            next = indices[4 + kind.tables[tag]].map(v >> kind.bits) * (1U << kind.bits) + tag;
                     }
                     // The transform writes the source field width, even when the target column grows.
                     for (unsigned j = 0; j < bytes; ++j)

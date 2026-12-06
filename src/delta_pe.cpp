@@ -1194,9 +1194,10 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
         // an RVA-rift boundary inside a section that repeats the previous shift
         // is no rift at all.
         const int64_t first = cli->directory[0], last = first + int64_t(cli->directory[1]);
-        // A mixed AMD64 image (provpackageapi.dll 9278, C++/CLI) keeps the section
-        // rifts after its metadata instead (checked against ApplyDeltaB on Windows).
-        const bool x64_image = arm64ec || plain_x64 || identity_x64;
+        // Only ARM64 images do. A mixed AMD64 image (provpackageapi.dll 9278, C++/CLI)
+        // and an IL-only i386 assembly (MultiPoint objectmodel and its sibling 1591,
+        // whose debug directory follows the strong-name signature) keep comparing with
+        // the last kept section rift (both checked against ApplyDeltaB on Windows).
         std::set<int64_t> section_starts;
         for (auto [rva, d] : to.entries())
             section_starts.insert(rva + d);
@@ -1208,7 +1209,7 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
             // kept section rift: the next section rift is kept when it differs from it
             // (the mixed ARM64 assemblies msmq.runtime.interop, wms.controls, napcrypt and
             // AdmTmplEditor 9278 keep their debug data in place; checked against ApplyDeltaB).
-            if (pos >= last && in_window && !cli_window.entries().empty() && !x64_image) {
+            if (pos >= last && in_window && !cli_window.entries().empty() && arm) {
                 previous = cli_window.entries().back().second;
                 in_window = false;
             }
