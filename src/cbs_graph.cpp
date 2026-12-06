@@ -231,6 +231,30 @@ bool same_declaration(xmlNode *a, xmlNode *b, unsigned depth = 0, bool server_te
 }
 // These declarations describe the feature's UI or the targeted OS partition.
 // The MUM itself retains them. None is authority to enable a Windows feature.
+// A package's <localizedStrings> (28000 FOD and language-feature packages) is
+// display text per language, read from the manifest when packages are listed.
+// Microsoft's serviced 28000.2269 image keeps none of it in SOFTWARE, so it
+// carries no servicing state. Only <string language= displayName= description=/>.
+bool localized_strings(xmlNode *n) {
+    if (!is(n, "localizedStrings") || !attributes(n, {}))
+        return false;
+    size_t strings = 0;
+    for (auto c = n->children; c; c = c->next) {
+        if (c->type != XML_ELEMENT_NODE) {
+            if (!xmlIsBlankNode(c))
+                return false;
+            continue;
+        }
+        if (!is(c, "string") || !attributes(c, {"language", "displayName", "description"}) ||
+            attr(c, "language").empty() || xmlChildElementCount(c))
+            return false;
+        for (auto t = c->children; t; t = t->next)
+            if (!xmlIsBlankNode(t))
+                return false;
+        ++strings;
+    }
+    return strings > 0;
+}
 bool desktop_metadata(xmlNode *n) {
     if (is(n, "FodInformation")) {
         auto id = attr(n, "Id");
@@ -1912,6 +1936,10 @@ Json::Value payload_graph(PackageMetadata &meta, const Versions &inventory, cons
                     continue;
                 if (is(n, "declareCapability")) {
                     capability_declaration(n, action, capabilities);
+                    continue;
+                }
+                if (localized_strings(n)) {
+                    retained["package:localizedStrings"].insert(key);
                     continue;
                 }
                 if (!is(n, "update")) {
