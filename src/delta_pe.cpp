@@ -1062,6 +1062,39 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
     // Data for the E8 transform of an IL-only image: IL bodies, the metadata,
     // the managed resources and the strong-name signature (file extents).
     std::vector<std::tuple<size_t, size_t, uint8_t>> il_data; // (offset, length, x86 hint bits)
+    // An i386 image without relocations (the .mun resource images of shell32 and
+    // wininet 9444): MSDelta maps every dword that holds a VA inside the image, at
+    // any byte position, outside the resources and the data directories themselves
+    // (the POGO debug data, not the debug directory). Checked against ApplyDeltaB.
+    // Managed images without relocations take it too, before the CLI tables are
+    // transformed (MSDelta's TransformRelocations runs before TransformCli4Metadata):
+    // in Windows.ApplicationModel.winmd 9278 the bytes 00 83 4b 00 across two
+    // CustomAttribute rows read as VA 0x4b8300 and are relocated, so the next
+    // Parent becomes 0x4b93 (GenericParam[604]) before its coded index is mapped
+    // (found with a cdb write watchpoint in UpdateCompression.dll).
+    if (x86 && !pe.get(pe.dirs + 5 * 8, 4)) {
+        const uint64_t imagebase = pe.get(pe.opt + 28, 4), image = pe.get(pe.opt + 56, 4);
+        const uint32_t rsrc = pe.get(pe.dirs + 2 * 8, 4);
+        auto in_directory = [&](uint32_t rva) {
+            for (unsigned k = 0; k < 16; ++k)
+                if (uint32_t va = pe.get(pe.dirs + 8 * k, 4), n = pe.get(pe.dirs + 8 * k + 4, 4);
+                    va && rva + 4 > va && rva < va + n)
+                    return true;
+            return false;
+        };
+        for (auto &s : pe.sections) {
+            if (!s.size || s.rva == rsrc)
+                continue;
+            for (size_t p = s.off; p + 4 <= s.off + s.size;) {
+                uint32_t v = pe.get(p, 4);
+                if (v >= imagebase && v < imagebase + image && !in_directory(s.rva + uint32_t(p - s.off))) {
+                    pe.put(p, 4, uint32_t(imagebase + changes.map(v - imagebase)));
+                    p += 4;
+                } else
+                    ++p;
+            }
+        }
+    }
     if (cli) {
         auto header = pe.offset(pe.get(pe.dirs + 14 * 8, 4), 72);
         need(pe.get(pe.dirs + 14 * 8 + 4, 4) >= 72 && pe.get(header, 4) == 72,
@@ -1142,33 +1175,6 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
             for (size_t i = pos; i < std::min(pe.b.size(), pos + n); ++i)
                 pe.hint[i] |= bits;
         pe.x86_code(changes, false, 1 | 4, 8);
-    }
-    // An i386 image without relocations (the .mun resource images of shell32 and
-    // wininet 9444): MSDelta maps every dword that holds a VA inside the image, at
-    // any byte position, outside the resources and the data directories themselves
-    // (the POGO debug data, not the debug directory). Checked against ApplyDeltaB.
-    if (x86 && !cli && !pe.get(pe.dirs + 5 * 8, 4)) {
-        const uint64_t imagebase = pe.get(pe.opt + 28, 4), image = pe.get(pe.opt + 56, 4);
-        const uint32_t rsrc = pe.get(pe.dirs + 2 * 8, 4);
-        auto in_directory = [&](uint32_t rva) {
-            for (unsigned k = 0; k < 16; ++k)
-                if (uint32_t va = pe.get(pe.dirs + 8 * k, 4), n = pe.get(pe.dirs + 8 * k + 4, 4);
-                    va && rva + 4 > va && rva < va + n)
-                    return true;
-            return false;
-        };
-        for (auto &s : pe.sections) {
-            if (!s.size || s.rva == rsrc)
-                continue;
-            for (size_t p = s.off; p + 4 <= s.off + s.size;) {
-                uint32_t v = pe.get(p, 4);
-                if (v >= imagebase && v < imagebase + image && !in_directory(s.rva + uint32_t(p - s.off))) {
-                    pe.put(p, 4, uint32_t(imagebase + changes.map(v - imagebase)));
-                    p += 4;
-                } else
-                    ++p;
-            }
-        }
     }
     if (x86 && !il_only)
         pe.x86_code(changes);

@@ -23,13 +23,20 @@ namespace {
 // PA31 normalizes signature blobs in place. This is the codec's prefix
 // traversal, not a CLR signature rewriter: it retains the source encoding
 // length and does not visit generic arguments or instantiate any types.
+// A traversal that reaches the end of its blob stops there; the bytes it already
+// mapped stay mapped. An inferred i386 relocation can rewrite signature bytes
+// before this runs (Windows.ApplicationModel.winmd 9278), and MSDelta then
+// normalizes the blob only as far as it reaches.
+struct BlobEnd {};
 class Signature {
     std::span<uint8_t> bytes;
     const std::array<OffsetMap, 68> &maps;
     size_t pos = 0;
     uint64_t &budget;
     uint8_t next() {
-        need(pos < bytes.size() && budget, "truncated or excessive CLR signature");
+        if (pos >= bytes.size())
+            throw BlobEnd{};
+        need(budget, "excessive CLR signature traversal");
         --budget;
         return bytes[pos++];
     }
@@ -170,7 +177,10 @@ void normalize_signatures(std::span<uint8_t> heap, const std::map<uint32_t, unsi
     uint64_t budget = 8 * uint64_t(heap.size()) + 1024;
     for (auto [offset, table] : list) {
         need(offset < heap.size(), "CLR signature outside blob heap");
-        Signature(heap.subspan(offset), maps, budget).apply(table);
+        try {
+            Signature(heap.subspan(offset), maps, budget).apply(table);
+        } catch (const BlobEnd &) {
+        }
     }
 }
 void map_il(Bytes &image, uint32_t va, const std::function<size_t(uint32_t, size_t)> &locate,
