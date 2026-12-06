@@ -114,7 +114,7 @@ bool resource_label(xmlNode *n, const char *field, uint32_t id, std::map<uint32_
 // implicit: schema 1.0 assigns name/description resource IDs in declaration
 // order (set 1/3, counters 5/7, 9/11, ...), as the installed CounterBlock shows.
 bool counter_block(xmlNode *set, PerfSet &s, bool user_mode, std::map<uint32_t, S> &texts, bool &exact,
-                   uint32_t *implicit = nullptr) {
+                   uint32_t *implicit = nullptr, bool declared_ids_ignored = false) {
     static const std::map<S, uint32_t> types = {
         {"perf_counter_bulk_count", 0x10410500},  {"perf_counter_counter", 0x10410400},
         {"perf_average_bulk", 0x40020500},        {"perf_average_base", 0x40030402},
@@ -204,12 +204,19 @@ bool counter_block(xmlNode *set, PerfSet &s, bool user_mode, std::map<uint32_t, 
             !number(n, "perfTimeID", time, true) || !number(n, "perfFreqID", freq, true))
             return false;
         if (implicit) {
-            if (xmlHasProp(n, BAD_CAST "nameID") || xmlHasProp(n, BAD_CAST "descriptionID") ||
-                attr(n, "name").empty() || attr(n, "description").empty())
+            if ((!declared_ids_ignored &&
+                 (xmlHasProp(n, BAD_CAST "nameID") || xmlHasProp(n, BAD_CAST "descriptionID"))) ||
+                attr(n, "name").empty() != attr(n, "description").empty())
                 return false;
-            name = *implicit;
-            desc = *implicit + 2;
-            *implicit += 4;
+            // A counter without texts (a hidden sample base) takes no resource ids
+            // (RemoteFX Network 119 in the reference: name and help -1).
+            if (attr(n, "name").empty())
+                name = desc = UINT32_MAX;
+            else {
+                name = *implicit;
+                desc = *implicit + 2;
+                *implicit += 4;
+            }
         }
         if (
             (name == UINT32_MAX) != attr(n, "name").empty() ||
@@ -277,6 +284,10 @@ bool read_perf_providers(xmlNode *group, std::vector<PerfProvider> &out) {
         !out.empty())
         return false;
     const bool schema1 = attr(group, "schemaVersion") != "2.0";
+    // Schema 1.1 may declare nameID/descriptionID; Perflib still numbers the
+    // resources itself (RemoteFX-UMTS-perfcounters 8737 declares 3/5, 101/103 and
+    // 197/199; the DISM reference registers 1/3, 41/43 and 137/139).
+    const bool declared_ids_ignored = attr(group, "schemaVersion") == "1.1";
     uint32_t next_id = 1;
     std::vector<PerfProvider> parsed;
     std::set<S> providers, sets;
@@ -333,7 +344,8 @@ bool read_perf_providers(xmlNode *group, std::vector<PerfProvider> &out) {
                 s.instance_type = 2;
             else
                 return false;
-            bool ids = schema1 ? !xmlHasProp(n, BAD_CAST "nameID") && !xmlHasProp(n, BAD_CAST "descriptionID")
+            bool ids = schema1 ? declared_ids_ignored ||
+                                     (!xmlHasProp(n, BAD_CAST "nameID") && !xmlHasProp(n, BAD_CAST "descriptionID"))
                                : number(n, "nameID", s.name_id) && number(n, "descriptionID", s.description_id);
             if (schema1 && ids) {
                 s.name_id = next_id;
@@ -343,7 +355,7 @@ bool read_perf_providers(xmlNode *group, std::vector<PerfProvider> &out) {
             if (!guid(s.guid) || !sets.insert(s.guid).second || !label(s.name) ||
                 !label(attr(n, "uri")) || !ids ||
                 !counter_block(n, s, item.user_mode, item.resource_texts, item.exact_texts,
-                               schema1 ? &next_id : nullptr))
+                               schema1 ? &next_id : nullptr, declared_ids_ignored))
                 return false;
             item.exact_texts &= resource_label(n, "name", s.name_id, item.resource_texts) &&
                                 resource_label(n, "description", s.description_id, item.resource_texts);
