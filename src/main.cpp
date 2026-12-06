@@ -23,6 +23,7 @@
 #include <wimlib.h>
 #include <openssl/evp.h>
 #include <json/json.h>
+#include <malloc.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -2356,6 +2357,13 @@ int main(int argc, char **argv) {
                 if (setrlimit(RLIMIT_AS, &lim))
                     throw std::runtime_error("worker memory limit failed");
             }
+            // Payload restoration decodes files of many megabytes on several
+            // threads. glibc raises its dynamic mmap threshold after the first such
+            // buffer is freed, so later ones stay in per-thread arenas that are
+            // never returned (a product build grew past 4 GiB). Keep large buffers
+            // mmapped and the arenas few: each one also reserves address space.
+            mallopt(M_MMAP_THRESHOLD, 256 << 10);
+            mallopt(M_ARENA_MAX, 2);
             (void)nice(5);
         }
         auto result = [&](Json::Value v) {

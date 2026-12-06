@@ -20,6 +20,7 @@
 #include "uup_http.hpp"
 #include "uup_image.hpp"
 #include "wu_ca.hpp"
+#include <malloc.h>
 #include <curl/curl.h>
 #include <libxml/parser.h>
 #include <libxml/xmlreader.h>
@@ -2431,6 +2432,7 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
     for (const auto &name : execution.order) {
         (void)execute_selected(source, name, execution.packages.at(name), disk, prior, progress, arch);
         done.insert(name);
+        malloc_trim(0); // return the package's freed buffers before the next one
         progress("install_rollup_payloads", done.size(), execution.order.size());
     }
     for (const auto &wrap : selection["applicable_wrappers"]) {
