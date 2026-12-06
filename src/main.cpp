@@ -1715,6 +1715,8 @@ void ServicingDisk::replace_wmi_file(const std::string &leaf, std::span<const ui
     }
     if (!std::ranges::equal(read("/Windows/System32/wbem/Repository/" + leaf, 256U << 20), after))
         throw std::runtime_error("WMI repository readback mismatch: " + leaf);
+    if (impl->wmi_baseline)
+        impl->wmi_baseline->committed(leaf, after);
 }
 void ServicingDisk::replace_start_menu(const std::string &relative, std::span<const uint8_t> before,
                                        std::span<const uint8_t> after) {

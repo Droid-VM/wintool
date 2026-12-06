@@ -16,6 +16,9 @@ class WmiBaseline {
     using Read = std::function<std::vector<uint8_t>(const std::string &, size_t)>;
     explicit WmiBaseline(Read canonical) : source(std::move(canonical)) {}
     void prove(const std::string &leaf, std::span<const uint8_t> signed_source, const Read &target);
+    // The servicing transaction rewrote a repository file (a MOF compilation):
+    // the reopened image must hold these bytes instead of the canonical ones.
+    void committed(const std::string &leaf, std::span<const uint8_t> after);
     void verify_reopened(const Read &target);
     size_t retained() const {
         return retained_sources.size();
@@ -28,9 +31,9 @@ class WmiBaseline {
         bool operator==(const Digest &) const = default;
     };
     Read source;
-    std::map<std::string, Digest> originals;
+    std::map<std::string, Digest> originals, written;
     std::set<std::string> retained_sources;
     static Digest digest(std::span<const uint8_t>);
     const Digest &original(const std::string &path, size_t limit);
-    void verify_store(const Read &target);
+    void verify_store(const Read &target, bool reopened = false);
 };
