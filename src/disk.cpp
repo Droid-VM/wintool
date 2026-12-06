@@ -73,7 +73,34 @@ class Raw final : public Disk {
             sysfail("sync RAW");
     }
 };
-// Creator for standalone QCOW2 v2, 64 KiB clusters, 16-bit refcounts.
+// A standalone, uncompressed QCOW2 header with 16-bit refcounts: v2, or v3
+// without incompatible or autoclear features. Bytes 0..103 of the image.
+// `writable`: also no compatible features (lazy refcounts leave the refcount
+// blocks stale) and a zlib compression type.
+static bool plain_qcow_header(const uint8_t *h, bool writable) {
+    auto b32 = [&](size_t o) {
+        uint32_t x;
+        memcpy(&x, h + o, 4);
+        return be32toh(x);
+    };
+    auto b64 = [&](size_t o) {
+        uint64_t x;
+        memcpy(&x, h + o, 8);
+        return be64toh(x);
+    };
+    // No backing file (8, 16), no encryption (32), no snapshots (60).
+    if (b32(0) != 0x514649fb || b64(8) || b32(16) || b32(20) != 16 || b32(32) || b32(60))
+        return false;
+    if (b32(4) == 2)
+        return true;
+    // v3: incompatible (72) and autoclear (88) features, refcount_order 4
+    // (16-bit, 96), header_length (100); a longer header holds the
+    // compression type at 104, which only compressed clusters use.
+    return b32(4) == 3 && !b64(72) && !b64(88) && b32(96) == 4 && b32(100) >= 104 &&
+           (!writable || (!b64(80) && (b32(100) < 105 || !h[104])));
+}
+// Creator for standalone QCOW2 v3 (crosvm, which DroidVM runs, opens no v2),
+// 64 KiB clusters, 16-bit refcounts, no feature bits. Reopens v2 as well.
 // No backing chains, snapshots, compressed writes or external images to parse.
 class Qcow final : public Disk {
     static constexpr u64 C = 65536, N = C / 8, R = C / 2, COPIED = 1ULL << 63;
@@ -119,6 +146,13 @@ class Qcow final : public Disk {
         if (be64toh(l2[j]) & (1ULL << 62))
             throw std::runtime_error("compressed QCOW2 cluster");
         u64 data = be64toh(l2[j]) & ~COPIED;
+        if (data & 1) {
+            // v3 "reads as zeros" (qemu-img amend/convert may write it): a write
+            // gets a fresh cluster; a preallocated one stays referenced.
+            if (!create)
+                return 0;
+            data = 0;
+        }
         if (!data && create) {
             data = alloc();
             l2[j] = htobe64(COPIED | data);
@@ -139,7 +173,7 @@ class Qcow final : public Disk {
         next = 2 + blocks + l1clusters;
         resize(fd, next * C);
         std::fill_n(refs.begin(), next, htobe16(1));
-        uint8_t h[72] = {};
+        uint8_t h[104] = {};
         auto b32 = [&](size_t o, uint32_t x) {
             x = htobe32(x);
             memcpy(h + o, &x, 4);
@@ -149,13 +183,15 @@ class Qcow final : public Disk {
             memcpy(h + o, &x, 8);
         };
         b32(0, 0x514649fb);
-        b32(4, 2);
+        b32(4, 3);
         b32(20, 16);
         b64(24, length);
         b32(36, l1.size());
         b64(40, l1off);
         b64(48, C);
         b32(56, 1);
+        b32(96, 4);   // refcount_order: 16-bit refcounts
+        b32(100, 104); // header_length; the zeroed cluster ends the extensions
         put(fd, 0, h, sizeof h);
         std::vector<u64> rt(blocks);
         for (size_t i = 0; i < blocks; i++)
@@ -165,7 +201,7 @@ class Qcow final : public Disk {
             rblocks.push_back((2 + i) * C);
         sync();
     }
-    // Reopen a standalone QCOW2 v2 written by this tool (or of the same shape)
+    // Reopen a standalone QCOW2 v2/v3 written by this tool (or of the same shape)
     // for in-place servicing. New clusters are appended at the end of the file;
     // its refcount blocks must already cover them (this creator preallocates
     // them for the whole virtual size).
@@ -176,7 +212,7 @@ class Qcow final : public Disk {
         return be64toh(v);
     }
     Qcow(int f, Existing) : Disk(header_size(f)), fd(f), l2(N) {
-        uint8_t h[72];
+        uint8_t h[112];
         io(fd, 0, h, sizeof h, false);
         auto b32 = [&](size_t o) {
             uint32_t x;
@@ -192,8 +228,8 @@ class Qcow final : public Disk {
         if (fstat(fd, &st) < 0)
             sysfail("stat image");
         const u64 host = u64(st.st_size);
-        if (b32(0) != 0x514649fb || b32(4) != 2 || b64(8) || b32(16) || b32(20) != 16 || b32(32) || b32(60))
-            throw std::runtime_error("in-place servicing supports standalone uncompressed QCOW2 v2");
+        if (!plain_qcow_header(h, true))
+            throw std::runtime_error("in-place servicing supports standalone uncompressed QCOW2 v2/v3");
         l1.resize(b32(36));
         l1off = b64(40);
         const u64 rt = b64(48), rt_clusters = b32(56);
@@ -394,8 +430,10 @@ class ReadDisk final : public Disk {
         }
         auto *p = static_cast<uint8_t *>(buf);
         u64 slots = cluster / 8;
-        auto offset = [&](u64 entry) {
+        auto offset = [&](u64 entry, bool data_entry) {
             u64 x = be64toh(entry) & ~(1ULL << 63);
+            if (data_entry && (x & 1))
+                return u64(0); // v3: the cluster reads as zeros
             if (x) {
                 if (x % cluster)
                     throw std::runtime_error("unsupported QCOW2 cluster flags");
@@ -406,12 +444,12 @@ class ReadDisk final : public Disk {
         while (n) {
             auto i = off / cluster;
             size_t len = std::min<uint64_t>(n, cluster - off % cluster);
-            auto l2 = offset(l1.at(i / slots));
+            auto l2 = offset(l1.at(i / slots), false);
             u64 data = 0;
             if (l2) {
                 u64 v;
                 io(fd, l2 + 8 * (i % slots), &v, 8, false);
-                data = offset(v);
+                data = offset(v, true);
             }
             if (data)
                 io(fd, data + off % cluster, p, len, false);
@@ -432,7 +470,7 @@ std::unique_ptr<Disk> open_disk(int fd) {
     struct stat st{};
     if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 512)
         throw std::runtime_error("invalid disk file");
-    uint8_t b[72];
+    uint8_t b[104];
     io(fd, 0, b, sizeof b, false);
     if (memcmp(b, "QFI\xfb", 4))
         return std::make_unique<ReadDisk>(fd, st.st_size, st.st_size, 0, 0, 0);
@@ -446,8 +484,8 @@ std::unique_ptr<Disk> open_disk(int fd) {
         memcpy(&v, b + o, 8);
         return be64toh(v);
     };
-    if (big32(4) != 2 || big64(8) || big32(16) || big32(32) || big32(60) || big32(20) != 16)
-        throw std::runtime_error("verify supports standalone uncompressed wintool QCOW2 v2");
+    if (!plain_qcow_header(b, false))
+        throw std::runtime_error("verify supports standalone uncompressed QCOW2 v2/v3");
     auto v = big64(24);
     auto count = big32(36);
     auto table = big64(40);

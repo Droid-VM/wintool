@@ -3508,7 +3508,7 @@ J image_set_unattend(const std::vector<S> &a) {
     return out;
 }
 // `wintool image ACTION DISK ...`: DISM-style operations on a built image.
-// Reads and set-* accept a raw or a standalone QCOW2 v2 disk; set-* edits it in place.
+// Reads and set-* accept a raw or a standalone QCOW2 v2/v3 disk; set-* edits it in place.
 Json::Value run_image(const std::vector<std::string> &args) {
     require(!args.empty(), "missing image action");
     static const std::map<S, J (*)(const std::vector<S> &)> actions{

@@ -2275,7 +2275,7 @@ static int usage(bool requested = false) {
            "  image set-unattend DISK FILE          \\Windows\\Panther\\unattend.xml, read at first boot\n"
            "                                        (specialize, oobeSystem; not /Apply-Unattend's\n"
            "                                        offlineServicing pass)\n"
-           "  Reads and set-* take a raw or a standalone QCOW2 v2 disk (as wintool builds);\n"
+           "  Reads and set-* take a raw or a standalone QCOW2 v2/v3 disk (wintool builds v3);\n"
            "  set-* edits the disk in place.\n"
            "\n"
            "UUP (Windows Update packages to a bootable disk):\n"

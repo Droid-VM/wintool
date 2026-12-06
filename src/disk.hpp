@@ -33,7 +33,7 @@ std::unique_ptr<Disk> create_disk(int fd, uint64_t bytes, const std::string &for
 Layout partition_disk(Disk &d);
 // Read-only inspection of local disks in the standalone format emitted by this tool.
 std::unique_ptr<Disk> open_disk(int fd);
-// In-place servicing of an existing raw or standalone QCOW2 v2 image (DISM-style
+// In-place servicing of an existing raw or standalone QCOW2 v2/v3 image (DISM-style
 // /Set-* operations, bcd edits). QCOW2 clusters are appended at the end of the file.
 std::unique_ptr<Disk> open_writable_disk(int fd);
 Layout read_layout(Disk &disk);
