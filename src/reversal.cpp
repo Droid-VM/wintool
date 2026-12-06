@@ -336,7 +336,7 @@ Header reverse_header(View rev) {
     auto types = h.number(), type = h.number(), flags = h.number(), size = h.number(), alg = h.number();
     // MSDelta retains the originating PE/RAW profile flags on PRSM output.
     // PRSM copies already describe original bytes: do not run PE transforms here.
-    need((types & 0x100) && (type == 1 || type == 16 || type == 32 || type == 128) &&
+    need((types & 0x100) && (type == 1 || type == 16 || type == 32 || type == 64 || type == 128) &&
              (flags & 0x10000000) && size <= max_file && alg == 0x800c,
          "unsupported reversal profile");
     auto dest_hash = h.buffer();

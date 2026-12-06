@@ -108,7 +108,7 @@ Bytes decode(View source, View delta, bool baseless, bool envelope,
     const bool resource_pe =
         pa31 && !baseless &&
         ((type == 16 && raw_flags == 0x186621fe) || (type == 32 && raw_flags == 0x1866263e) ||
-         (type == 128 && raw_flags == 0x19e6203e));
+         (type == 64 && raw_flags == 0x187e203e) || (type == 128 && raw_flags == 0x19e6203e));
     if ((types & 0x100) || !(raw || resource_pe)) {
         char detail[96];
         snprintf(detail, sizeof detail, " (types 0x%llx, file type %llu, flags 0x%llx)", (unsigned long long)types,

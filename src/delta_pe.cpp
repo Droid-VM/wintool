@@ -761,7 +761,33 @@ struct PE {
                 unsigned type = w >> 12;
                 if (!type)
                     break;
-                need(type == 3 || type == 10, "unsupported PE relocation type");
+                need(type == 3 || type == 10 || (type == 7 && get(nt + 4, 2) == 0x1c4),
+                     "unsupported PE relocation type");
+                if (type == 7) {
+                    // IMAGE_REL_BASED_THUMB_MOV32: a Thumb-2 MOVW/MOVT pair holds the low and
+                    // high halves of the VA in their imm16 fields (imm4:i:imm3:imm8).
+                    auto rva7 = uint32_t(page + (w & 4095));
+                    auto at = offset(rva7, 8);
+                    auto imm16 = [&](size_t p, uint32_t opcode) {
+                        uint32_t hw1 = uint32_t(get(p, 2)), hw2 = uint32_t(get(p + 2, 2));
+                        need((hw1 & 0xfbf0) == opcode && !(hw2 & 0x8000), "unrecognized Thumb MOV32 relocation");
+                        return (hw1 & 0xf) << 12 | ((hw1 >> 10) & 1) << 11 | ((hw2 >> 12) & 7) << 8 | (hw2 & 0xff);
+                    };
+                    auto set16 = [&](size_t p, uint32_t v) {
+                        uint32_t hw1 = uint32_t(get(p, 2)), hw2 = uint32_t(get(p + 2, 2));
+                        hw1 = (hw1 & ~0x040fU) | (v >> 12) | ((v >> 11) & 1) << 10;
+                        hw2 = (hw2 & ~0x70ffU) | ((v >> 8) & 7) << 12 | (v & 0xff);
+                        put(p, 2, hw1);
+                        put(p + 2, 2, hw2);
+                    };
+                    mark(at, 8, 3);
+                    uint32_t value = (imm16(at + 4, 0xf2c0) << 16 | imm16(at, 0xf240)) - uint32_t(oldbase);
+                    auto mapped = uint32_t(newbase + uint64_t(m.map(std::bit_cast<int64_t>(uint64_t(value)))));
+                    set16(at, mapped & 0xffff);
+                    set16(at + 4, mapped >> 16);
+                    entries.emplace_back(uint32_t(m.map(rva7)), type);
+                    continue;
+                }
                 auto rva = uint32_t(page + (w & 4095));
                 unsigned n = type == 10 ? 8 : 4;
                 auto dest = offset(rva, n);
@@ -989,7 +1015,7 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
             map.order();
     }
     b.finish();
-    need(type == 16 || type == 32 || type == 128, "unsupported PE image type");
+    need(type == 16 || type == 32 || type == 64 || type == 128, "unsupported PE image type");
     // Native code profiles are selected by source machine; unhandled code
     // must not fall back to a raw diff.
     const bool arm = type == 128 && pe.wide && pe.get(pe.nt + 4, 2) == 0xaa64;
@@ -1012,7 +1038,14 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
     // executable section is AMD64 code (checked against ApplyDeltaB on Windows).
     const bool plain_x64 = type == 32 && pe.wide && pe.get(pe.nt + 4, 2) == 0x8664 && !identity_x64 && !arm64ec &&
                            pe.mark_all_amd64();
-    const bool native_tables = arm || x86 || identity_x64 || arm64ec || plain_x64;
+    // A 32-bit ARM (Thumb-2) image whose RVAs all map to themselves
+    // (sendtoonenotefilter.dll 9457, unchanged from its basis: ApplyDeltaB on Windows
+    // returns the basis bytes) needs no ARM_DISASM or ARM_PDATA rewriting. The PE
+    // tables still take their transforms; the target digest decides.
+    const bool identity_arm32 = type == 64 && !pe.wide && pe.get(pe.nt + 4, 2) == 0x1c4 &&
+                                std::all_of(changes.entries().begin(), changes.entries().end(),
+                                            [](const auto &r) { return r.second == 0; });
+    const bool native_tables = arm || x86 || identity_x64 || arm64ec || plain_x64 || identity_arm32;
     OffsetMap from;
     from.add(0, 0);
     for (auto &s : pe.sections) {
