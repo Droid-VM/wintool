@@ -915,20 +915,21 @@ Json::Value verify_bcd(const Bytes &data, const Layout &l) {
     check(write(fd.fd, data.data(), data.size()) == (ssize_t)data.size(), "copy hive");
     auto hive = open_h(fd.path(), false);
     auto *h = hive.get();
-    // The Description key is registry bookkeeping, not boot data: KeyName is
-    // the key the store was last loaded under (BCD00000001 when Setup edits
-    // the target's store from WinPE), and the System/TreatAsSystem flags are
-    // absent from a store Windows Setup wrote that boots. Boot Manager reads
-    // neither, so they are reported, not required.
+    // Boot Manager loads Windows from a store without System and
+    // TreatAsSystem, but Sysprep's specialize pass opens the system store and
+    // refuses one without them ("File is not system store", 0xC0000098), so
+    // first boot fails with "Windows could not complete the installation".
+    // KeyName is not checked: it is the key the store was last loaded under
+    // (BCD00000001 when Setup edits the target's store from WinPE).
     auto meta = child(h, hivex_root(h), "Description");
-    bool system_store = true;
     for (const char *flag : {"System", "TreatAsSystem"}) {
         auto v = hivex_node_get_value(h, meta, flag);
         hive_type type;
         size_t size;
         if (!v || hivex_value_type(h, v, &type, &size) || type != hive_t_dword || size != 4 ||
             hivex_value_dword(h, v) != 1)
-            system_store = false;
+            throw std::runtime_error(std::string("BCD store is not marked as the system store (Description ") +
+                                     flag + " is not 1): Sysprep specialize refuses it");
     }
     auto objs = child(h, hivex_root(h), "Objects");
     auto mgr = child(h, objs, manager);
@@ -981,7 +982,7 @@ Json::Value verify_bcd(const Bytes &data, const Layout &l) {
     Json::Value result;
     result["default_loader"] = id;
     result["loader_description"] = label.get();
-    result["system_store"] = system_store;
+    result["system_store"] = true;
     result["partition_references"] = "match";
     return result;
 }

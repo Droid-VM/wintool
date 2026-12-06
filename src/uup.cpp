@@ -3289,6 +3289,78 @@ J image_set_timezone(const std::vector<S> &a) {
     }
     return out;
 }
+// Re-arm first-boot Setup after a failed specialize pass. Setup records the
+// failure in SYSTEM\Setup (SysprepStatus GeneralizationState 6, a
+// ChildCompletion entry, SetupType 2), and every later boot stops at "Found
+// failed generalization state [6] --> system is in an invalid state". The
+// Setup state is put back to what install.wim holds before its first boot
+// (26100 and 28000 images alike): SetupType 1, SetupPhase 4, CmdLine
+// oobe\windeploy.exe, OOBEInProgress 1, SystemSetupInProgress 1, RestartSetup 0,
+// and Setup\Status holding only SysprepStatus\GeneralizationState 4. The next
+// boot then runs specialize again. Only an image still in first-boot Setup
+// (windeploy pending, OOBE and system setup in progress) is accepted.
+J image_reset_specialize(const std::vector<S> &a) {
+    require(a.size() == 2, "usage: wintool image reset-specialize DISK");
+    J out;
+    out["changed"] = edit_offline_hive(a[1], "SYSTEM", [&](HiveEdit &system) {
+        const S setup = "Setup", status = "Setup\\Status", sysprep = "Setup\\Status\\SysprepStatus";
+        require(system.has_key(setup), "image has no Setup key");
+        auto dword = [&](const S &key, const S &name) -> J {
+            auto v = system.read(key, name);
+            if (!v || v->type != 4 || v->bytes.size() != 4)
+                return J();
+            return J(Json::UInt(v->bytes[0] | v->bytes[1] << 8 | v->bytes[2] << 16 | uint32_t(v->bytes[3]) << 24));
+        };
+        J before;
+        for (const char *name : {"SetupType", "SetupPhase", "OOBEInProgress", "SystemSetupInProgress", "RestartSetup"})
+            before[name] = dword(setup, name);
+        auto cmd = system.read(setup, "CmdLine");
+        const S windeploy = "oobe\\windeploy.exe";
+        const bool pending = cmd && cmd->type == 1 && cmd->bytes == reg_string(windeploy).bytes;
+        before["CmdLine"] = pending ? J(windeploy) : J();
+        if (system.has_key(sysprep))
+            for (const auto &name : system.values(sysprep))
+                before["SysprepStatus"][name] = dword(sysprep, name);
+        before["StatusKeys"] = J(Json::arrayValue);
+        if (system.has_key(status))
+            for (const auto &k : system.children(status))
+                before["StatusKeys"].append(k);
+        out["before"] = before;
+        require(pending && before["OOBEInProgress"] == J(1u) && before["SystemSetupInProgress"] == J(1u),
+                "image is not in first-boot Setup (CmdLine oobe\\windeploy.exe, OOBEInProgress and "
+                "SystemSetupInProgress 1); refusing to re-run specialize on an installed system");
+        bool changed = false;
+        auto put = [&](const S &key, const S &name, const HiveValue &value) {
+            if (system.read(key, name) != value) {
+                system.set(key, name, value);
+                changed = true;
+            }
+        };
+        put(setup, "SetupType", reg_dword(1));
+        put(setup, "SetupPhase", reg_dword(4));
+        put(setup, "RestartSetup", reg_dword(0));
+        // Setup\Status as install.wim ships it: SysprepStatus with GeneralizationState only.
+        if (system.has_key(status)) {
+            for (const auto &k : system.children(status))
+                if (lowercase(k) != "sysprepstatus") {
+                    system.delete_tree(status + "\\" + k);
+                    changed = true;
+                }
+            for (const auto &name : system.values(status))
+                changed |= system.retire_value(status, name, true);
+        }
+        if (!system.has_key(sysprep)) {
+            system.ensure(sysprep);
+            changed = true;
+        }
+        for (const auto &name : system.values(sysprep))
+            if (lowercase(name) != "generalizationstate")
+                changed |= system.retire_value(sysprep, name, true);
+        put(sysprep, "GeneralizationState", reg_dword(4));
+        return changed;
+    });
+    return out;
+}
 // DISM /Set-ReservedStorageState /State:Enabled|Disabled on an offline image:
 // ReserveManager's ShippedWithReserves (a REG_DWORD) in the image's SOFTWARE
 // hive. The hive is replaced in place and read back; the sizing policy and
@@ -3547,7 +3619,8 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"remove-driver", image_remove_driver},
         {"add-root-device", image_add_root_device},
         {"export-driver", image_export_driver},
-        {"set-unattend", image_set_unattend}};
+        {"set-unattend", image_set_unattend},
+        {"reset-specialize", image_reset_specialize}};
     auto it = actions.find(args[0]);
     require(it != actions.end(), "unknown image action: " + args[0]);
     return it->second(args);
