@@ -134,8 +134,14 @@ void close_hive(hive_h *h) {
     hivex_close(h);
 }
 using Hive = std::unique_ptr<hive_h, decltype(&close_hive)>;
+// A hive written back to NTFS is compacted and stays within 256 MiB
+// (wt_replace_hive). A working image may be larger before compaction: a batch
+// of trial transactions leaves the freed cells of a live hive in place
+// (KB5129195: COMPONENTS serializes to 394 MB before compaction, the reference
+// image's is 52 MB).
+constexpr size_t working_hive_limit = size_t(1) << 30;
 void header(std::span<const uint8_t> image) {
-    need(image.size() >= 4096 && image.size() <= (256U << 20) && !memcmp(image.data(), "regf", 4) &&
+    need(image.size() >= 4096 && image.size() <= working_hive_limit && !memcmp(image.data(), "regf", 4) &&
              !memcmp(image.data() + 4, image.data() + 8, 4),
          "invalid registry hive or pending log replay");
     auto dword = [&](size_t p) {
@@ -841,7 +847,8 @@ std::vector<uint8_t> HiveEdit::finish() const {
     sys(hivex_commit(impl->h.get(), f.path().c_str(), 0) == 0, "serialize registry transaction");
     struct stat st{};
     sys(!fstat(f.fd, &st), "stat serialized hive");
-    need(st.st_size >= 4096 && st.st_size <= 256LL << 20, "invalid serialized registry size");
+    if (st.st_size < 4096 || uint64_t(st.st_size) > working_hive_limit)
+        throw std::runtime_error("invalid serialized registry size: " + std::to_string(st.st_size));
     std::vector<uint8_t> out(st.st_size);
     for (size_t p = 0; p < out.size();) {
         auto n = pread(f.fd, out.data() + p, out.size() - p, p);
