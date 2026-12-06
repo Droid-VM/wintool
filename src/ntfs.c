@@ -16,6 +16,7 @@
 #include <ntfs-3g/dir.h>
 #include <ntfs-3g/attrib.h>
 #include <ntfs-3g/security.h>
+#include <ntfs-3g/logfile.h>
 
 struct cursor {
     s64 pos;
@@ -137,6 +138,55 @@ static struct ntfs_device_operations ops = {part_open,  part_close,  part_seek, 
 struct ntfs_device *wt_ntfs_device(void) {
     return ntfs_device_alloc("wintool:windows", 0, &ops, NULL);
 }
+/* libntfs-3g refuses a read-write mount (EOPNOTSUPP, EPERM) of a volume
+ * Windows did not close: an unclean $LogFile, a version 2.0 restart page
+ * (fast startup, or a hard reset or power loss with metadata still in
+ * Windows' cache), or an active hiberfil.sys. Its own message goes to the
+ * silent ntfs_log, so say which, once, from a read-only look at the volume.
+ * The journal is never reset here: that discards the metadata changes it
+ * holds. */
+static void explain_refused_write(void) {
+    static int told;
+    if (told)
+        return;
+    struct ntfs_device *d = wt_ntfs_device();
+    if (!d)
+        return;
+    ntfs_volume *v = ntfs_device_mount(d, NTFS_MNT_RDONLY);
+    if (!v) {
+        ntfs_device_free(d);
+        return;
+    }
+    const char *why = NULL;
+    if (ntfs_volume_check_hiberfile(v, 0) < 0)
+        why = "Windows on it is hibernated or was shut down with fast startup (hiberfil.sys is active). "
+              "Boot Windows and shut it down fully (fast startup off), then run again";
+    else {
+        ntfs_inode *ni = ntfs_inode_open(v, FILE_LogFile);
+        ntfs_attr *na = ni ? ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0) : NULL;
+        RESTART_PAGE_HEADER *rp = NULL;
+        if (na) {
+            const BOOL clean = ntfs_check_logfile(na, &rp) && ntfs_is_logfile_clean(na, rp);
+            const BOOL cached = rp && rp->major_ver == const_cpu_to_le16(2) && rp->minor_ver == const_cpu_to_le16(0);
+            if (!clean || cached)
+                why = "its NTFS journal ($LogFile) is unclean: Windows did not shut down cleanly (a hard reset, "
+                      "power loss, or fast startup) and metadata changes may still be only in the journal. "
+                      "wintool does not reset NTFS journals: shut Windows down cleanly (fast startup off), or "
+                      "save $LogFile (ntfscat) and reset the journal with ntfsfix at your own risk, then run again";
+        }
+        free(rp);
+        if (na)
+            ntfs_attr_close(na);
+        if (ni)
+            ntfs_inode_close(ni);
+    }
+    ntfs_umount(v, FALSE);
+    if (!why)
+        return;
+    told = 1;
+    fprintf(stderr,
+            "wintool: libntfs-3g refuses to write the Windows NTFS volume: %s.\n", why);
+}
 ntfs_volume *wt_mount_target(void) {
     struct ntfs_device *d = wt_ntfs_device();
     if (!d)
@@ -145,6 +195,8 @@ ntfs_volume *wt_mount_target(void) {
     if (!v) {
         int saved = errno;
         ntfs_device_free(d);
+        if (!wt_readonly() && (saved == EPERM || saved == EOPNOTSUPP))
+            explain_refused_write();
         errno = saved;
     } else
         ntfs_create_lru_caches(v);
