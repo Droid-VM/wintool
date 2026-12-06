@@ -7,6 +7,8 @@ extern "C" {
 enum { WT_ESP = 0, WT_NTFS = 1 };
 uint64_t wt_size(int part);
 uint64_t wt_start(int part);
+/* Logical sector size of the target disk: 512 or 4096. */
+uint32_t wt_sector_size(void);
 int wt_read(int part, uint64_t offset, void *buf, size_t n);
 int wt_write(int part, uint64_t offset, const void *buf, size_t n);
 int wt_sync(void);

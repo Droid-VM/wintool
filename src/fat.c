@@ -9,15 +9,19 @@ DSTATUS disk_initialize(BYTE drive) {
 DSTATUS disk_status(BYTE drive) {
     return disk_initialize(drive);
 }
+/* FatFs sectors are the disk's logical sectors (512, or 4096 on a 4Kn disk);
+   it checks the BPB's bytes per sector against GET_SECTOR_SIZE on mount. */
 DRESULT disk_read(BYTE drive, BYTE *p, LBA_t sector, UINT n) {
-    return drive || !n                                                   ? RES_PARERR
-           : wt_read(WT_ESP, (uint64_t)sector * 512, p, (size_t)n * 512) ? RES_ERROR
-                                                                         : RES_OK;
+    const uint64_t ss = wt_sector_size();
+    return drive || !n                                                ? RES_PARERR
+           : wt_read(WT_ESP, (uint64_t)sector * ss, p, (size_t)n * ss) ? RES_ERROR
+                                                                       : RES_OK;
 }
 DRESULT disk_write(BYTE drive, const BYTE *p, LBA_t sector, UINT n) {
-    return drive || !n                                                    ? RES_PARERR
-           : wt_write(WT_ESP, (uint64_t)sector * 512, p, (size_t)n * 512) ? RES_ERROR
-                                                                          : RES_OK;
+    const uint64_t ss = wt_sector_size();
+    return drive || !n                                                 ? RES_PARERR
+           : wt_write(WT_ESP, (uint64_t)sector * ss, p, (size_t)n * ss) ? RES_ERROR
+                                                                        : RES_OK;
 }
 DRESULT disk_ioctl(BYTE drive, BYTE cmd, void *b) {
     if (drive)
@@ -26,13 +30,13 @@ DRESULT disk_ioctl(BYTE drive, BYTE cmd, void *b) {
     case CTRL_SYNC:
         return wt_sync() ? RES_ERROR : RES_OK;
     case GET_SECTOR_COUNT:
-        *(LBA_t *)b = wt_size(WT_ESP) / 512;
+        *(LBA_t *)b = wt_size(WT_ESP) / wt_sector_size();
         return RES_OK;
     case GET_BLOCK_SIZE:
         *(DWORD *)b = 1;
         return RES_OK;
     case GET_SECTOR_SIZE:
-        *(WORD *)b = 512;
+        *(WORD *)b = (WORD)wt_sector_size();
         return RES_OK;
     default:
         return RES_PARERR;
@@ -42,7 +46,8 @@ int wt_format_esp(void) {
     MKFS_PARM opts = {0};
     opts.fmt = FM_FAT32 | FM_SFD;
     opts.n_fat = 2;
-    opts.au_size = 2048;
+    /* 2 KiB clusters, or one 4 KiB sector: 260 MiB stays FAT32 either way. */
+    opts.au_size = wt_sector_size() > 2048 ? wt_sector_size() : 2048;
     BYTE work[16384];
     return f_mkfs("0:", &opts, work, sizeof work);
 }

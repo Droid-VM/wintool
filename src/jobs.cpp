@@ -372,7 +372,7 @@ struct Server {
                     field != "cache_dir" && field != "lock" && field != "architecture" &&
                     field != "catalog_build" && field != "language" && field != "edition" &&
                     field != "base_only" && field != "offline" && field != "allow_http" &&
-                    field != "size_mib")
+                    field != "size_mib" && field != "sector_size")
                     throw std::runtime_error("unknown UUP build option: " + field);
             }
             if (automatic) {
@@ -383,7 +383,8 @@ struct Server {
                        plan.isMember("catalog_build"))
                 throw std::runtime_error("expected a catalog lock without automatic selection options");
             if (!plan["language"].isString() || !plan["edition"].isString() ||
-                !plan.get("size_mib", 40960).isUInt() || !plan.get("offline", false).isBool() ||
+                !plan.get("size_mib", 40960).isUInt() || !plan.get("sector_size", 512).isUInt() ||
+                !plan.get("offline", false).isBool() ||
                 !plan.get("base_only", false).isBool())
                 throw std::runtime_error("invalid UUP build options");
             cache = plan.get("cache_dir", "").asString();
@@ -523,7 +524,8 @@ struct Server {
             args.insert(args.end(),
                         {"--cache-dir", cache, "--output", out, "--language",
                          plan["language"].asString(), "--edition", plan["edition"].asString(),
-                         "--size-mib", plan.get("size_mib", 40960).asString()});
+                         "--size-mib", plan.get("size_mib", 40960).asString(), "--sector-size",
+                         plan.get("sector_size", 512).asString()});
             if (plan.get("offline", false).asBool())
                 args.push_back("--offline");
             if (plan.get("base_only", false).asBool())
@@ -557,11 +559,12 @@ struct Server {
         } else {
             std::string fmt = plan.get("format", "qcow2").asString();
             auto index = plan.get("index", 1);
-            auto size = plan.get("size_mib", 40960);
-            if (!index.isUInt() || !size.isUInt() || (fmt != "qcow2" && fmt != "raw"))
+            auto size = plan.get("size_mib", 40960), sector = plan.get("sector_size", 512);
+            if (!index.isUInt() || !size.isUInt() || !sector.isUInt() || (fmt != "qcow2" && fmt != "raw"))
                 throw std::runtime_error("invalid plan options");
             args = {"wintool",    "--worker",      src,       "--output",      out, "--format", fmt,
-                    "--size-mib", size.asString(), "--index", index.asString()};
+                    "--size-mib", size.asString(), "--index", index.asString(), "--sector-size",
+                    sector.asString()};
             if (plan.get("data_only", false).asBool())
                 args.emplace_back("--data-only");
             if (!build) {

@@ -77,6 +77,9 @@ extern "C" uint64_t wt_size(int i) {
 extern "C" uint64_t wt_start(int i) {
     return part(i).start;
 }
+extern "C" uint32_t wt_sector_size() {
+    return target->sector;
+}
 template <class F> static int adapter(F f) noexcept {
     try {
         f();
@@ -459,7 +462,7 @@ static unsigned number(std::string_view s) {
 }
 struct Options {
     std::string src, out, format = "qcow2";
-    unsigned index = 1, mib = 40960;
+    unsigned index = 1, mib = 40960, sector = 512;
     bool boot = true;
 };
 static Options options(int argc, char **argv, int start) {
@@ -484,11 +487,15 @@ static Options options(int argc, char **argv, int start) {
             o.index = number(v);
         else if (k == "--size-mib")
             o.mib = number(v);
+        else if (k == "--sector-size")
+            o.sector = number(v);
         else
             throw std::runtime_error("unknown option " + k);
     }
     if (o.mib < 512 || o.mib > 262144 || (o.format != "raw" && o.format != "qcow2"))
         throw std::runtime_error("invalid disk format or size");
+    if (o.sector != 512 && o.sector != 4096)
+        throw std::runtime_error("sector size must be 512 or 4096");
     return o;
 }
 static Bytes file_from_windows(const char *path, size_t limit = 64U << 20) {
@@ -726,8 +733,7 @@ class ChangedSectors final : public Disk {
   public:
     std::map<uint64_t, std::array<uint8_t, page>> dirty;
     explicit ChangedSectors(Disk &d) : Disk(d.size), base(d) {
-        if (size % page)
-            throw std::runtime_error("unaligned projection disk");
+        logical_sector = d.logical_sector;
     }
     void read(uint64_t pos, void *p, size_t n) override {
         range(pos, n, size);
@@ -753,8 +759,9 @@ class ChangedSectors final : public Disk {
                 throw std::runtime_error("file projection exceeds 256 MiB trial budget");
             auto [it, created] = dirty.try_emplace(i);
             if (created) {
+                // A block device need not end on a 4 KiB boundary.
                 if (run != page)
-                    base.read(i * page, it->second.data(), page);
+                    base.read(i * page, it->second.data(), std::min<uint64_t>(page, size - i * page));
             }
             memcpy(it->second.data() + off, data, run);
             pos += run;
@@ -1951,10 +1958,10 @@ static void install_boot(Wim &w, unsigned index, const Layout &l) {
 }
 static void verify_geometry(const Layout &l) {
     uint8_t h[512];
-    l.esp.disk.read(512, h, 512);
+    l.esp.disk.read(l.sector, h, 512);
     if (memcmp(h, "EFI PART", 8))
         throw std::runtime_error("missing primary GPT");
-    l.esp.disk.read(l.esp.disk.size - 512, h, 512);
+    l.esp.disk.read(l.esp.disk.size - l.sector, h, 512);
     if (memcmp(h, "EFI PART", 8))
         throw std::runtime_error("missing backup GPT");
     l.esp.read(0, h, sizeof h);
@@ -2035,7 +2042,7 @@ static Json::Value build_disk(Wim &w, const Options &o, Json::Value origin = Jso
         // durability once, before verification and publishing.
         disk->deferred_durability = true;
         phase("partition");
-        auto layout = partition_disk(*disk);
+        auto layout = partition_disk(*disk, o.sector);
         TargetScope disk_scope(layout, false);
         phase("format");
         fatok(wt_format_esp());
@@ -2114,7 +2121,8 @@ static void build(const Options &o) {
     std::cout << json(build_disk(w, o)) << '\n';
 }
 Json::Value write_uup_disk(WIMStruct *image, unsigned index, const std::string &output,
-                           unsigned size_mib, Json::Value origin, const UupServicing *servicing) {
+                           unsigned size_mib, unsigned sector, Json::Value origin,
+                           const UupServicing *servicing) {
     signal(SIGINT, stop);
     signal(SIGTERM, stop);
     Wim w(image);
@@ -2122,6 +2130,7 @@ Json::Value write_uup_disk(WIMStruct *image, unsigned index, const std::string &
     o.index = index;
     o.out = output;
     o.mib = size_mib;
+    o.sector = sector;
     return build_disk(w, o, std::move(origin), servicing);
 }
 // One file of a disk image's ESP, for `wintool bcd` on a disk: a raw or wintool
@@ -2253,6 +2262,7 @@ static int usage(bool requested = false) {
            "  plan SOURCE [OPTIONS]                 check a build without writing it\n"
            "  build SOURCE --output FILE [OPTIONS]  write a disk\n"
            "      OPTIONS: --index N  --size-mib N  --format raw|qcow2  --data-only\n"
+           "               --sector-size 512|4096 (4096: GPT, FAT and NTFS for a 4Kn device, e.g. UFS)\n"
            "  verify DISK [--data-only]             check GPT, NTFS, BCD and boot files\n"
            "\n"
            "Offline image (DISM equivalents):\n"
@@ -2277,7 +2287,8 @@ static int usage(bool requested = false) {
            "  image set-unattend DISK FILE          \\Windows\\Panther\\unattend.xml, read at first boot\n"
            "                                        (specialize, oobeSystem; not /Apply-Unattend's\n"
            "                                        offlineServicing pass)\n"
-           "  Reads and set-* take a raw or a standalone QCOW2 v2/v3 disk (wintool builds v3);\n"
+           "  Reads and set-* take a raw or a standalone QCOW2 v2/v3 disk (wintool builds v3),\n"
+           "  or a block device (opened exclusively: refused while mounted); 512- or 4096-byte sectors;\n"
            "  set-* edits the disk in place.\n"
            "\n"
            "UUP (Windows Update packages to a bootable disk):\n"
@@ -2287,7 +2298,7 @@ static int usage(bool requested = false) {
            "  uup plan UUID REV NEW_CATALOG [--language LANG] [--edition SKU]\n"
            "  uup build [CATALOG LOCK] --cache-dir DIR --language LANG --edition SKU\n"
            "      --output NEW.qcow2 [--architecture arm64|amd64] [--catalog-build BUILD.REVISION]\n"
-           "      [--size-mib N] [--offline] [--base-only] [--allow-http]\n"
+           "      [--size-mib N] [--sector-size 512|4096] [--offline] [--base-only] [--allow-http]\n"
            "      Without a catalog, the most recently listed matching update in DIR is pinned\n"
            "      (default arm64). --base-only deploys the CompDB OSVersion without a newer update.\n"
            "  uup servicing-plan [CATALOG LOCK] [--disk DISK] --cache-dir DIR --language LANG\n"

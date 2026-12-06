@@ -9,6 +9,10 @@ class Disk {
   public:
     explicit Disk(uint64_t size) : size(size) {}
     const uint64_t size;
+    // Logical sector size of the block device the disk is (512 or 4096), or of
+    // the disk being partitioned. 0 for an existing image file: read_layout
+    // then takes it from where the primary GPT header sits.
+    uint32_t logical_sector = 0;
     virtual ~Disk() = default;
     virtual void read(uint64_t, void *, size_t) = 0;
     virtual void write(uint64_t, const void *, size_t) = 0;
@@ -27,13 +31,19 @@ struct Slice {
 struct Layout {
     Slice esp, windows;
     std::array<uint8_t, 16> disk_id, esp_id, os_id;
+    uint32_t sector = 512; // logical sector size: 512, or 4096 (4Kn, e.g. UFS)
 };
 void range(uint64_t off, uint64_t len, uint64_t size);
 std::unique_ptr<Disk> create_disk(int fd, uint64_t bytes, const std::string &format);
-Layout partition_disk(Disk &d);
-// Read-only inspection of local disks in the standalone format emitted by this tool.
+// GPT with one ESP, MSR and Windows partition for `sector`-byte sectors (512 or 4096).
+Layout partition_disk(Disk &d, uint32_t sector = 512);
+// Read-only inspection of a raw or standalone QCOW2 image, or of a block device.
+// A block device is reopened exclusively in place of `fd` (refused while mounted).
 std::unique_ptr<Disk> open_disk(int fd);
-// In-place servicing of an existing raw or standalone QCOW2 v2/v3 image (DISM-style
-// /Set-* operations, bcd edits). QCOW2 clusters are appended at the end of the file.
+// In-place servicing of an existing raw or standalone QCOW2 v2/v3 image, or of a
+// block device holding a raw disk (DISM-style /Set-* operations, bcd edits).
+// QCOW2 clusters are appended at the end of the file.
 std::unique_ptr<Disk> open_writable_disk(int fd);
+// GPT with 512- or 4096-byte sectors, one EFI system partition and one basic
+// data (Windows) partition; MSR, recovery and other partitions may be present.
 Layout read_layout(Disk &disk);

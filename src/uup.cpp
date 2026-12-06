@@ -2189,7 +2189,7 @@ J desktop_servicing_plan(Cabinet &aggregate, const S &arch, const S &base, const
 struct ComposeOptions {
     S cache, output, language, edition, architecture = "arm64", catalog_build, disk;
     bool automatic = false;
-    unsigned size_mib = 40960;
+    unsigned size_mib = 40960, sector_size = 512;
     bool offline = false, allow_http = false, base_only = false;
     explicit ComposeOptions(const std::vector<S> &a) {
         const bool listing = a[0] == "variants";
@@ -2244,6 +2244,10 @@ struct ComposeOptions {
                     auto n = number(v);
                     require(n >= 512 && n <= 262144, "invalid virtual capacity");
                     size_mib = n;
+                } else if (k == "--sector-size") {
+                    auto n = number(v);
+                    require(n == 512 || n == 4096, "sector size must be 512 or 4096");
+                    sector_size = n;
                 } else
                     fail("unknown UUP build option: " + k);
             }
@@ -2876,10 +2880,10 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
         };
         report["image_version"] = "10.0." + build;
         report["scope"] = "native_offline_servicing";
-        return write_uup_disk(image.handle(), index, o.output, o.size_mib, std::move(report),
-                              &servicing);
+        return write_uup_disk(image.handle(), index, o.output, o.size_mib, o.sector_size,
+                              std::move(report), &servicing);
     }
-    return write_uup_disk(image.handle(), index, o.output, o.size_mib, std::move(report));
+    return write_uup_disk(image.handle(), index, o.output, o.size_mib, o.sector_size, std::move(report));
 }
 } // namespace
 namespace {

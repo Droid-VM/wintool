@@ -9,6 +9,10 @@
 #include <stdexcept>
 #include <system_error>
 #include <vector>
+#include <fcntl.h>
+#include <linux/fs.h>
+#include <string>
+#include <sys/ioctl.h>
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -347,21 +351,34 @@ static const Guid msr = {0x16, 0xe3, 0xc9, 0xe3, 0x5c, 0x0b, 0xb8, 0x4d,
                          0x81, 0x7d, 0xf9, 0x2d, 0xf0, 0x02, 0x15, 0xae};
 static const Guid data = {0xa2, 0xa0, 0xd0, 0xeb, 0xe5, 0xb9, 0x33, 0x44,
                           0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7};
-Layout partition_disk(Disk &d) {
-    const u64 last = d.size / 512 - 1, win = 2048 + (260 + 16) * 2048,
-              os_end = (last - 32) / 2048 * 2048;
-    Layout l{
-        {d, 1ULL << 20, 260ULL << 20}, {d, win * 512, (os_end - win) * 512}, guid(), guid(), guid()};
-    uint8_t m[512] = {};
+// GPT for `sector`-byte logical sectors: 512, or 4096 for a disk that goes to a
+// 4Kn device (UFS). Partitions start on MiB boundaries either way; the
+// 128-entry table takes 32 or 4 sectors. With 512 the layout is unchanged.
+Layout partition_disk(Disk &d, uint32_t sector) {
+    if (sector != 512 && sector != 4096)
+        throw std::invalid_argument("sector size must be 512 or 4096");
+    if (d.size % sector || d.size / sector < 68)
+        throw std::runtime_error("disk size is not a whole number of sectors");
+    d.logical_sector = sector;
+    const u64 ss = sector, mib = (1ULL << 20) / ss, last = d.size / ss - 1, table = 128 * 128 / ss,
+              esp0 = mib, msr0 = esp0 + 260 * mib, win = msr0 + 16 * mib,
+              os_end = (last - table) / mib * mib;
+    Layout l{{d, esp0 * ss, 260ULL << 20},
+             {d, win * ss, (os_end - win) * ss},
+             guid(),
+             guid(),
+             guid(),
+             sector};
+    std::vector<uint8_t> m(ss);
     m[447] = 0;
     m[448] = 2;
     m[450] = 0xee;
-    memset(m + 451, 0xff, 3);
-    le32(m + 454, 1);
-    le32(m + 458, std::min<u64>(last, UINT32_MAX));
+    memset(&m[451], 0xff, 3);
+    le32(&m[454], 1);
+    le32(&m[458], std::min<u64>(last, UINT32_MAX));
     m[510] = 0x55;
     m[511] = 0xaa;
-    d.write(0, m, 512);
+    d.write(0, m.data(), ss);
     std::array<uint8_t, 128 * 128> e{};
     auto entry = [&](unsigned i, Guid type, Guid id, u64 start, u64 end, const char *name) {
         auto *q = e.data() + i * 128;
@@ -372,29 +389,29 @@ Layout partition_disk(Disk &d) {
         for (int j = 0; name[j]; j++)
             q[56 + 2 * j] = name[j];
     };
-    entry(0, esp, l.esp_id, 2048, 2048 + 260 * 2048 - 1, "EFI System");
-    entry(1, msr, guid(), 2048 + 260 * 2048, win - 1, "Microsoft reserved");
+    entry(0, esp, l.esp_id, esp0, msr0 - 1, "EFI System");
+    entry(1, msr, guid(), msr0, win - 1, "Microsoft reserved");
     entry(2, data, l.os_id, win, os_end - 1, "Windows");
     auto header = [&](u64 cur, u64 other, u64 ent) {
-        uint8_t h[512] = {};
-        memcpy(h, "EFI PART", 8);
-        le32(h + 8, 0x10000);
-        le32(h + 12, 92);
-        le64(h + 24, cur);
-        le64(h + 32, other);
-        le64(h + 40, 34);
-        le64(h + 48, last - 33);
-        memcpy(h + 56, l.disk_id.data(), 16);
-        le64(h + 72, ent);
-        le32(h + 80, 128);
-        le32(h + 84, 128);
-        le32(h + 88, ieee_crc32(e.data(), e.size()));
-        le32(h + 16, ieee_crc32(h, 92));
-        d.write(ent * 512, e.data(), e.size());
-        d.write(cur * 512, h, 512);
+        std::vector<uint8_t> h(ss);
+        memcpy(h.data(), "EFI PART", 8);
+        le32(&h[8], 0x10000);
+        le32(&h[12], 92);
+        le64(&h[24], cur);
+        le64(&h[32], other);
+        le64(&h[40], 2 + table);
+        le64(&h[48], last - table - 1);
+        memcpy(&h[56], l.disk_id.data(), 16);
+        le64(&h[72], ent);
+        le32(&h[80], 128);
+        le32(&h[84], 128);
+        le32(&h[88], ieee_crc32(e.data(), e.size()));
+        le32(&h[16], ieee_crc32(h.data(), 92));
+        d.write(ent * ss, e.data(), e.size());
+        d.write(cur * ss, h.data(), ss);
     };
     header(1, last, 2);
-    header(last, 1, last - 32);
+    header(last, 1, last - table);
     return l;
 }
 
@@ -466,9 +483,54 @@ class ReadDisk final : public Disk {
     void sync() override {}
 };
 } // namespace
+// A block device is reopened exclusively (O_EXCL on the device node) in place of
+// `fd`: the kernel refuses while a filesystem on it is mounted or another program
+// holds it, so nothing changes the disk under this edit or behind a mounted view.
+// Returns its size; `sector` gets its logical sector size, 512 or 4096 (a UFS
+// LU exported over USB mass storage is 4096).
+static u64 claim_block_device(int fd, bool writable, uint32_t &sector) {
+    const auto self = "/proc/self/fd/" + std::to_string(fd);
+    int x = open(self.c_str(), (writable ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_EXCL);
+    if (x < 0) {
+        if (errno == EBUSY)
+            throw std::runtime_error("block device is in use: unmount it or stop the program holding it");
+        sysfail("open block device exclusively");
+    }
+    if (dup3(x, fd, O_CLOEXEC) < 0) {
+        int e = errno;
+        close(x);
+        errno = e;
+        sysfail("claim block device");
+    }
+    close(x);
+    u64 bytes = 0;
+    int ss = 0;
+    if (ioctl(fd, BLKGETSIZE64, &bytes) < 0 || ioctl(fd, BLKSSZGET, &ss) < 0)
+        sysfail("query block device");
+    if (ss != 512 && ss != 4096)
+        throw std::runtime_error("unsupported logical sector size " + std::to_string(ss) +
+                                 " (512 or 4096)");
+    if (bytes < 68ULL * ss || bytes % ss)
+        throw std::runtime_error("invalid block device size");
+    uint8_t magic[4];
+    io(fd, 0, magic, sizeof magic, false);
+    if (!memcmp(magic, "QFI\xfb", 4))
+        throw std::runtime_error("a QCOW2 container on a block device is not supported");
+    sector = ss;
+    return bytes;
+}
 std::unique_ptr<Disk> open_disk(int fd) {
     struct stat st{};
-    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 512)
+    if (fstat(fd, &st))
+        throw std::runtime_error("invalid disk file");
+    if (S_ISBLK(st.st_mode)) {
+        uint32_t ss = 0;
+        const auto bytes = claim_block_device(fd, false, ss);
+        auto d = std::make_unique<ReadDisk>(fd, bytes, bytes, 0, 0, 0);
+        d->logical_sector = ss;
+        return d;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size < 512)
         throw std::runtime_error("invalid disk file");
     uint8_t b[104];
     io(fd, 0, b, sizeof b, false);
@@ -515,7 +577,16 @@ class RawDisk final : public Disk {
 } // namespace
 std::unique_ptr<Disk> open_writable_disk(int fd) {
     struct stat st{};
-    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 512 || st.st_size % 512)
+    if (fstat(fd, &st))
+        throw std::runtime_error("invalid disk file");
+    if (S_ISBLK(st.st_mode)) {
+        uint32_t ss = 0;
+        const auto bytes = claim_block_device(fd, true, ss);
+        auto d = std::make_unique<RawDisk>(fd, bytes);
+        d->logical_sector = ss;
+        return d;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size < 512 || st.st_size % 512)
         throw std::runtime_error("invalid disk file");
     uint8_t magic[4];
     io(fd, 0, magic, sizeof magic, false);
@@ -523,56 +594,100 @@ std::unique_ptr<Disk> open_writable_disk(int fd) {
         return std::make_unique<Qcow>(fd, Qcow::Existing{});
     return std::make_unique<RawDisk>(fd, st.st_size);
 }
+// The device's sector size; for an image file, the one at which its primary GPT
+// header sits (LBA 1: byte 512, or byte 4096 on a 4Kn disk).
+static uint32_t gpt_sector(Disk &d) {
+    if (d.logical_sector)
+        return d.logical_sector;
+    for (uint32_t ss : {512u, 4096u}) {
+        uint8_t sig[8];
+        if (d.size < 68ULL * ss)
+            break;
+        d.read(ss, sig, sizeof sig);
+        if (!memcmp(sig, "EFI PART", 8))
+            return ss;
+    }
+    throw std::runtime_error("missing primary GPT header");
+}
 Layout read_layout(Disk &d) {
-    if (d.size < 512 * 68 || d.size % 512)
+    const uint32_t ss = gpt_sector(d);
+    if (d.size < 68ULL * ss || d.size % ss)
         throw std::runtime_error("invalid GPT disk size");
-    uint8_t m[512];
-    d.read(0, m, sizeof m);
+    std::vector<uint8_t> m(ss);
+    d.read(0, m.data(), ss);
     if (m[510] != 0x55 || m[511] != 0xaa || m[450] != 0xee)
         throw std::runtime_error("invalid protective MBR");
-    u64 last = d.size / 512 - 1;
+    const u64 last = d.size / ss - 1;
     struct Table {
         Guid id;
-        std::array<uint8_t, 16384> entries;
+        u64 first, usable_end;
+        uint32_t count;
+        std::vector<uint8_t> entries;
     };
-    auto read_table = [&](u64 cur, u64 alt, u64 table) {
-        uint8_t h[512];
-        d.read(cur * 512, h, sizeof h);
-        auto sum = rd32(h + 16);
-        le32(h + 16, 0);
-        if (memcmp(h, "EFI PART", 8) || rd32(h + 8) != 65536 || rd32(h + 12) != 92 ||
-            ieee_crc32(h, 92) != sum || rd64(h + 24) != cur || rd64(h + 32) != alt || rd64(h + 40) != 34 ||
-            rd64(h + 48) != last - 33 || rd64(h + 72) != table || rd32(h + 80) != 128 ||
-            rd32(h + 84) != 128)
+    // 128-byte entries. The header's size, CRC, LBAs and table placement are
+    // checked rather than one fixed geometry, so a disk partitioned by Windows
+    // Setup or diskpart opens as well as one written here.
+    auto read_table = [&](u64 cur, u64 alt) {
+        std::vector<uint8_t> h(ss);
+        d.read(cur * ss, h.data(), ss);
+        const auto size = rd32(&h[12]), sum = rd32(&h[16]);
+        if (memcmp(h.data(), "EFI PART", 8) || rd32(&h[8]) != 0x10000 || size < 92 || size > ss)
             throw std::runtime_error("invalid primary or backup GPT header");
+        le32(&h[16], 0);
         Table t;
-        memcpy(t.id.data(), h + 56, 16);
-        d.read(table * 512, t.entries.data(), t.entries.size());
-        if (ieee_crc32(t.entries.data(), t.entries.size()) != rd32(h + 88))
+        t.first = rd64(&h[40]);
+        t.usable_end = rd64(&h[48]);
+        t.count = rd32(&h[80]);
+        const u64 table = rd64(&h[72]);
+        if (ieee_crc32(h.data(), size) != sum || rd64(&h[24]) != cur || rd64(&h[32]) != alt ||
+            rd32(&h[84]) != 128 || !t.count || t.count > 4096)
+            throw std::runtime_error("invalid primary or backup GPT header");
+        const u64 bytes = u64(t.count) * 128, sectors = (bytes + ss - 1) / ss;
+        // The primary table follows its header and precedes the first usable LBA;
+        // the backup table follows the last usable LBA and precedes its header.
+        const bool placed = cur == 1 ? table >= 2 && table + sectors <= t.first
+                                     : table > t.usable_end && table + sectors <= last;
+        if (!placed || t.first < 2 + sectors || t.first > t.usable_end || t.usable_end + sectors >= last)
+            throw std::runtime_error("invalid GPT geometry");
+        memcpy(t.id.data(), &h[56], 16);
+        t.entries.resize(bytes);
+        d.read(table * ss, t.entries.data(), bytes);
+        if (ieee_crc32(t.entries.data(), bytes) != rd32(&h[88]))
             throw std::runtime_error("GPT entry checksum mismatch");
         return t;
     };
-    auto a = read_table(1, last, 2), b = read_table(last, 1, last - 32);
-    if (a.id != b.id || a.entries != b.entries)
+    auto a = read_table(1, last), b = read_table(last, 1);
+    if (a.id != b.id || a.entries != b.entries || a.first != b.first || a.usable_end != b.usable_end)
         throw std::runtime_error("GPT copies disagree");
-    uint64_t previous = 33;
-    auto slice = [&](unsigned i, const Guid &t, Guid &id) {
-        const uint8_t *e = a.entries.data() + i * 128;
-        auto s = rd64(e + 32), end = rd64(e + 40);
-        if (memcmp(e, t.data(), 16) || s <= previous || end < s || end > last - 33)
-            throw std::runtime_error("invalid GPT partition");
-        previous = end;
-        memcpy(id.data(), e + 16, 16);
-        return Slice{d, s * 512, (end - s + 1) * 512};
+    struct Part {
+        u64 start, end;
+        Guid id;
     };
-    Guid ei, mi, wi;
-    auto e = slice(0, esp, ei);
-    slice(1, msr, mi);
-    auto w = slice(2, data, wi);
-    if (ei == mi || mi == wi || wi == ei || ei == Guid{} || mi == Guid{} || wi == Guid{})
-        throw std::runtime_error("invalid partition GUIDs");
-    for (size_t i = 384; i < a.entries.size(); i++)
-        if (a.entries[i])
-            throw std::runtime_error("unexpected extra partition");
-    return {e, w, a.id, ei, wi};
+    std::vector<Part> all, esps, windows;
+    for (uint32_t i = 0; i < a.count; i++) {
+        const uint8_t *p = a.entries.data() + u64(i) * 128;
+        Guid type;
+        memcpy(type.data(), p, 16);
+        if (type == Guid{})
+            continue;
+        Part x{rd64(p + 32), rd64(p + 40), {}};
+        memcpy(x.id.data(), p + 16, 16);
+        if (x.start < a.first || x.end < x.start || x.end > a.usable_end || x.id == Guid{})
+            throw std::runtime_error("invalid GPT partition");
+        for (const auto &o : all)
+            if ((x.start <= o.end && o.start <= x.end) || o.id == x.id)
+                throw std::runtime_error("overlapping or duplicate GPT partitions");
+        all.push_back(x);
+        if (type == esp)
+            esps.push_back(x);
+        else if (type == data)
+            windows.push_back(x);
+    }
+    if (esps.size() != 1)
+        throw std::runtime_error("expected one EFI system partition, found " + std::to_string(esps.size()));
+    if (windows.size() != 1)
+        throw std::runtime_error("expected one basic data (Windows) partition, found " +
+                                 std::to_string(windows.size()));
+    auto slice = [&](const Part &p) { return Slice{d, p.start * ss, (p.end - p.start + 1) * ss}; };
+    return {slice(esps[0]), slice(windows[0]), a.id, esps[0].id, windows[0].id, ss};
 }
