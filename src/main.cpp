@@ -2417,6 +2417,8 @@ static int usage(bool requested = false) {
            "                                        which PnP binds to a staged driver at first boot\n"
            "  image export-driver DISK DEST [oemN.inf...]\n"
            "                                        /Export-Driver\n"
+           "  image add-package DISK CAB            /Add-Package of a complete CBS package cabinet, e.g. a\n"
+           "                                        UUP Feature on Demand (OpenSSH-Server-Package~...cab)\n"
            "  image set-registry DISK KEY NAME TYPE DATA\n"
            "                                        reg add KEY /v NAME /t TYPE /d DATA /f: KEY under\n"
            "                                        HKLM\\SOFTWARE or HKLM\\SYSTEM (CurrentControlSet\n"

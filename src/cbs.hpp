@@ -26,6 +26,12 @@ Json::Value select_cbs_roots(PackageMetadata &, const CbsPackages &, const std::
                              CbsPackages *required = nullptr, CbsExecution *execution = nullptr);
 Json::Value select_package_content(PackageMetadata &metadata, const CbsPackages &inventory,
                                    const std::string &root, bool install, const CbsOwners &owners);
+// The discovery indexes a package's MUM declares: PackageDetect per parent
+// family, and the capabilities it provides or depends on. on_demand reports
+// releaseType "OnDemand Pack" (a Feature on Demand).
+// identity receives the package's name as its MUM spells it.
+CbsPackageAction package_indexes(const std::vector<uint8_t> &mum, bool *on_demand = nullptr,
+                                 std::string *identity = nullptr);
 bool verify_cbs_package_metadata(const std::string &identity, const std::vector<uint8_t> &mum,
                                  const std::vector<uint8_t> &catalog);
 class HiveEdit;

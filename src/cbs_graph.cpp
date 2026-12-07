@@ -188,6 +188,19 @@ bool rollup_size_metadata(xmlNode *n) {
     auto [p, ec] = std::from_chars(value.data(), value.data() + value.size(), size);
     return ec == std::errc{} && p == value.data() + value.size() && size > 0;
 }
+// A Feature on Demand root's <packageExtended packageSize=/>: the download
+// size Windows Update shows. It carries no servicing state.
+bool feature_size_metadata(xmlNode *n) {
+    if (!is(n, "packageExtended") || !attributes(n, {"packageSize"}))
+        return false;
+    for (auto c = n->children; c; c = c->next)
+        if (!xmlIsBlankNode(c))
+            return false;
+    auto value = attr(n, "packageSize");
+    uint64_t size = 0;
+    auto [p, ec] = std::from_chars(value.data(), value.data() + value.size(), size);
+    return ec == std::errc{} && p == value.data() + value.size() && size > 0;
+}
 // Compare two small declarative CSI subtrees without relying on XML prefix,
 // attribute ordering or indentation. Unknown mixed content is not a proof.
 bool same_declaration(xmlNode *a, xmlNode *b, unsigned depth = 0, bool server_text = false) {
@@ -308,7 +321,12 @@ bool desktop_metadata(xmlNode *n) {
 using Ids = std::set<S>;
 // Sibling parent blocks are alternatives. Within a block, at least one
 // assembly identity and (if present) one nested parent block must match.
-Match nested_group(xmlNode *p, const Versions &inventory, const Versions &planned, unsigned depth) {
+// cbs_revision: an unspecified revisionCompare is GE, as CBS evaluates it
+// ("VersionComp: EQ, BuildComp: EQ, RevisionComp: GE" for a bare <parent
+// integrate="delegate">: OpenSSH-ServerOnly 26100.1 detects Client-Features
+// 26100.1 through the installed 26100.9457).
+Match nested_group(xmlNode *p, const Versions &inventory, const Versions &planned, unsigned depth,
+                   bool cbs_revision = false) {
     need(depth < 16, "excessive nested CBS parent depth");
     if (!attributes(p, {"disposition", "integrate", "distributionCompare", "serviceCompare",
                         "buildCompare", "revisionCompare", "set"}))
@@ -346,7 +364,7 @@ Match nested_group(xmlNode *p, const Versions &inventory, const Versions &planne
             continue;
         if (is(n, "parent")) {
             blocks = true;
-            nested = std::max(nested, nested_group(n, inventory, planned, depth + 1));
+            nested = std::max(nested, nested_group(n, inventory, planned, depth + 1, cbs_revision));
             continue;
         }
         if (!is(n, "assemblyIdentity"))
@@ -374,7 +392,8 @@ Match nested_group(xmlNode *p, const Versions &inventory, const Versions &planne
                 bool accepted = true;
                 for (size_t k = 0; k < 4; ++k)
                     if (v[k] != actual[k]) {
-                        accepted = (cmp[k] == "GE" || (k == 3 && own_neutral)) && actual[k] > v[k];
+                        accepted = (cmp[k] == "GE" || (k == 3 && (own_neutral || (cbs_revision && cmp[3].empty())))) &&
+                                   actual[k] > v[k];
                         break;
                     }
                 if (accepted)
@@ -386,13 +405,14 @@ Match nested_group(xmlNode *p, const Versions &inventory, const Versions &planne
         return Match::other;
     return blocks ? required_together(group, nested) : group;
 }
-Match nested_parents(xmlNode *pkg, const Versions &inventory, const Versions &planned) {
+Match nested_parents(xmlNode *pkg, const Versions &inventory, const Versions &planned,
+                     bool cbs_revision = false) {
     auto all = children(pkg, "parent");
     if (all.empty())
         return Match::installed;
     Match result = Match::absent;
     for (auto p : all)
-        result = std::max(result, nested_group(p, inventory, planned, 0));
+        result = std::max(result, nested_group(p, inventory, planned, 0, cbs_revision));
     return result;
 }
 // Some inbox updates retain an installed package's parent declarations but
@@ -1476,6 +1496,10 @@ Json::Value content_graph(PackageMetadata &meta, const Versions &inventory, cons
     std::vector<S> queue(roots.begin(), roots.end());
     std::map<S, Ids> edges;
     Ids existing, leaves;
+    // Install only: hidden children a newer installed version supersedes (owner
+    // edge only), and children whose parents are all absent (not applicable).
+    std::map<S, Ids> superseded;
+    Ids inapplicable;
     size_t budget = 0;
     while (!queue.empty()) {
         std::vector<S> wave;
@@ -1520,9 +1544,10 @@ Json::Value content_graph(PackageMetadata &meta, const Versions &inventory, cons
                          children(a, "package").size() == 1,
                      "unhandled package assembly actions");
             }
-            if (install && nested_parents(m.pkg, inventory, {}) != Match::installed)
+            if (install && nested_parents(m.pkg, inventory, {}, true) != Match::installed)
                 pending["unproved_install_parent"].insert(name);
             bool leaf = false;
+            const bool feature_root = install && inspect_roots && roots.contains(name);
             for (auto n = m.pkg->children; n; n = n->next) {
                 if (n->type != XML_ELEMENT_NODE)
                     continue;
@@ -1541,6 +1566,16 @@ Json::Value content_graph(PackageMetadata &meta, const Versions &inventory, cons
                     for (auto c = n->children; c; c = c->next)
                         if (c->type == XML_ELEMENT_NODE && !desktop_metadata(c))
                             pending["staged_metadata"].insert(name);
+                    continue;
+                }
+                // A Feature on Demand root (OpenSSH-Server-Package) also names its
+                // capability, display strings and download size. The capability is
+                // indexed when the package is installed; the rest is display data.
+                if (feature_root && (localized_strings(n) || feature_size_metadata(n)))
+                    continue;
+                if (feature_root && is(n, "declareCapability")) {
+                    Ids provided;
+                    capability_declaration(n, nullptr, provided);
                     continue;
                 }
                 // A noAutoMerge marker only keeps the child a distinct planner node
@@ -1583,6 +1618,34 @@ Json::Value content_graph(PackageMetadata &meta, const Versions &inventory, cons
                     auto split = child.rfind('~');
                     auto target = version(child.substr(split + 1));
                     auto f = inventory.find(child.substr(0, split));
+                    // A newer installed version supersedes the child: CBS keeps its
+                    // state and records only the owner edge (DISM /Add-Package of
+                    // the OpenSSH-Server 26100.1 FOD on 26100.9457 left LibreSSL
+                    // and OpenSSH-Common 26100.1 Superseded beside 26100.9168/9444).
+                    if (f != inventory.end() &&
+                        std::any_of(f->second.begin(), f->second.end(), [&](const auto &x) {
+                            return x.first > target && installed_state(x.second);
+                        })) {
+                        if (std::none_of(f->second.begin(), f->second.end(),
+                                         [&](const auto &x) { return x.first == target; }))
+                            pending["unregistered_superseded_dependency"].insert(child);
+                        superseded[name].insert(child);
+                        continue;
+                    }
+                    // A new child whose parents are all absent is not applicable:
+                    // DISM neither stages nor registers it (OpenSSH-ServerOnly-
+                    // AllowGroups needs ServerCore-Server-Common-Features).
+                    if (f == inventory.end() && meta.contains(child + ".mum")) {
+                        auto bytes = meta.read(child + ".mum", 32U << 20);
+                        budget += bytes.size();
+                        need(budget <= 128U << 20, "excessive staged CBS metadata");
+                        Mum c(std::move(bytes));
+                        need(c.identity.str() == child, "staged package identity mismatch");
+                        if (nested_parents(c.pkg, inventory, {}, true) == Match::absent) {
+                            inapplicable.insert(child);
+                            continue;
+                        }
+                    }
                     if (f != inventory.end())
                         for (const auto &[v, state] : f->second) {
                             if (state == 0 || state == 80 || installed_state(state))
@@ -1634,6 +1697,9 @@ Json::Value content_graph(PackageMetadata &meta, const Versions &inventory, cons
             self(self, child, depth + 1);
             row["children"].append(child);
         }
+        if (auto s = superseded.find(key); s != superseded.end())
+            for (const auto &child : s->second)
+                row["superseded"].append(child);
         visiting.erase(key);
         done.insert(key);
         result["packages"].append(std::move(row));
@@ -1644,6 +1710,9 @@ Json::Value content_graph(PackageMetadata &meta, const Versions &inventory, cons
     for (const auto &name : existing)
         result["existing_identities"].append(name);
     result["existing_packages"] = Json::UInt64(existing.size());
+    result["not_applicable"] = Json::Value(Json::arrayValue);
+    for (const auto &name : inapplicable)
+        result["not_applicable"].append(name);
     return result;
 }
 // Over-approximate package families reachable in this locked update. Do
@@ -2510,6 +2579,43 @@ bool verify_cbs_package_metadata(const std::string &identity, const std::vector<
     auto self = attr(mum.pkg, "selfUpdate");
     need(self.empty() || self == "true" || self == "false", "invalid package selfUpdate");
     return self == "true";
+}
+CbsPackageAction package_indexes(const std::vector<uint8_t> &bytes, bool *on_demand, S *identity) {
+    Mum m(bytes);
+    CbsPackageAction action;
+    if (identity) {
+        // As named in servicing\Packages and CBS (OpenSSH-Server-Package~...).
+        auto n = one(xmlDocGetRootElement(m.doc.get()), "assemblyIdentity");
+        auto lang = attr(n, "language");
+        *identity = attr(n, "name") + "~" + attr(n, "publicKeyToken") + "~" + attr(n, "processorArchitecture") +
+                    "~" + (lower(lang) == "neutral" ? S{} : lang) + "~" + attr(n, "version");
+    }
+    auto all = children(m.pkg, "parent");
+    std::map<S, S> spelled; // PackageDetect keys as the parent declarations spell them
+    for (size_t j = 0; j < all.size(); ++j) {
+        need(all.size() <= 256, "excessive parent declarations");
+        for (auto nested : children(all[j], "parent"))
+            all.push_back(nested);
+        parent_index(action, all[j]);
+        for (auto a : children(all[j], "assemblyIdentity")) {
+            auto lang = attr(a, "language");
+            auto name = attr(a, "name") + "~" + attr(a, "publicKeyToken") + "~" + attr(a, "processorArchitecture") +
+                        "~" + (lower(lang) == "neutral" ? S{} : lang);
+            spelled.emplace(id(a).family, name); // the first spelling, as CBS keeps an existing key's
+        }
+    }
+    // DISM's new PackageDetect key for OpenSSH-ServerOnly's delegate parent is
+    // Microsoft-OneCore-OpenSSH-Deploy-Package~31bf3856ad364e35~arm64~~0.0.0.0.
+    std::map<S, uint32_t> detect;
+    for (const auto &[family, mode] : action.detect_packages)
+        detect.emplace(spelled.contains(family) ? spelled.at(family) : family, mode);
+    action.detect_packages = std::move(detect);
+    Ids provided;
+    for (auto n : children(m.pkg, "declareCapability"))
+        capability_declaration(n, &action, provided);
+    if (on_demand)
+        *on_demand = attr(m.pkg, "releaseType") == "OnDemand Pack";
+    return action;
 }
 Json::Value select_package_content(PackageMetadata &metadata, const CbsPackages &packages, const S &name,
                                    bool install, const CbsOwners &owners) {

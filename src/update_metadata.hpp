@@ -61,7 +61,27 @@ class StackContents final : public PackageMetadata {
         return files.size();
     }
 };
+// A complete CBS package cabinet (a UUP Feature on Demand such as
+// OpenSSH-Server-Package~31bf3856ad364e35~arm64~~.cab): update.mum, each
+// package's .mum and .cat, the component manifests, and every file whole under
+// its store name. Held in memory (at most 1 GiB). The catalogs and the owning
+// manifests' digests verify its members, not the cabinet.
+class PackageCabinet final : public PackageMetadata {
+    std::map<std::string, std::vector<uint8_t>> files; // by lowercase name
+    std::map<std::string, std::string> spelled;         // lowercase name to the cabinet's
+
+  public:
+    explicit PackageCabinet(int fd);
+    std::string exact_manifest(const std::string &prefix) const override;
+    bool contains(const std::string &name) const override;
+    std::vector<uint8_t> read(const std::string &name, size_t limit) const override;
+    std::vector<std::string> names(const std::string &suffix) const override;
+    // The package update.mum declares, by its <identity>.mum twin in the cabinet.
+    std::string root_package() const;
+};
 std::vector<uint8_t> manifest_dictionary(int fd, UpdateRange deployment);
+// The DCM manifest dictionary of a servicing stack's wcp.dll.
+std::vector<uint8_t> wcp_manifest_dictionary(std::span<const uint8_t> wcp_dll);
 std::vector<uint8_t> decode_manifest(std::span<const uint8_t> dictionary,
                                      std::span<const uint8_t> member);
 size_t verify_stack(int fd, UpdateRange range, const std::string &expected_sha256);

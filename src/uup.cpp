@@ -1247,22 +1247,31 @@ J apply_component(const std::vector<S> &a, UupProgress progress) {
             std::string_view(reinterpret_cast<const char *>(bytes.data()), bytes.size()));
     return result;
 }
+// The packages an install reads: an MSU (metadata WIM, PSF express payload,
+// the dictionary of its servicing stack), or a complete package cabinet whose
+// files are whole and whose manifests use the image's own dictionary.
 struct LcuSource {
-    int fd;
-    MsuParts parts;
+    int fd = -1;
+    MsuParts parts{};
     std::vector<uint8_t> dictionary;
-    ExpressPayload express;
-    UpdateMetadata metadata;
+    ExpressPayload express{};
+    std::unique_ptr<PackageMetadata> owned;
+    PackageMetadata &metadata;
+    const PackageCabinet *cabinet = nullptr;
     std::optional<std::map<S, PatchRange>> index;
     void index_payloads() {
         if (!index) {
-            index = find_patch_ranges(express, {}, true);
+            index = cabinet ? std::map<S, PatchRange>{} : find_patch_ranges(express, {}, true);
             S{}.swap(express.index);
         }
     }
     explicit LcuSource(int f)
         : fd(f), parts(locate_msu(f)), dictionary(manifest_dictionary(f, parts.deployment)),
-          express(open_express_payload(f)), metadata(f, parts.metadata) {}
+          express(open_express_payload(f)), owned(std::make_unique<UpdateMetadata>(f, parts.metadata)),
+          metadata(*owned) {}
+    LcuSource(std::unique_ptr<PackageCabinet> cab, std::vector<uint8_t> dict)
+        : dictionary(std::move(dict)), owned(std::move(cab)), metadata(*owned),
+          cabinet(static_cast<const PackageCabinet *>(owned.get())) {}
 };
 struct RestoredLcuFile {
     unsigned kind;
@@ -1272,6 +1281,20 @@ using BasisReader = std::function<std::vector<uint8_t>(const S &, std::span<cons
 RestoredLcuFile restore_lcu_file(LcuSource &source, const BasisReader &basis,
                                  const std::map<S, PatchRange> &ranges, const S &component,
                                  const S &name, const ComponentFile &file) {
+    if (source.cabinet) {
+        // A complete package cabinet holds each file whole under its store name.
+        std::vector<uint8_t> data;
+        try {
+            data = source.cabinet->read(component + "/" + name, size_t(1) << 30);
+        } catch (const std::exception &e) {
+            throw std::runtime_error("restore " + component + "/" + name + ": " + e.what());
+        }
+        Sha sha;
+        sha.add(data.data(), data.size());
+        require(sha.finish() == hex(file.digest.data(), file.digest.size()),
+                "file does not match owning CBS manifest: " + name);
+        return {0, std::move(data), {}};
+    }
     S label;
     unsigned kind = 0;
     for (auto variant : {"/", "/n/", "/f/"}) {
@@ -1400,7 +1423,7 @@ class RestorePipeline {
 };
 J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S, S> &prior,
              UupProgress progress, CbsIntent intent, const S &native,
-             const CbsPackageAction *action = nullptr) {
+             const CbsPackageAction *action = nullptr, bool feature = false) {
     const auto &dict = source.dictionary;
     auto payload = resolve_payload(source.metadata, dict, owner, false,
                                    action ? &action->component_updates : nullptr);
@@ -1422,6 +1445,8 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
     }
     const auto &package = source.express;
     RegistryTransaction registry(trial);
+    if (feature)
+        registry.register_feature_install();
     std::set<S> active;
     std::map<S, std::map<S, bool>> nested_driver_files;
     std::set<S> labels;
@@ -1586,7 +1611,7 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
         trial.metadata("/Windows/WinSxS/Manifests", c.identity + ".manifest", c.stored_manifest);
     }
     std::map<S, PatchRange> local;
-    if (!source.index && !labels.empty())
+    if (!source.index && !source.cabinet && !labels.empty())
         local = find_patch_ranges(package, labels);
     const auto &ranges = source.index ? *source.index : local;
     J out;
@@ -1872,8 +1897,11 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
     out["servicing_applied"] = false;
     return out;
 }
+// feature: DISM /Add-Package of a Feature on Demand (image add-package). Each
+// installed package also gets its PackageDetect and CapabilityIndex entries, and
+// a child a newer installed version supersedes keeps its state with an owner edge.
 J apply_package(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S, S> &prior,
-                UupProgress progress, CbsIntent intent) {
+                UupProgress progress, CbsIntent intent, bool feature = false) {
     CbsPackages inventory;
     CbsOwners owners;
     auto id = read_cbs_identity([&](const S &p) { return trial.read(p, 256U << 20); }, "", &inventory,
@@ -1901,28 +1929,55 @@ J apply_package(LcuSource &source, const S &owner, ServicingDisk &trial, std::ma
     for (const auto &step : plan["packages"]) {
         auto name = step["package"].asString();
         check_target(name);
+        require(feature || !step.isMember("superseded"),
+                "CBS dependency is superseded by a newer installed version: " + name);
         if (step["kind"] == "payload") {
-            auto leaf = apply_leaf(source, name, trial, prior, progress, intent, native);
+            auto leaf = apply_leaf(source, name, trial, prior, progress, intent, native, nullptr, feature);
             auto state = leaf["registry"]["package_state"].asUInt();
             require(!install || state == 112 || state == 128,
                     "CBS required payload did not reach Installed: " + name);
+            if (feature && install) {
+                RegistryTransaction indexes(trial);
+                S identity;
+                auto action = package_indexes(source.metadata.read(name + ".mum", 32U << 20), nullptr, &identity);
+                if (lowercase(identity) != lowercase(name))
+                    throw std::runtime_error("package MUM identity mismatch");
+                indexes.register_package_indexes(identity, action);
+                leaf["indexes"] = indexes.commit();
+            }
             results.append(std::move(leaf));
         } else {
             auto mum = source.metadata.read(name + ".mum", 32U << 20);
             auto cat = source.metadata.read(name + ".cat", 64U << 20);
-            auto self = verify_cbs_package_metadata(name, mum, cat);
-            trial.metadata("/Windows/servicing/Packages", name + ".mum", mum);
-            trial.package_catalog(name, cat);
+            // A Feature on Demand container is new to the image: it takes the
+            // name its MUM spells, as DISM writes it (OpenSSH-Server-Package~...).
+            S id = name;
+            if (feature) {
+                (void)package_indexes(mum, nullptr, &id);
+                if (lowercase(id) != lowercase(name))
+                    throw std::runtime_error("package MUM identity mismatch");
+            }
+            auto self = verify_cbs_package_metadata(id, mum, cat);
+            trial.metadata("/Windows/servicing/Packages", id + ".mum", mum);
+            trial.package_catalog(id, cat);
             std::vector<S> children;
             for (const auto &child : step["children"])
                 children.push_back(child.asString());
             RegistryTransaction registry(trial);
-            if (install)
+            if (feature && install) {
+                std::vector<S> superseded;
+                for (const auto &child : step["superseded"])
+                    superseded.push_back(child.asString());
+                bool on_demand = false;
+                auto indexes = package_indexes(mum, &on_demand);
+                registry.register_feature_container(id, self, children, superseded, indexes, name == lowercase(owner),
+                                                    on_demand && name == lowercase(owner));
+            } else if (install)
                 registry.register_installed_container(name, self, children);
             else
                 registry.register_staged_container(name, self, children, false);
             J result;
-            result["package"] = name;
+            result["package"] = id;
             result["registry"] = registry.commit();
             result["scope"] = install ? "cbs_container_install" : "cbs_container_staging";
             result["package_state_committed"] = true;
@@ -1938,6 +1993,8 @@ J apply_package(LcuSource &source, const S &owner, ServicingDisk &trial, std::ma
     result["scope"] = install ? "cbs_installed_package_closure" : "cbs_staged_package_closure";
     result["package_state_committed"] = true;
     result["existing_dependencies"] = plan["existing_packages"];
+    if (feature)
+        result["not_applicable"] = plan["not_applicable"];
     result["packages"] = std::move(results);
     result["servicing_applied"] = false;
     return result;
@@ -3612,6 +3669,75 @@ J image_set_unattend(const std::vector<S> &a) {
     }
     return out;
 }
+// The DCM manifest dictionary of the image's own servicing stack: wcp.dll of
+// the WCP version that last accessed the component store, as SOFTWARE's
+// Component Based Servicing\Version registers it.
+std::vector<uint8_t> installed_manifest_dictionary(ServicingDisk &disk) {
+    auto ascii = [](const std::optional<HiveValue> &v) {
+        S s;
+        if (v && (v->type == 1 || v->type == 2))
+            for (size_t i = 0; i + 1 < v->bytes.size() && (v->bytes[i] || v->bytes[i + 1]); i += 2)
+                s += v->bytes[i + 1] || v->bytes[i] > 0x7e ? '?' : char(v->bytes[i]);
+        return s;
+    };
+    HiveEdit components(disk.hive("COMPONENTS"));
+    auto version = ascii(components.read("ServicingStackVersions", "LastWCPVersionToAccessStore"));
+    version = version.substr(0, version.find(' '));
+    require(!version.empty() && version.size() <= 32 && version.find_first_not_of("0123456789.") == S::npos,
+            "image has no valid WCP store version");
+    HiveEdit software(disk.hive("SOFTWARE"));
+    auto location = lowercase(ascii(
+        software.read("Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\Version", version)));
+    const S prefix = "%systemroot%\\winsxs\\";
+    require(location.starts_with(prefix), "servicing stack " + version + " is not registered");
+    auto stack = location.substr(prefix.size());
+    require(stack.find("_microsoft-windows-servicingstack_31bf3856ad364e35_" + version + "_") != S::npos &&
+                stack.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789.-_") == S::npos,
+            "unexpected servicing stack location: " + stack);
+    return wcp_manifest_dictionary(disk.read("/Windows/WinSxS/" + stack + "/wcp.dll", 32U << 20));
+}
+// DISM /Add-Package /PackagePath:CAB for a complete CBS package cabinet (a UUP
+// Feature on Demand such as OpenSSH-Server-Package~31bf3856ad364e35~arm64~~.cab):
+// the package update.mum declares is installed with the closure the cabinet
+// carries, by the engine that installs cumulative updates (component store,
+// projection, CSI registry, services, firewall rules, catalogs). It is first
+// installed on private changed sectors over the read-only disk, and written
+// only if that completed.
+J image_add_package(const std::vector<S> &a) {
+    require(a.size() == 3, "usage: wintool image add-package DISK CAB");
+    Fd cab(open(a[2].c_str(), O_RDONLY | O_CLOEXEC));
+    require(cab.n >= 0, "cannot open " + a[2]);
+    S root;
+    auto install = [&](ServicingDisk &disk) {
+        auto contents = std::make_unique<PackageCabinet>(cab.n);
+        root = contents->root_package();
+        LcuSource source(std::move(contents), installed_manifest_dictionary(disk));
+        std::map<S, S> prior;
+        auto r = apply_package(source, root, disk, prior, [](const char *, uint64_t, uint64_t) {},
+                               CbsIntent::install, true);
+        disk.flush_catalogs();
+        return r;
+    };
+    uint64_t trial_bytes = 0;
+    {
+        Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+        require(disk.n >= 0, "cannot open " + a[1]);
+        ServicingDisk trial(disk.n);
+        (void)install(trial);
+        trial_bytes = trial.changed_bytes();
+    }
+    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    auto raw = open_writable_disk(disk.n);
+    const auto layout = read_layout(*raw);
+    ServicingDisk image(layout);
+    J out;
+    out["package"] = root;
+    out["result"] = install(image);
+    raw->sync();
+    out["trial_changed_bytes"] = Json::UInt64(trial_bytes);
+    return out;
+}
 // `reg add KEY /v NAME /t TYPE /d DATA /f` on an offline image: HKLM\SOFTWARE or
 // HKLM\SYSTEM (CurrentControlSet is Select\Current's control set). A missing
 // key is created with its parent's security. REG_MULTI_SZ items are separated
@@ -4035,6 +4161,7 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"export-driver", image_export_driver},
         {"set-unattend", image_set_unattend},
         {"reset-specialize", image_reset_specialize},
+        {"add-package", image_add_package},
         {"set-registry", image_set_registry},
         {"add-certificate", image_add_certificate},
         {"stage-driver", image_stage_driver}};

@@ -78,6 +78,10 @@ std::vector<uint8_t> manifest_dictionary(int fd, UpdateRange r) {
     Cabinet c(cab);
     return dictionary(c.member("wcp.dll", 32U << 20));
 }
+std::vector<uint8_t> wcp_manifest_dictionary(std::span<const uint8_t> wcp) {
+    need(!wcp.empty() && wcp.size() <= 32U << 20, "missing or oversized wcp.dll");
+    return dictionary(wcp);
+}
 std::vector<uint8_t> decode_manifest(View dictionary, View member) {
     need(member.size() > 16 && !memcmp(member.data(), "DCM\1PA30", 8), "unsupported DCM manifest");
     psfx::detail::Bits b(member.subspan(16));

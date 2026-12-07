@@ -7236,8 +7236,10 @@ CbsPayload resolve_payload(const PackageMetadata &meta, std::span<const uint8_t>
             lower(attr(u, "publicKeyToken")) == "31bf3856ad364e35" &&
             lower(attr(u, "processorArchitecture")) == lower(attr(id, "processorArchitecture")))
             continue;
-        if (selection && (is(u, asm3, "parent") || is(u, asm3, "customInformation") ||
-                          is(u, asm3, "declareCapability")))
+        // The planner has already matched parents and accepted only display
+        // metadata (content_graph); they hold no file work (OpenSSH-ServerOnly).
+        if (is(u, asm3, "parent") || is(u, asm3, "customInformation") ||
+            (selection && is(u, asm3, "declareCapability")))
             continue;
         need(is(u, asm3, "update"), "package requires non-file CBS processing");
         const auto up = attr(u, "name");

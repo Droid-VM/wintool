@@ -197,6 +197,10 @@ struct RegistryTransaction::Impl {
     // Components whose unsupported declarations equal their installed
     // predecessor's and are kept as they are (com-dtc-runtime 7920).
     std::set<S> retained_actions;
+    // image add-package (DISM /Add-Package of a Feature on Demand): a new
+    // component registers the firewall rules it declares, and a new deployment
+    // gets the p! mark and the CF flags of the Microsoft-serviced store.
+    bool feature = false;
     std::optional<CsiPaths> layout;
     std::map<S, S> previous_winners;
     std::map<S, std::vector<S>> pnp_resource_claims;
@@ -1438,7 +1442,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                                  [](const auto &x) { return x.first == "memberships" || x.first == "registryKeys"; }) ||
             c.os_loader_group || c.language_pack || !c.resource_aliases.empty() ||
             c.mui_cache || !c.classic_counter_inis.empty() || !c.retained_counter_inis.empty() ||
-            !c.profile_actions.empty() || !c.retained_profile_keys.empty() || !c.firewall.rules.empty() ||
+            !c.profile_actions.empty() || !c.retained_profile_keys.empty() ||
+            (!c.firewall.rules.empty() && !impl->feature) ||
             !c.firewall.authenticated_execute_url.empty() || deferred || c.self_category)
             return false;
         const auto &inventory = impl->state("COMPONENTS").edit;
@@ -1454,6 +1459,14 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         auto &software = impl->state("SOFTWARE").edit;
         for (const auto &t : c.tasks)
             (void)write_task_registration(software, t);
+        // image add-package: the service's own rules (OpenSSH-Server-In-TCP for sshd).
+        if (!c.firewall.rules.empty()) {
+            impl->select_control();
+            char cs[20];
+            snprintf(cs, sizeof cs, "ControlSet%03u", impl->control);
+            register_declared_firewall_rules(impl->state("SYSTEM").edit, cs, c.firewall);
+            verify_firewall_registration(impl->state("SYSTEM").edit, cs, c.firewall);
+        }
     }
     if (new_tasks_only && install) {
         auto &software = impl->state("SOFTWARE").edit;
@@ -1495,6 +1508,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 impl->select_control();
                 char cs[20];
                 snprintf(cs, sizeof cs, "ControlSet%03u", impl->control);
+                if (impl->feature)
+                    register_declared_firewall_rules(impl->state("SYSTEM").edit, cs, c.firewall);
                 verify_firewall_registration(impl->state("SYSTEM").edit, cs, c.firewall);
                 return true;
             }();
@@ -2870,6 +2885,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
     }
     if (!c.inherited_policies.empty()) {
         auto id = c.assembly;
+        bool fresh = false;
         auto known = impl->previous_winners.find(c.identity);
         if (known != impl->previous_winners.end())
             id.version = known->second;
@@ -2883,13 +2899,22 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             need(ver.has_value(), "policy declaration has no registered predecessor");
             id.version = ascii_sz(ver);
             need(sw.read(root, id.version) == HiveValue{3, {1}}, "unregistered policy winner");
+            // A component new to this image (OpenSSH-Server-Components by image
+            // add-package): this transaction selected it, so it has no predecessor
+            // declaration; each override is new and writes nothing.
+            fresh = id.version == c.assembly.version &&
+                    !impl->state("COMPONENTS").edit.has_key("DerivedData\\Components\\" + id.store_name());
         }
-        const auto stem = id.store_name();
-        verify_registered_components(impl->state("COMPONENTS").edit, [&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
-                                     dictionary);
-        auto manifest = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
-        if (manifest.size() >= 4 && !memcmp(manifest.data(), "DCM\1", 4))
-            manifest = decode_manifest(dictionary, manifest);
+        std::vector<uint8_t> manifest;
+        if (!fresh) {
+            const auto stem = id.store_name();
+            verify_registered_components(
+                impl->state("COMPONENTS").edit, [&](const S &p) { return impl->disk.read(p, 256U << 20); },
+                {stem}, dictionary);
+            manifest = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
+            if (manifest.size() >= 4 && !memcmp(manifest.data(), "DCM\1", 4))
+                manifest = decode_manifest(dictionary, manifest);
+        }
         for (const auto &policy : c.inherited_policies) {
             // A new override (UpdateOrchestratorCore-RegKeys 7019: Start) writes
             // nothing; one the predecessor declared with another type is a change.
@@ -2897,9 +2922,11 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             for (const char *type : {"REG_DWORD", "REG_QWORD", "REG_SZ", "REG_EXPAND_SZ", "REG_MULTI_SZ", "REG_BINARY"}) {
                 auto other = policy;
                 other.type = type;
-                declared_otherwise = declared_otherwise || (other.type != policy.type && manifest_declares_override(manifest, other));
+                declared_otherwise =
+                    declared_otherwise ||
+                    (!fresh && other.type != policy.type && manifest_declares_override(manifest, other));
             }
-            need(manifest_declares_override(manifest, policy) || !declared_otherwise,
+            need(fresh || manifest_declares_override(manifest, policy) || !declared_otherwise,
                  "new or changed installer override declaration");
             if (folded(policy.key).starts_with("hkey_local_machine\\system\\currentcontrolset"))
                 impl->select_control();
@@ -6047,8 +6074,12 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
     auto &edit = impl->state("COMPONENTS").edit;
     const S components = "DerivedData\\Components", deployments = "CanonicalData\\Deployments",
             catalogs = "CanonicalData\\Catalogs";
-    need(edit.has_key(components) && edit.has_key(deployments) && edit.has_key(catalogs),
-         "missing canonical CSI indexes");
+    // A 28000 (26H1) store keeps no component catalogs: no WinSxS\Catalogs, no
+    // CanonicalData\Catalogs, no CatalogThumbprint on a deployment and no CT in
+    // its versioned index entry; the package catalog in servicing\Packages signs
+    // the deployment. The Microsoft-serviced 28000.2269 store, all 3429 deployments.
+    const bool catalogless = !edit.has_key(catalogs);
+    need(edit.has_key(components) && edit.has_key(deployments), "missing canonical CSI indexes");
     // Identify the reference representation on the target, using a real
     // component -> deployment -> catalog path with an intact catalog file.
     std::optional<HiveValue> forward, reverse;
@@ -6064,18 +6095,20 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
             if (!edit.has_key(owner))
                 continue;
             auto f = edit.read(key, name), t = edit.read(owner, "CatalogThumbprint");
-            if (!f || !marker(*f) || !t)
+            if (!f || !marker(*f) || bool(t) == catalogless)
                 continue;
-            auto thumb = ascii_sz(t);
-            if (thumb.size() != 64 || thumb.find_first_not_of("0123456789abcdef") != thumb.npos)
-                continue;
-            auto r = edit.read(catalogs + "\\" + thumb, name);
-            if (!r || !marker(*r))
-                continue;
-            if (sha256(impl->disk.catalog(thumb)) != thumb)
-                throw std::runtime_error("catalog file differs from registered thumbprint");
+            if (!catalogless) {
+                auto thumb = ascii_sz(t);
+                if (thumb.size() != 64 || thumb.find_first_not_of("0123456789abcdef") != thumb.npos)
+                    continue;
+                auto r = edit.read(catalogs + "\\" + thumb, name);
+                if (!r || !marker(*r))
+                    continue;
+                if (sha256(impl->disk.catalog(thumb)) != thumb)
+                    throw std::runtime_error("catalog file differs from registered thumbprint");
+                reverse = *r;
+            }
             forward = *f;
-            reverse = *r;
             for (auto &k : edit.values(owner)) {
                 if (!k.starts_with("s!CBS_"))
                     continue;
@@ -6121,14 +6154,15 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
                 break;
         }
     }
-    need(forward && reverse, "unsupported CSI reference/catalog representation");
+    need(forward && (reverse || catalogless), "unsupported CSI reference/catalog representation");
     need(separator.has_value(),
          "no MUM-confirmed CBS installer source-reference schema in target store");
     const auto thumb = sha256(payload.catalog);
     std::map<S, const CbsComponent *> bundled;
     for (const auto &c : payload.components)
         bundled.emplace(c.identity, &c);
-    if (std::any_of(payload.deployment_roots.begin(), payload.deployment_roots.end(),
+    if (!catalogless &&
+        std::any_of(payload.deployment_roots.begin(), payload.deployment_roots.end(),
                     [&](const auto &r) { return bundled.contains(r.identity); }))
         impl->disk.catalog_link(payload.package_identity, thumb);
     for (const auto &[root, update, live, declared] : payload.deployment_roots) {
@@ -6140,7 +6174,41 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
         auto text = id.app_id();
         auto registered = edit.read(key, "CatalogThumbprint");
         const bool shared = entry != bundled.end() && registered && ascii_sz(registered) != thumb;
-        if (entry == bundled.end() || shared) {
+        if (catalogless) {
+            need(!registered, "catalog thumbprint in a catalogless CSI store");
+            if (entry == bundled.end()) {
+                auto present = external.find(root);
+                need(present != external.end() && declared.store_name() == root &&
+                         edit.read(key, "appid") == HiveValue{3, {text.begin(), text.end()}} &&
+                         edit.read(components + "\\" + present->second, binding) == forward,
+                     "referenced deployment identity does not match the existing store");
+                bool witnessed = false;
+                unsigned checked = 0;
+                for (auto &source : edit.values(key)) {
+                    if (!source.starts_with("s!CBS_"))
+                        continue;
+                    auto data = edit.read(key, source);
+                    auto mark = data ? CbsSourceMark::parse(source, *data) : std::nullopt;
+                    if (!mark || ++checked > 256)
+                        continue;
+                    try {
+                        auto mum = impl->disk.package_mum(mark->package);
+                        if (!mum_names_deployment(mum, mark->package, mark->update, owner))
+                            continue;
+                        auto cat = impl->disk.read("/Windows/servicing/Packages/" + mark->package + ".cat",
+                                                   64U << 20);
+                        (void)verify_cbs_package_metadata(mark->package, mum, cat);
+                        witnessed = true;
+                        break;
+                    } catch (const std::runtime_error &) {
+                        continue;
+                    }
+                }
+                if (!witnessed)
+                    throw std::runtime_error("no catalog-backed prior source for external deployment " + owner);
+            } else
+                immutable(edit, key, "appid", {3, {text.begin(), text.end()}});
+        } else if (entry == bundled.end() || shared) {
             // The MUM can reference a deployment already supplied by Windows.
             // A bundled, identical driver can also have multiple catalog
             // owners. Verify the original binding before extending it.
@@ -6323,6 +6391,13 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
         }
         CbsSourceMark mark{payload.package_identity, update, *separator};
         immutable(edit, key, mark.key(), mark.data());
+        if (impl->feature) {
+            // Every s! mark of the Microsoft-serviced 28000.2269 store (4503) and
+            // of DISM's 26100 OpenSSH-Server deployment has an identical p! mark.
+            auto paired = mark.key();
+            paired[0] = 'p';
+            immutable(edit, key, paired, mark.data());
+        }
         ++impl->source_marks;
         if (install && live) {
             auto installed = mark.key();
@@ -6364,6 +6439,14 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
             }
             need(edit.has_key(components + "\\" + target), "missing CSI content record");
             immutable(edit, components + "\\" + target, binding, *forward);
+            if (impl->feature && dep == root) {
+                // A deployment's own component carries CF 0xc (0x4c for a driver)
+                // in the Microsoft-serviced store; DISM wrote 0xc for 26100's
+                // OpenSSH-ServerOnly-Deployment.
+                need(here != bundled.end() && here->second->driver_inf.empty(),
+                     "Feature on Demand deployment is not a bundled non-driver component");
+                immutable(edit, components + "\\" + target, "CF", reg_dword(0xc));
+            }
             ++impl->ownership_edges;
         }
     }
@@ -6495,6 +6578,12 @@ void RegistryTransaction::register_selected_package(const S &name, bool self_upd
         if (edge.relation == 4)
             edit.set(pk + child, "Visibility", reg_dword(1));
     }
+    register_package_indexes(name, action);
+}
+void RegistryTransaction::register_package_indexes(const S &name, const CbsPackageAction &action) {
+    auto &edit = impl->state("SOFTWARE").edit;
+    const S root = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\";
+    const S pk = root + "Packages\\";
     // These are discovery indexes, not the actual enabled/disabled state.
     for (const auto &[parent, mode] : action.detect_packages)
         immutable(edit, root + "PackageDetect\\" + parent + "~0.0.0.0", name, reg_dword(mode));
@@ -6506,6 +6595,32 @@ void RegistryTransaction::register_selected_package(const S &name, bool self_upd
         immutable(edit, root + "CapabilityIndex\\" + cap, name, reg_string(identity));
     for (const auto &[cap, identity] : action.capability_dependencies)
         immutable(edit, root + "CapabilityIndex\\" + cap + "\\Dependencies", name, reg_string(identity));
+}
+void RegistryTransaction::register_feature_install() {
+    impl->feature = true;
+}
+void RegistryTransaction::register_feature_container(const S &id, bool self_update,
+                                                     const std::vector<S> &children,
+                                                     const std::vector<S> &superseded,
+                                                     const CbsPackageAction &indexes, bool top_level,
+                                                     bool baseline) {
+    auto &edit = impl->state("SOFTWARE").edit;
+    const S packages = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\Packages\\";
+    const bool fresh = !edit.has_key(packages + id);
+    for (const auto &child : superseded) {
+        need(child != id && child.find_first_of("/\\:") == child.npos, "invalid CBS child identity");
+        auto state = number(edit.read(packages + child, "CurrentState"));
+        if (state != 64 && state != 80)
+            throw std::runtime_error("superseded CBS dependency is neither Staged nor Superseded: " + child);
+        auto mark = edit.read(packages + child + "\\Owners", id);
+        need(!mark || mark == reg_dword(0x30070), "conflicting owner on superseded package");
+    }
+    register_installed_container(id, self_update, children, 3, top_level);
+    if (fresh && baseline)
+        edit.set(packages + id, "Baseline", reg_dword(1));
+    for (const auto &child : superseded)
+        edit.set(packages + child + "\\Owners", id, reg_dword(0x30070));
+    register_package_indexes(id, indexes);
 }
 uint32_t RegistryTransaction::record_package_state(const S &id, bool self_update, uint32_t desired,
                                                    bool visible) {

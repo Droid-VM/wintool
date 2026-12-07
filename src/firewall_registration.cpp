@@ -175,9 +175,22 @@ bool read_firewall_rule(xmlNode *n, FirewallRegistration &out) {
         }
         return true;
     };
-    if (binary != "System" &&
-        !(module.starts_with(sys) && module.ends_with(".exe") && identifier(module.substr(sys.size()))) &&
-        !program_files(module))
+    // A System32 binary may sit in a subdirectory (OpenSSH-Server: %SystemRoot%\system32\OpenSSH\sshd.exe).
+    auto system32 = [&](const S &m) {
+        if (!m.starts_with(sys) || !m.ends_with(".exe"))
+            return false;
+        auto rest = m.substr(sys.size());
+        unsigned depth = 0;
+        for (size_t p = 0; p <= rest.size();) {
+            auto q = std::min(rest.find('\\', p), rest.size());
+            auto seg = rest.substr(p, q - p);
+            if (!identifier(seg) || seg == "." || seg == ".." || ++depth > 4)
+                return false;
+            p = q + 1;
+        }
+        return true;
+    };
+    if (binary != "System" && !system32(module) && !program_files(module))
         return false;
     add("App", binary);
     if (fields.contains("svc")) {
@@ -263,6 +276,26 @@ void verify_firewall_registration(const HiveEdit &sys, const S &control, const F
                      r.authenticated_execute_url) != expected)
             throw std::runtime_error("installed HTTP URL reservation differs from signed grant: " +
                                      r.authenticated_execute_url);
+    }
+}
+void register_declared_firewall_rules(HiveEdit &sys, const S &control, const FirewallRegistration &r) {
+    if (!r.authenticated_execute_url.empty())
+        throw std::runtime_error("new HTTP URL reservation: " + r.authenticated_execute_url);
+    if (r.rules.size() > 64)
+        throw std::runtime_error("excessive firewall rules in one component");
+    const S policy = control + "\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\FirewallRules";
+    const S defaults = control + "\\Services\\SharedAccess\\Defaults\\FirewallPolicy\\FirewallRules";
+    for (const auto &[id, encoded] : r.rules) {
+        const auto &name = r.names.at(id);
+        for (const auto &key : {policy, defaults}) {
+            if (!sys.has_key(key))
+                throw std::runtime_error("image has no firewall policy: " + key);
+            auto old = sys.read(key, name);
+            if (old && *old != reg_string(encoded))
+                throw std::runtime_error("firewall rule already registered differently: " + id);
+            if (!old)
+                sys.set(key, name, reg_string(encoded));
+        }
     }
 }
 void update_disabled_firewall_rules(HiveEdit &sys, const S &control, const FirewallRegistration &prior,

@@ -31,6 +31,19 @@ class RegistryTransaction {
                                       bool visible = false);
     void register_selected_package(const std::string &name, bool self_update,
                                    const CbsPackageAction &action, const CbsPayload *payload);
+    // DISM /Add-Package of a Feature on Demand: a new component registers the
+    // firewall rules it declares (otherwise only rules already registered), and a
+    // new deployment gets the p! mark and CF flags of the Microsoft-serviced store.
+    void register_feature_install();
+    // PackageDetect, UpdateDetect and CapabilityIndex entries for an installed package.
+    void register_package_indexes(const std::string &name, const CbsPackageAction &action);
+    // A Feature on Demand container installed by /Add-Package: installed children,
+    // superseded children (owner edge only) and its own indexes. A top-level
+    // Feature on Demand is Visible and recorded as a Baseline package.
+    void register_feature_container(const std::string &identity, bool self_update,
+                                    const std::vector<std::string> &children,
+                                    const std::vector<std::string> &superseded,
+                                    const CbsPackageAction &indexes, bool top_level, bool baseline);
     void register_installed_leaf(const CbsPayload &payload);
     void register_staged_package(const CbsPayload &payload);
     void require_driver_upgrade(const CbsComponent &driver);
