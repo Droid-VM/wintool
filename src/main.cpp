@@ -45,6 +45,8 @@
 #include <memory>
 #include <poll.h>
 #include <sys/resource.h>
+#include <sys/ioctl.h>
+#include <linux/fs.h>
 #include <fstream>
 #include <iostream>
 #include <optional>
@@ -465,6 +467,9 @@ struct Options {
     std::string src, out, format = "qcow2";
     unsigned index = 1, mib = 40960, sector = 512;
     bool boot = true;
+    // --output is a block device: it is repartitioned whole, and its size and
+    // sector size are the disk's (--size-mib and --sector-size must agree).
+    bool overwrite_device = false, mib_given = false, sector_given = false, format_given = false;
 };
 static Options options(int argc, char **argv, int start) {
     if (start >= argc)
@@ -477,19 +482,23 @@ static Options options(int argc, char **argv, int start) {
             o.boot = false;
             continue;
         }
+        if (k == "--overwrite-device") {
+            o.overwrite_device = true;
+            continue;
+        }
         if (i + 1 >= argc)
             throw std::runtime_error("option needs value: " + k);
         std::string v = argv[++i];
         if (k == "--output")
             o.out = v;
         else if (k == "--format")
-            o.format = v;
+            o.format = v, o.format_given = true;
         else if (k == "--index")
             o.index = number(v);
         else if (k == "--size-mib")
-            o.mib = number(v);
+            o.mib = number(v), o.mib_given = true;
         else if (k == "--sector-size")
-            o.sector = number(v);
+            o.sector = number(v), o.sector_given = true;
         else
             throw std::runtime_error("unknown option " + k);
     }
@@ -2036,10 +2045,25 @@ static void verify_geometry(const Layout &l) {
 }
 struct Output {
     int fd = -1, dir = -1;
+    bool device = false; // a block device written in place, not a new file
     std::string name;
-    explicit Output(const std::string &path) {
+    Output(const std::string &path, bool overwrite_device) {
         if (path.empty())
             throw std::runtime_error("--output required");
+        struct stat dev{};
+        if (stat(path.c_str(), &dev) == 0 && S_ISBLK(dev.st_mode)) {
+            if (!overwrite_device)
+                throw std::runtime_error("output is a block device: add --overwrite-device to repartition all of it");
+            // create_device_disk() claims it exclusively.
+            fd = open(path.c_str(), O_RDWR | O_CLOEXEC);
+            if (fd < 0)
+                throw std::system_error(errno, std::generic_category(), "open output device");
+            device = true;
+            name = path;
+            return;
+        }
+        if (overwrite_device)
+            throw std::runtime_error("--overwrite-device needs a block device as --output");
         fs::path f(path);
         name = f.filename();
         if (name.empty() || name == "." || name == "..")
@@ -2062,8 +2086,16 @@ struct Output {
                                     "target filesystem must support unnamed temporary inodes");
         }
     }
+    // Gives up the exclusive claim on an output device, so it can be verified by name.
+    void release() {
+        if (fd >= 0)
+            close(fd);
+        fd = -1;
+    }
     void publish() {
         checked();
+        if (device)
+            return; // written in place and synced before verification
         auto src = "/proc/self/fd/" + std::to_string(fd);
         if (linkat(AT_FDCWD, src.c_str(), dir, name.c_str(), AT_SYMLINK_FOLLOW) < 0)
             throw std::system_error(errno, std::generic_category(), "publish without overwrite");
@@ -2094,18 +2126,31 @@ static Json::Value build_disk(Wim &w, const Options &o, Json::Value origin = Jso
     auto before = host_write_bytes();
     preflight(w, o.index, o.boot);
     checked();
-    Output dst(o.out);
+    Output dst(o.out, o.overwrite_device);
     CatalogBindings catalog_bindings;
     std::set<std::string> efi_transports;
+    uint64_t disk_bytes = 0;
     {
-        auto disk = create_disk(dst.fd, uint64_t(o.mib) << 20, o.format);
+        auto disk = dst.device ? create_device_disk(dst.fd) : create_disk(dst.fd, uint64_t(o.mib) << 20, o.format);
+        disk_bytes = disk->size;
+        if (dst.device) {
+            if (o.format_given && o.format != "raw")
+                throw std::runtime_error("a block device output is written raw (--format raw)");
+            if (o.mib_given && uint64_t(o.mib) << 20 != disk->size)
+                throw std::runtime_error("--size-mib differs from the device size (" + std::to_string(disk->size) +
+                                         " bytes); leave it out");
+            if (o.sector_given && o.sector != disk->logical_sector)
+                throw std::runtime_error("--sector-size differs from the device's logical sector size (" +
+                                         std::to_string(disk->logical_sector) + "); leave it out");
+        }
+        const uint32_t sector = dst.device ? disk->logical_sector : o.sector;
         // Every NTFS operation remounts the volume and its unmount syncs the disk:
         // a fsync per file operation dominated a serviced build (most of 85 min on
         // btrfs). The O_TMPFILE output is discarded on any failure, so sync for
         // durability once, before verification and publishing.
         disk->deferred_durability = true;
         phase("partition");
-        auto layout = partition_disk(*disk, o.sector);
+        auto layout = partition_disk(*disk, sector);
         TargetScope disk_scope(layout, false);
         phase("format");
         fatok(wt_format_esp());
@@ -2134,10 +2179,25 @@ static Json::Value build_disk(Wim &w, const Options &o, Json::Value origin = Jso
         disk->sync();
     }
     auto self = "/proc/self/fd/" + std::to_string(dst.fd);
+    if (dst.device) {
+        dst.release();
+        self = o.out;
+    }
     (void)verify_file(self.c_str(), o.boot, servicing != nullptr);
     if (servicing) {
         phase("verify_serviced_image");
-        ServicingDisk reopened(dst.fd);
+        int fd = dst.device ? open(o.out.c_str(), O_RDONLY | O_CLOEXEC) : dst.fd;
+        if (fd < 0)
+            throw std::system_error(errno, std::generic_category(), "reopen output device");
+        struct CloseDevice {
+            int fd;
+            bool own;
+            ~CloseDevice() {
+                if (own)
+                    close(fd);
+            }
+        } close_device{fd, dst.device};
+        ServicingDisk reopened(fd);
         servicing->verify(reopened);
         reopened.verify_catalog_bindings(catalog_bindings);
         reopened.verify_efi_transports(efi_transports);
@@ -2147,7 +2207,7 @@ static Json::Value build_disk(Wim &w, const Options &o, Json::Value origin = Jso
     }
     checked();
     struct stat identity{};
-    if (fstat(dst.fd, &identity))
+    if (dst.device ? stat(o.out.c_str(), &identity) : fstat(dst.fd, &identity))
         throw std::system_error(errno, std::generic_category(), "stat finished image");
     active_phase = "commit";
     Json::Value receipt;
@@ -2163,6 +2223,14 @@ static Json::Value build_disk(Wim &w, const Options &o, Json::Value origin = Jso
     }
     dst.publish();
     Json::Value v;
+    if (dst.device) {
+        // Let the kernel see the new partitions (/dev/sdX3 for the Windows volume).
+        int fd = open(o.out.c_str(), O_RDONLY | O_CLOEXEC);
+        v["partitions_reread"] = fd >= 0 && ioctl(fd, BLKRRPART) == 0;
+        if (fd >= 0)
+            close(fd);
+        v["device_bytes"] = Json::UInt64(disk_bytes);
+    }
     v["phase"] = "complete";
     v["output"] = o.out;
     v["boot_configured"] = o.boot;
@@ -2326,6 +2394,8 @@ static int usage(bool requested = false) {
            "  build SOURCE --output FILE [OPTIONS]  write a disk\n"
            "      OPTIONS: --index N  --size-mib N  --format raw|qcow2  --data-only\n"
            "               --sector-size 512|4096 (4096: GPT, FAT and NTFS for a 4Kn device, e.g. UFS)\n"
+           "               --overwrite-device: FILE is a block device, repartitioned whole in place; its\n"
+           "               size and sector size are used (raw), and it must not be in use\n"
            "  verify DISK [--data-only]             check GPT, NTFS, BCD and boot files\n"
            "\n"
            "Offline image (DISM equivalents):\n"

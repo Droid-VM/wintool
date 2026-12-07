@@ -35,6 +35,11 @@ struct Layout {
 };
 void range(uint64_t off, uint64_t len, uint64_t size);
 std::unique_ptr<Disk> create_disk(int fd, uint64_t bytes, const std::string &format);
+// A block device a build repartitions whole: claimed exclusively; its size and
+// logical sector size are the disk's. Bytes the build does not write keep their
+// old contents, as on any disk formatted in place: GPT, FAT and NTFS
+// structures are written whole and nothing is read back as zero.
+std::unique_ptr<Disk> create_device_disk(int fd);
 // GPT with one ESP, MSR and Windows partition for `sector`-byte sectors (512 or 4096).
 Layout partition_disk(Disk &d, uint32_t sector = 512);
 // Read-only inspection of a raw or standalone QCOW2 image, or of a block device.

@@ -570,11 +570,25 @@ class RawDisk final : public Disk {
         io(fd, off, const_cast<void *>(buf), n, true);
     }
     void sync() override {
-        if (fsync(fd))
+        if (!deferred_durability && fsync(fd))
             throw std::system_error(errno, std::generic_category(), "sync disk");
     }
 };
 } // namespace
+std::unique_ptr<Disk> create_device_disk(int fd) {
+    struct stat st{};
+    if (fstat(fd, &st) < 0)
+        sysfail("stat output");
+    if (!S_ISBLK(st.st_mode))
+        throw std::runtime_error("expected a block device");
+    uint32_t ss = 0;
+    const auto bytes = claim_block_device(fd, true, ss);
+    if (bytes < (512ULL << 20) || bytes > (256ULL << 30))
+        throw std::runtime_error("block device size must be 512 MiB to 256 GiB");
+    auto d = std::make_unique<RawDisk>(fd, bytes);
+    d->logical_sector = ss;
+    return d;
+}
 std::unique_ptr<Disk> open_writable_disk(int fd) {
     struct stat st{};
     if (fstat(fd, &st))
