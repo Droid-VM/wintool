@@ -3039,6 +3039,16 @@ J image_drivers(const std::vector<S> &a) {
                 d["original_file_name"] = reg_text(*v);
             if (auto v = drivers.read(key, "Provider"); v && (v->type == 1 || v->type == 2))
                 d["provider"] = reg_text(*v);
+            // PnP's hash of the package's files; ffffffffffffffff from an offline
+            // import (wintool add-driver, DISM), which 28000 rejects (code 28).
+            if (auto v = drivers.read(key, "ManifestHash"); v && v->type == 11 && v->bytes.size() == 8) {
+                uint64_t h = 0;
+                for (unsigned i = 0; i < 8; ++i)
+                    h |= uint64_t(v->bytes[i]) << (8 * i);
+                char hex[17];
+                snprintf(hex, sizeof hex, "%016llx", static_cast<unsigned long long>(h));
+                d["manifest_hash"] = hex;
+            }
             // Version: 0xffff, u16 length, u32, class GUID, FILETIME date, 4 x u16 version (low word
             // first).
             if (auto v = drivers.read(key, "Version"); v && v->type == 3 && v->bytes.size() >= 40) {
@@ -3809,6 +3819,201 @@ J image_add_certificate(const std::vector<S> &a) {
     });
     return out;
 }
+// The script `image stage-driver` leaves in \Windows\wintool: it runs as SYSTEM
+// before logon and imports every staged package folder that has no .done
+// marker with pnputil, as an online `pnputil /add-driver /subdirs /install`.
+// Started by Winlogon from HKLM\SYSTEM\Setup CmdLine ("winlogon": it puts
+// SetupType 0 and an empty CmdLine back before anything else, so it runs once
+// whether Winlogon then continues or restarts) or, while Windows setup has not
+// finished, by Setup\Scripts\SetupComplete.cmd ("setupcomplete").
+static const char first_boot_script[] =
+    "@echo off\r\n"
+    "rem wintool first boot driver import (wintool image stage-driver).\r\n"
+    "rem Imports each package folder in %SystemRoot%\\wintool\\drivers without a .done marker:\r\n"
+    "rem pnputil /add-driver FOLDER\\*.inf /subdirs /install. Log: %SystemRoot%\\wintool\\firstboot.log\r\n"
+    "rem Run it again as administrator after a failure (a wrong clock, a missing certificate).\r\n"
+    "setlocal EnableExtensions EnableDelayedExpansion\r\n"
+    "set \"BASE=%SystemRoot%\\wintool\"\r\n"
+    "set \"LOG=%SystemRoot%\\wintool\\firstboot.log\"\r\n"
+    "if /i \"%~1\"==\"winlogon\" (\r\n"
+    "    reg add HKLM\\SYSTEM\\Setup /v SetupType /t REG_DWORD /d 0 /f >>\"%LOG%\" 2>&1\r\n"
+    "    reg add HKLM\\SYSTEM\\Setup /v CmdLine /t REG_SZ /d \"\" /f >>\"%LOG%\" 2>&1\r\n"
+    ")\r\n"
+    "echo !DATE! !TIME! start %~1 >>\"%LOG%\"\r\n"
+    "for /d %%D in (\"%BASE%\\drivers\\*\") do (\r\n"
+    "    if exist \"%%D.done\" (\r\n"
+    "        echo %%~nxD: imported before >>\"%LOG%\"\r\n"
+    "    ) else (\r\n"
+    "        echo !DATE! !TIME! pnputil /add-driver \"%%D\\*.inf\" /subdirs /install >>\"%LOG%\"\r\n"
+    "        \"%SystemRoot%\\System32\\pnputil.exe\" /add-driver \"%%D\\*.inf\" /subdirs /install >>\"%LOG%\" 2>&1\r\n"
+    "        set RC=!ERRORLEVEL!\r\n"
+    "        echo %%~nxD: pnputil exit !RC! >>\"%LOG%\"\r\n"
+    "        if \"!RC!\"==\"0\" echo !RC!>\"%%D.done\"\r\n"
+    "        if \"!RC!\"==\"3010\" echo !RC!>\"%%D.done\"\r\n"
+    "    )\r\n"
+    ")\r\n"
+    "echo !DATE! !TIME! end >>\"%LOG%\"\r\n"
+    "exit /b 0\r\n";
+static const char first_boot_cmdline[] = "cmd.exe /c %SystemRoot%\\wintool\\firstboot.cmd winlogon";
+static const char setup_complete_call[] = "call \"%SystemRoot%\\wintool\\firstboot.cmd\" setupcomplete";
+// For a Windows that rejects the DriverStore entry an offline import writes
+// (26H1 28000: the package's ManifestHash is computed by PnP; Device Manager
+// shows code 28, "needs repair"): copy each package folder DIR to
+// \Windows\wintool\drivers\<DIR's name> and have the first boot import them
+// with pnputil, as an administrator would. A test-signed package also needs its
+// certificate in ROOT and TrustedPublisher (image add-certificate) and a clock
+// inside the certificate's validity. Without a DIR it only arms the next boot
+// again (folders whose import failed are retried).
+J image_stage_driver(const std::vector<S> &a) {
+    require(a.size() >= 2, "usage: wintool image stage-driver DISK [DIR ...]");
+    namespace fs = std::filesystem;
+    struct Package {
+        S name;
+        std::vector<std::pair<S, std::vector<uint8_t>>> files; // relative path with '/', bytes
+        std::set<S> dirs;
+    };
+    std::vector<Package> packages;
+    auto valid_leaf = [](const S &s) {
+        return !s.empty() && s.size() <= 128 && s != "." && s != ".." && s.back() != '.' && s.back() != ' ' &&
+               s.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._- ") == S::npos;
+    };
+    std::set<S> names;
+    for (size_t i = 2; i < a.size(); ++i) {
+        require(fs::is_directory(a[i]), "not a directory: " + a[i]);
+        Package p;
+        p.name = fs::path(a[i]).lexically_normal().filename().string();
+        if (p.name.empty())
+            p.name = fs::path(a[i]).lexically_normal().parent_path().filename().string();
+        require(valid_leaf(p.name), "unsupported package folder name: " + p.name);
+        require(names.insert(lowercase(p.name)).second, "two package folders named " + p.name);
+        bool inf = false;
+        uint64_t total = 0;
+        std::vector<fs::path> entries;
+        for (const auto &e : fs::recursive_directory_iterator(a[i]))
+            entries.push_back(e.path());
+        std::sort(entries.begin(), entries.end());
+        for (const auto &path : entries) {
+            auto rel = fs::relative(path, a[i]).generic_string();
+            for (const auto &part : fs::path(rel))
+                require(valid_leaf(part.string()), "unsupported file name in " + a[i] + ": " + rel);
+            require(!fs::is_symlink(path), "symbolic link in " + a[i] + ": " + rel);
+            if (fs::is_directory(path)) {
+                p.dirs.insert(rel);
+                continue;
+            }
+            require(fs::is_regular_file(path), "not a regular file: " + path.string());
+            std::ifstream f(path, std::ios::binary);
+            require(bool(f), "cannot read " + path.string());
+            std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), {});
+            total += bytes.size();
+            require(total <= (1ULL << 30), "package folder larger than 1 GiB: " + a[i]);
+            auto ext = path.extension().string();
+            inf = inf || lowercase(ext) == ".inf";
+            p.files.emplace_back(rel, std::move(bytes));
+        }
+        require(inf, "no INF in " + a[i]);
+        packages.push_back(std::move(p));
+    }
+    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    auto raw = open_writable_disk(disk.n);
+    const auto layout = read_layout(*raw);
+    ServicingDisk image(layout);
+    const auto before = image.hive("SYSTEM");
+    HiveEdit system(before);
+    J out;
+    // The trigger, decided before any write.
+    const auto setup_type = system.read("Setup", "SetupType");
+    const auto cmdline = system.read("Setup", "CmdLine");
+    require(setup_type && setup_type->type == 4 && setup_type->bytes.size() == 4, "image has no Setup\\SetupType");
+    const uint32_t type = setup_type->bytes[0] | setup_type->bytes[1] << 8 | setup_type->bytes[2] << 16 |
+                          uint32_t(setup_type->bytes[3]) << 24;
+    const S line = cmdline && (cmdline->type == 1 || cmdline->type == 2) ? reg_text(*cmdline) : S{};
+    S trigger;
+    if (line == first_boot_cmdline)
+        trigger = "winlogon";
+    else if (type == 0) {
+        require(line.empty(), "Setup\\CmdLine is set with SetupType 0: " + line);
+        trigger = "winlogon";
+    } else
+        trigger = "setupcomplete";
+    const S scripts = "/Windows/Setup/Scripts", complete = "SetupComplete.cmd";
+    S complete_text;
+    bool complete_exists = false;
+    if (trigger == "setupcomplete" && image.has_directory(scripts))
+        for (const auto &f : image.list_files(scripts))
+            if (lowercase(f) == lowercase(complete)) {
+                auto b = image.read(scripts + "/" + f, 1U << 20);
+                complete_text.assign(b.begin(), b.end());
+                complete_exists = true;
+                require(lowercase(complete_text).find(lowercase(setup_complete_call)) != S::npos,
+                        "\\Windows\\Setup\\Scripts\\" + f + " exists without the line `" + setup_complete_call +
+                            "`: add it there, then run stage-driver again");
+            }
+    // Files.
+    const S base = "/Windows/wintool", drivers = base + "/drivers";
+    const auto windows_sd = image.directory_security("/Windows");
+    const auto dir_sd = inherited_security_descriptor(windows_sd, true);
+    image.directory(base, dir_sd);
+    const auto base_sd = image.directory_security(base);
+    image.store_file(base, "firstboot.cmd",
+                     std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(first_boot_script),
+                                              sizeof first_boot_script - 1),
+                     inherited_security_descriptor(base_sd, false));
+    image.directory(drivers, inherited_security_descriptor(base_sd, true));
+    const auto drivers_sd = image.directory_security(drivers);
+    out["packages"] = J(Json::arrayValue);
+    for (const auto &p : packages) {
+        J row;
+        row["folder"] = "C:\\Windows\\wintool\\drivers\\" + p.name;
+        const S top = drivers + "/" + p.name;
+        row["action"] = image.has_directory(top) ? "present" : "staged";
+        image.directory(top, inherited_security_descriptor(drivers_sd, true));
+        for (const auto &d : p.dirs)
+            image.directory(top + "/" + d, inherited_security_descriptor(drivers_sd, true));
+        uint64_t bytes = 0;
+        for (const auto &[rel, data] : p.files) {
+            const auto slash = rel.rfind('/');
+            const S dir = slash == S::npos ? top : top + "/" + rel.substr(0, slash);
+            // An identical file already there is kept; a different one is an error.
+            try {
+                image.store_file(dir, slash == S::npos ? rel : rel.substr(slash + 1), data,
+                                 inherited_security_descriptor(image.directory_security(dir), false));
+            } catch (const std::system_error &e) {
+                if (e.code().value() != EEXIST)
+                    throw;
+                throw std::runtime_error("C:\\Windows\\wintool\\drivers\\" + p.name + " already holds a different " +
+                                         rel + ": stage this version from a folder with another name");
+            }
+            bytes += data.size();
+        }
+        row["files"] = Json::UInt64(p.files.size());
+        row["bytes"] = Json::UInt64(bytes);
+        out["packages"].append(row);
+    }
+    // The trigger.
+    out["script"] = "C:\\Windows\\wintool\\firstboot.cmd";
+    out["log"] = "C:\\Windows\\wintool\\firstboot.log";
+    out["trigger"] = trigger;
+    if (trigger == "winlogon") {
+        out["setup_cmdline"] = first_boot_cmdline;
+        system.set("Setup", "CmdLine", reg_string(first_boot_cmdline));
+        system.set("Setup", "SetupType", reg_dword(2));
+        image.replace_hive("SYSTEM", before, system.finish());
+    } else {
+        out["setup_complete"] = "C:\\Windows\\Setup\\Scripts\\SetupComplete.cmd";
+        if (!complete_exists) {
+            if (!image.has_directory("/Windows/Setup/Scripts"))
+                image.directory(scripts, inherited_security_descriptor(image.directory_security("/Windows/Setup"), true));
+            const S text = S("@echo off\r\n") + setup_complete_call + "\r\n";
+            image.store_file(scripts, complete, std::span<const uint8_t>(
+                                                    reinterpret_cast<const uint8_t *>(text.data()), text.size()),
+                             inherited_security_descriptor(image.directory_security(scripts), false));
+        }
+    }
+    raw->sync();
+    return out;
+}
 // `wintool image ACTION DISK ...`: DISM-style operations on a built image.
 // Reads and set-* accept a raw or a standalone QCOW2 v2/v3 disk; set-* edits it in place.
 Json::Value run_image(const std::vector<std::string> &args) {
@@ -3831,7 +4036,8 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"set-unattend", image_set_unattend},
         {"reset-specialize", image_reset_specialize},
         {"set-registry", image_set_registry},
-        {"add-certificate", image_add_certificate}};
+        {"add-certificate", image_add_certificate},
+        {"stage-driver", image_stage_driver}};
     auto it = actions.find(args[0]);
     require(it != actions.end(), "unknown image action: " + args[0]);
     return it->second(args);
