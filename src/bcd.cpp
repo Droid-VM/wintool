@@ -2,6 +2,7 @@
 #include <hivex.h>
 #include <algorithm>
 #include <iconv.h>
+#include <cctype>
 #include <cerrno>
 #include <cstring>
 #include <cstdlib>
@@ -881,6 +882,25 @@ Bytes make_bcd(const Bytes &source, const Layout &l, const std::string &descript
                 if (!bytes || t != hive_t_binary || len != 1)
                     throw std::runtime_error("invalid WinPE flag");
                 if (bytes.get()[0])
+                    continue;
+            }
+            // The x64 template also holds the BIOS pair (\system32\winload.exe);
+            // the disk boots through UEFI, so only the winload.efi loader applies.
+            // BCD-Template keeps the application path as 42000002 (12000002 once deployed).
+            auto path = hivex_node_get_child(h, elements, "12000002");
+            if (!path)
+                path = hivex_node_get_child(h, elements, "42000002");
+            if (path) {
+                auto value = hivex_node_get_value(h, path, "Element");
+                hive_type t;
+                size_t len;
+                std::unique_ptr<char, decltype(&free)> bytes(hivex_value_value(h, value, &t, &len), free);
+                if (!bytes || t != hive_t_string || len % 2)
+                    throw std::runtime_error("invalid OS loader path");
+                std::string ascii;
+                for (size_t i = 0; i + 1 < len && (bytes.get()[i] || bytes.get()[i + 1]); i += 2)
+                    ascii += bytes.get()[i + 1] ? char(0x7f) : char(std::tolower((unsigned char)bytes.get()[i]));
+                if (ascii.size() >= 4 && ascii.ends_with(".exe"))
                     continue;
             }
             if (loader)
