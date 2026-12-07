@@ -29,9 +29,12 @@ std::vector<uint8_t> service_security_descriptor(std::string_view sddl,
 // `inherited`: the key's current descriptor. For a key this transaction
 // creates, `new_key_parent` is its parent's descriptor: an unprotected DACL
 // then gets what the parent propagates instead of the key's borrowed cell.
+// `split_generic`: store a generic container ACE as concrete rights plus an
+// inherit-only generic half (through 26200); 28000 keeps it whole.
 std::vector<uint8_t> registry_security_descriptor(std::string_view sddl,
                                                   std::span<const uint8_t> inherited,
-                                                  std::span<const uint8_t> new_key_parent = {});
+                                                  std::span<const uint8_t> new_key_parent = {},
+                                                  bool split_generic = true);
 bool same_file_security(std::span<const uint8_t> a, std::span<const uint8_t> b);
 // A directory descriptor read back after writing: *_AUTO_INHERIT_REQ bits are not
 // stored, and NTFS appends inherited ACEs to an unprotected DACL.

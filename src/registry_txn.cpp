@@ -234,6 +234,7 @@ struct RegistryTransaction::Impl {
     size_t deployments = 0, ownership_edges = 0, source_marks = 0, installed_marks = 0;
     std::optional<uint32_t> package_state;
     S staged_identity;
+    std::optional<bool> whole_aces;
     explicit Impl(ServicingDisk &d) : disk(d) {}
     bool committed = false;
     // A live hive changed by a transaction that did not commit cannot be
@@ -245,6 +246,20 @@ struct RegistryTransaction::Impl {
                     disk.poison_live_hives();
                     break;
                 }
+    }
+    // 28000 (26H1) stores a generic container ACE of a key whole, mapped to
+    // concrete rights with its inheritance flags; earlier builds split it.
+    bool whole_generic_registry_aces() {
+        if (!whole_aces) {
+            auto v = state("SOFTWARE").edit.read("Microsoft\\Windows NT\\CurrentVersion", "CurrentBuild");
+            uint32_t build = 0;
+            if (v && (v->type == 1 || v->type == 2)) {
+                auto t = reg_text(*v);
+                std::from_chars(t.data(), t.data() + t.size(), build);
+            }
+            whole_aces = build >= 28000;
+        }
+        return *whole_aces;
     }
     State &state(const S &name) {
         auto &p = states[name];
@@ -3513,6 +3528,14 @@ void RegistryTransaction::verify_event_module(const S &component, const S &filen
         }
         auto channels = pe_event_channels(
             file, guid, impl->pending_messages.erase({component, guid}) != 0, refs.empty());
+        // The 28000 pcaevts.dll also compiles an import of the predefined System
+        // channel its CBS manifest omits; registration follows the manifest.
+        for (auto c = channels.begin(); c != channels.end();)
+            if (!refs.contains(c->first) && c->second.imported && c->second.id < 16 &&
+                (c->first == "System" || c->first == "Application" || c->first == "Security"))
+                c = channels.erase(c);
+            else
+                ++c;
         need(channels.size() == refs.size(), "compiled event channel count mismatch");
         for (const auto &[name, want] : refs) {
             auto n = channels.find(name);
@@ -5520,7 +5543,8 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 const auto parent = new_key && cut != S::npos ? edit.security(target.key.substr(0, cut))
                                                               : std::vector<uint8_t>();
                 edit.set_security(target.key,
-                                  registry_security_descriptor(def->second, edit.security(target.key), parent));
+                                  registry_security_descriptor(def->second, edit.security(target.key), parent,
+                                                               !impl->whole_generic_registry_aces()));
             }
         }
         for (const auto &v : a.entries) {

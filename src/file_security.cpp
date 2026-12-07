@@ -147,7 +147,7 @@ uint32_t rights(S s, bool registry, bool service, bool keep_generic = false) {
     return mapped;
 }
 B acl(S s, bool audit, uint16_t &control, bool registry, bool service, bool directory,
-      std::span<const uint8_t> owner = {}, std::span<const uint8_t> group = {}) {
+      std::span<const uint8_t> owner = {}, std::span<const uint8_t> group = {}, bool split_generic = true) {
     static const std::map<S, uint32_t> aceflags = {{"OI", 1},  {"CI", 2},  {"NP", 4},  {"IO", 8},
                                                    {"ID", 16}, {"SA", 64}, {"FA", 128}};
     control |= audit ? 0x10 : 4;
@@ -301,7 +301,8 @@ B acl(S s, bool audit, uint16_t &control, bool registry, bool service, bool dire
             // applies to this container, so it keeps the generic rights, exactly
             // like the inherit-only half of a split ACE.
             ace(flags, generic);
-        } else if ((directory || (registry && !audit && (control & 0x1000))) && (flags & 3) && mask != generic) {
+        } else if ((directory || (registry && !audit && (control & 0x1000) && split_generic)) && (flags & 3) &&
+                   mask != generic) {
             // Windows splits a protected container's generic ACE: concrete
             // rights apply to this key/directory, while child objects inherit
             // the original generic rights through an inherit-only ACE.
@@ -319,6 +320,12 @@ B acl(S s, bool audit, uint16_t &control, bool registry, bool service, bool dire
             if (!(flags & 8))
                 ace(0, mask, effective);
             ace(flags | 8, generic);
+            control |= 0x0400;
+        } else if (registry && !audit && (control & 0x1000) && !split_generic && (flags & 3) && mask != generic) {
+            // 28000 keeps the generic container ACE whole, mapped to concrete
+            // rights, and still records the DACL as auto-inherited (0x9404 on
+            // SoftwareProtectionPlatform and the refsdedupsvc task class).
+            ace(flags, mask);
             control |= 0x0400;
         } else if (directory && flags == 4)
             // NO_PROPAGATE_INHERIT without OI/CI has nothing to stop: NTFS
@@ -549,7 +556,7 @@ static std::string without_inherited_aces(S body) {
 }
 static B descriptor(S text, bool registry, std::span<const uint8_t> original, bool service = false,
                     bool directory = false, bool new_directory = false,
-                    std::span<const uint8_t> new_key_parent = {}) {
+                    std::span<const uint8_t> new_key_parent = {}, bool split_generic = true) {
     need(!text.empty() && text.size() <= 65536, "invalid file SDDL length");
     std::map<char, S> fields;
     size_t pos = 0;
@@ -604,7 +611,8 @@ static B descriptor(S text, bool registry, std::span<const uint8_t> original, bo
             control &= ~(key == 'O' ? 0x0001 : key == 'G' ? 0x0002 : key == 'D' ? 0x150c : 0x2a30);
             encoded = (key == 'O' || key == 'G')
                           ? sid(it->second)
-                          : acl(it->second, key == 'S', control, registry, service, directory, owner_sid, group_sid);
+                          : acl(it->second, key == 'S', control, registry, service, directory, owner_sid, group_sid,
+                                split_generic);
             if (registry && inherit && key == 'D' && !(control & 0x1000)) {
                 // An unprotected key DACL ("D:AI(...)", "D:(...)", or "D:AI"
                 // alone): CSI stores the declared ACEs split like a protected
@@ -618,8 +626,10 @@ static B descriptor(S text, bool registry, std::span<const uint8_t> original, bo
                 // the image inherits from its parent.
                 const auto open = it->second.find('(');
                 uint16_t split_control = 0;
+                // 28000 keeps them whole (see matches_unprotected_registry_dacl).
                 const std::string declared =
-                    "PAI" + without_inherited_aces(open == S::npos ? S() : it->second.substr(open));
+                    (split_generic ? "PAI" : "AI") +
+                    without_inherited_aces(open == S::npos ? S() : it->second.substr(open));
                 B split = acl(declared, false, split_control, true, service, false, owner_sid, group_sid);
                 B parent_aces = new_key_parent.empty() ? B()
                                                        : inherited_for_directory(sd_piece(new_key_parent, 16), true);
@@ -725,8 +735,8 @@ std::vector<uint8_t> service_security_descriptor(S text, std::span<const uint8_t
     return descriptor(text, false, previous, true);
 }
 std::vector<uint8_t> registry_security_descriptor(S text, std::span<const uint8_t> inherited,
-                                                  std::span<const uint8_t> new_key_parent) {
-    return descriptor(text, true, inherited, false, false, false, new_key_parent);
+                                                  std::span<const uint8_t> new_key_parent, bool split_generic) {
+    return descriptor(text, true, inherited, false, false, false, new_key_parent, split_generic);
 }
 bool matches_protected_registry_dacl(S sddl, std::span<const uint8_t> actual) {
     if (!sddl.starts_with("D:P(") || sddl.find(':', 2) != sddl.npos || actual.size() < 20 ||
@@ -734,7 +744,14 @@ bool matches_protected_registry_dacl(S sddl, std::span<const uint8_t> actual) {
         return false;
     uint16_t flags = 0;
     auto expected = acl(sddl.substr(2), false, flags, true, false, false);
-    return (flags & 0x1000) && std::ranges::equal(sd_piece(actual, 16), expected);
+    if ((flags & 0x1000) && std::ranges::equal(sd_piece(actual, 16), expected))
+        return true;
+    // The 28000 install.wim keeps each generic container ACE whole, mapped to
+    // concrete rights with its inheritance flags (SoftwareProtectionPlatform:
+    // (A;CI;GA;;;TI) is stored as (A;CI;KA;;;TI), not split into KA plus CIIO GA).
+    uint16_t whole_flags = 0;
+    auto whole = acl("AI" + std::string(sddl.substr(3)), false, whole_flags, true, false, false);
+    return std::ranges::equal(sd_piece(actual, 16), whole);
 }
 bool matches_unprotected_registry_dacl(S sddl, std::span<const uint8_t> actual) {
     // An offline, unprotected declaration (mpssvc's "D:AI(...)" on the
@@ -745,22 +762,30 @@ bool matches_unprotected_registry_dacl(S sddl, std::span<const uint8_t> actual) 
     if (!(sddl.starts_with("D:AI(") || sddl.starts_with("D:(")) || sddl.find(':', 2) != sddl.npos ||
         actual.size() < 20 || actual[0] != 1 || !(actual[2] & 4) || (actual[3] & 0x90) != 0x80)
         return false;
-    uint16_t flags = 0;
-    const std::string declared = "PAI" + std::string(sddl.substr(open));
-    auto expected = acl(declared, false, flags, true, false, false);
     auto list = sd_piece(actual, 16);
-    if (list.size() < 8 || expected.size() < 8 || list.size() < expected.size() ||
-        !std::equal(expected.begin() + 8, expected.end(), list.begin() + 8))
-        return false;
-    for (size_t pos = expected.size(); pos < list.size();) {
-        if (list.size() - pos < 8)
-            return false;
-        size_t len = list[pos + 2] | (size_t(list[pos + 3]) << 8);
-        if (len < 8 || len > list.size() - pos || !(list[pos + 1] & 0x10))
-            return false;
-        pos += len;
+    // 26100 stores the declared ACEs split. The 28000 install.wim stores them
+    // as one concrete-rights ACE each, keeping OI|CI (FirewallPolicy:
+    // (A;OICI;0x3003f;;;mpssvc) for SDGRGWGXWP).
+    for (const char *mode : {"PAI", "AI"}) {
+        uint16_t flags = 0;
+        const std::string declared = mode + std::string(sddl.substr(open));
+        auto expected = acl(declared, false, flags, true, false, false);
+        if (list.size() < 8 || expected.size() < 8 || list.size() < expected.size() ||
+            !std::equal(expected.begin() + 8, expected.end(), list.begin() + 8))
+            continue;
+        bool inherited = true;
+        for (size_t pos = expected.size(); pos < list.size();) {
+            size_t len = list.size() - pos < 8 ? 0 : list[pos + 2] | (size_t(list[pos + 3]) << 8);
+            if (len < 8 || len > list.size() - pos || !(list[pos + 1] & 0x10)) {
+                inherited = false;
+                break;
+            }
+            pos += len;
+        }
+        if (inherited)
+            return true;
     }
-    return true;
+    return false;
 }
 bool same_file_security(std::span<const uint8_t> a, std::span<const uint8_t> b) {
     // Relative offsets (and therefore byte order of the four pieces) are

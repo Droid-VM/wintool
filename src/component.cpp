@@ -1309,9 +1309,12 @@ CsiIdentity reference_identity(xmlNode *id) {
                          attr(id, "versionScope"),
                          attr(id, "type"),
                          attr(id, "typeName")};
+    // An omitted language is the neutral identity (Common-Controls 5.82 in
+    // 28000.1199): the store name and hash skip it exactly like "neutral".
     need(!identity.name.empty() && identity.token.size() == 16 && !identity.version.empty() &&
-             !identity.arch.empty() && !identity.language.empty(),
-         "invalid CSI assembly reference");
+             !identity.arch.empty() && (!identity.language.empty() || !xmlHasProp(id, BAD_CAST "language")),
+         "invalid CSI assembly reference: " + identity.name + " " + identity.version + " " + identity.arch + " " +
+             identity.language + " " + identity.token);
     return identity;
 }
 S store_reference(xmlNode *id) {
@@ -7237,11 +7240,13 @@ CbsPayload resolve_payload(const PackageMetadata &meta, std::span<const uint8_t>
             lower(attr(u, "processorArchitecture")) == lower(attr(id, "processorArchitecture")))
             continue;
         // The planner has already matched parents and accepted only display
-        // metadata (content_graph); they hold no file work (OpenSSH-ServerOnly).
-        if (is(u, asm3, "parent") || is(u, asm3, "customInformation") ||
+        // metadata (content_graph); they hold no file work (OpenSSH-ServerOnly,
+        // and Edge-WebView-FOD 28000.1199's localizedStrings in KB5068860).
+        if (is(u, asm3, "parent") || is(u, asm3, "customInformation") || is(u, asm3, "localizedStrings") ||
             (selection && is(u, asm3, "declareCapability")))
             continue;
-        need(is(u, asm3, "update"), "package requires non-file CBS processing");
+        need(is(u, asm3, "update"), "package requires non-file CBS processing: " + owner + " <" +
+                                        reinterpret_cast<const char *>(u->name) + ">");
         const auto up = attr(u, "name");
         bool live = true;
         if (selection) {
