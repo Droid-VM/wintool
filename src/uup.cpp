@@ -25,6 +25,8 @@
 #include <libxml/parser.h>
 #include <libxml/xmlreader.h>
 #include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -3687,6 +3689,126 @@ J image_set_registry(const std::vector<S> &a) {
     });
     return out;
 }
+// `certutil -addstore STORE CERT` for the image's LocalMachine stores (ROOT, CA,
+// TrustedPublisher, TrustedPeople, Disallowed): SOFTWARE\Microsoft\SystemCertificates\
+// <store>\Certificates\<SHA-1 thumbprint>, whose Blob holds the serialized
+// properties CERT_SHA1_HASH_PROP_ID (3) and CERT_CERT_PROP_ID (32, the DER
+// certificate), each as id, 1, length, data, as the image's own CA store keeps
+// its intermediates. The certificate is DER or PEM.
+J image_add_certificate(const std::vector<S> &a) {
+    require(a.size() >= 4, "usage: wintool image add-certificate DISK CERT STORE [STORE ...]");
+    std::vector<uint8_t> der;
+    {
+        std::ifstream f(a[2], std::ios::binary);
+        require(bool(f), "cannot read " + a[2]);
+        der.assign(std::istreambuf_iterator<char>(f), {});
+    }
+    require(!der.empty() && der.size() <= (1U << 20), "invalid certificate file size: " + a[2]);
+    using X509Ptr = std::unique_ptr<X509, decltype(&X509_free)>;
+    X509Ptr cert(nullptr, X509_free);
+    if (der[0] == 0x30) {
+        const unsigned char *p = der.data();
+        cert.reset(d2i_X509(nullptr, &p, long(der.size())));
+        require(cert && p == der.data() + der.size(), "not a DER certificate: " + a[2]);
+    } else {
+        std::unique_ptr<BIO, decltype(&BIO_free)> bio(BIO_new_mem_buf(der.data(), int(der.size())), BIO_free);
+        cert.reset(PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr));
+        require(bool(cert), "not a DER or PEM certificate: " + a[2]);
+        unsigned char *out = nullptr;
+        int n = i2d_X509(cert.get(), &out);
+        require(n > 0, "cannot encode certificate");
+        der.assign(out, out + n);
+        OPENSSL_free(out);
+    }
+    unsigned char sha1[EVP_MAX_MD_SIZE];
+    unsigned int sha1_len = 0;
+    require(EVP_Digest(der.data(), der.size(), sha1, &sha1_len, EVP_sha1(), nullptr) && sha1_len == 20,
+            "SHA-1 of the certificate");
+    S thumbprint;
+    for (unsigned i = 0; i < sha1_len; ++i) {
+        char h[3];
+        std::snprintf(h, sizeof h, "%02X", sha1[i]);
+        thumbprint += h;
+    }
+    auto text = [](auto print) {
+        std::unique_ptr<BIO, decltype(&BIO_free)> bio(BIO_new(BIO_s_mem()), BIO_free);
+        print(bio.get());
+        char *data = nullptr;
+        auto n = BIO_get_mem_data(bio.get(), &data);
+        return S(data, size_t(n > 0 ? n : 0));
+    };
+    J out;
+    out["thumbprint"] = thumbprint;
+    out["subject"] = text([&](BIO *b) { X509_NAME_print_ex(b, X509_get_subject_name(cert.get()), 0, XN_FLAG_RFC2253); });
+    out["issuer"] = text([&](BIO *b) { X509_NAME_print_ex(b, X509_get_issuer_name(cert.get()), 0, XN_FLAG_RFC2253); });
+    out["not_before"] = text([&](BIO *b) { ASN1_TIME_print(b, X509_get0_notBefore(cert.get())); });
+    out["not_after"] = text([&](BIO *b) { ASN1_TIME_print(b, X509_get0_notAfter(cert.get())); });
+    // A board without a set clock checks signatures before not_before: say so.
+    if (ASN1_TIME_cmp_time_t(X509_get0_notBefore(cert.get()), std::time(nullptr)) > 0)
+        out["warning"] = "not valid before " + out["not_before"].asString() + " (later than this host's clock)";
+    auto property = [](std::vector<uint8_t> &blob, uint32_t id, std::span<const uint8_t> data) {
+        for (uint32_t v : {id, 1U, uint32_t(data.size())})
+            for (int i = 0; i < 4; ++i)
+                blob.push_back(uint8_t(v >> (8 * i)));
+        blob.insert(blob.end(), data.begin(), data.end());
+    };
+    std::vector<uint8_t> blob;
+    property(blob, 3, std::span<const uint8_t>(sha1, sha1_len));
+    property(blob, 32, der);
+    static const std::vector<S> known{"ROOT", "CA", "TrustedPublisher", "TrustedPeople", "Disallowed"};
+    std::vector<S> stores;
+    for (size_t i = 3; i < a.size(); ++i) {
+        auto it = std::find_if(known.begin(), known.end(), [&](const S &k) { return lowercase(k) == lowercase(a[i]); });
+        require(it != known.end(), "unsupported certificate store: " + a[i] +
+                                       " (ROOT, CA, TrustedPublisher, TrustedPeople, Disallowed)");
+        if (std::find(stores.begin(), stores.end(), *it) == stores.end())
+            stores.push_back(*it);
+    }
+    out["stores"] = J(Json::arrayValue);
+    out["changed"] = edit_offline_hive(a[1], "SOFTWARE", [&](HiveEdit &h) {
+        bool changed = false;
+        for (const auto &store : stores) {
+            const S base = "Microsoft\\SystemCertificates\\" + store;
+            const S key = base + "\\Certificates\\" + thumbprint;
+            J row;
+            row["store"] = store;
+            const bool existed = h.has_key(key);
+            const auto before = existed ? h.read(key, "Blob") : std::nullopt;
+            bool same = false;
+            if (before && before->type == 3) {
+                // Windows adds properties of its own; the certificate is what must match.
+                for (size_t i = 0; i + 12 <= before->bytes.size();) {
+                    uint32_t id = 0, len = 0;
+                    for (int j = 0; j < 4; ++j) {
+                        id |= uint32_t(before->bytes[i + j]) << (8 * j);
+                        len |= uint32_t(before->bytes[i + 8 + j]) << (8 * j);
+                    }
+                    if (len > before->bytes.size() - i - 12)
+                        break;
+                    if (id == 32)
+                        same = std::equal(der.begin(), der.end(), before->bytes.begin() + i + 12,
+                                          before->bytes.begin() + i + 12 + len) &&
+                               len == der.size();
+                    i += 12 + len;
+                }
+            }
+            if (same)
+                row["action"] = "present";
+            else {
+                if (!h.has_key(base)) {
+                    h.ensure(base + "\\CRLs");
+                    h.ensure(base + "\\CTLs");
+                }
+                h.set(key, "Blob", HiveValue{3, blob});
+                row["action"] = before ? "replaced" : "added";
+                changed = true;
+            }
+            out["stores"].append(row);
+        }
+        return changed;
+    });
+    return out;
+}
 // `wintool image ACTION DISK ...`: DISM-style operations on a built image.
 // Reads and set-* accept a raw or a standalone QCOW2 v2/v3 disk; set-* edits it in place.
 Json::Value run_image(const std::vector<std::string> &args) {
@@ -3708,7 +3830,8 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"export-driver", image_export_driver},
         {"set-unattend", image_set_unattend},
         {"reset-specialize", image_reset_specialize},
-        {"set-registry", image_set_registry}};
+        {"set-registry", image_set_registry},
+        {"add-certificate", image_add_certificate}};
     auto it = actions.find(args[0]);
     require(it != actions.end(), "unknown image action: " + args[0]);
     return it->second(args);
