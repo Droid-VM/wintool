@@ -3600,6 +3600,93 @@ J image_set_unattend(const std::vector<S> &a) {
     }
     return out;
 }
+// `reg add KEY /v NAME /t TYPE /d DATA /f` on an offline image: HKLM\SOFTWARE or
+// HKLM\SYSTEM (CurrentControlSet is Select\Current's control set). A missing
+// key is created with its parent's security. REG_MULTI_SZ items are separated
+// by a literal \0, REG_BINARY is hex, REG_DWORD and REG_QWORD decimal or 0x hex.
+J image_set_registry(const std::vector<S> &a) {
+    require(a.size() == 6, "usage: wintool image set-registry DISK KEY NAME TYPE DATA");
+    S hive, path;
+    const auto key = lowercase(a[2]);
+    for (const auto &[prefix, name] : std::vector<std::pair<S, S>>{{"hklm\\software", "SOFTWARE"},
+                                                                    {"hkey_local_machine\\software", "SOFTWARE"},
+                                                                    {"hklm\\system", "SYSTEM"},
+                                                                    {"hkey_local_machine\\system", "SYSTEM"}})
+        if (key.starts_with(prefix + "\\") && key.size() > prefix.size() + 1) {
+            hive = name;
+            path = a[2].substr(prefix.size() + 1);
+        }
+    require(!hive.empty() && path.find("\\\\") == S::npos && path.back() != '\\',
+            "KEY must be under HKLM\\SOFTWARE or HKLM\\SYSTEM: " + a[2]);
+    const auto &name = a[3], &data = a[5];
+    auto type_name = a[4];
+    for (auto &c : type_name)
+        c = char(std::toupper(static_cast<unsigned char>(c)));
+    auto number = [&](uint64_t max) {
+        errno = 0;
+        char *end = nullptr;
+        auto v = std::strtoull(data.c_str(), &end, 0);
+        require(!data.empty() && data[0] != '-' && !errno && end && !*end && v <= max,
+                "invalid " + type_name + " data: " + data);
+        return v;
+    };
+    HiveValue value;
+    if (type_name == "REG_SZ" || type_name == "REG_EXPAND_SZ")
+        value = {type_name == "REG_SZ" ? 1U : 2U, reg_utf16(data)};
+    else if (type_name == "REG_DWORD")
+        value = reg_dword(uint32_t(number(0xffffffffULL)));
+    else if (type_name == "REG_QWORD") {
+        auto v = number(~0ULL);
+        value.type = 11;
+        for (int i = 0; i < 8; ++i)
+            value.bytes.push_back(uint8_t(v >> (8 * i)));
+    } else if (type_name == "REG_MULTI_SZ") {
+        value.type = 7;
+        size_t start = 0;
+        while (!data.empty()) {
+            auto end = data.find("\\0", start);
+            auto item = reg_utf16(data.substr(start, end == S::npos ? S::npos : end - start));
+            value.bytes.insert(value.bytes.end(), item.begin(), item.end());
+            if (end == S::npos)
+                break;
+            start = end + 2;
+        }
+        value.bytes.push_back(0);
+        value.bytes.push_back(0);
+    } else if (type_name == "REG_BINARY") {
+        value.type = 3;
+        require(data.size() % 2 == 0 && data.find_first_not_of("0123456789abcdefABCDEF") == S::npos,
+                "invalid REG_BINARY data (hex digits): " + data);
+        for (size_t i = 0; i < data.size(); i += 2)
+            value.bytes.push_back(uint8_t(std::stoul(data.substr(i, 2), nullptr, 16)));
+    } else
+        throw std::runtime_error("unsupported registry type: " + a[4]);
+    J out;
+    out["hive"] = hive;
+    out["name"] = name;
+    out["type"] = type_name;
+    out["changed"] = edit_offline_hive(a[1], hive, [&](HiveEdit &h) {
+        if (hive == "SYSTEM" && lowercase(path.substr(0, path.find('\\'))) == "currentcontrolset") {
+            auto current = h.read("Select", "Current");
+            require(current && current->type == 4 && current->bytes.size() == 4, "image has no current control set");
+            const unsigned n = current->bytes[0] | current->bytes[1] << 8;
+            require(n >= 1 && n <= 999, "invalid current control set");
+            char cs[24];
+            std::snprintf(cs, sizeof cs, "ControlSet%03u", n);
+            auto rest = path.find('\\');
+            path = S(cs) + (rest == S::npos ? S{} : path.substr(rest));
+        }
+        out["key"] = "HKLM\\" + hive + "\\" + path;
+        const bool existed = h.has_key(path);
+        const auto before = existed ? h.read(path, name) : std::nullopt;
+        out["action"] = !existed ? "created_key" : !before ? "created" : *before == value ? "unchanged" : "replaced";
+        if (before && *before == value)
+            return false;
+        h.set(path, name, value);
+        return true;
+    });
+    return out;
+}
 // `wintool image ACTION DISK ...`: DISM-style operations on a built image.
 // Reads and set-* accept a raw or a standalone QCOW2 v2/v3 disk; set-* edits it in place.
 Json::Value run_image(const std::vector<std::string> &args) {
@@ -3620,7 +3707,8 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"add-root-device", image_add_root_device},
         {"export-driver", image_export_driver},
         {"set-unattend", image_set_unattend},
-        {"reset-specialize", image_reset_specialize}};
+        {"reset-specialize", image_reset_specialize},
+        {"set-registry", image_set_registry}};
     auto it = actions.find(args[0]);
     require(it != actions.end(), "unknown image action: " + args[0]);
     return it->second(args);
