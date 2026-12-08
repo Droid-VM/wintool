@@ -3009,6 +3009,181 @@ J image_packages(const std::vector<S> &a) {
     out["count"] = out["packages"].size();
     return out;
 }
+// DISM /Get-Features and /Get-FeatureInfo for an offline image (read-only).
+// An installed package declares its optional features (selectable updates) as
+// DWORD values under Packages\<package>\Updates. 255 means the update follows
+// its default selection, which the package's .mum gives: <detectNone
+// default="true"> is enabled, otherwise disabled (with its payload removed
+// when the selectable disposition is "absent"). A feature that detects another
+// update (<applicable><detectUpdate>) is enabled only when that one is too.
+// Another value, or an Updates\<feature> key's CurrentState, is an explicit
+// state. Checked against DISM on an online 26100.9974 install.
+struct OfflineFeature {
+    S name, package, display, description, state;
+    uint32_t value = 255;
+    S depends;              // the update this one detects
+    bool default_on = false, payload_absent = false, resolved = false, resolving = false;
+};
+std::map<S, OfflineFeature> offline_features(ServicingDisk &image) {
+    HiveEdit software(image.hive("SOFTWARE"));
+    const S root = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\Packages";
+    auto dword = [&](const S &key, const S &name) -> std::optional<uint32_t> {
+        auto v = software.read(key, name);
+        if (!v || v->type != 4 || v->bytes.size() != 4)
+            return std::nullopt;
+        return uint32_t(v->bytes[0]) | uint32_t(v->bytes[1]) << 8 | uint32_t(v->bytes[2]) << 16 |
+               uint32_t(v->bytes[3]) << 24;
+    };
+    auto version = [](const S &package) {
+        std::array<unsigned, 4> v{};
+        auto cut = package.rfind('~');
+        if (cut != S::npos)
+            sscanf(package.c_str() + cut + 1, "%u.%u.%u.%u", &v[0], &v[1], &v[2], &v[3]);
+        return v;
+    };
+    std::map<S, OfflineFeature> features; // by lowercase name
+    for (const auto &package : software.children(root)) {
+        const S key = root + "\\" + package, updates = key + "\\Updates";
+        auto state = dword(key, "CurrentState");
+        if (!state || (*state != 0x70 && *state != 0x80) || !software.has_key(updates))
+            continue;
+        for (const auto &name : software.values(updates)) {
+            auto value = dword(updates, name);
+            if (!value || name.empty())
+                continue;
+            auto &f = features[lowercase(name)];
+            if (!f.package.empty() && version(f.package) >= version(package))
+                continue;
+            f = OfflineFeature{};
+            f.name = name;
+            f.package = package;
+            f.value = *value;
+            if (auto explicit_state = dword(updates + "\\" + name, "CurrentState"))
+                f.value = *explicit_state;
+        }
+    }
+    // Defaults come from each declaring package's .mum.
+    std::map<S, std::vector<std::pair<S, OfflineFeature *>>> by_package;
+    for (auto &[key, f] : features)
+        by_package[f.package].emplace_back(key, &f);
+    auto text = [](xmlNode *n, const char *name) {
+        S s;
+        if (auto v = xmlGetProp(n, BAD_CAST name)) {
+            s = reinterpret_cast<const char *>(v);
+            xmlFree(v);
+        }
+        return s;
+    };
+    auto child = [](xmlNode *n, const char *name) -> xmlNode * {
+        for (auto c = n ? xmlFirstElementChild(n) : nullptr; c; c = xmlNextElementSibling(c))
+            if (xmlStrEqual(c->name, BAD_CAST name))
+                return c;
+        return nullptr;
+    };
+    for (auto &[package, list] : by_package) {
+        std::vector<uint8_t> mum;
+        try {
+            mum = image.read("/Windows/servicing/Packages/" + package + ".mum", 32U << 20);
+        } catch (const std::runtime_error &) {
+            continue; // reported as an unknown default
+        }
+        std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)> doc(
+            xmlReadMemory(reinterpret_cast<const char *>(mum.data()), int(mum.size()), nullptr, nullptr,
+                          XML_PARSE_NONET | XML_PARSE_NOBLANKS),
+            xmlFreeDoc);
+        if (!doc)
+            continue;
+        std::map<S, xmlNode *> updates;
+        if (auto pkg = child(xmlDocGetRootElement(doc.get()), "package"))
+            for (auto u = xmlFirstElementChild(pkg); u; u = xmlNextElementSibling(u))
+                if (xmlStrEqual(u->name, BAD_CAST "update"))
+                    updates.emplace(lowercase(text(u, "name")), u);
+        for (auto &[key, f] : list) {
+            auto it = updates.find(key);
+            if (it == updates.end())
+                continue;
+            f->display = text(it->second, "displayName");
+            f->description = text(it->second, "description");
+            if (auto sel = child(it->second, "selectable")) {
+                auto none = child(sel, "detectNone");
+                f->default_on = none && text(none, "default") == "true";
+                f->payload_absent = text(sel, "disposition") == "absent";
+            }
+            if (auto detect = child(child(it->second, "applicable"), "detectUpdate"))
+                if (auto first = xmlFirstElementChild(detect))
+                    f->depends = lowercase(text(first, "name"));
+            f->resolved = true;
+        }
+    }
+    std::function<S(OfflineFeature &)> resolve = [&](OfflineFeature &f) -> S {
+        if (!f.state.empty())
+            return f.state;
+        if (f.value != 255) {
+            switch (f.value) {
+            case 0x70: case 0x80: return f.state = "Enabled";
+            case 0x00: case 0x40: return f.state = "Disabled";
+            case 0x60: return f.state = "Enable Pending";
+            case 0x05: return f.state = "Disable Pending";
+            default: return f.state = "Unknown";
+            }
+        }
+        if (!f.resolved || f.resolving)
+            return f.state = "Unknown";
+        f.resolving = true;
+        S state = f.default_on ? "Enabled" : f.payload_absent ? "Disabled with Payload Removed" : "Disabled";
+        if (f.default_on && !f.depends.empty()) {
+            auto dep = features.find(f.depends);
+            if (dep == features.end() || resolve(dep->second) != "Enabled")
+                state = "Disabled";
+        }
+        f.resolving = false;
+        return f.state = state;
+    };
+    for (auto &[_, f] : features)
+        resolve(f);
+    return features;
+}
+J feature_json(const OfflineFeature &f, bool detail) {
+    J out;
+    out["name"] = f.name;
+    out["state"] = f.state;
+    if (detail) {
+        out["package"] = f.package;
+        if (!f.display.empty())
+            out["display_name"] = f.display;
+        if (!f.description.empty())
+            out["description"] = f.description;
+        if (f.value == 255)
+            out["default"] = f.default_on ? "enabled" : "disabled";
+        else
+            out["state_code"] = Json::UInt(f.value);
+        if (!f.depends.empty())
+            out["depends_on"] = f.depends;
+    }
+    return out;
+}
+J image_features(const std::vector<S> &a) {
+    require(a.size() == 2, "usage: wintool image features DISK");
+    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    ServicingDisk image(disk.n);
+    J out;
+    out["features"] = J(Json::arrayValue);
+    for (const auto &[_, f] : offline_features(image))
+        if (f.value <= 255) // flag values (Recall: 0x10000) are not optional features DISM lists
+            out["features"].append(feature_json(f, false));
+    out["count"] = out["features"].size();
+    return out;
+}
+J image_feature_info(const std::vector<S> &a) {
+    require(a.size() == 3 && !a[2].empty() && a[2].size() <= 256,
+            "usage: wintool image feature-info DISK FEATURE");
+    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    ServicingDisk image(disk.n);
+    auto features = offline_features(image);
+    auto it = features.find(lowercase(a[2]));
+    require(it != features.end(), "feature not found: " + a[2]);
+    return feature_json(it->second, true);
+}
 // DISM /Get-CurrentEdition and the version summary of /Get-ImageInfo for an
 // offline image (read-only).
 J image_info(const std::vector<S> &a) {
@@ -4164,6 +4339,8 @@ Json::Value run_image(const std::vector<std::string> &args) {
     static const std::map<S, J (*)(const std::vector<S> &)> actions{
         {"packages", image_packages},
         {"package-info", image_package_info},
+        {"features", image_features},
+        {"feature-info", image_feature_info},
         {"info", image_info},
         {"intl", image_intl},
         {"drivers", image_drivers},

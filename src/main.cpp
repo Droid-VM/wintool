@@ -2557,6 +2557,8 @@ static int usage(bool requested = false) {
            "Offline image (DISM equivalents):\n"
            "  image packages DISK                   /Get-Packages\n"
            "  image package-info DISK PACKAGE       /Get-PackageInfo\n"
+           "  image features DISK                   /Get-Features\n"
+           "  image feature-info DISK FEATURE       /Get-FeatureInfo\n"
            "  image info DISK                       /Get-CurrentEdition (edition, version, UBR)\n"
            "  image drivers DISK [--all]            /Get-Drivers\n"
            "  image appx DISK                       /Get-ProvisionedAppxPackages\n"
