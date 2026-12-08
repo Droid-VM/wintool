@@ -11,6 +11,7 @@ struct UpdateRange {
 };
 struct MsuParts {
     UpdateRange metadata, psf, deployment, stack;
+    UpdateRange mumx; // <update>.mumx.esd of a MumX v2 update, or empty
 };
 MsuParts locate_msu(int fd);
 
@@ -28,6 +29,12 @@ class PackageMetadata {
             members.push_back(p + ".mum");
         prefetch_members(members);
     }
+    // The catalog that signs <package>.mum. Most packages of a MumX v2 update
+    // have no catalog of their own; its update.cat lists their .mum.
+    std::vector<uint8_t> catalog(const std::string &package, size_t limit = 64U << 20) const {
+        auto own = package + ".cat";
+        return read(!contains(own) && contains("update.cat") ? std::string("update.cat") : own, limit);
+    }
     virtual std::vector<std::string> names(const std::string &suffix) const = 0;
     virtual bool contains(const std::string &name) const = 0;
     virtual std::vector<uint8_t> read(const std::string &name, size_t limit) const = 0;
@@ -38,7 +45,9 @@ class UpdateMetadata final : public PackageMetadata {
     std::unique_ptr<Impl> impl;
 
   public:
-    UpdateMetadata(int fd, UpdateRange range);
+    // `container`: the update's .mumx.esd, which holds the .mum and .cat
+    // members the WIM lacks (MumX v2).
+    UpdateMetadata(int fd, UpdateRange range, UpdateRange container = {});
     ~UpdateMetadata() override;
     void prefetch_members(const std::vector<std::string> &members) const override;
     std::string exact_manifest(const std::string &prefix) const override;

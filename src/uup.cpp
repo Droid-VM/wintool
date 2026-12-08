@@ -1267,7 +1267,7 @@ struct LcuSource {
     }
     explicit LcuSource(int f)
         : fd(f), parts(locate_msu(f)), dictionary(manifest_dictionary(f, parts.deployment)),
-          express(open_express_payload(f)), owned(std::make_unique<UpdateMetadata>(f, parts.metadata)),
+          express(open_express_payload(f)), owned(std::make_unique<UpdateMetadata>(f, parts.metadata, parts.mumx)),
           metadata(*owned) {}
     LcuSource(std::unique_ptr<PackageCabinet> cab, std::vector<uint8_t> dict)
         : dictionary(std::move(dict)), owned(std::move(cab)), metadata(*owned),
@@ -1948,7 +1948,7 @@ J apply_package(LcuSource &source, const S &owner, ServicingDisk &trial, std::ma
             results.append(std::move(leaf));
         } else {
             auto mum = source.metadata.read(name + ".mum", 32U << 20);
-            auto cat = source.metadata.read(name + ".cat", 64U << 20);
+            auto cat = source.metadata.catalog(name);
             // A Feature on Demand container is new to the image: it takes the
             // name its MUM spells, as DISM writes it (OpenSSH-Server-Package~...).
             S id = name;
@@ -2007,7 +2007,7 @@ J execute_selected(LcuSource &source, const S &name, const CbsPackageAction &act
     hash.add(mum.data(), mum.size());
     require(hash.finish() == action.mum_sha256, "CBS execution manifest differs from plan: " + name);
     if (action.component_updates.empty()) {
-        auto cat = source.metadata.read(name + ".cat", 64U << 20);
+        auto cat = source.metadata.catalog(name);
         auto self = verify_cbs_package_metadata(name, mum, cat);
         disk.metadata("/Windows/servicing/Packages", name + ".mum", mum);
         disk.package_catalog(name, cat);
@@ -2461,13 +2461,30 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
     source.index_payloads();
     const auto root = selection["rollup"].asString();
     verify_rollup_container(source.metadata, root, true, arch);
+    if (source.parts.mumx.length) {
+        // A MumX v2 update (26100/26200 9974 and later): CBS stores its metadata
+        // container whole and registers it. Its packages get no loose .mum, and
+        // a .cat only where a package has its own; ServicingDisk reads through.
+        require(source.parts.mumx.length <= (1U << 30), "oversized MumX container");
+        std::vector<uint8_t> esd(source.parts.mumx.length);
+        for (size_t off = 0; off < esd.size();) {
+            auto n = pread(fd, esd.data() + off, esd.size() - off, off_t(source.parts.mumx.offset + off));
+            require(n > 0, "cannot read the MumX container");
+            off += size_t(n);
+        }
+        auto container = disk.store_mumx_container(root, esd);
+        RegistryTransaction reg(disk);
+        reg.register_mumx_container(container);
+        (void)reg.commit();
+        receipt["mumx_container"] = container;
+    }
     std::vector<S> wrappers;
     std::map<S, S> prior;
     std::set<S> done;
     auto store_container = [&](const S &name, const S &physical, const std::vector<S> &children,
                                unsigned relation, bool visible) {
         auto mum = source.metadata.read(physical + ".mum", 32U << 20),
-             cat = source.metadata.read(physical + ".cat", 64U << 20);
+             cat = source.metadata.catalog(physical);
         bool self = verify_cbs_package_metadata(name, mum, cat);
         if (name == root) {
             receipt["rollup_mum_sha256"] = bytes_sha256(mum);

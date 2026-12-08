@@ -1368,7 +1368,9 @@ int wt_store_metadata(const char *dir, const char *name, const void *data, size_
     if (wt_readonly() || !dir || !name || !*name || strchr(name, '/') || strchr(name, '\\') ||
         (!data && size) || (!size && !component_delta) || security_size > 65536 ||
         (security_size && !security) ||
-        size > (component_delta ? ((128U << 20) + 65536) : (64U << 20))) {
+        size > (component_delta                              ? ((128U << 20) + 65536)
+                : strcmp(dir, "/Windows/servicing/MumX") ? (64U << 20)
+                                                         : (1U << 30))) {
         errno = EINVAL;
         return -1;
     }

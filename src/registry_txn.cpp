@@ -6545,6 +6545,15 @@ void RegistryTransaction::register_installed_container(const S &id, bool self_up
             edit.set(packages + child, "Visibility", reg_dword(1));
     }
 }
+void RegistryTransaction::register_mumx_container(const S &package) {
+    need(std::count(package.begin(), package.end(), '~') == 4 && package.size() <= 200 &&
+             package.find_first_of("/\\:*?\"<>|") == package.npos,
+         "invalid MumX container name");
+    auto &edit = impl->state("SOFTWARE").edit;
+    const S key = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\MumXContainers\\" + package;
+    edit.set(key, "ContainerName", reg_string(package));
+    edit.set(key, "VerifySignature", reg_dword(1));
+}
 void RegistryTransaction::register_installed_leaf(const CbsPayload &payload) {
     auto expected = std::count_if(payload.deployment_roots.begin(), payload.deployment_roots.end(),
                                   [](const CbsDeployment &d) { return d.live; });

@@ -15,6 +15,8 @@
 #include "hive_edit.hpp"
 #include "hive_log.hpp"
 #include "update_metadata.hpp"
+#include "mumx.hpp"
+#include <sys/mman.h>
 #include <map>
 #include <set>
 #include "delta.hpp"
@@ -218,6 +220,55 @@ std::string read_express_index(int fd, uint64_t offset, uint64_t size) {
         throw std::runtime_error("express index WIM resource hash mismatch");
     return xml;
 }
+// One file of a standalone WIM held in a byte range of fd, checked against its SHA-1.
+static std::vector<uint8_t> read_wim_file(int fd, uint64_t offset, uint64_t size, const char *path,
+                                          size_t limit) {
+    Source view(fd, offset, size);
+    Wim w(view);
+    wimlib_resource_entry resource{};
+    auto entry = +[](const wimlib_dir_entry *e, void *p) {
+        *static_cast<wimlib_resource_entry *>(p) = e->streams[0].resource;
+        return 0;
+    };
+    if (w.info.image_count != 1)
+        throw std::runtime_error(std::string("ambiguous WIM holding ") + path);
+    wc(wimlib_iterate_dir_tree(w.w, 1, path, WIMLIB_ITERATE_DIR_TREE_FLAG_RESOURCES_NEEDED, entry,
+                               &resource),
+       "find WIM member");
+    if (!resource.uncompressed_size || resource.uncompressed_size > limit)
+        throw std::runtime_error(std::string("invalid WIM member size: ") + path);
+    std::vector<uint8_t> data(resource.uncompressed_size);
+    wc(wt_wim_read_blob(w.w, resource.sha1_hash, data.data(), data.size()), "read WIM member");
+    uint8_t digest[EVP_MAX_MD_SIZE];
+    unsigned length = 0;
+    if (!EVP_Digest(data.data(), data.size(), digest, &length, EVP_sha1(), nullptr) ||
+        length != sizeof(resource.sha1_hash) || memcmp(digest, resource.sha1_hash, length))
+        throw std::runtime_error(std::string("WIM resource hash mismatch: ") + path);
+    return data;
+}
+// collection.mumx of a MumX v2 update's .mumx.esd, in the MSU or stored on NTFS.
+static std::unique_ptr<MumxCollection> mumx_collection(int fd, UpdateRange esd) {
+    return std::make_unique<MumxCollection>(
+        read_wim_file(fd, esd.offset, esd.length, "/collection.mumx", 512U << 20));
+}
+static std::shared_ptr<const MumxCollection> mumx_collection(std::span<const uint8_t> esd) {
+    int fd = memfd_create("wintool-mumx", MFD_CLOEXEC);
+    if (fd < 0)
+        throw std::system_error(errno, std::generic_category(), "create MumX buffer");
+    struct Closer {
+        int fd;
+        ~Closer() {
+            close(fd);
+        }
+    } closer{fd};
+    for (size_t off = 0; off < esd.size();) {
+        auto n = write(fd, esd.data() + off, esd.size() - off);
+        if (n <= 0)
+            throw std::system_error(errno, std::generic_category(), "fill MumX buffer");
+        off += size_t(n);
+    }
+    return mumx_collection(fd, UpdateRange{0, esd.size()});
+}
 namespace {
 std::string member_key(std::string name) {
     for (char &c : name)
@@ -239,6 +290,7 @@ struct UpdateMetadata::Impl {
     std::map<std::string, Blob> members;
     std::map<std::array<uint8_t, 20>, std::vector<uint8_t>> cached;
     std::exception_ptr error;
+    std::unique_ptr<MumxCollection> mumx; // MumX v2: the .mum/.cat the WIM lacks
     // Batch installs read the manifests of hundreds of packages. Each read of
     // a member in an LZMS solid resource decompresses whole chunks again, which
     // made metadata reads most of a KB5043080 install. From the second
@@ -325,7 +377,8 @@ struct UpdateMetadata::Impl {
             throw std::runtime_error("truncated cached CBS metadata");
         return bytes;
     }
-    Impl(int fd, UpdateRange range) : source(fd, range.offset, range.length), wim(source) {
+    Impl(int fd, UpdateRange range, UpdateRange container)
+        : source(fd, range.offset, range.length), wim(source) {
         if (wim.info.image_count != 1)
             throw std::runtime_error("invalid servicing metadata WIM");
         auto scan = +[](const wimlib_dir_entry *e, void *ctx) {
@@ -358,9 +411,12 @@ struct UpdateMetadata::Impl {
         if (error)
             std::rethrow_exception(error);
         wc(rc, "index CBS metadata");
+        if (container.length)
+            mumx = mumx_collection(fd, container);
     }
 };
-UpdateMetadata::UpdateMetadata(int fd, UpdateRange range) : impl(std::make_unique<Impl>(fd, range)) {}
+UpdateMetadata::UpdateMetadata(int fd, UpdateRange range, UpdateRange container)
+    : impl(std::make_unique<Impl>(fd, range, container)) {}
 UpdateMetadata::~UpdateMetadata() = default;
 extern "C" int wt_wim_read_blobs(WIMStruct *, const uint8_t (*)[20], const size_t *, void *const *,
                                  size_t);
@@ -414,10 +470,12 @@ std::string UpdateMetadata::exact_manifest(const std::string &prefix) const {
     return match;
 }
 bool UpdateMetadata::contains(const std::string &name) const {
-    return impl->members.contains(member_key(name));
+    return impl->members.contains(member_key(name)) || (impl->mumx && impl->mumx->contains(name));
 }
 std::vector<uint8_t> UpdateMetadata::read(const std::string &name, size_t limit) const {
     auto it = impl->members.find(member_key(name));
+    if (it == impl->members.end() && impl->mumx && impl->mumx->contains(name))
+        return impl->mumx->read(name, limit);
     if (it == impl->members.end() || !it->second.length || it->second.length > limit)
         throw std::runtime_error("missing or oversized CBS metadata: " + name);
     const auto &b = it->second;
@@ -439,6 +497,10 @@ std::vector<std::string> UpdateMetadata::names(const std::string &suffix) const 
     for (const auto &[n, _] : impl->members)
         if (n.ends_with(suffix))
             ret.push_back(n);
+    if (impl->mumx)
+        for (auto &n : impl->mumx->names(suffix))
+            if (!impl->members.contains(n))
+                ret.push_back(n);
     return ret;
 }
 static int visit(const struct wimlib_dir_entry *, void *) {
@@ -802,6 +864,11 @@ struct ServicingDisk::Impl {
     // package verifies its catalog once per signed file otherwise.
     std::map<std::string, std::vector<uint8_t>> verified_catalogs;
     CatalogBindings bindings;
+    // MumX containers in \Windows\servicing\MumX by stored package name, loaded
+    // on first use, and the package catalogs only a container holds.
+    std::vector<std::pair<std::string, std::shared_ptr<const MumxCollection>>> mumx;
+    bool mumx_loaded = false;
+    std::set<std::string> container_catalogs;
     // Hives recovered from their transaction logs, by lowercase path: the
     // dirty bytes on disk and the recovered hive read in their place.
     std::map<std::string, std::pair<Bytes, Bytes>> replayed;
@@ -1205,6 +1272,10 @@ void ServicingDisk::metadata(const std::string &dir, const std::string &name,
         name.empty() || name.size() > 255 || name.find_first_of("/\\:*?\"<>|") != name.npos ||
         name.ends_with('.') || name.ends_with(' '))
         throw std::runtime_error("invalid offline servicing metadata path");
+    // CBS reads a MumX v2 update's .mum from its container and keeps no loose copy.
+    if (dir == "/Windows/servicing/Packages" && member_key(name).ends_with(".mum"))
+        if (auto held = container_metadata(name); !held.empty() && std::ranges::equal(held, data))
+            return;
     TargetScope scope(impl->layout, false);
     if (wt_store_metadata(dir.c_str(), name.c_str(), data.data(), data.size(), 0, nullptr, 0))
         throw std::system_error(errno, std::generic_category(), "store servicing metadata: " + name);
@@ -1215,8 +1286,67 @@ void ServicingDisk::metadata(const std::string &dir, const std::string &name,
 std::vector<uint8_t> ServicingDisk::package_mum(const std::string &id) const {
     if (id.empty() || id.size() > 250 || id.find_first_of("/\\:*?\"<>|") != id.npos)
         throw std::runtime_error("invalid CBS package identity");
-    TargetScope scope(impl->layout, true);
-    return file_from_windows(("/Windows/servicing/Packages/" + id + ".mum").c_str(), 32U << 20);
+    return read("/Windows/servicing/Packages/" + id + ".mum", 32U << 20);
+}
+std::vector<uint8_t> ServicingDisk::container_metadata(const std::string &name, bool *shared) const {
+    if (shared)
+        *shared = false;
+    auto key = member_key(name);
+    if (!key.ends_with(".mum") && !key.ends_with(".cat"))
+        return {};
+    if (!impl->mumx_loaded) {
+        impl->mumx_loaded = true;
+        const std::string dir = "/Windows/servicing/MumX";
+        if (has_directory(dir))
+            for (const auto &file : list_files(dir))
+                if (member_key(file).ends_with(".mumx.esd")) {
+                    Bytes esd;
+                    {
+                        TargetScope scope(impl->layout, true);
+                        esd = file_from_windows((dir + "/" + file).c_str(), 1U << 30);
+                    }
+                    impl->mumx.emplace_back(file.substr(0, file.size() - 9), mumx_collection(esd));
+                }
+    }
+    auto stem = name.substr(0, name.size() - 4);
+    for (const auto &[container, c] : impl->mumx) {
+        // The rollup's own catalog is the container's update.cat.
+        bool rollup = member_key(stem) == member_key(container);
+        if (key.ends_with(".cat") && (rollup || !c->contains(name)) && c->contains(stem + ".mum")) {
+            if (shared)
+                *shared = true;
+            return c->read("update.cat", 64U << 20);
+        }
+        if (c->contains(name))
+            return c->read(name, key.ends_with(".mum") ? 32U << 20 : 64U << 20);
+    }
+    return {};
+}
+std::string ServicingDisk::store_mumx_container(const std::string &package, std::span<const uint8_t> esd) {
+    const std::string dir = "/Windows/servicing/MumX";
+    auto collection = mumx_collection(esd);
+    auto mum = collection->spelled(package + ".mum");
+    if (mum.empty())
+        throw std::runtime_error("MumX container lacks its package: " + package);
+    auto name = mum.substr(0, mum.size() - 4), file = name + ".mumx.esd";
+    if (std::count(name.begin(), name.end(), '~') != 4 || name.size() > 200 ||
+        name.find_first_of("/\\:*?\"<>|") != name.npos)
+        throw std::runtime_error("invalid MumX container name: " + name);
+    (void)container_metadata(mum); // load the containers already stored
+    if (!has_directory(dir))
+        directory(dir, directory_security("/Windows/servicing/Packages"));
+    {
+        TargetScope scope(impl->layout, false);
+        if (wt_store_metadata(dir.c_str(), file.c_str(), esd.data(), esd.size(), 0, nullptr, 0))
+            throw std::system_error(errno, std::generic_category(), "store MumX container " + file);
+        readonly = true;
+        if (!std::ranges::equal(file_from_windows((dir + "/" + file).c_str(), 1U << 30), esd))
+            throw std::runtime_error("MumX container NTFS readback mismatch: " + file);
+    }
+    if (std::none_of(impl->mumx.begin(), impl->mumx.end(),
+                     [&](const auto &c) { return member_key(c.first) == member_key(name); }))
+        impl->mumx.emplace_back(name, std::move(collection));
+    return name;
 }
 static const std::string cat_db_path =
     "/Windows/System32/catroot2/{F750E6C3-38EE-11D1-85E5-00C04FC295EE}/catdb";
@@ -1236,6 +1366,13 @@ static std::string file_digest(std::span<const uint8_t> bytes) {
     return hex;
 }
 void ServicingDisk::package_catalog(const std::string &package, std::span<const uint8_t> bytes) {
+    // A package a MumX v2 update signs only through its container's update.cat
+    // (and the rollup itself) keeps no loose or enrolled catalog.
+    bool shared = false;
+    if (auto held = container_metadata(package + ".cat", &shared); shared && std::ranges::equal(held, bytes)) {
+        impl->container_catalogs.insert(member_key(package + ".cat"));
+        return;
+    }
     metadata("/Windows/servicing/Packages", package + ".cat", bytes);
     catalog_link(package);
     auto file = package + ".cat";
@@ -1282,6 +1419,12 @@ void ServicingDisk::verify_catalog_bindings(const CatalogBindings &bindings) con
 void ServicingDisk::verify_package_catalog(const std::string &package,
                                            std::span<const uint8_t> bytes) const {
     auto file = package + ".cat";
+    if (impl->container_catalogs.contains(member_key(file))) {
+        bool shared = false;
+        if (!std::ranges::equal(container_metadata(file, &shared), bytes) || !shared)
+            throw std::runtime_error("catalog differs from the MumX container: " + file);
+        return;
+    }
     auto it = impl->catalogs.find(file);
     if (!impl->trust || it == impl->catalogs.end())
         throw std::runtime_error("catalog not enrolled: " + file);
@@ -1687,10 +1830,23 @@ std::vector<uint8_t> ServicingDisk::read(const std::string &path, size_t limit) 
                 return *it->second;
             }
         }
-    TargetScope scope(impl->layout, true);
-    if (config_hive_path(path))
-        return config_hive_file(path, limit, impl->replayed);
-    return file_from_windows(path.c_str(), limit);
+    const std::string packages = "/Windows/servicing/Packages/";
+    {
+        TargetScope scope(impl->layout, true);
+        if (config_hive_path(path))
+            return config_hive_file(path, limit, impl->replayed);
+        try {
+            return file_from_windows(path.c_str(), limit);
+        } catch (const std::runtime_error &) {
+            if (!path.starts_with(packages) || path.find('/', packages.size()) != path.npos)
+                throw;
+        }
+    }
+    // A MumX v2 update keeps its package metadata in a container.
+    auto held = container_metadata(path.substr(packages.size()));
+    if (held.empty() || held.size() > limit)
+        throw std::runtime_error("cannot read deployed " + path);
+    return held;
 }
 std::vector<uint8_t> ServicingDisk::hive(const std::string &name) const {
     if(name=="SCHEMA")return read("/Windows/System32/SMI/Store/Machine/SCHEMA.DAT",256U<<20);

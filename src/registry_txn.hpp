@@ -29,6 +29,8 @@ class RegistryTransaction {
     void register_installed_container(const std::string &identity, bool self_update,
                                       const std::vector<std::string> &children, unsigned relation = 3,
                                       bool visible = false);
+    // CBS\MumXContainers\<package>: a MumX v2 update's stored metadata container.
+    void register_mumx_container(const std::string &package);
     void register_selected_package(const std::string &name, bool self_update,
                                    const CbsPackageAction &action, const CbsPayload *payload);
     // DISM /Add-Package of a Feature on Demand: a new component registers the

@@ -10,7 +10,7 @@
 MsuParts locate_msu(int fd) {
     struct Pair {
         std::string wim, psf;
-        wimlib_resource_entry metadata{}, payload{}, deployment{}, stack{};
+        wimlib_resource_entry metadata{}, payload{}, deployment{}, stack{}, mumx{};
         std::exception_ptr error;
     } data;
     auto visit = +[](const wimlib_dir_entry *e, void *ctx) {
@@ -29,6 +29,12 @@ MsuParts locate_msu(int fd) {
                 if (p.deployment.uncompressed_size)
                     throw std::runtime_error("ambiguous deployment cabinet");
                 p.deployment = e->streams[0].resource;
+                return 0;
+            }
+            if (name.starts_with("windows") && name.ends_with(".mumx.esd")) {
+                if (p.mumx.uncompressed_size)
+                    throw std::runtime_error("ambiguous MumX container");
+                p.mumx = e->streams[0].resource;
                 return 0;
             }
             if (!name.starts_with("windows") || !(name.ends_with(".wim") || name.ends_with(".psf")))
@@ -63,14 +69,15 @@ MsuParts locate_msu(int fd) {
     struct stat st{};
     if (fstat(fd, &st) || st.st_size <= 0)
         throw std::runtime_error("invalid MSU size");
-    for (auto r : {data.metadata, data.payload, data.deployment, data.stack})
+    for (auto r : {data.metadata, data.payload, data.deployment, data.stack, data.mumx})
         if (r.is_missing || r.packed || r.is_compressed || r.uncompressed_size != r.compressed_size ||
             r.offset > uint64_t(st.st_size) || r.uncompressed_size > uint64_t(st.st_size) - r.offset)
             throw std::runtime_error("MSU payload outside container");
     return {{data.metadata.offset, data.metadata.uncompressed_size},
             {data.payload.offset, data.payload.uncompressed_size},
             {data.deployment.offset, data.deployment.uncompressed_size},
-            {data.stack.offset, data.stack.uncompressed_size}};
+            {data.stack.offset, data.stack.uncompressed_size},
+            {data.mumx.offset, data.mumx.uncompressed_size}};
 }
 ExpressPayload open_express_payload(int fd) {
     auto parts = locate_msu(fd);

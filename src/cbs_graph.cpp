@@ -2714,7 +2714,7 @@ Json::Value select_cbs_roots(PackageMetadata &metadata, const CbsPackages &packa
 void verify_rollup_container(PackageMetadata &meta, const S &name, bool root, const S &arch) {
     S member = root ? "update" : name;
     auto raw = meta.read(member + ".mum", 32U << 20);
-    auto cat = meta.read(member + ".cat", 64U << 20);
+    auto cat = meta.catalog(member);
     (void)verify_cbs_package_metadata(name, raw, cat);
     Mum m(std::move(raw));
     bool extended = false;

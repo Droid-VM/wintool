@@ -95,6 +95,13 @@ class ServicingDisk {
     const CatalogBindings &catalog_bindings() const;
     void verify_catalog_bindings(const CatalogBindings &bindings) const;
     std::vector<uint8_t> package_mum(const std::string &identity) const;
+    // A Servicing\Packages member (<package>.mum or .cat) as a MumX container in
+    // \Windows\servicing\MumX holds it, or empty. `shared`: the catalog is the
+    // container's update.cat (the package has none of its own, or is the rollup).
+    std::vector<uint8_t> container_metadata(const std::string &name, bool *shared = nullptr) const;
+    // Store a MumX v2 update's metadata container (<update>.mumx.esd) under the
+    // rollup package's name as the container spells it; returns that name.
+    std::string store_mumx_container(const std::string &package, std::span<const uint8_t> esd);
     std::vector<uint8_t> catalog(const std::string &thumbprint) const;
     std::vector<uint8_t> read(const std::string &guest_path, size_t limit) const;
     bool member_projects_to(const std::string &component, const std::string &file,

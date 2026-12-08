@@ -7211,7 +7211,7 @@ CbsPayload resolve_payload(const PackageMetadata &meta, std::span<const uint8_t>
          "invalid CBS package name");
     meta.prefetch_members({owner + ".mum", owner + ".cat"});
     auto mum = meta.read(owner + ".mum", 32U << 20);
-    auto catalog = meta.read(owner + ".cat", 64U << 20);
+    auto catalog = meta.catalog(owner);
     auto hashes = catalog_subjects(catalog);
     need(hashes.contains(digest(mum)), "package MUM missing from catalog subject list");
     auto doc = document(mum);
