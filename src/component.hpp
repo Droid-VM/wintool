@@ -372,7 +372,7 @@ bool same_event_message_table(std::span<const uint8_t> previous, std::span<const
 std::map<uint32_t, std::string> added_event_messages(std::span<const uint8_t> previous,
                                                      std::span<const uint8_t> manifest,
                                                      const CsiIdentity &old,
-                                                     const CbsComponent &updated);
+                                                     const CbsComponent &updated, bool registry_checked = false);
 bool same_resource_aliases(std::span<const uint8_t> manifest, const CsiIdentity &expected,
                            const CbsComponent &updated);
 bool same_cached_mui_resources(std::span<const uint8_t> manifest, const CsiIdentity &expected,

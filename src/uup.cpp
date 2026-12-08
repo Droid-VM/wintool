@@ -1187,7 +1187,7 @@ J apply_component(const std::vector<S> &a, UupProgress progress) {
     std::vector<S> alternatives{label};
     if (automatic) {
         auto parts = locate_msu(msu.n);
-        UpdateMetadata meta(msu.n, parts.metadata);
+        UpdateMetadata meta(msu.n, parts.metadata, parts.mumx);
         auto dict = manifest_dictionary(msu.n, parts.deployment);
         auto family = label.substr(0, sep), name = label.substr(sep + 1);
         auto component = read_component(meta, dict, family);
@@ -2737,7 +2737,8 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
                         auto id = keys.at(hash);
                         auto package = acquire(std::span<const S>(&id, 1));
                         progress("resolve_cbs_parents", 0, 0);
-                        UpdateMetadata metadata(package->n, locate_msu(package->n).metadata);
+                        auto parts = locate_msu(package->n);
+                        UpdateMetadata metadata(package->n, parts.metadata, parts.mumx);
                         first["parent_selection"] = select_cbs_roots(
                             metadata, package_states, first["kb"].asString(), first["to"].asString(),
                             arch, features, owners,
@@ -2875,8 +2876,8 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
                 (void)resolve_payload(*checkpoint_stack, {}, leaf, true);
             progress("select_servicing_stack", stack.payloads.size(), stack.payloads.size());
         }
-        UpdateMetadata metadata(update_bundles.front()->n,
-                                locate_msu(update_bundles.front()->n).metadata);
+        auto parts = locate_msu(update_bundles.front()->n);
+        UpdateMetadata metadata(update_bundles.front()->n, parts.metadata, parts.mumx);
         progress("resolve_cbs_transaction", 0, 0);
         auto selection = select_cbs_roots(
             metadata, packages, first["kb"].asString(), first["to"].asString(), arch, features, owners,

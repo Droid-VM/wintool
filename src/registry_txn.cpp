@@ -2576,16 +2576,12 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                                                memberships_only_add_services(xml, old, current, c.assembly) ||
                                                memberships_only_add_services(xml, old, current, c.assembly, true)));
             };
-            if (differences.empty()) {
-                // Only a new Sysprep provider (registered below) or shared native
-                // declarations.
-            } else if (install && c.inherited_xml.contains("registryKeys") &&
-                std::find(differences.begin(), differences.end(), "registryKeys") != differences.end() &&
-                std::all_of(differences.begin(), differences.end(), alongside)) {
-                // Upgrade migration rules (migXml) are read by Setup when it
-                // upgrades the OS, never by offline servicing (win32k-settings
-                // 7309 adds a pattern). The registry projection writes the new
-                // declaration; dropped values are retired with it.
+            const bool registry_changed =
+                install && c.inherited_xml.contains("registryKeys") &&
+                std::find(differences.begin(), differences.end(), "registryKeys") != differences.end();
+            // The registry projection writes the new declaration; dropped values
+            // are retired with it.
+            auto update_registry = [&] {
                 auto update = registry_declaration_update(xml, current, old, c, &impl->new_registry_defaults[c.identity]);
                 for (const auto &key : update.added_keys) {
                     if (key.starts_with("hkey_local_machine\\system\\currentcontrolset"))
@@ -2607,6 +2603,15 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 }
                 impl->retired_registry_values[c.identity] = std::move(update.removed_values);
                 impl->previous_registry_values[c.identity] = std::move(update.previous_values);
+            };
+            if (differences.empty()) {
+                // Only a new Sysprep provider (registered below) or shared native
+                // declarations.
+            } else if (registry_changed && std::all_of(differences.begin(), differences.end(), alongside)) {
+                // Upgrade migration rules (migXml) are read by Setup when it
+                // upgrades the OS, never by offline servicing (win32k-settings
+                // 7309 adds a pattern).
+                update_registry();
                 if (std::find(differences.begin(), differences.end(), "configuration") != differences.end())
                     impl->recompiled_wcm.insert(c.identity);
             } else if (std::any_of(c.event_providers.begin(), c.event_providers.end(),
@@ -2650,9 +2655,15 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                         which += (which.empty() ? "" : ", ") + n;
                     throw std::runtime_error("changed inherited declaration: " + which);
                 }
+                // Added event messages with values added to a key the component
+                // owns (directory-services-sam 9974 adds "Agent Users" under
+                // SAM\ComponentUpdates\BuiltIn): the registry change is checked
+                // and projected as above, the rest by its message table.
+                if (registry_changed)
+                    update_registry();
                 std::map<uint32_t, S> messages;
                 try {
-                    messages = added_event_messages(xml, current, old, c);
+                    messages = added_event_messages(xml, current, old, c, registry_changed);
                 } catch (const std::runtime_error &e) {
                     S which;
                     for (const auto &n : differences)

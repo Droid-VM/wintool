@@ -2672,7 +2672,9 @@ RegistryDeclarationUpdate registry_declaration_update(std::span<const uint8_t> p
                       ? only_attrs(k, {"keyName", "perUserVirtualization"}) &&
                             (!xmlHasProp(k, BAD_CAST "perUserVirtualization") ||
                              attr(k, "perUserVirtualization") == "DisableRecurse")
-                      : only_attrs(k, {"keyName"}) && only_attrs(was->second, {"keyName"})),
+                      : (only_attrs(k, {"keyName"}) && only_attrs(was->second, {"keyName"})) ||
+                            (only_attrs(k, {"keyName", "owner"}) && only_attrs(was->second, {"keyName", "owner"}) &&
+                             attr(k, "owner") == attr(was->second, "owner"))),
              "unsupported changed machine registry key");
         auto now = parts(k, updated.assembly);
         need(now.descriptor.empty() || updated.file_sddl.contains(now.descriptor), "unbound registry key security");
@@ -3282,7 +3284,7 @@ bool same_event_message_table(std::span<const uint8_t> previous, std::span<const
 }
 std::map<uint32_t, S> added_event_messages(std::span<const uint8_t> previous,
                                            std::span<const uint8_t> manifest, const CsiIdentity &old,
-                                           const CbsComponent &updated) {
+                                           const CbsComponent &updated, bool registry_checked) {
     constexpr auto evt = "http://schemas.microsoft.com/win/2004/08/events";
     auto before = document(previous, true), after = document(manifest, true);
     auto a = xmlDocGetRootElement(before.get()), b = xmlDocGetRootElement(after.get());
@@ -3362,8 +3364,9 @@ std::map<uint32_t, S> added_event_messages(std::span<const uint8_t> previous,
     // inherited declaration must be identical, including existing messages,
     // provider settings, localization and unrelated installer contracts.
     for (const auto &[name, _] : updated.inherited_xml)
-        need(alias_hash(unique(a, asm3, name.c_str()), old) ==
-                 alias_hash(unique(b, asm3, name.c_str()), updated.assembly),
+        need((registry_checked && name == "registryKeys") ||
+                 alias_hash(unique(a, asm3, name.c_str()), old) ==
+                     alias_hash(unique(b, asm3, name.c_str()), updated.assembly),
              "changed inherited declaration beyond added event messages");
     return result;
 }
@@ -6086,10 +6089,15 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                     // SYSTEM\CurrentControlSet\Policies carries the flags too (base, reference).
                     (lower(attr(k, "keyName")).starts_with("hkey_local_machine\\software\\") ||
                      lower(attr(k, "keyName")).starts_with("hkey_local_machine\\system\\"));
+                // An owned key: its security, then values the component writes into
+                // it (directory-services-sam 9974: SAM\ComponentUpdates\BuiltIn).
                 bool owned = only_attrs(k, {"keyName", "owner"}) && attr(k, "owner") == "true" &&
                              lower(attr(k, "keyName")).starts_with("hkey_local_machine\\") &&
-                             xmlChildElementCount(k) == 1 &&
+                             xmlChildElementCount(k) >= 1 &&
                              is(xmlFirstElementChild(k), asm3, "securityDescriptor");
+                for (auto c = owned ? xmlNextElementSibling(xmlFirstElementChild(k)) : nullptr; c;
+                     c = xmlNextElementSibling(c))
+                    owned = owned && is(c, asm3, "registryValue");
                 const bool shared_order =
                     only_attrs(k, {"keyName", "owner"}) && attr(k, "owner") == "false" &&
                     lower(attr(k, "keyName")) ==
