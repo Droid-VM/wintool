@@ -342,6 +342,26 @@ bool same_inherited_xml(std::span<const uint8_t> manifest, const CsiIdentity &ex
 // service groups; every previous instance is unchanged.
 bool memberships_only_change_service_settings(std::span<const uint8_t> previous, const CsiIdentity &old,
                                               std::span<const uint8_t> manifest, const CsiIdentity &next);
+// The memberships differ only in the names of Start Menu shortcuts in the
+// user profile whose links are files of each declaration (PowerShell common
+// 9974: "Windows PowerShell (x64).lnk" becomes "Windows PowerShell 5.1
+// (x64).lnk"). The files and the registry carry the rename.
+bool memberships_only_rename_shortcuts(std::span<const uint8_t> previous, const CsiIdentity &old,
+                                               std::span<const uint8_t> manifest, const CsiIdentity &next);
+// The shortcut files (destination directory without its trailing backslash,
+// name) the previous declaration projects under the user profile or the Start
+// menu and the new one no longer declares.
+std::vector<std::pair<std::string, std::string>> renamed_shortcut_links(std::span<const uint8_t> previous,
+                                                                        std::span<const uint8_t> manifest);
+// The new memberships only leave the BootCritical category (bootmanager-pcat
+// 9974), which sets a version index flag and projects nothing.
+bool memberships_only_drop_boot_critical(std::span<const uint8_t> previous, const CsiIdentity &old,
+                                         std::span<const uint8_t> manifest, const CsiIdentity &next);
+// trustInfo differs only in the named (lowercase) descriptor definitions,
+// which both declarations have.
+bool trust_only_changes_definitions(std::span<const uint8_t> previous, const CsiIdentity &old,
+                                    std::span<const uint8_t> manifest, const CsiIdentity &next,
+                                    const std::set<std::string> &names);
 std::vector<ShortcutChange> memberships_shortcut_changes(std::span<const uint8_t> previous, const CsiIdentity &old,
                                                          std::span<const uint8_t> manifest,
                                                          const CsiIdentity &next);

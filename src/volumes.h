@@ -52,6 +52,7 @@ int wt_csi_file_attributes(const char *path, uint32_t *flags, int set);
 int wt_file_descriptor(const char *path, void *buf, size_t limit);
 int wt_check_recovery_stream(const char *path, size_t size);
 int wt_same_ntfs_inode(const char *a, const char *b);
+int wt_unlink_projection(const char *store, const char *dir, const char *name, int copy);
 int wt_check_mutable_template(const char *source, const char *working);
 // Enumerate actual NTFS boot resources, rejecting links and names FAT cannot represent.
 int wt_visit_boot_dir(const char *path, int (*visit)(const char *, int, void *), void *ctx);

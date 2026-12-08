@@ -2,6 +2,7 @@
 #include "windows_guid.hpp"
 #include "catalog.hpp"
 #include "csi_paths.hpp"
+#include <functional>
 #include <thread>
 #include <atomic>
 #include <libxml/parser.h>
@@ -2865,6 +2866,69 @@ void strip_service_settings(xmlNode *root, std::vector<S> &changes, std::vector<
         }
     }
 }
+bool memberships_only_drop_boot_critical(std::span<const uint8_t> previous, const CsiIdentity &old,
+                                         std::span<const uint8_t> manifest, const CsiIdentity &next) {
+    auto a = document(previous, true), b = document(manifest, true);
+    std::array<std::array<uint8_t, 32>, 2> hashes{};
+    std::array<size_t, 2> dropped{};
+    size_t i = 0;
+    for (auto [doc, owner] : {std::pair{a.get(), &old}, {b.get(), &next}}) {
+        auto group = unique(xmlDocGetRootElement(doc), asm3, "memberships", false);
+        if (!group)
+            return false;
+        std::vector<xmlNode *> drop;
+        for (auto m = xmlFirstElementChild(group); m; m = xmlNextElementSibling(m)) {
+            auto id = xmlFirstElementChild(m);
+            if (is(m, asm3, "categoryMembership") && only_attrs(m, {}) && xmlChildElementCount(m) == 1 &&
+                is(id, asm3, "id") && !xmlChildElementCount(id) &&
+                only_attrs(id, {"name", "version", "publicKeyToken", "typeName"}) &&
+                attr(id, "name") == "Microsoft.Windows.Categories" && attr(id, "version") == "1.0.0.0" &&
+                attr(id, "publicKeyToken") == "365143bb27e7ac8b" && attr(id, "typeName") == "BootCritical")
+                drop.push_back(m);
+        }
+        dropped[i] = drop.size();
+        for (auto n : drop) {
+            xmlUnlinkNode(n);
+            xmlFreeNode(n);
+        }
+        hashes[i++] = alias_hash(group, *owner);
+    }
+    return dropped[0] == 1 && dropped[1] == 0 && hashes[0] == hashes[1];
+}
+bool trust_only_changes_definitions(std::span<const uint8_t> previous, const CsiIdentity &old,
+                                    std::span<const uint8_t> manifest, const CsiIdentity &next,
+                                    const std::set<S> &names) {
+    auto a = document(previous, true), b = document(manifest, true);
+    std::array<std::array<uint8_t, 32>, 2> hashes{};
+    size_t i = 0;
+    for (auto [doc, owner] : {std::pair{a.get(), &old}, {b.get(), &next}}) {
+        auto trust = unique(xmlDocGetRootElement(doc), asm3, "trustInfo", false);
+        if (!trust)
+            return false;
+        size_t found = 0;
+        std::vector<xmlNode *> drop;
+        std::function<void(xmlNode *)> walk = [&](xmlNode *n) {
+            for (auto c = n->children; c; c = c->next) {
+                if (c->type != XML_ELEMENT_NODE)
+                    continue;
+                if (is(c, asm3, "securityDescriptorDefinition") && names.contains(lower(attr(c, "name")))) {
+                    drop.push_back(c);
+                    ++found;
+                } else
+                    walk(c);
+            }
+        };
+        walk(trust);
+        if (found != names.size())
+            return false;
+        for (auto n : drop) {
+            xmlUnlinkNode(n);
+            xmlFreeNode(n);
+        }
+        hashes[i++] = trust_hash(trust, *owner);
+    }
+    return hashes[0] == hashes[1];
+}
 bool memberships_only_change_service_settings(std::span<const uint8_t> previous, const CsiIdentity &old,
                                               std::span<const uint8_t> manifest, const CsiIdentity &next) {
     auto a = document(previous, true), b = document(manifest, true);
@@ -3021,6 +3085,81 @@ std::vector<ShortcutChange> memberships_shortcut_changes(std::span<const uint8_t
         changes.push_back({was, now->second});
     }
     return changes;
+}
+bool memberships_only_rename_shortcuts(std::span<const uint8_t> previous, const CsiIdentity &old,
+                                               std::span<const uint8_t> manifest, const CsiIdentity &next) {
+    auto a = document(previous, true), b = document(manifest, true);
+    // Shortcut declarations by destination, without their names; the links
+    // themselves must be files of the same declaration. Links under the user
+    // profile or the Start menu (PowerShell ISE 9818: "ISE.lnk"
+    // became "ISE 5.1.lnk").
+    auto collect = [](xmlNode *root, std::vector<S> &names) {
+        std::set<S> files;
+        for (auto f = xmlFirstElementChild(root); f; f = xmlNextElementSibling(f))
+            if (is(f, asm3, "file"))
+                files.insert(lower(attr(f, "destinationPath")) + lower(attr(f, "name")));
+        for (auto m = xmlFirstElementChild(root); m; m = xmlNextElementSibling(m)) {
+            if (!is(m, asm3, "memberships"))
+                continue;
+            for (auto cm = xmlFirstElementChild(m); cm; cm = xmlNextElementSibling(cm)) {
+                auto id = xmlFirstElementChild(cm);
+                if (!is(id, asm3, "id") || attr(id, "name") != "Microsoft.Windows.Categories.Explorer" ||
+                    attr(id, "typeName") != "Shortcut")
+                    continue;
+                for (auto in = xmlNextElementSibling(id); in; in = xmlNextElementSibling(in)) {
+                    if (!is(in, asm3, "categoryInstance") || xmlChildElementCount(in) != 1)
+                        return false;
+                    auto link = xmlFirstElementChild(in);
+                    const S name = attr(link, "destinationName"), dir = attr(link, "destinationPath");
+                    // The subcategory starts with a link of the declaration, not
+                    // always its own: PowerShell ISE 9818 files "ISE (x86).lnk"
+                    // under "Windows PowerShell ISE.lnk\...".
+                    const S sub = attr(in, "subcategory"), first = sub.substr(0, sub.find('\\'));
+                    if (!is(link, asm3, "shortCut") || name.empty() || !lower(name).ends_with(".lnk") ||
+                        name.find_first_of("\\/") != S::npos ||
+                        !(lower(dir).starts_with("$(runtime.userprofile)\\") ||
+                          lower(dir).starts_with("$(runtime.startmenu)\\")) ||
+                        !dir.ends_with("\\") || !files.contains(lower(dir) + lower(name)) ||
+                        first.size() == sub.size() || !lower(first).ends_with(".lnk") ||
+                        !files.contains(lower(dir) + lower(first)))
+                        return false;
+                    names.push_back(lower(dir) + lower(name));
+                    xmlUnsetProp(link, BAD_CAST "destinationName");
+                    xmlSetProp(in, BAD_CAST "subcategory", BAD_CAST sub.substr(first.size()).c_str());
+                }
+            }
+        }
+        return true;
+    };
+    auto x = xmlDocGetRootElement(a.get()), y = xmlDocGetRootElement(b.get());
+    std::vector<S> before, after;
+    if (!collect(x, before) || !collect(y, after) || before.empty() ||
+        before.size() != after.size() || before == after)
+        return false;
+    const auto hx = installer_groups_hash(x, "memberships", old), hy = installer_groups_hash(y, "memberships", next);
+    return hx && hy && *hx == *hy;
+}
+std::vector<std::pair<std::string, std::string>> renamed_shortcut_links(std::span<const uint8_t> previous,
+                                                                        std::span<const uint8_t> manifest) {
+    auto a = document(previous, true), b = document(manifest, true);
+    auto links = [](xmlNode *root) {
+        std::map<S, std::pair<S, S>> out;
+        for (auto f = xmlFirstElementChild(root); f; f = xmlNextElementSibling(f)) {
+            const S dir = attr(f, "destinationPath"), name = attr(f, "name");
+            if (is(f, asm3, "file") && lower(name).ends_with(".lnk") &&
+                name.find_first_of("\\/") == S::npos && dir.ends_with("\\") &&
+                (lower(dir).starts_with("$(runtime.userprofile)\\") ||
+                 lower(dir).starts_with("$(runtime.startmenu)\\")))
+                out.emplace(lower(dir) + lower(name), std::pair{dir.substr(0, dir.size() - 1), name});
+        }
+        return out;
+    };
+    const auto before = links(xmlDocGetRootElement(a.get())), after = links(xmlDocGetRootElement(b.get()));
+    std::vector<std::pair<S, S>> gone;
+    for (const auto &[key, link] : before)
+        if (!after.contains(key))
+            gone.push_back(link);
+    return gone;
 }
 bool memberships_only_add_services(std::span<const uint8_t> previous, const CsiIdentity &old,
                                    std::span<const uint8_t> manifest, const CsiIdentity &next,
@@ -3360,6 +3499,20 @@ std::map<uint32_t, S> added_event_messages(std::span<const uint8_t> previous,
         drop(literals_b, n, sid);
     }
     need(!result.empty(), "unexplained change in inherited declarations");
+    // Added strings that no declaration of either manifest references (LSA
+    // 9974 adds event_LSA_AGENT_USER_RESOLUTION_FAILURE without a message).
+    const S new_xml(manifest.begin(), manifest.end()), old_xml(previous.begin(), previous.end());
+    for (auto it = literals_b.begin(); it != literals_b.end();) {
+        const auto &id = it->first;
+        if (id.empty() || literals_a.contains(id) || new_xml.find("$(string." + id + ")") != S::npos ||
+            old_xml.find("$(string." + id + ")") != S::npos) {
+            ++it;
+            continue;
+        }
+        xmlUnlinkNode(it->second);
+        xmlFreeNode(it->second);
+        it = literals_b.erase(it);
+    }
     // After removing exactly the added message/string pairs, every signed
     // inherited declaration must be identical, including existing messages,
     // provider settings, localization and unrelated installer contracts.
@@ -5793,10 +5946,13 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                                {}};
             // Also a plain prerequisite on a neutral component (IIS
             // ProcessModelLibraries -> SharedLibraries-ServerCommon): it must be
-            // present, but this deployment does not own it.
+            // present, but this deployment does not own it. offlineInstall="true"
+            // on such an edge (PowerShell DSCResources ->
+            // DSC.CoreConfigurationProvider) only applies it offline as well.
             const auto prerequisite_language = attr(i, "language");
             if (kind == "prerequisite" &&
-                ((attr(f, "offlineInstall") == "true" && prerequisite_language == "*") ||
+                ((attr(f, "offlineInstall") == "true" &&
+                  (prerequisite_language == "*" || prerequisite_language == "neutral")) ||
                  (!xmlHasProp(f, BAD_CAST "offlineInstall") && prerequisite_language == "neutral")) &&
                 !xmlHasProp(f, BAD_CAST "resourceType") &&
                 attr(i, "processorArchitecture") == out.assembly.arch &&

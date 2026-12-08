@@ -2056,6 +2056,34 @@ void ServicingDisk::put(const std::string &component, const std::string &member,
     verify_security();
     impl->staged.try_emplace(digest, a);
 }
+void ServicingDisk::remove_projection(const std::string &component, const std::string &member,
+                                      const std::string &dir, const std::string &name) {
+    const auto [subdir, file] = store_member(component, member);
+    if (name.empty() || name.size() > 255 || name.find_first_of("/\\:*?\"<>|") != name.npos ||
+        (impl->paths ? !impl->paths->permits(dir) : !CsiPaths::canonical().permits(dir)))
+        throw std::runtime_error("invalid projection to remove");
+    TargetScope scope(impl->layout, true);
+    const auto a = "/Windows/WinSxS/" + component + subdir + "/" + file, b = dir + "/" + name;
+    // The default profile can hold a copy instead of a link (an online x64
+    // 26100.9974 has single-link .lnk files under Users/Default); the copy
+    // must then hold the store file's bytes.
+    bool copy = false;
+    if (wt_same_ntfs_inode(a.c_str(), b.c_str()) && wt_same_ntfs_inode(b.c_str(), b.c_str()) == -1) {
+        errno = 0;
+        Bytes live;
+        try {
+            live = file_from_windows(b.c_str(), 1U << 20);
+        } catch (const std::exception &) {
+            live.clear();
+        }
+        copy = !live.empty() && live == file_from_windows(a.c_str(), 1U << 20);
+    }
+    readonly = false;
+    int rc = wt_unlink_projection(a.c_str(), dir.c_str(), name.c_str(), copy);
+    readonly = true;
+    if (rc < 0)
+        throw std::system_error(errno, std::generic_category(), "NTFS unlink old projection: " + b);
+}
 static void fatok(int r) {
     if (r)
         throw std::runtime_error("FatFs error " + std::to_string(r));

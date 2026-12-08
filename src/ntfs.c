@@ -1289,6 +1289,50 @@ int wt_same_ntfs_inode(const char *a, const char *b) {
     return rc;
 }
 
+// Remove dir/name when it is another link of the store file, or with copy a
+// separate plain file (the caller compared its bytes); 1 when the name does
+// not exist.
+int wt_unlink_projection(const char *store, const char *dir, const char *name, int copy) {
+    if (wt_readonly() || !store || !dir || !name || !*name || strchr(name, '/') || strchr(name, '\\')) {
+        errno = EINVAL;
+        return -1;
+    }
+    ntfs_volume *v = wt_mount_windows();
+    if (!v)
+        return -1;
+    int rc = -1, saved = 0;
+    ntfs_inode *x = ntfs_pathname_to_inode(v, NULL, store), *d = NULL;
+    u64 ino = x ? x->mft_no : (u64)-1;
+    if (x && !ntfs_inode_close(x)) {
+        d = ntfs_pathname_to_inode(v, NULL, dir);
+        u64 ref = d ? ntfs_inode_lookup_by_mbsname(d, name) : (u64)-1;
+        if (d)
+            ntfs_inode_close(d);
+        if (!d && errno == ENOENT)
+            rc = 1;
+        else if (d && ref == (u64)-1)
+            rc = 1;
+        else if (d) {
+            ntfs_inode *y = ntfs_inode_open(v, ref);
+            int same = y && (copy ? y->mft_no != ino && le16_to_cpu(y->mrec->link_count) == 1 &&
+                                        !(y->mrec->flags & MFT_RECORD_IS_DIRECTORY) &&
+                                        !(y->flags & FILE_ATTR_REPARSE_POINT)
+                                  : y->mft_no == ino && le16_to_cpu(y->mrec->link_count) >= 2);
+            if (y)
+                ntfs_inode_close(y);
+            if (!same)
+                errno = EEXIST;
+            else
+                rc = delete_repo_entry(v, dir, name);
+        }
+    }
+    saved = errno;
+    if (ntfs_umount(v, FALSE))
+        rc = -1;
+    else
+        errno = saved;
+    return rc;
+}
 // A writable working copy may have been changed or removed by the machine.
 // Its versioned template must be a separate, unshared ordinary file.
 int wt_check_mutable_template(const char *source, const char *working) {

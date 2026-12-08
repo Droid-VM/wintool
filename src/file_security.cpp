@@ -603,7 +603,13 @@ static B descriptor(S text, bool registry, std::span<const uint8_t> original, bo
     out[0] = 1;
     if (inherit)
         out[1] = original[1];
-    for (auto [key, field] : {std::pair{'O', 4}, {'G', 8}, {'S', 12}, {'D', 16}}) {
+    // SCM stores a service's descriptor with the access lists first, then owner
+    // and group (MSDTC, icssvc in an arm64 26100 image: SACL at 0x14, DACL, O, G).
+    using Piece = std::pair<char, int>;
+    const std::array<Piece, 4> order =
+        service ? std::array<Piece, 4>{Piece{'S', 12}, {'D', 16}, {'O', 4}, {'G', 8}}
+                : std::array<Piece, 4>{Piece{'O', 4}, {'G', 8}, {'S', 12}, {'D', 16}};
+    for (auto [key, field] : order) {
         auto it = fields.find(key);
         B encoded;
         std::span<const uint8_t> part;

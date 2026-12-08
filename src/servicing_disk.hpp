@@ -56,6 +56,10 @@ class ServicingDisk {
     void put(const std::string &component, const std::string &name, const std::string &destination,
              std::span<const uint8_t> bytes, std::span<const uint8_t> security = {},
              const std::string &target_name = {});
+    // Unlink a live name of a component's store file (a link its update no
+    // longer declares); nothing when the name is already gone.
+    void remove_projection(const std::string &component, const std::string &member, const std::string &dir,
+                           const std::string &name);
     bool driver_projection(const std::string &component, const std::string &member,
                            const std::string &repository, const std::string &live) const;
     std::vector<uint8_t> basis(const std::string &label, std::span<const uint8_t> hash) const;

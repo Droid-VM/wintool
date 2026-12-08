@@ -215,6 +215,9 @@ struct RegistryTransaction::Impl {
     std::map<S, std::map<S, std::set<S>>> retired_registry_values;
     // Services a component moves to another svchost group (memberships_move_service_groups).
     std::map<S, std::vector<ServiceGroupMove>> service_group_moves;
+    // Components whose legacy service ACL declaration ("((A;") changed: the
+    // service installer writes the new one.
+    std::set<S> legacy_acl_updates;
     // Opaque WCM schemas whose changed declaration is recompiled (wcm_compiled_metadata).
     std::set<S> recompiled_wcm;
     // Components whose WCM schema family is new to the image, compiled from scratch.
@@ -1576,11 +1579,13 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             }
         // A new component whose only installer is its event publisher (MPTF-Events
         // 5074): the publisher is registered from its declaration below and checked
-        // against the compiled template of its module, as a changed one is.
+        // against the compiled template of its module, as a changed one is. Its
+        // localized resource aliases (McmSvc-Etw 9818 names McmSvc.Resources) are
+        // checked as a new component's aliases alone are.
         const bool events_only =
             install && !c.event_providers.empty() && !c.inherited_xml.empty() &&
             std::ranges::all_of(c.inherited_xml, [](const auto &x) { return x.first == "instrumentation"; }) &&
-            !c.language_pack && c.resource_aliases.empty() && !c.os_loader_group && !c.inherited_directories &&
+            !c.language_pack && !c.os_loader_group && !c.inherited_directories &&
             c.tasks.empty() && !c.mui_cache && c.classic_counter_inis.empty() && c.retained_counter_inis.empty() &&
             c.profile_actions.empty() && c.retained_profile_keys.empty() && c.firewall.rules.empty() &&
             c.firewall.authenticated_execute_url.empty() && !deferred;
@@ -2566,6 +2571,13 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 std::erase_if(differences, [&](const S &n) {
                     return c.native_contracts.contains(n.ends_with(" (absent)") ? n.substr(0, n.size() - 9) : n);
                 });
+            // Renamed shortcuts replace the old links: an online x64 26100 at
+            // 9974 has only "Windows PowerShell ISE 5.1.lnk" and "Windows
+            // PowerShell 5.1.lnk" in the Start menu and the default profile.
+            if (install && std::ranges::find(differences, S("memberships")) != differences.end() &&
+                memberships_only_rename_shortcuts(xml, old, current, c.assembly))
+                for (const auto &[dir, name] : renamed_shortcut_links(xml, current))
+                    impl->disk.remove_projection(stem, name, impl->disk.destination(dir, c.assembly.arch), name);
             // With its registry: migration rules, changed service settings (or
             // added services) the service installer writes, and descriptor
             // definitions for its keys (checked in registry_declaration_update).
@@ -2573,6 +2585,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 return n == "registryKeys" || n == "migration" || n == "trustInfo" ||
                        (n == "configuration" && c.opaque_wcm) || // recompiled with it (TwinUI 9444)
                        (n == "memberships" && (memberships_only_change_service_settings(xml, old, current, c.assembly) ||
+                                               memberships_only_rename_shortcuts(xml, old, current, c.assembly) ||
                                                memberships_only_add_services(xml, old, current, c.assembly) ||
                                                memberships_only_add_services(xml, old, current, c.assembly, true)));
             };
@@ -2621,7 +2634,9 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                        (memberships_only_add_services(xml, old, current, c.assembly) ||
                         memberships_only_change_service_settings(xml, old, current, c.assembly) ||
                         memberships_only_add_services(xml, old, current, c.assembly, true) ||
-                        memberships_only_drop_duplicate_services(xml, old, current, c.assembly))) {
+                        memberships_only_drop_duplicate_services(xml, old, current, c.assembly) ||
+                        memberships_only_drop_boot_critical(xml, old, current, c.assembly) ||
+                        memberships_only_rename_shortcuts(xml, old, current, c.assembly))) {
                 // Only new services or service groups were added, or only a
                 // service's type or triggers changed (StorSvc, WPDBusEnum); the
                 // service installer creates them from the signed declaration.
@@ -2644,6 +2659,17 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 // Operational channel; WebAuthN adds passkey channels) is
                 // registered anew below and checked against the compiled
                 // template of its module (write_event_publisher).
+            } else if (install && differences == std::vector<S>{"trustInfo"} && [&] {
+                           std::set<S> legacy;
+                           for (const auto &svc : c.services)
+                               if (svc.verify_legacy_acl)
+                                   legacy.insert(folded(svc.descriptor));
+                           return !legacy.empty() && trust_only_changes_definitions(xml, old, current, c.assembly, legacy);
+                       }()) {
+                // Only a legacy-form service ACL changed (LpaSvc-ServerCfg 9711
+                // grants its service SID DC instead of LocalService): the x64
+                // 26100.9974 reference stores the new declaration.
+                impl->legacy_acl_updates.insert(c.identity);
             } else if (differences == std::vector<S>{"localization"} &&
                        only_unreferenced_strings_added(xml, current, old, c)) {
                 // Only localized strings that nothing references were added
@@ -4609,17 +4635,27 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                              policy.find("((", pos + 1) == S::npos,
                          "unresolved legacy service ACL");
                     policy.erase(pos, 1);
-                    need(same_file_security(old->bytes, service_security_descriptor(policy, old->bytes)),
-                         "installed service ACL differs from its legacy declaration");
+                    auto sd = service_security_descriptor(policy, old->bytes);
+                    if (impl->legacy_acl_updates.contains(c.identity)) {
+                        if (!same_file_security(old->bytes, sd))
+                            sys.set(path, "Security", {3, std::move(sd)});
+                    } else
+                        need(same_file_security(old->bytes, sd),
+                             "installed service ACL differs from its legacy declaration");
                     continue;
                 }
-                // SCM creates a kernel or file system driver service (on-demand, or
-                // automatic as UCPD 8737: O:SYG:SY on an online x64 26100 store) as LocalSystem.
-                // Only supply the creator's owner/group when both access
-                // lists are explicit; never borrow another service's ACL.
-                if (!existed && !old && (svc.type == 1 || svc.type == 2) && (svc.start == 2 || svc.start == 3) && !svc.tag &&
-                    policy.starts_with("D:") && policy.find("S:") != S::npos &&
-                    policy.find("O:") == S::npos && policy.find("G:") == S::npos)
+                // SCM, running as LocalSystem, creates a new service's descriptor
+                // with owner and group SY and only the declared access lists: a
+                // kernel or file system driver (UCPD 8737: O:SYG:SY on an online
+                // x64 26100 store), and a Win32 service declaring a DACL alone
+                // (icssvc in an arm64 26100 image: O:SYG:SY, the DACL, no SACL),
+                // as the new PlutonQcService 9818 does. A Win32 service that has no
+                // stored descriptor yet (shpamsvc, first given one by 9818) starts
+                // from that same default. Never borrow another service's ACL.
+                const bool scm_driver = (svc.type == 1 || svc.type == 2) && (svc.start == 2 || svc.start == 3) && !svc.tag;
+                if (!old && policy.starts_with("D:") && policy.find("O:") == S::npos &&
+                    policy.find("G:") == S::npos &&
+                    (scm_driver ? !existed && policy.find("S:") != S::npos : !(svc.type & 3)))
                     policy = "O:SYG:SY" + policy;
                 auto sd = service_security_descriptor(policy, old ? std::span<const uint8_t>(old->bytes)
                                                                   : std::span<const uint8_t>{});
