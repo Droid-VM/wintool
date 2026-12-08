@@ -1431,7 +1431,8 @@ int wt_replace_hive(const char *name, const void *before, size_t old_size, const
                     size_t new_size) {
     if (wt_readonly() || !name ||
         (strcmp(name, "COMPONENTS") && strcmp(name, "SOFTWARE") && strcmp(name, "SYSTEM") &&
-         strcmp(name, "DRIVERS") && strcmp(name,"SCHEMA")) ||
+         strcmp(name, "DRIVERS") && strcmp(name, "SCHEMA") && strcmp(name, "DEFAULT") &&
+         strcmp(name, "NTUSER")) ||
         !before || !after || old_size < 4096 || new_size < 4096 || old_size > 256U << 20 ||
         new_size > 256U << 20) {
         errno = EINVAL;
@@ -1439,6 +1440,8 @@ int wt_replace_hive(const char *name, const void *before, size_t old_size, const
     }
     char path[80];
     if(!strcmp(name,"SCHEMA"))strcpy(path,"/Windows/System32/SMI/Store/Machine/SCHEMA.DAT");
+    else if (!strcmp(name, "NTUSER"))
+        strcpy(path, "/Users/Default/NTUSER.DAT"); // the default user profile
     else snprintf(path, sizeof path, "/Windows/System32/config/%s", name);
     return wt_replace_checked_file(path, before, old_size, after, new_size);
 }

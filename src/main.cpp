@@ -1856,22 +1856,35 @@ std::vector<uint8_t> ServicingDisk::read(const std::string &path, size_t limit) 
         throw std::runtime_error("cannot read deployed " + path);
     return held;
 }
+// The file of an offline hive wintool edits. DEFAULT (HKU\.DEFAULT) and NTUSER,
+// the default user profile's NTUSER.DAT, are never in the servicing hive cache.
+static std::string offline_hive_file(const std::string &name) {
+    if (name == "NTUSER")
+        return "/Users/Default/NTUSER.DAT";
+    if (name == "SCHEMA")
+        return "/Windows/System32/SMI/Store/Machine/SCHEMA.DAT";
+    return "/Windows/System32/config/" + name;
+}
+static bool user_hive(const std::string &name) {
+    return name == "DEFAULT" || name == "NTUSER";
+}
 std::vector<uint8_t> ServicingDisk::hive(const std::string &name) const {
     if(name=="SCHEMA")return read("/Windows/System32/SMI/Store/Machine/SCHEMA.DAT",256U<<20);
-    if (name != "COMPONENTS" && name != "SOFTWARE" && name != "SYSTEM" && name != "DRIVERS")
+    if (name != "COMPONENTS" && name != "SOFTWARE" && name != "SYSTEM" && name != "DRIVERS" &&
+        !user_hive(name))
         throw std::runtime_error("unsupported offline machine hive");
-    if (impl->hives) {
+    if (impl->hives && !user_hive(name)) {
         materialize_live(*impl->hives, name);
         if (auto it = impl->hives->current.find(name); it != impl->hives->current.end())
             return *it->second;
     }
-    const std::string path = "/Windows/System32/config/" + name;
+    const std::string path = offline_hive_file(name);
     std::vector<uint8_t> bytes;
     {
         TargetScope scope(impl->layout, true);
         bytes = config_hive_file(path, 256U << 20, impl->replayed);
     }
-    if (impl->hives) {
+    if (impl->hives && !user_hive(name)) {
         auto shared = std::make_shared<const std::vector<uint8_t>>(bytes);
         impl->hives->current[name] = shared;
         // A replayed hive differs from the file on disk, so flush_hives() writes it.
@@ -1891,7 +1904,7 @@ void ServicingDisk::replace_hive(const std::string &name, std::span<const uint8_
                                  std::span<const uint8_t> after) {
     if (name == "SOFTWARE")
         impl->paths.reset();
-    if (impl->hives && name != "SCHEMA") {
+    if (impl->hives && name != "SCHEMA" && !user_hive(name)) {
         // Deferred: checked against the cached content, written by flush_hives().
         auto it = impl->hives->current.find(name);
         if (it == impl->hives->current.end() || !std::ranges::equal(*it->second, before))
@@ -1913,7 +1926,7 @@ void ServicingDisk::replace_hive(const std::string &name, std::span<const uint8_
     }
     // A hive read through its transaction logs replaces the dirty file on disk.
     std::span<const uint8_t> stored = before;
-    auto replayed = impl->replayed.find(ascii_lower("/Windows/System32/config/" + name));
+    auto replayed = impl->replayed.find(ascii_lower(offline_hive_file(name)));
     if (replayed != impl->replayed.end() && std::ranges::equal(replayed->second.second, before))
         stored = replayed->second.first;
     TargetScope scope(impl->layout, false);
@@ -2572,6 +2585,8 @@ static int usage(bool requested = false) {
            "  image appx DISK                       /Get-ProvisionedAppxPackages\n"
            "  image remove-appx DISK PACKAGE...     /Remove-ProvisionedAppxPackage\n"
            "  image intl DISK                       /Get-Intl\n"
+           "  image set-user-locale DISK LOCALE     /Set-UserLocale (default user and .DEFAULT)\n"
+           "  image set-sys-locale DISK LOCALE      /Set-SysLocale (code pages, fonts: fontsetup.inf)\n"
            "  image target-editions DISK            /Get-TargetEditions\n"
            "  image reserved-storage DISK           /Get-ReservedStorageState\n"
            "  image set-reserved-storage DISK enabled|disabled\n"

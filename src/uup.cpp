@@ -20,6 +20,8 @@
 #include "uup_http.hpp"
 #include "uup_image.hpp"
 #include "wu_ca.hpp"
+#include "inf.hpp"
+#include "registry_action.hpp"
 #include <malloc.h>
 #include <curl/curl.h>
 #include <libxml/parser.h>
@@ -3440,6 +3442,402 @@ J image_remove_appx(const std::vector<S> &a) {
     raw->sync();
     return out;
 }
+// Locale data for /Set-UserLocale and /Set-SysLocale: what GetLocaleInfoEx
+// returns for each locale (locale_table.inc), as DISM writes it.
+namespace {
+#include "locale_table.inc"
+using LocaleRow = std::map<S, S>;
+std::vector<S> split_tabs(const char *text) {
+    std::vector<S> out;
+    S s(text);
+    for (size_t at = 0;;) {
+        auto j = s.find('\t', at);
+        out.push_back(s.substr(at, j == S::npos ? S::npos : j - at));
+        if (j == S::npos)
+            return out;
+        at = j + 1;
+    }
+}
+const LocaleRow &locale_row(const S &name) {
+    static const auto table = [] {
+        std::map<S, LocaleRow> rows;
+        const auto columns = split_tabs(kLocaleColumns);
+        for (const char *line : kLocaleRows) {
+            auto fields = split_tabs(line);
+            require(fields.size() == columns.size(), "corrupt locale table");
+            LocaleRow row;
+            for (size_t i = 0; i < columns.size(); ++i)
+                row[columns[i]] = fields[i];
+            rows.emplace(lowercase(fields[0]), std::move(row));
+        }
+        return rows;
+    }();
+    auto it = table.find(lowercase(name));
+    require(it != table.end(), "unknown locale (a name such as en-US): " + name);
+    return it->second;
+}
+// The values DISM writes to Control Panel\International (checked on 26200.8037
+// for en-US, fr-FR and zh-CN: every value equals the table).
+constexpr const char *kInternationalValues[] = {
+    "NumShape", "iCalendarType", "iCountry", "iCurrDigits", "iCurrency", "iDate", "iDigits",
+    "iFirstDayOfWeek", "iFirstWeekOfYear", "iLZero", "iMeasure", "iNegCurr", "iNegNumber",
+    "iPaperSize", "iTLZero", "iTime", "iTimePrefix", "s1159", "s2359", "sCurrency", "sDate",
+    "sDecimal", "sGrouping", "sLanguage", "sList", "sLongDate", "sMonDecimalSep", "sMonGrouping",
+    "sMonThousandSep", "sNativeDigits", "sNegativeSign", "sPositiveSign", "sShortDate", "sShortTime",
+    "sThousand", "sTime", "sTimeFormat", "sYearMonth"};
+// Set a REG_SZ unless it already holds the text; returns whether it changed.
+bool set_text(HiveEdit &h, const S &key, const S &name, const S &text) {
+    HiveValue v{1, reg_utf16(text)};
+    if (auto old = h.read(key, name); old && *old == v)
+        return false;
+    h.set(key, name, v);
+    return true;
+}
+S control_set(const HiveEdit &system) {
+    auto current = system.read("Select", "Current");
+    require(current && current->type == 4 && current->bytes.size() == 4, "image has no current control set");
+    const unsigned n = current->bytes[0] | current->bytes[1] << 8;
+    require(n >= 1 && n <= 999, "invalid current control set");
+    char cs[24];
+    std::snprintf(cs, sizeof cs, "ControlSet%03u", n);
+    return cs;
+}
+} // namespace
+// DISM /Set-UserLocale: the locale's formats in Control Panel\International and
+// its location in ...\Geo, for HKU\.DEFAULT (the DEFAULT hive) and the default
+// user profile that new accounts copy (Users\Default\NTUSER.DAT), as DISM
+// writes both.
+J image_set_user_locale(const std::vector<S> &a) {
+    require(a.size() == 3, "usage: wintool image set-user-locale DISK LOCALE");
+    const auto &row = locale_row(a[2]);
+    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    auto raw = open_writable_disk(disk.n);
+    const auto layout = read_layout(*raw);
+    ServicingDisk image(layout);
+    J out;
+    out["locale"] = row.at("name");
+    out["changed"] = J(Json::arrayValue);
+    for (const char *hive_name : {"DEFAULT", "NTUSER"}) {
+        const auto before = image.hive(hive_name);
+        HiveEdit hive(before);
+        const S key = "Control Panel\\International";
+        bool changed = set_text(hive, key, "Locale", row.at("lcid"));
+        changed |= set_text(hive, key, "LocaleName", row.at("name"));
+        for (const char *name : kInternationalValues)
+            changed |= set_text(hive, key, name, row.at(name));
+        changed |= set_text(hive, key + "\\Geo", "Name", row.at("GeoName"));
+        changed |= set_text(hive, key + "\\Geo", "Nation", row.at("GeoNation"));
+        if (changed) {
+            image.replace_hive(hive_name, before, hive.finish());
+            out["changed"].append(hive_name);
+        }
+    }
+    raw->sync();
+    return out;
+}
+namespace {
+// The registry as fontsetup.inf's sections leave it. Its sections rewrite the
+// same values several times (a font link chain is deleted, then appended to
+// string by string, then reordered by a locale's own section), so the edits
+// are collected here and HiveEdit gets each key and value's final state once.
+struct RegistryOverlay {
+    HiveEdit &hive;
+    std::map<S, S> deleted;                                          // folded tree -> spelling
+    std::map<S, std::pair<S, std::map<S, std::pair<S, std::optional<HiveValue>>>>> values; // folded
+    static bool under(const S &key, const S &root) {
+        return key == root || (key.size() > root.size() && key.starts_with(root) && key[root.size()] == '\\');
+    }
+    bool in_deleted(const S &folded) const {
+        for (const auto &[root, _] : deleted)
+            if (under(folded, root))
+                return true;
+        return false;
+    }
+    std::optional<HiveValue> read(const S &key, const S &name) const {
+        const auto fk = lowercase(key);
+        if (auto k = values.find(fk); k != values.end())
+            if (auto v = k->second.second.find(lowercase(name)); v != k->second.second.end())
+                return v->second.second;
+        if (in_deleted(fk) || !hive.has_key(key))
+            return std::nullopt;
+        return hive.read(key, name);
+    }
+    void put(const S &key, const S &name, std::optional<HiveValue> v) {
+        auto &k = values[lowercase(key)];
+        if (k.first.empty())
+            k.first = key;
+        auto &slot = k.second[lowercase(name)];
+        if (slot.first.empty() && !name.empty())
+            slot.first = name;
+        slot.second = std::move(v);
+    }
+    void erase_tree(const S &key) {
+        const auto fk = lowercase(key);
+        std::erase_if(values, [&](const auto &e) { return under(e.first, fk); });
+        std::erase_if(deleted, [&](const auto &e) { return under(e.first, fk); });
+        deleted.emplace(fk, key);
+    }
+    bool sets_under(const S &folded) const {
+        for (const auto &[k, entry] : values)
+            if (under(k, folded))
+                for (const auto &[_, slot] : entry.second)
+                    if (slot.second)
+                        return true;
+        return false;
+    }
+    // A deleted tree that values were written to again keeps only those.
+    void prune(const S &key) {
+        const auto fk = lowercase(key);
+        const auto own = values.find(fk);
+        for (const auto &name : hive.values(key)) {
+            bool kept = false;
+            if (own != values.end())
+                if (auto v = own->second.second.find(lowercase(name)); v != own->second.second.end())
+                    kept = v->second.second.has_value();
+            if (!kept)
+                hive.retire_value(key, name, true);
+        }
+        for (const auto &child : hive.children(key)) {
+            const S sub = key + "\\" + child;
+            if (sets_under(lowercase(sub)))
+                prune(sub);
+            else
+                hive.delete_tree(sub);
+        }
+    }
+    void commit() {
+        for (const auto &[root, spelling] : deleted) {
+            if (!hive.has_key(spelling))
+                continue;
+            if (sets_under(root))
+                prune(spelling);
+            else
+                hive.delete_tree(spelling);
+        }
+        for (const auto &[_, entry] : values)
+            for (const auto &[__, slot] : entry.second) {
+                const auto &[name, v] = slot;
+                const bool exists = hive.has_key(entry.first);
+                const auto old = exists ? hive.read(entry.first, name) : std::nullopt;
+                if (v && old != v)
+                    hive.set(entry.first, name, *v);
+                else if (!v && old)
+                    hive.retire_value(entry.first, name, true);
+            }
+    }
+};
+// fontsetup.inf's AddReg and DelReg sections with HKR at `base`, as SetupAPI
+// applies them: a section's DelReg before its AddReg. Only the forms the file
+// uses are accepted (string, DWORD and appended MULTI_SZ values; deleting a
+// value or a key; NOCLOBBER).
+struct FontSetup {
+    const Inf &inf;
+    RegistryOverlay &reg;
+    S base;
+    size_t applied = 0;
+    S path(const InfLine &l) const {
+        require(l.fields.size() >= 2 && inf_fold(l.fields[0]) == "hkr", "fontsetup.inf: unsupported registry root");
+        const auto &sub = l.fields[1];
+        require(sub.find("\\\\") == S::npos && !sub.ends_with('\\'), "fontsetup.inf: invalid key " + sub);
+        return sub.empty() ? base : base + "\\" + sub;
+    }
+    static uint32_t flags_of(const InfLine &l) {
+        if (l.fields.size() < 4 || l.fields[3].empty())
+            return 0;
+        char *end = nullptr;
+        auto v = std::strtoul(l.fields[3].c_str(), &end, 0);
+        require(end && !*end && v <= 0xffffffffUL, "fontsetup.inf: invalid flags " + l.fields[3]);
+        return uint32_t(v);
+    }
+    void delreg(const S &section) {
+        auto lines = inf.section(section);
+        require(lines, "fontsetup.inf: missing section " + section);
+        for (const auto &l : *lines) {
+            const auto key = path(l);
+            const S name = l.fields.size() > 2 ? l.fields[2] : S{};
+            if (name.empty())
+                reg.erase_tree(key);
+            else
+                reg.put(key, name, std::nullopt);
+            ++applied;
+        }
+    }
+    void addreg(const S &section) {
+        auto lines = inf.section(section);
+        require(lines, "fontsetup.inf: missing section " + section);
+        for (const auto &l : *lines) {
+            const auto key = path(l);
+            const S name = l.fields.size() > 2 ? l.fields[2] : S{};
+            const uint32_t flags = flags_of(l);
+            require(!(flags & ~0x0003200fU), "fontsetup.inf: unsupported AddReg flags " + l.fields[3]);
+            ++applied;
+            if (flags & 0x4) { // FLG_ADDREG_DELVAL
+                if (name.empty() && (flags & 0x2000))
+                    reg.erase_tree(key);
+                else
+                    reg.put(key, name, std::nullopt);
+                continue;
+            }
+            const auto old = reg.read(key, name);
+            if ((flags & 0x2) && old) // FLG_ADDREG_NOCLOBBER
+                continue;
+            const uint32_t type = flags & 0x00030001;
+            HiveValue v;
+            if (type == 0x00010001) { // REG_DWORD
+                require(l.fields.size() >= 5, "fontsetup.inf: DWORD without data");
+                char *end = nullptr;
+                auto n = std::strtoul(l.fields[4].c_str(), &end, 0);
+                require(end && !*end && n <= 0xffffffffUL, "fontsetup.inf: invalid DWORD " + l.fields[4]);
+                v = reg_dword(uint32_t(n));
+            } else if (type == 0x00010000) { // REG_MULTI_SZ
+                std::vector<S> items;
+                if ((flags & 0x8) && old) { // FLG_ADDREG_APPEND: add the strings not present
+                    require(old->type == 7, "fontsetup.inf: appending to a value that is not REG_MULTI_SZ");
+                    for (const auto &item : registry_multi_items(*old))
+                        items.push_back(reg_text({1, item}));
+                }
+                for (size_t i = 4; i < l.fields.size(); ++i) {
+                    bool present = false;
+                    for (const auto &have : items)
+                        present |= lowercase(have) == lowercase(l.fields[i]);
+                    if (!(flags & 0x8) || !present)
+                        items.push_back(l.fields[i]);
+                }
+                v.type = 7;
+                for (const auto &item : items) {
+                    auto bytes = reg_utf16(item);
+                    v.bytes.insert(v.bytes.end(), bytes.begin(), bytes.end());
+                }
+                v.bytes.push_back(0);
+                v.bytes.push_back(0);
+            } else if (type == 0 || type == 0x00020000) { // REG_SZ, REG_EXPAND_SZ
+                require(!(flags & 0x8), "fontsetup.inf: APPEND on a string value");
+                v = {type ? 2U : 1U, reg_utf16(l.fields.size() > 4 ? l.fields[4] : S{})};
+            } else
+                throw std::runtime_error("fontsetup.inf: unsupported AddReg type " + l.fields[3]);
+            reg.put(key, name, std::move(v));
+        }
+    }
+    // Run a section's DelReg and AddReg directives; false if the file lacks it.
+    bool install(const S &section) {
+        auto lines = inf.section(section);
+        if (!lines)
+            return false;
+        std::vector<S> del, add;
+        for (const auto &l : *lines) {
+            const auto key = inf_fold(l.key);
+            require(l.has_key && (key == "addreg" || key == "delreg"),
+                    "fontsetup.inf: unsupported directive in [" + section + "]");
+            for (const auto &f : l.fields)
+                (key == "delreg" ? del : add).push_back(f);
+        }
+        for (const auto &s : del)
+            delreg(s);
+        for (const auto &s : add)
+            addreg(s);
+        return true;
+    }
+};
+} // namespace
+// DISM /Set-SysLocale: the system locale (Nls\Locale, Nls\Language Default)
+// and its code pages (Nls\CodePage), and the fonts that go with them, which
+// fontsetup.inf in the image describes (see its "HOW TO USE THIS FILE"):
+// [DefaultSettings], [CP.<OEM CP>], [CP.<ANSI CP>] and [CP.<ANSI CP>.<DPI>]
+// with HKR at SOFTWARE\Microsoft (not the install language sections);
+// [SystemHive.DPI.<DPI>] at the hardware profile;
+// [SystemHive.Default] and [SystemHive.CP.<ANSI CP>] at the control set. Hong
+// Kong uses the "950.HK" sections. A Unicode-only locale (hi-IN) uses
+// "1.<script>" and "0.<script>", which the file may lack (DISM then keeps the
+// bitmap fonts), and code page 65001 for all three, as DISM sets them.
+J image_set_sys_locale(const std::vector<S> &a) {
+    require(a.size() == 3, "usage: wintool image set-sys-locale DISK LOCALE");
+    const auto &row = locale_row(a[2]);
+    const bool unicode_only = row.at("ACP") == "0";
+    const S acp = unicode_only ? "65001" : row.at("ACP"), oemcp = unicode_only ? "65001" : row.at("OEMCP"),
+            maccp = unicode_only ? "65001" : row.at("MACCP");
+    const unsigned long lcid = std::stoul(row.at("lcid"), nullptr, 16);
+    S ansi = lcid == 0x0c04 ? acp + ".HK" : acp, oem = lcid == 0x0c04 ? oemcp + ".HK" : oemcp;
+    if (unicode_only) {
+        const auto &scripts = row.at("Scripts");
+        const S script = scripts.substr(0, scripts.find(';'));
+        require(script.size() == 4, "no script for Unicode-only locale " + row.at("name"));
+        oem = "1." + script;
+        ansi = "0." + script;
+    }
+    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    auto raw = open_writable_disk(disk.n);
+    const auto layout = read_layout(*raw);
+    ServicingDisk image(layout);
+    const Inf inf(image.read("/Windows/INF/fontsetup.inf", 16U << 20));
+    const auto soft_before = image.hive("SOFTWARE"), sys_before = image.hive("SYSTEM");
+    HiveEdit software(soft_before), system(sys_before);
+    const S cs = control_set(system);
+    // The hardware profile (offline there is no Current link: 0000).
+    S profile;
+    for (const char *p : {"Current", "0001", "0000"})
+        if (profile.empty() && system.has_key(cs + "\\Hardware Profiles\\" + p))
+            profile = cs + "\\Hardware Profiles\\" + p;
+    require(!profile.empty(), "image has no hardware profile");
+    S dpi = "96";
+    if (auto v = system.read(profile + "\\Software\\Fonts", "LogPixels");
+        v && v->type == 4 && v->bytes.size() == 4 && v->bytes[0] == 120 && !v->bytes[1])
+        dpi = "120";
+    RegistryOverlay soft_reg{software}, sys_reg{system};
+    FontSetup soft{inf, soft_reg, "Microsoft"};
+    J sections(Json::arrayValue);
+    auto run = [&](FontSetup &f, const S &section) {
+        if (f.install(section))
+            sections.append(section);
+    };
+    run(soft, "DefaultSettings");
+    run(soft, "CP." + oem);
+    run(soft, "CP." + ansi);
+    run(soft, "CP." + ansi + "." + dpi);
+    // Steps 5 and 6 (the install language: GUIFont, the Notepad font) are not
+    // run: DISM leaves them as they are.
+    FontSetup hw{inf, sys_reg, profile};
+    run(hw, "SystemHive.DPI." + dpi);
+    FontSetup sys{inf, sys_reg, cs};
+    run(sys, "SystemHive.Default");
+    run(sys, "SystemHive.CP." + ansi);
+    const S nls = cs + "\\Control\\Nls";
+    // An image already on code page 65001 (Unicode UTF-8 for worldwide language
+    // support, or a Unicode-only system locale) keeps it: DISM leaves it set
+    // when it changes the system locale from hi-IN to zh-CN.
+    auto text_of = [&](const char *name) {
+        auto v = system.read(nls + "\\CodePage", name);
+        return v && (v->type == 1 || v->type == 2) ? reg_text(*v) : S{};
+    };
+    const bool utf8 = text_of("ACP") == "65001" && text_of("OEMCP") == "65001";
+    soft_reg.commit();
+    sys_reg.commit();
+    if (!utf8) {
+        set_text(system, nls + "\\CodePage", "ACP", acp);
+        set_text(system, nls + "\\CodePage", "OEMCP", oemcp);
+        set_text(system, nls + "\\CodePage", "MACCP", maccp);
+    }
+    char lang[8], loc[12];
+    std::snprintf(lang, sizeof lang, "%04lx", lcid & 0xffff); // DISM writes "040c"
+    std::snprintf(loc, sizeof loc, "%08lx", lcid);
+    set_text(system, nls + "\\Language", "Default", lang);
+    set_text(system, nls + "\\Locale", "", loc);
+    set_text(system, nls + "\\Locale", "(Default)", loc);
+    image.replace_hive("SOFTWARE", soft_before, software.finish());
+    image.replace_hive("SYSTEM", sys_before, system.finish());
+    raw->sync();
+    J out;
+    out["locale"] = row.at("name");
+    out["acp"] = acp;
+    out["oemcp"] = oemcp;
+    out["maccp"] = maccp;
+    out["dpi"] = dpi;
+    out["kept_utf8_code_pages"] = utf8;
+    out["sections"] = sections;
+    out["registry_lines"] = Json::UInt64(soft.applied + hw.applied + sys.applied);
+    return out;
+}
 // DISM /Get-Intl for an offline image: default UI language and its fallback,
 // installed UI languages, system locale and time zone (SYSTEM), and the
 // default user's locale and keyboard layouts (DEFAULT).
@@ -4424,6 +4822,8 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"feature-info", image_feature_info},
         {"info", image_info},
         {"intl", image_intl},
+        {"set-user-locale", image_set_user_locale},
+        {"set-sys-locale", image_set_sys_locale},
         {"drivers", image_drivers},
         {"appx", image_appx},
         {"remove-appx", image_remove_appx},
