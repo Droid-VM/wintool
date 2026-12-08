@@ -1,4 +1,6 @@
 #include "delta_cli.hpp"
+#include <vector>
+#include <climits>
 #include <algorithm>
 #include <bit>
 #include <map>
@@ -33,6 +35,7 @@ class Signature {
     const std::array<OffsetMap, 68> &maps;
     size_t pos = 0;
     uint64_t &budget;
+    uint32_t rows;
     uint8_t next() {
         if (pos >= bytes.size())
             throw BlobEnd{};
@@ -58,7 +61,11 @@ class Signature {
     void type_token() {
         size_t start = pos;
         uint32_t v = integer(), tag = v & 3;
-        if (tag == 3)
+        // A row past every TypeDefOrRef table keeps its value: an inferred i386
+        // relocation can turn a CLASS token into a 4-byte one
+        // (Microsoft.Management.Infrastructure.Native 9818: 84 98 02 10 became
+        // c8 9a 02 10, row 0x2268084; checked with ApplyDeltaB).
+        if (tag == 3 || (v >> 2) > rows)
             return;
         // MSDelta maps both packed TypeDef and TypeRef signature tags via
         // the TypeDef rift. Ordinary metadata columns use their actual tags.
@@ -136,11 +143,13 @@ class Signature {
     }
 
   public:
-    Signature(std::span<uint8_t> heap, const std::array<OffsetMap, 68> &m, uint64_t &limit)
-        : bytes(heap), maps(m), budget(limit) {
+    Signature(std::span<uint8_t> heap, const std::array<OffsetMap, 68> &m, uint64_t &limit, uint32_t count)
+        : bytes(heap), maps(m), budget(limit), rows(count) {
+        // A size running past the heap leaves no blob to visit
+        // (Microsoft.Management.Infrastructure.Native 9818; stopping the whole
+        // pass or cutting the blob at the heap end gives the same output there).
         auto n = integer();
-        need(n <= bytes.size() - pos, "invalid CLR signature blob size");
-        bytes = bytes.subspan(pos, n);
+        bytes = n <= bytes.size() - pos ? bytes.subspan(pos, n) : std::span<uint8_t>{};
         pos = 0;
     }
     void apply(unsigned table) {
@@ -180,7 +189,7 @@ class Signature {
     }
 };
 void normalize_signatures(std::span<uint8_t> heap, const std::map<uint32_t, unsigned> &list,
-                          const std::array<OffsetMap, 68> &maps) {
+                          const std::array<OffsetMap, 68> &maps, uint32_t rows) {
     uint64_t budget = 8 * uint64_t(heap.size()) + 1024;
     for (auto [offset, table] : list) {
         // A blob index rewritten by an inferred relocation can point past the heap
@@ -188,7 +197,7 @@ void normalize_signatures(std::span<uint8_t> heap, const std::map<uint32_t, unsi
         if (offset >= heap.size())
             continue;
         try {
-            Signature(heap.subspan(offset), maps, budget).apply(table);
+            Signature(heap.subspan(offset), maps, budget, rows).apply(table);
         } catch (const BlobEnd &) {
         }
     }
@@ -258,7 +267,8 @@ void map_il(Bytes &image, uint32_t va, const std::function<size_t(uint32_t, size
 } // namespace
 void CliLayout::normalize_tables(Bytes &image, size_t start, size_t length, const OffsetMap &rvas,
                                  const std::function<size_t(uint32_t, size_t)> &locate,
-                                 OffsetMap &window, std::vector<std::tuple<size_t, size_t, uint8_t>> *bodies) const {
+                                 OffsetMap &window, std::vector<std::tuple<size_t, size_t, uint8_t>> *bodies,
+                                 std::vector<std::pair<int64_t, int64_t>> *gaps) const {
     size_t anchor_budget = 1U << 20;
     auto add = [&](int64_t src, int64_t dst) {
         need(anchor_budget > 0, "excessive managed file offset map");
@@ -276,6 +286,29 @@ void CliLayout::normalize_tables(Bytes &image, size_t start, size_t length, cons
         for (const auto &[pos, delta] : indices.entries()) {
             if (pos > first)
                 add(src + (pos - first) * unit, target + (pos - first + delta) * unit);
+        }
+    };
+    // Target bytes between two heap runs (new heap data) belong to no CLR run:
+    // a section rift there still counts (see prepare_pe).
+    auto heap_gaps = [&](int64_t target, int64_t size, const OffsetMap &indices) {
+        if (!mapped || !gaps)
+            return;
+        std::vector<std::pair<int64_t, int64_t>> points{{0, indices.delta(0)}};
+        for (const auto &[pos, delta] : indices.entries())
+            if (pos > 0 && pos < size)
+                points.emplace_back(pos, delta);
+        std::vector<std::pair<int64_t, int64_t>> runs; // target start, end
+        for (size_t i = 0; i < points.size(); ++i) {
+            const int64_t end = i + 1 < points.size() ? points[i + 1].first : size;
+            if (end > points[i].first)
+                runs.emplace_back(points[i].first + points[i].second, end + points[i].second);
+        }
+        std::sort(runs.begin(), runs.end());
+        int64_t reach = INT64_MIN;
+        for (size_t i = 0; i + 1 < runs.size(); ++i) {
+            reach = std::max(reach, runs[i].second);
+            if (reach >= 0 && reach < runs[i + 1].first)
+                gaps->emplace_back(target + reach, target + runs[i + 1].first);
         }
     };
     if (!(!directory[2] && uint64_t(directory[0]) + directory[1] <= max_file && start <= image.size() &&
@@ -352,6 +385,8 @@ void CliLayout::normalize_tables(Bytes &image, size_t start, size_t length, cons
         unsigned slot = (slots.at(name) - 5) / 2;
         anchor(start + span.first, directory[slots.at(name)], slot == 3 ? 16 : 1, slot == 3,
                indices[slot]);
+        if (slot != 3)
+            heap_gaps(directory[slots.at(name)], span.second, indices[slot]);
     }
     auto [tables, size] = streams.at("#~");
     need(size >= 24, "truncated CLR tables");
@@ -619,7 +654,8 @@ void CliLayout::normalize_tables(Bytes &image, size_t start, size_t length, cons
     need(end - at <= 4 && dest_end - dest_at <= 4, "unrecognized CLR table padding");
     if (mapped && (!indices[6].entries().empty() || !indices[31].entries().empty())) {
         auto [off, bytes] = streams.at("#Blob");
-        normalize_signatures(std::span<uint8_t>(image).subspan(start + off, bytes), signatures, indices);
+        normalize_signatures(std::span<uint8_t>(image).subspan(start + off, bytes), signatures, indices,
+                             std::max({before[1], before[2], before[27]}));
     }
 }
 } // namespace psfx::detail

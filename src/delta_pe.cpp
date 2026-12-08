@@ -1059,6 +1059,7 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
     from.order();
     bool il_only = false;
     OffsetMap cli_window;
+    std::vector<std::pair<int64_t, int64_t>> heap_gaps;
     // Data for the E8 transform of an IL-only image: IL bodies, the metadata,
     // the managed resources and the strong-name signature (file extents).
     std::vector<std::tuple<size_t, size_t, uint8_t>> il_data; // (offset, length, x86 hint bits)
@@ -1133,7 +1134,7 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
                  "mixed native/managed image of an unsupported architecture");
         cli->normalize_tables(
             pe.b, pe.offset(md, size), size, changes,
-            [&](uint32_t va, size_t len) { return pe.offset(va, len); }, cli_window, &il_data);
+            [&](uint32_t va, size_t len) { return pe.offset(va, len); }, cli_window, &il_data, &heap_gaps);
         il_data.emplace_back(pe.offset(md, size), size, 4);
         for (unsigned at : {24U, 32U}) // managed resources, strong-name signature
             if (auto va = uint32_t(pe.get(header + at, 4)), n = uint32_t(pe.get(header + at + 4, 4)); va && n)
@@ -1213,13 +1214,54 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
                 previous = cli_window.entries().back().second;
                 in_window = false;
             }
-            if ((pos >= first && pos < last) || (previous == d && !section_starts.contains(pos)))
+            // Except between two heap runs, where the target holds new heap data
+            // that no CLR run covers: a section rift there takes effect up to the
+            // next run (Windows.Devices.winmd 9818: a slot 3 match on the zero
+            // before a blob that moved down, 0xc43 new bytes after the previous
+            // run; checked with ApplyDeltaB). Extending the previous run instead
+            // reads past the source metadata there. A rift there that repeats the
+            // last kept shift is none (Microsoft.Virtualization.Client 9818).
+            bool in_gap = false;
+            for (auto [from, to] : heap_gaps)
+                in_gap |= pos > from && pos < to;
+            if ((pos >= first && pos < last && !in_gap) || (previous == d && !section_starts.contains(pos)))
                 continue;
             merged.add(pos, d);
             previous = d;
         }
         for (auto [pos, d] : cli_window.entries()) // metadata and IL method body anchors
             merged.add(pos, d);
+        // A mixed i386 image (KeyDistributionService.Cmdlets 9818, C++/CLI) keeps the
+        // CLR window's last shift past the metadata up to the next RVA rift, where
+        // its section's own shift resumes (the SafeSEH and volatile metadata tables
+        // that follow stay in place; checked against ApplyDeltaB on Windows). That
+        // shift may repeat the one before the metadata, so the combined rift has
+        // no boundary of its own there.
+        if (x86 && !il_only && !cli_window.entries().empty()) {
+            // The shift resumes at the RVA rift itself: the source file offset of
+            // its RVA against the target one. The combined window can show a few
+            // bytes of another shift there (CertificateServices.PKIClient.Cmdlets
+            // 9974: -4 for four bytes), which MSDelta does not apply.
+            std::optional<int64_t> resume_at;
+            int64_t resume = 0;
+            for (auto [rva, d] : changes.entries()) {
+                const int64_t at = to.map(changes.map(rva));
+                if (at < last || (resume_at && at >= *resume_at))
+                    continue;
+                for (const auto &sec : pe.sections)
+                    if (sec.size && rva >= int64_t(sec.rva) && rva < int64_t(sec.rva) + int64_t(sec.size)) {
+                        resume_at = at;
+                        resume = rva - int64_t(sec.rva) + int64_t(sec.off) - at;
+                    }
+            }
+            if (resume_at) {
+                bool bounded = false;
+                for (auto [pos, d] : merged.entries())
+                    bounded |= pos == *resume_at;
+                if (!bounded)
+                    merged.add(*resume_at, resume);
+            }
+        }
         merged.order();
         window = std::move(merged);
     }
