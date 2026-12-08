@@ -1209,6 +1209,14 @@ void ServicingDisk::remove_driver_repository(const std::string &repository) {
     if (has_directory(dir))
         throw std::runtime_error("driver repository still present after removal: " + repository);
 }
+void ServicingDisk::remove_appx_directory(const std::string &name) {
+    const auto dir = "/Program Files/WindowsApps/" + name;
+    TargetScope scope(impl->layout, false);
+    if (wt_remove_appx_dir(name.c_str()))
+        throw std::system_error(errno, std::generic_category(), "remove AppX package directory " + name);
+    if (has_directory(dir))
+        throw std::runtime_error("AppX package directory still present after removal: " + name);
+}
 void ServicingDisk::directory(const std::string &dir, std::span<const uint8_t> security, bool owned,
                               bool uncompressed, uint32_t attributes) {
     const bool perflogs = dir == "/PerfLogs" || dir.starts_with("/PerfLogs/") || dir == "/inetpub" ||
@@ -2562,6 +2570,7 @@ static int usage(bool requested = false) {
            "  image info DISK                       /Get-CurrentEdition (edition, version, UBR)\n"
            "  image drivers DISK [--all]            /Get-Drivers\n"
            "  image appx DISK                       /Get-ProvisionedAppxPackages\n"
+           "  image remove-appx DISK PACKAGE...     /Remove-ProvisionedAppxPackage\n"
            "  image intl DISK                       /Get-Intl\n"
            "  image target-editions DISK            /Get-TargetEditions\n"
            "  image reserved-storage DISK           /Get-ReservedStorageState\n"

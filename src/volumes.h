@@ -36,6 +36,7 @@ int wt_replace_unattend(const void *before, size_t old_size, const void *after, 
 int wt_remove_driver_repository(const char *repository);
 int wt_remove_oem_inf(const char *name);
 int wt_remove_driver_binary(const char *name);
+int wt_remove_appx_dir(const char *name);
 int wt_replace_start_menu(const char *relative, const void *before, size_t old_size, const void *after,
                           size_t new_size);
 int wt_replace_hive(const char *name, const void *before, size_t old_size, const void *after,

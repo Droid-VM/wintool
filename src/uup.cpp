@@ -3360,6 +3360,86 @@ J image_appx(const std::vector<S> &a) {
     }
     return out;
 }
+// DISM /Remove-ProvisionedAppxPackage for an offline image. As DISM does
+// (checked on an x64 26200.8037 image): AppxAllUserStore\Applications\<full
+// name> and Staged\<family> go, Deprovisioned\<family> is added so that a
+// feature update does not provision it again, and the package's own folders in
+// Program Files\WindowsApps (the bundle and each staged package of its family)
+// are deleted. Shared dependencies (VCLibs) stay.
+J image_remove_appx(const std::vector<S> &a) {
+    require(a.size() >= 3, "usage: wintool image remove-appx DISK PACKAGE...");
+    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    auto raw = open_writable_disk(disk.n);
+    const auto layout = read_layout(*raw);
+    ServicingDisk image(layout);
+    const auto before = image.hive("SOFTWARE");
+    HiveEdit software(before);
+    const S store = "Microsoft\\Windows\\CurrentVersion\\Appx\\AppxAllUserStore";
+    const S apps = "%SYSTEMDRIVE%\\Program Files\\WindowsApps\\";
+    // The WindowsApps folder a registered manifest path names.
+    auto folder = [&](const S &key) {
+        auto v = software.read(key, "Path");
+        require(v && (v->type == 1 || v->type == 2), "AppX registration without a path: " + key);
+        S path = reg_text(*v);
+        require(path.size() > apps.size() && lowercase(path.substr(0, apps.size())) == lowercase(apps),
+                "AppX package outside WindowsApps: " + path);
+        return path.substr(apps.size(), path.find('\\', apps.size()) - apps.size());
+    };
+    std::vector<std::pair<S, std::set<S>>> removals;
+    std::set<S> requested;
+    for (size_t i = 2; i < a.size(); i++) {
+        const S &full = a[i];
+        std::vector<S> fields;
+        for (size_t at = 0;;) {
+            auto j = full.find('_', at);
+            fields.push_back(full.substr(at, j == S::npos ? S::npos : j - at));
+            if (j == S::npos)
+                break;
+            at = j + 1;
+        }
+        require(fields.size() == 5 && !fields[0].empty() && !fields[4].empty() &&
+                    full.find_first_of("\\/") == S::npos && requested.insert(lowercase(full)).second,
+                "invalid package full name: " + full);
+        S key;
+        for (const auto &name : software.children(store + "\\Applications"))
+            if (lowercase(name) == lowercase(full))
+                key = store + "\\Applications\\" + name;
+        require(!key.empty(), "not a provisioned AppX package: " + full);
+        const S family = fields[0] + "_" + fields[4];
+        std::set<S> folders{folder(key)};
+        const S staged = store + "\\Staged\\" + family;
+        if (software.has_key(staged))
+            for (const auto &name : software.children(staged))
+                folders.insert(folder(staged + "\\" + name));
+        for (const auto &f : folders)
+            require(lowercase(f).starts_with(lowercase(fields[0]) + "_"),
+                    "AppX folder " + f + " is not of package " + fields[0]);
+        software.delete_tree(key);
+        if (software.has_key(staged))
+            software.delete_tree(staged);
+        software.ensure(store + "\\Deprovisioned\\" + family);
+        removals.emplace_back(full, std::move(folders));
+    }
+    image.replace_hive("SOFTWARE", before, software.finish());
+    J out;
+    out["removed"] = J(Json::arrayValue);
+    for (const auto &[full, folders] : removals) {
+        J r;
+        r["package_full_name"] = full;
+        r["folders"] = J(Json::arrayValue);
+        for (const auto &f : folders) {
+            // A folder may already be gone (an earlier removal of a shared bundle).
+            if (image.has_directory("/Program Files/WindowsApps/" + f)) {
+                image.remove_appx_directory(f);
+                r["folders"].append(f);
+            }
+        }
+        out["removed"].append(std::move(r));
+    }
+    raw->sync();
+    return out;
+}
 // DISM /Get-Intl for an offline image: default UI language and its fallback,
 // installed UI languages, system locale and time zone (SYSTEM), and the
 // default user's locale and keyboard layouts (DEFAULT).
@@ -4346,6 +4426,7 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"intl", image_intl},
         {"drivers", image_drivers},
         {"appx", image_appx},
+        {"remove-appx", image_remove_appx},
         {"target-editions", image_target_editions},
         {"reserved-storage", image_reserved_storage},
         {"set-reserved-storage", image_set_reserved_storage},

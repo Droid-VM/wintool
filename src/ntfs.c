@@ -535,6 +535,146 @@ int wt_remove_driver_repository(const char *repo) {
     return rc;
 }
 
+// Remove Program Files\WindowsApps\<name> of a deprovisioned AppX package. The
+// whole tree is listed and checked first (ASCII names, regular files and plain
+// directories only), so an unexpected entry deletes nothing.
+struct tree_names {
+    char (*name)[256];
+    unsigned *type;
+    size_t count, cap;
+    int invalid;
+};
+static int collect_tree_entry(void *opaque, const ntfschar *name, const int len, const int name_type,
+                              const s64 pos, const MFT_REF ref, const unsigned type) {
+    (void)pos;
+    (void)ref;
+    struct tree_names *l = opaque;
+    if (name_type == FILE_NAME_DOS)
+        return 0;
+    if (len <= 0 || len > 255 || l->count >= 100000) {
+        l->invalid = 1;
+        return -1;
+    }
+    char label[256];
+    for (int i = 0; i < len; ++i) {
+        unsigned c = le16_to_cpu(name[i]);
+        if (c < 32 || c >= 127 || c == '/' || c == '\\') {
+            l->invalid = 1;
+            return -1;
+        }
+        label[i] = (char)c;
+    }
+    label[len] = 0;
+    if (!strcmp(label, ".") || !strcmp(label, ".."))
+        return 0;
+    if (type != NTFS_DT_DIR && type != NTFS_DT_REG) {
+        l->invalid = 1;
+        return -1;
+    }
+    if (l->count == l->cap) {
+        size_t cap = l->cap ? l->cap * 2 : 64;
+        void *n = realloc(l->name, cap * sizeof *l->name), *t = n ? realloc(l->type, cap * sizeof *l->type) : NULL;
+        if (n)
+            l->name = n;
+        if (!n || !t) {
+            l->invalid = 1;
+            return -1;
+        }
+        l->type = t;
+        l->cap = cap;
+    }
+    memcpy(l->name[l->count], label, (size_t)len + 1);
+    l->type[l->count++] = type;
+    return 0;
+}
+struct tree_plan {
+    char **path;
+    size_t count, cap;
+};
+static int plan_push(struct tree_plan *p, const char *path) {
+    if (p->count == p->cap) {
+        size_t cap = p->cap ? p->cap * 2 : 256;
+        char **grown = realloc(p->path, cap * sizeof *grown);
+        if (!grown)
+            return -1;
+        p->path = grown;
+        p->cap = cap;
+    }
+    if (!(p->path[p->count] = strdup(path)))
+        return -1;
+    ++p->count;
+    return 0;
+}
+// Post-order: every entry before the directory that holds it.
+static int plan_tree(ntfs_volume *v, const char *path, int depth, struct tree_plan *p) {
+    if (depth > 32 || p->count > 200000) {
+        errno = ELOOP;
+        return -1;
+    }
+    ntfs_inode *d = ntfs_pathname_to_inode(v, NULL, path);
+    if (!d)
+        return -1;
+    if (!(d->mrec->flags & MFT_RECORD_IS_DIRECTORY) || (d->flags & FILE_ATTR_REPARSE_POINT)) {
+        ntfs_inode_close(d);
+        errno = EINVAL;
+        return -1;
+    }
+    struct tree_names l = {0};
+    s64 pos = 0;
+    int rc = ntfs_readdir(d, &pos, &l, collect_tree_entry);
+    if (ntfs_inode_close(d))
+        rc = -1;
+    if (!rc && l.invalid) {
+        errno = EINVAL;
+        rc = -1;
+    }
+    char child[4096];
+    for (size_t i = 0; !rc && i < l.count; ++i) {
+        if (snprintf(child, sizeof child, "%s/%s", path, l.name[i]) >= (int)sizeof child) {
+            errno = ENAMETOOLONG;
+            rc = -1;
+        } else if (l.type[i] == NTFS_DT_DIR)
+            rc = plan_tree(v, child, depth + 1, p);
+        else
+            rc = plan_push(p, child);
+    }
+    free(l.name);
+    free(l.type);
+    return rc ? -1 : plan_push(p, path);
+}
+int wt_remove_appx_dir(const char *name) {
+    size_t n = name ? strlen(name) : 0;
+    if (wt_readonly() || !n || n > 200 || !strcmp(name, ".") || !strcmp(name, "..") ||
+        strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._~-") != n) {
+        errno = EINVAL;
+        return -1;
+    }
+    char path[300];
+    snprintf(path, sizeof path, "/Program Files/WindowsApps/%s", name);
+    ntfs_volume *v = wt_mount_windows();
+    if (!v)
+        return -1;
+    struct tree_plan plan = {0};
+    int rc = plan_tree(v, path, 0, &plan), saved = errno;
+    char dir[4096];
+    for (size_t i = 0; !rc && i < plan.count; ++i) {
+        const char *slash = strrchr(plan.path[i], '/');
+        size_t len = (size_t)(slash - plan.path[i]);
+        memcpy(dir, plan.path[i], len);
+        dir[len] = 0;
+        if (delete_repo_entry(v, dir, slash + 1))
+            rc = -1, saved = errno;
+    }
+    for (size_t i = 0; i < plan.count; ++i)
+        free(plan.path[i]);
+    free(plan.path);
+    if (ntfs_umount(v, FALSE))
+        rc = -1;
+    else
+        errno = saved;
+    return rc;
+}
+
 // Materialize the file, then project the *same inode* into the live namespace.
 // Caller owns a private transaction; any failure invalidates the entire layer.
 // WinSxS component directories created through projection_dir, in order.
