@@ -3537,6 +3537,263 @@ J image_set_user_locale(const std::vector<S> &a) {
     return out;
 }
 namespace {
+// The dummy keyboard layout of each text input processor a locale installs:
+// Windows keeps it in input.dll, not in the registry. Values are what DISM
+// 10.0.26100.9549 writes to HiddenDummyLayouts on 26200.8037 for each.
+const std::map<S, S> kTipLayouts = {
+    {"0404:{531FDEBF-9B4C-4A43-A2AA-960E8FCDC732}{6024B45F-5C54-11D4-B921-0080C882687E}", "00000404"},
+    {"0404:{B115690A-EA02-48D5-A231-E3578D2FDF80}{B2F9C502-1742-11D4-9790-0080C882687E}", "00000404"},
+    {"0411:{03B5835F-F03C-411B-9CE2-AA23E1171E36}{A76C93D9-5523-4E90-AAFA-4DB112F9AC76}", "00000411"},
+    {"0412:{A028AE76-01B1-46C2-99C4-ACD9858AE02F}{B5FE1F02-D5F2-4445-9C03-C568F23C99A1}", "00000412"},
+    {"042A:{C2CB2CF0-AF47-413E-9780-8BC3A3C16068}{591AE943-56BE-48F6-8966-06B43915CC5A}", "00000409"},
+    {"042A:{C2CB2CF0-AF47-413E-9780-8BC3A3C16068}{5FB02EC5-0A77-4684-B4FA-DEF8A2195628}", "00000409"},
+    {"045E:{7C472071-36A7-4709-88CC-859513E583A9}{9A4E8FC7-76BF-4A63-980D-FADDADF7E987}", "00000409"},
+    {"0473:{E429B25A-E5D3-4D1F-9BE3-0C608477E3A1}{3CAB88B7-CC3E-46A6-9765-B772AD7761FF}", "00000409"},
+    {"0478:{E429B25A-E5D3-4D1F-9BE3-0C608477E3A1}{409C8376-007B-4357-AE8E-26316EE3FB0D}", "00000409"},
+    {"0804:{81D4E9C9-1D3B-41BC-9E6C-4B40BF79E35E}{FA550B04-5AD7-411F-A5AC-CA038EC515D7}", "00000804"},
+};
+constexpr const char *kZeroGuid = "{00000000-0000-0000-0000-000000000000}";
+constexpr const char *kAssemblyItem = "{34745C63-B2F0-4784-8B67-5E12C8701A31}";
+struct InputProfile {
+    unsigned lang = 0;
+    S layout;       // KLID, lowercase; a TIP's dummy layout
+    S tip, profile; // uppercase "{...}"; empty for a keyboard layout
+};
+S hex8(unsigned long n) {
+    char s[16];
+    std::snprintf(s, sizeof s, "%08lx", n);
+    return s;
+}
+bool hex_text(const S &s) {
+    return !s.empty() && s.find_first_not_of("0123456789abcdefABCDEF") == S::npos;
+}
+bool guid_text(const S &s) {
+    if (s.size() != 38 || s.front() != '{' || s.back() != '}')
+        return false;
+    for (size_t i = 1; i < 37; ++i)
+        if (i == 9 || i == 14 || i == 19 || i == 24 ? s[i] != '-' : !std::isxdigit((unsigned char)s[i]))
+            return false;
+    return true;
+}
+S upper(S s) {
+    for (auto &c : s)
+        c = (char)std::toupper((unsigned char)c);
+    return s;
+}
+// "LANGID:KLID" or "LANGID:{TIP}{profile}" entries separated by ';', or a
+// locale name for the keyboards it installs (LOCALE_SKEYBOARDSTOINSTALL).
+std::vector<InputProfile> input_profiles(const S &spec) {
+    S list = spec;
+    if (spec.find(':') == S::npos)
+        list = locale_row(spec).at("Keyboards");
+    std::vector<InputProfile> out;
+    std::set<S> seen;
+    for (size_t at = 0; at <= list.size();) {
+        auto j = list.find(';', at);
+        const S e = list.substr(at, j == S::npos ? S::npos : j - at);
+        at = j == S::npos ? list.size() + 1 : j + 1;
+        if (e.empty())
+            continue;
+        const auto colon = e.find(':');
+        const S lang = e.substr(0, colon == S::npos ? 0 : colon), rest = colon == S::npos ? S{} : e.substr(colon + 1);
+        require(lang.size() == 4 && hex_text(lang), "invalid input profile (LANGID:KLID): " + e);
+        InputProfile p;
+        p.lang = std::stoul(lang, nullptr, 16);
+        require(p.lang != 0, "invalid input language: " + e);
+        if (rest.size() == 8 && hex_text(rest)) {
+            p.layout = lowercase(rest);
+        } else {
+            require(rest.size() == 76 && guid_text(rest.substr(0, 38)) && guid_text(rest.substr(38)),
+                    "invalid input profile (LANGID:KLID or LANGID:{TIP}{profile}): " + e);
+            p.tip = upper(rest.substr(0, 38));
+            p.profile = upper(rest.substr(38));
+            auto known = kTipLayouts.find(upper(lang) + ":" + p.tip + p.profile);
+            require(known != kTipLayouts.end(), "unsupported text input processor: " + e);
+            p.layout = known->second;
+        }
+        require(seen.insert(upper(lang) + ":" + upper(rest)).second, "duplicate input profile: " + e);
+        out.push_back(std::move(p));
+    }
+    require(!out.empty(), "no input profiles in " + spec);
+    return out;
+}
+// The keyboard layout half of a first input's HKL: its own low word, or
+// 0xF000 with the layout's "Layout Id" for a variant (00010407: f012).
+unsigned hkl_device(const HiveEdit &system, const S &cs, const S &klid) {
+    const unsigned long k = std::stoul(klid, nullptr, 16);
+    const S key = cs + "\\Control\\Keyboard Layouts\\" + klid;
+    require(system.has_key(key), "keyboard layout not installed in the image: " + klid);
+    if (!(k >> 16))
+        return k & 0xffff;
+    auto id = system.read(key, "Layout Id");
+    const S text = id && (id->type == 1 || id->type == 2) ? reg_text(*id) : S{};
+    require(text.size() == 4 && hex_text(text), "keyboard layout without a layout id: " + klid);
+    return 0xf000 | std::stoul(text, nullptr, 16);
+}
+void remove_values(HiveEdit &h, const S &key, const std::set<S> &keep) {
+    if (!h.has_key(key))
+        return;
+    for (const auto &name : h.values(key))
+        if (!keep.contains(lowercase(name)))
+            h.retire_value(key, name, true);
+}
+// Enabled TIP profiles: {clsid}\LanguageProfile\0x<lang>\{profile} with Enable only.
+void remove_enabled_tips(HiveEdit &h) {
+    const S root = "Software\\Microsoft\\CTF\\TIP";
+    if (!h.has_key(root))
+        return;
+    for (const auto &clsid : h.children(root)) {
+        const S k = root + "\\" + clsid;
+        bool plain = guid_text(clsid) && h.values(k).empty() && h.children(k) == std::vector<S>{"LanguageProfile"};
+        for (const auto &lang : plain ? h.children(k + "\\LanguageProfile") : std::vector<S>{})
+            for (const auto &profile : h.children(k + "\\LanguageProfile\\" + lang)) {
+                const S p = k + "\\LanguageProfile\\" + lang + "\\" + profile;
+                plain &= h.children(p).empty() && h.values(p) == std::vector<S>{"Enable"};
+            }
+        require(plain, "unrecognized per-user TIP registration: " + clsid);
+        h.delete_tree(k);
+    }
+}
+} // namespace
+// DISM /Set-InputLocale: Keyboard Layout\Preload and Substitutes, the default
+// input's CTF Assemblies entry, and the TIPs' dummy layouts and enabled
+// profiles, in the DEFAULT hive, the default profile's NTUSER.DAT and the
+// SYSTEM hive's root (the logon desktop's copy, which an image ships with).
+// Preload holds each language once (TIPs of a language share it, a further
+// layout of it gets a d001<lang> slot after them); a layout other than the
+// slot's own is substituted. Layout entries in Assemblies other than the new
+// and the previous default language's are dropped; TIP entries stay.
+J image_set_input_locale(const std::vector<S> &a) {
+    require(a.size() == 3, "usage: wintool image set-input-locale DISK INPUTS");
+    const auto inputs = input_profiles(a[2]);
+    // Preload slots, then substitutes and dummy layouts.
+    std::vector<std::pair<S, S>> primary, secondary; // slot, layout
+    std::map<S, S> tip_slots;
+    std::map<unsigned, unsigned> variants;
+    for (const auto &p : inputs) {
+        const S base = hex8(p.lang);
+        auto has = [&](const S &slot) {
+            return std::ranges::any_of(primary, [&](const auto &e) { return e.first == slot; });
+        };
+        if (!p.tip.empty()) {
+            if (auto it = tip_slots.find(base); it != tip_slots.end()) {
+                require(it->second == p.layout, "TIPs of one language with different layouts");
+                continue;
+            }
+            require(!has(base), "a TIP after a keyboard layout of its language is not supported");
+            tip_slots[base] = p.layout;
+            primary.emplace_back(base, p.layout);
+        } else if (!has(base)) {
+            primary.emplace_back(base, p.layout);
+        } else {
+            const unsigned n = ++variants[p.lang];
+            require(n <= 0xfff, "too many layouts for one language");
+            char slot[16];
+            std::snprintf(slot, sizeof slot, "d%03x%04x", n, p.lang);
+            secondary.emplace_back(slot, p.layout);
+        }
+    }
+    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    auto raw = open_writable_disk(disk.n);
+    const auto layout = read_layout(*raw);
+    ServicingDisk image(layout);
+    const auto system_before = image.hive("SYSTEM");
+    HiveEdit system(system_before);
+    const S cs = control_set(system);
+    const auto &first = inputs.front();
+    unsigned device = first.tip.empty() ? hkl_device(system, cs, first.layout)
+                                        : std::stoul(first.layout, nullptr, 16) & 0xffff;
+    for (const auto &p : inputs)
+        if (p.tip.empty())
+            (void)hkl_device(system, cs, p.layout);
+    const uint32_t hkl = uint32_t(device) << 16 | first.lang;
+    auto apply = [&](HiveEdit &h) {
+        // The previous default input's language keeps its Assemblies entry.
+        std::optional<unsigned> previous;
+        if (auto v = h.read("Keyboard Layout\\Preload", "1"); v && (v->type == 1 || v->type == 2)) {
+            const S t = reg_text(*v);
+            if (t.size() == 8 && hex_text(t))
+                previous = std::stoul(t.substr(4), nullptr, 16);
+        }
+        std::set<S> preload_names, substitute_names, hidden_names;
+        for (size_t i = 0; i < primary.size() + secondary.size(); ++i)
+            preload_names.insert(std::to_string(i + 1));
+        for (const auto &[slot, klid] : primary)
+            if (slot != klid)
+                substitute_names.insert(slot);
+        for (const auto &[slot, klid] : secondary)
+            substitute_names.insert(slot);
+        for (const auto &[slot, _] : tip_slots)
+            hidden_names.insert(slot);
+        remove_values(h, "Keyboard Layout\\Preload", preload_names);
+        remove_values(h, "Keyboard Layout\\Substitutes", substitute_names);
+        remove_values(h, "Software\\Microsoft\\CTF\\HiddenDummyLayouts", hidden_names);
+        remove_enabled_tips(h);
+        const S assemblies = "Software\\Microsoft\\CTF\\Assemblies";
+        if (h.has_key(assemblies))
+            for (const auto &name : h.children(assemblies)) {
+                const S k = assemblies + "\\" + name + "\\" + kAssemblyItem;
+                auto def = h.read(k, "Default");
+                if (name.size() != 10 || lowercase(name.substr(0, 2)) != "0x" || !hex_text(name.substr(2)) || !def ||
+                    upper(reg_text(*def)) != kZeroGuid)
+                    continue;
+                const unsigned lang = std::stoul(name.substr(2), nullptr, 16);
+                if (lang != first.lang && (!previous || lang != *previous))
+                    h.delete_tree(assemblies + "\\" + name);
+            }
+        h.ensure("Keyboard Layout\\Preload");
+        h.ensure("Keyboard Layout\\Substitutes");
+        size_t n = 0;
+        for (const auto *slots : {&primary, &secondary})
+            for (const auto &[slot, klid] : *slots) {
+                set_text(h, "Keyboard Layout\\Preload", std::to_string(++n), slot);
+                if (slot != klid)
+                    set_text(h, "Keyboard Layout\\Substitutes", slot, klid);
+            }
+        if (!tip_slots.empty())
+            h.ensure("Software\\Microsoft\\CTF\\HiddenDummyLayouts");
+        for (const auto &[slot, klid] : tip_slots)
+            set_text(h, "Software\\Microsoft\\CTF\\HiddenDummyLayouts", slot, klid);
+        for (const auto &p : inputs)
+            if (!p.tip.empty()) {
+                const S k = "Software\\Microsoft\\CTF\\TIP\\" + p.tip + "\\LanguageProfile\\0x" + hex8(p.lang) + "\\" +
+                            p.profile;
+                h.ensure(k);
+                h.set(k, "Enable", reg_dword(1));
+            }
+        const S k = assemblies + "\\0x" + hex8(first.lang) + "\\" + kAssemblyItem;
+        h.ensure(k);
+        set_text(h, k, "Default", first.tip.empty() ? S(kZeroGuid) : first.tip);
+        set_text(h, k, "Profile", first.tip.empty() ? S(kZeroGuid) : first.profile);
+        if (auto v = h.read(k, "KeyboardLayout"); !v || *v != reg_dword(hkl))
+            h.set(k, "KeyboardLayout", reg_dword(hkl));
+    };
+    J out;
+    out["inputs"] = J(Json::arrayValue);
+    for (const auto &[slot, klid] : primary)
+        out["inputs"].append(slot + ":" + klid);
+    for (const auto &[slot, klid] : secondary)
+        out["inputs"].append(slot + ":" + klid);
+    out["changed"] = J(Json::arrayValue);
+    for (const char *name : {"DEFAULT", "NTUSER"}) {
+        const auto before = image.hive(name);
+        HiveEdit h(before);
+        apply(h);
+        if (h.changed()) {
+            image.replace_hive(name, before, h.finish());
+            out["changed"].append(name);
+        }
+    }
+    apply(system);
+    if (system.changed()) {
+        image.replace_hive("SYSTEM", system_before, system.finish());
+        out["changed"].append("SYSTEM");
+    }
+    raw->sync();
+    return out;
+}
+namespace {
 // The registry as fontsetup.inf's sections leave it. Its sections rewrite the
 // same values several times (a font link chain is deleted, then appended to
 // string by string, then reordered by a locale's own section), so the edits
@@ -4824,6 +5081,7 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"intl", image_intl},
         {"set-user-locale", image_set_user_locale},
         {"set-sys-locale", image_set_sys_locale},
+        {"set-input-locale", image_set_input_locale},
         {"drivers", image_drivers},
         {"appx", image_appx},
         {"remove-appx", image_remove_appx},
