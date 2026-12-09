@@ -2008,6 +2008,12 @@ void ServicingDisk::replace_unattend(std::span<const uint8_t> before, std::span<
 // no whitespace) for the installed manifests that carry migration rules; CBS
 // appends a manifest it installs.
 size_t ServicingDisk::add_migration_manifests(const std::vector<std::string> &names) {
+    return edit_migration_manifests(names, true);
+}
+size_t ServicingDisk::remove_migration_manifests(const std::vector<std::string> &names) {
+    return edit_migration_manifests(names, false);
+}
+size_t ServicingDisk::edit_migration_manifests(const std::vector<std::string> &names, bool add) {
     if (names.empty())
         return 0;
     auto lowercase = [](std::string v) {
@@ -2017,23 +2023,25 @@ size_t ServicingDisk::add_migration_manifests(const std::vector<std::string> &na
     };
     const std::string path = "/Windows/WinSxS/migration.xml", close = "</migrationManifests>";
     auto before = read(path, 16U << 20);
-    std::string text(before.begin(), before.end()), lower = lowercase(text);
+    std::string text(before.begin(), before.end());
     if (!text.starts_with("<migrationManifests>") || !text.ends_with(close))
         throw std::runtime_error("unexpected WinSxS migration list");
-    std::string add;
     size_t n = 0;
     for (const auto &name : names) {
         if (name.empty() || name.find_first_of("<>&") != std::string::npos)
             throw std::runtime_error("invalid migration manifest name");
         const auto entry = "<file>" + name + "</file>";
-        if (lower.find(lowercase(entry)) != std::string::npos || lowercase(add).find(lowercase(entry)) != std::string::npos)
-            continue;
-        add += entry;
-        ++n;
+        const auto at = lowercase(text).find(lowercase(entry));
+        if (add && at == std::string::npos) {
+            text.insert(text.size() - close.size(), entry);
+            ++n;
+        } else if (!add && at != std::string::npos) {
+            text.erase(at, entry.size());
+            ++n;
+        }
     }
     if (!n)
         return 0;
-    text.insert(text.size() - close.size(), add);
     std::vector<uint8_t> after(text.begin(), text.end());
     TargetScope scope(impl->layout, false);
     if (wt_replace_migration_list(before.data(), before.size(), after.data(), after.size()))
@@ -2688,6 +2696,8 @@ static int usage(bool requested = false) {
            "                                        UUP Feature on Demand (OpenSSH-Server-Package~...cab)\n"
            "  image enable-feature DISK FEATURE     /Enable-Feature of a feature whose content the\n"
            "                                        image stages (TelnetClient)\n"
+           "  image disable-feature DISK FEATURE    /Disable-Feature of a feature whose content is\n"
+           "                                        installed (projected files only, e.g. TFTP)\n"
            "  image set-registry DISK KEY NAME TYPE DATA\n"
            "                                        reg add KEY /v NAME /t TYPE /d DATA /f: KEY under\n"
            "                                        HKLM\\SOFTWARE or HKLM\\SYSTEM (CurrentControlSet\n"

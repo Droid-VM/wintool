@@ -4187,9 +4187,13 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                             auto prefix = folded(id.family_name());
                             prefix = prefix.substr(0, prefix.rfind('_'));
                             prefix = prefix.substr(0, prefix.rfind('_') + 1);
+                            // Disable-Feature leaves a family's keys without a
+                            // selected version: that family is not registered.
                             for (const auto &k : keys)
                                 if (folded(k).starts_with(prefix))
-                                    return false;
+                                    for (const auto &g : software.children(root + "\\" + k))
+                                        if (software.read(root + "\\" + k + "\\" + g, ""))
+                                            return false;
                         }
                     return true;
                 };
@@ -6056,6 +6060,9 @@ void RegistryTransaction::stage_content(const CbsComponent &c, const std::map<S,
             (number(prior) & ~0x320U) == flags) {
             edit.set(key, ref, reg_dword(number(prior) & ~0x20U));
             expanded = true;
+        } else if (impl->expand_store && prior && prior->type == 4 && !(number(prior) & 0x20) &&
+                   (number(prior) & ~0x300U) == flags) {
+            // Expanded by an earlier install (enabled, disabled, enabled again).
         } else
             exact(ref, reg_dword(flags));
         ++impl->file_refs;
@@ -6630,6 +6637,16 @@ void RegistryTransaction::register_mumx_container(const S &package) {
     edit.set(key, "ContainerName", reg_string(package));
     edit.set(key, "VerifySignature", reg_dword(1));
 }
+// The OptionalFeatures notification time, local time as DISM writes it
+// ("2026/12/08/10:21:01").
+static S feature_stamp() {
+    char stamp[32];
+    const auto now = std::time(nullptr);
+    std::tm local{};
+    need(localtime_r(&now, &local) && std::strftime(stamp, sizeof stamp, "%Y/%m/%d/%H:%M:%S", &local),
+         "cannot format the feature change time");
+    return stamp;
+}
 void RegistryTransaction::expand_staged_store() {
     impl->expand_store = true;
 }
@@ -6643,27 +6660,177 @@ void RegistryTransaction::select_feature(const S &package, const S &feature,
     auto state = number(edit.read(pk + package, "CurrentState"));
     need(state == 112 || state == 128, "feature package is not installed");
     const auto updates = pk + package + "\\Updates";
-    need(edit.read(updates, feature) == reg_dword(255), "feature is not at its default selection");
+    // 255 (default), or 0 after a Disable-Feature.
+    need(edit.read(updates, feature) == reg_dword(255) || edit.read(updates, feature) == reg_dword(0),
+         "feature is not deselected");
+    // A FOD owner staged by Disable-Feature (state 0x40, self edge 0x20040)
+    // is installed again: the newest of its family that owns the content
+    // becomes 0x70 (mark 0x30070), an older one superseded 0x50 (0x30050);
+    // both own themselves with 0x20070.
+    auto staged_owner = [&](const S &owner) {
+        return number(edit.read(pk + owner, "CurrentState")) == 0x40 &&
+               (edit.read(pk + owner + "\\Owners", owner) == reg_dword(0x20040) ||
+                edit.read(pk + owner + "\\Owners", owner) == reg_dword(0x20070));
+    };
+    auto family = [](const S &package) { return folded(package.substr(0, package.rfind('~'))); };
+    auto version = [](const S &package) { return parse_version(package.substr(package.rfind('~') + 1), 4); };
+    std::map<std::pair<S, S>, S> newest; // (child, owner family) -> newest staged owner
+    for (const auto &[owner, child] : content)
+        if (staged_owner(owner)) {
+            auto &n = newest[{folded(child), family(owner)}];
+            if (n.empty() || version(owner) > version(n))
+                n = owner;
+        }
+    std::map<S, uint32_t> owner_state;
     for (const auto &[owner, child] : content) {
         auto installed = number(edit.read(pk + child, "CurrentState"));
         need(installed == 112 || installed == 128, "feature content has not been installed");
         need(edit.read(pk + child + "\\Owners", owner) == reg_dword(0x30040),
              "unexpected feature content owner");
-        edit.set(pk + child + "\\Owners", owner, reg_dword(0x30070));
+        uint32_t mark = 0x30070;
+        if (auto it = newest.find({folded(child), family(owner)}); it != newest.end()) {
+            const bool latest = folded(it->second) == folded(owner);
+            mark = latest ? 0x30070 : 0x30050;
+            auto &s = owner_state[owner];
+            s = std::max<uint32_t>(s, latest ? 0x70 : 0x50);
+        }
+        edit.set(pk + child + "\\Owners", owner, reg_dword(mark));
+    }
+    for (const auto &[owner, state] : owner_state) {
+        edit.set(pk + owner + "\\Owners", owner, reg_dword(0x20070));
+        edit.set(pk + owner, "CurrentState", reg_dword(state));
+        if (state == 0x70) {
+            auto now = std::chrono::system_clock::now().time_since_epoch();
+            using Ticks = std::chrono::duration<int64_t, std::ratio<1, 10000000>>;
+            auto ticks = std::chrono::duration_cast<Ticks>(now).count() + 116444736000000000LL;
+            edit.set(pk + owner, "InstallTimeLow", reg_dword(uint32_t(ticks)));
+            edit.set(pk + owner, "InstallTimeHigh", reg_dword(uint32_t(uint64_t(ticks) >> 32)));
+        }
     }
     edit.set(updates, feature, reg_dword(1));
     const auto note = root + "Notifications\\OptionalFeatures\\" + feature;
     edit.ensure(note);
     edit.set(note, "Selection", reg_dword(1));
-    // The notification and its parent carry the change time in local time,
-    // as DISM writes it ("2026/12/08/10:21:01").
-    char stamp[32];
-    const auto now = std::time(nullptr);
-    std::tm local{};
-    need(localtime_r(&now, &local) && std::strftime(stamp, sizeof stamp, "%Y/%m/%d/%H:%M:%S", &local),
-         "cannot format the feature change time");
+    const auto stamp = feature_stamp();
     edit.set(note, "LastModified", reg_string(stamp));
     edit.set(root + "Notifications\\OptionalFeatures", "LastModified", reg_string(stamp));
+}
+void RegistryTransaction::deselect_feature(const S &package, const S &feature,
+                                           const std::vector<std::pair<S, S>> &content) {
+    need(!feature.empty() && feature.size() <= 256 && feature.find_first_of("/\\:") == S::npos,
+         "invalid feature name");
+    auto &edit = impl->state("SOFTWARE").edit;
+    const S root = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\";
+    const S pk = root + "Packages\\";
+    auto state = number(edit.read(pk + package, "CurrentState"));
+    need(state == 112 || state == 128, "feature package is not installed");
+    const auto updates = pk + package + "\\Updates";
+    need(edit.read(updates, feature) == reg_dword(1) || edit.read(updates, feature) == reg_dword(255),
+         "feature is not selected");
+    std::set<S> owners;
+    for (const auto &[owner, child] : content) {
+        need(number(edit.read(pk + child, "CurrentState")) == 0x70, "feature content is not installed");
+        need(edit.read(pk + child + "\\Owners", owner) == reg_dword(0x30070),
+             "unexpected feature content owner");
+        edit.set(pk + child, "CurrentState", reg_dword(0x40));
+        edit.set(pk + child + "\\Owners", owner, reg_dword(0x30040));
+        owners.insert(owner);
+    }
+    std::set<S> wrappers;
+    for (const auto &owner : owners) {
+        const auto cut = owner.rfind('~');
+        need(cut != S::npos, "invalid feature content owner");
+        const auto family = folded(owner.substr(0, cut + 1));
+        for (const auto &fod : edit.children(pk.substr(0, pk.size() - 1))) {
+            if (!folded(fod).starts_with(family) || fod.find('~', family.size()) != S::npos)
+                continue;
+            const auto own = pk + fod + "\\Owners";
+            bool wrapped = false;
+            for (const auto &name : edit.values(own)) {
+                if ((number(edit.read(own, name)) >> 16) != 4)
+                    continue;
+                need(edit.has_key(pk + name + "\\Owners"), "missing FOD wrapper package");
+                for (const auto &by : edit.values(pk + name + "\\Owners"))
+                    need((number(edit.read(pk + name + "\\Owners", by)) >> 16) == 3,
+                         "FOD wrapper has an unexpected owner");
+                edit.retire_value(own, name, true);
+                wrappers.insert(name);
+                wrapped = true;
+            }
+            if (!wrapped)
+                continue;
+            edit.set(own, fod, reg_dword(0x20040));
+            if (number(edit.read(pk + fod, "CurrentState")) == 0x70)
+                edit.set(pk + fod, "CurrentState", reg_dword(0x40));
+        }
+    }
+    for (const auto &wrapper : wrappers) {
+        edit.delete_tree(pk + wrapper);
+        const auto cut = wrapper.rfind('~');
+        const auto index = root + "PackageIndex\\" + wrapper.substr(0, cut + 1) + "0.0.0.0";
+        if (edit.has_key(index))
+            (void)edit.retire_value(index, wrapper);
+    }
+    edit.set(updates, feature, reg_dword(0));
+    const auto note = root + "Notifications\\OptionalFeatures\\" + feature;
+    edit.ensure(note);
+    edit.set(note, "Selection", reg_dword(0));
+    const auto stamp = feature_stamp();
+    edit.set(note, "LastModified", reg_string(stamp));
+    edit.set(root + "Notifications\\OptionalFeatures", "LastModified", reg_string(stamp));
+}
+void RegistryTransaction::retire_winner(const CsiIdentity &id) {
+    auto wanted = parse_version(id.version, 4);
+    const S branch = std::to_string(wanted[0]) + "." + std::to_string(wanted[1]);
+    auto &edit = impl->state("SOFTWARE").edit;
+    const S family = "Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners\\" + id.family_name();
+    const S group = family + "\\" + branch;
+    if (!edit.has_key(group) || !edit.read(group, id.version))
+        return;
+    (void)edit.retire_value(group, id.version, true);
+    std::optional<decltype(parse_version(S(), 4))> best;
+    S best_name;
+    for (const auto &name : edit.values(group)) {
+        if (name.empty())
+            continue;
+        auto v = parse_version(name, 4);
+        if (!best || v > *best) {
+            best = v;
+            best_name = name;
+        }
+    }
+    if (best) {
+        edit.set(group, "", reg_string(best_name));
+        return;
+    }
+    (void)edit.retire_value(group, "", true);
+    if (auto current = edit.read(family, ""); current && ascii_sz(current) == branch)
+        (void)edit.retire_value(family, "", true);
+    ++impl->winners;
+}
+size_t RegistryTransaction::retire_installed_marks(const CbsPayload &payload, const S &package) {
+    auto &edit = impl->state("COMPONENTS").edit;
+    size_t n = 0;
+    for (const auto &d : payload.deployment_roots) {
+        if (!d.live)
+            continue;
+        const auto key = "CanonicalData\\Deployments\\" + d.assembly.deployment_name();
+        size_t here = 0;
+        for (const auto &name : edit.values(key)) {
+            if (!name.starts_with("i!CBS_"))
+                continue;
+            auto value = edit.read(key, name);
+            // An installed mark carries the name and data of its staged twin.
+            auto mark = value ? CbsSourceMark::parse("s" + name.substr(1), *value) : std::nullopt;
+            if (mark && folded(mark->package) == folded(package)) {
+                (void)edit.retire_value(key, name, true);
+                ++here;
+            }
+        }
+        need(here == 1, "deployment has no installed mark of the package");
+        n += here;
+    }
+    return n;
 }
 void RegistryTransaction::register_installed_leaf(const CbsPayload &payload) {
     auto expected = std::count_if(payload.deployment_roots.begin(), payload.deployment_roots.end(),

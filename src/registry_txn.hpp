@@ -55,6 +55,17 @@ class RegistryTransaction {
     // the feature brought from staged to installed takes its owner's 0x30070.
     void select_feature(const std::string &package, const std::string &feature,
                         const std::vector<std::pair<std::string, std::string>> &content);
+    // DISM /Disable-Feature: Updates\<feature> 0 and notification Selection 0;
+    // each (owner, content) package goes back to staged (0x40, mark 0x30040).
+    // The owners' FOD wrappers (owned by the cumulative update, edge 0x4xxxx)
+    // are deleted with their PackageIndex entries; each FOD package of the
+    // owner's family then owns itself (0x20040) and is staged.
+    void deselect_feature(const std::string &package, const std::string &feature,
+                          const std::vector<std::pair<std::string, std::string>> &content);
+    // Uninstall bookkeeping of a component: its Winners version (the keys stay).
+    void retire_winner(const CsiIdentity &id);
+    // The installed marks (i!CBS_) a package holds on its live deployments.
+    size_t retire_installed_marks(const CbsPayload &payload, const std::string &package);
     void register_installed_leaf(const CbsPayload &payload);
     void register_staged_package(const CbsPayload &payload);
     void require_driver_upgrade(const CbsComponent &driver);

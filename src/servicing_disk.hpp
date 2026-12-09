@@ -161,5 +161,8 @@ class ServicingDisk {
     void replace_unattend(std::span<const uint8_t> before, std::span<const uint8_t> after);
     // Appends store manifest names to WinSxS\migration.xml; returns how many were new.
     size_t add_migration_manifests(const std::vector<std::string> &names);
+    // Removes them again (an uninstalled component); returns how many were listed.
+    size_t remove_migration_manifests(const std::vector<std::string> &names);
+    size_t edit_migration_manifests(const std::vector<std::string> &names, bool add);
     size_t changed_bytes() const;
 };

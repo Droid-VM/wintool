@@ -4756,7 +4756,8 @@ class StagedContents final : public PackageMetadata {
 // update that detects the feature (<detectUpdate><parent name="TelnetClient"/>)
 // names its content package by a hidden edge, which the image keeps staged
 // (0x40) with that owner's mark 0x30040 until the feature is selected.
-std::vector<std::pair<S, S>> feature_content(ServicingDisk &disk, const S &feature) {
+// With installed, the content an enabled feature installed (0x70, mark 0x30070).
+std::vector<std::pair<S, S>> feature_content(ServicingDisk &disk, const S &feature, bool installed = false) {
     HiveEdit software(disk.hive("SOFTWARE"));
     const S root = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\Packages";
     auto dword = [&](const S &key, const S &name) -> std::optional<uint32_t> {
@@ -4769,11 +4770,16 @@ std::vector<std::pair<S, S>> feature_content(ServicingDisk &disk, const S &featu
     std::map<S, std::set<S>> staged_by_owner; // installed owner to its staged children (lowercase)
     for (const auto &package : software.children(root)) {
         const S key = root + "\\" + package;
-        if (dword(key, "CurrentState") != 0x40U || !software.has_key(key + "\\Owners"))
+        if (dword(key, "CurrentState") != (installed ? 0x70U : 0x40U) || !software.has_key(key + "\\Owners"))
             continue;
         for (const auto &owner : software.values(key + "\\Owners")) {
             auto state = dword(root + "\\" + owner, "CurrentState");
-            if ((state == 0x70U || state == 0x80U) && dword(key + "\\Owners", owner) == 0x30040U)
+            // After a Disable-Feature the FOD owner is itself staged and owns
+            // itself (0x20040); enabling installs it with its content.
+            const bool self_owned = !installed && state == 0x40U &&
+                                    dword(root + "\\" + owner + "\\Owners", owner) == 0x20040U;
+            if ((state == 0x70U || state == 0x80U || self_owned) &&
+                dword(key + "\\Owners", owner) == (installed ? 0x30070U : 0x30040U))
                 staged_by_owner[owner].insert(lowercase(package));
         }
     }
@@ -4842,6 +4848,33 @@ std::vector<std::pair<S, S>> feature_content(ServicingDisk &disk, const S &featu
                 grew |= wanted.insert(edges[i].update).second;
             }
     }
+    // Of FOD owners a Disable-Feature left staged, only the newest of each
+    // family is installed again with its content; an older one stays staged
+    // (TFTP-Client-FOD 1742 and its Opt-Package 26100.1) unless it owns the
+    // same content (zh-CN 1742), which then supersedes it.
+    auto version = [](const S &package) {
+        std::array<unsigned, 4> v{};
+        auto cut = package.rfind('~');
+        if (cut != S::npos)
+            sscanf(package.c_str() + cut + 1, "%u.%u.%u.%u", &v[0], &v[1], &v[2], &v[3]);
+        return v;
+    };
+    auto family = [](const S &package) { return lowercase(package.substr(0, package.rfind('~'))); };
+    std::map<S, S> newest; // family of staged owners -> newest
+    for (const auto &[owner, child] : out)
+        if (dword(root + "\\" + owner, "CurrentState") == 0x40U) {
+            auto &n = newest[family(owner)];
+            if (n.empty() || version(owner) > version(n))
+                n = owner;
+        }
+    std::set<S> newest_children;
+    for (const auto &[owner, child] : out)
+        if (auto it = newest.find(family(owner)); it != newest.end() && it->second == owner)
+            newest_children.insert(lowercase(child));
+    std::erase_if(out, [&](const std::pair<S, S> &e) {
+        auto it = newest.find(family(e.first));
+        return it != newest.end() && it->second != e.first && !newest_children.contains(lowercase(e.second));
+    });
     return out;
 }
 // DISM /Enable-Feature /FeatureName for a feature whose content the image
@@ -4867,7 +4900,10 @@ J image_enable_feature(const std::vector<S> &a) {
         source.staged_store = true;
         std::map<S, S> prior;
         J installed(Json::arrayValue);
+        std::set<S> applied; // a language package can have several FOD owners
         for (const auto &[owner, child] : content) {
+            if (!applied.insert(lowercase(child)).second)
+                continue;
             auto r = apply_package(source, child, disk, prior, [](const char *, uint64_t, uint64_t) {},
                                    CbsIntent::install);
             installed.append(std::move(r));
@@ -4897,6 +4933,127 @@ J image_enable_feature(const std::vector<S> &a) {
     const auto layout = read_layout(*raw);
     ServicingDisk image(layout);
     out = enable(image);
+    raw->sync();
+    out["trial_changed_bytes"] = Json::UInt64(trial_bytes);
+    return out;
+}
+// What image servicing cannot yet take back from a live component: only
+// projected files, Winners and installed marks are removed.
+static S uninstall_blocker(const CbsComponent &c) {
+    if (!c.registry.empty() || !c.registry_policies.empty() || !c.profile_actions.empty())
+        return "registry";
+    if (!c.services.empty() || !c.service_groups.empty())
+        return "services";
+    if (!c.tasks.empty())
+        return "tasks";
+    if (!c.event_providers.empty() || !c.performance.empty() || c.event_message_table)
+        return "event or performance providers";
+    if (!c.transports.empty() || c.namespace_service || c.winsock_application || !c.network_protocols.empty() ||
+        !c.network_filters.empty())
+        return "network registrations";
+    if (c.wcm || c.opaque_wcm || !c.mof_entries.empty() || !c.registered_mofs.empty())
+        return "WCM or WMI";
+    if (!c.firewall.rules.empty() || !c.firewall.authenticated_execute_url.empty())
+        return "firewall";
+    if (!c.driver_inf.empty() || c.device_install || c.boot_recovery || !c.efi_transports.empty())
+        return "driver or boot";
+    if (!c.sysprep_hooks.empty() || c.sysprep_registry || !c.setup_exports.empty() || c.appx_inbox)
+        return "sysprep or setup";
+    if (c.mui_cache || !c.classic_counter_inis.empty() || c.data_migration || !c.other_actions.empty() ||
+        !c.deferred_directories.empty() || c.time_zone_update || !c.timezone_resources.empty())
+        return "advanced installer";
+    for (const auto &[_, f] : c.files)
+        if (f.mutable_system_data || f.inf_file || f.nested_print_file || f.lodctr_dat)
+            return "file " + f.name;
+    return {};
+}
+// DISM /Disable-Feature for a feature whose content packages are installed:
+// their live components are uninstalled (projections, Winners, installed
+// marks, migration list), the packages go back to staged, and the declaring
+// package deselects the feature. The store keeps the expanded files.
+J image_disable_feature(const std::vector<S> &a) {
+    require(a.size() == 3 && !a[2].empty() && a[2].size() <= 256,
+            "usage: wintool image disable-feature DISK FEATURE");
+    auto disable = [&](ServicingDisk &disk) {
+        auto features = offline_features(disk);
+        auto it = features.find(lowercase(a[2]));
+        require(it != features.end(), "feature not found: " + a[2]);
+        const auto &f = it->second;
+        require(f.value <= 255, "not an optional feature: " + f.name);
+        require(f.state == "Enabled", "feature is " + f.state + ": " + f.name);
+        auto content = feature_content(disk, f.name, true);
+        require(!content.empty(), "feature content is not installed in the image: " + f.name);
+        StagedContents meta(disk);
+        const auto dictionary = installed_manifest_dictionary(disk);
+        RegistryTransaction registry(disk);
+        std::vector<S> migration;
+        J removed(Json::arrayValue);
+        for (const auto &[owner, child] : content) {
+            auto payload = resolve_payload(meta, dictionary, child, false);
+            J p;
+            p["package"] = child;
+            size_t files = 0, components = 0;
+            std::set<S> retired;
+            for (const auto &c : payload.components) {
+                if (!payload.live_components.contains(c.identity))
+                    continue;
+                auto why = uninstall_blocker(c);
+                require(why.empty(), "cannot uninstall " + c.identity + " yet: " + why);
+                ++components;
+                for (const auto &[name, file] : c.files) {
+                    std::set<S> seen;
+                    std::vector<S> targets;
+                    if (!file.destination.empty())
+                        targets.push_back(disk.destination(file.destination, c.assembly.arch) + "/" + file.name);
+                    for (const auto &link : file.links)
+                        targets.push_back(disk.destination(link, c.assembly.arch));
+                    for (const auto &target : targets) {
+                        if (!seen.insert(lowercase(target)).second)
+                            continue;
+                        auto slash = target.rfind('/');
+                        require(slash != S::npos && slash > 0 && slash + 1 < target.size(),
+                                "invalid component projection");
+                        disk.remove_projection(c.identity, file.name, target.substr(0, slash),
+                                               target.substr(slash + 1));
+                        ++files;
+                    }
+                }
+                if (retired.insert(c.assembly.store_name()).second)
+                    registry.retire_winner(c.assembly);
+                if (c.migration_manifest)
+                    migration.push_back(c.identity + ".manifest");
+            }
+            for (const auto &d : payload.deployment_roots)
+                if (d.live && retired.insert(d.assembly.store_name()).second)
+                    registry.retire_winner(d.assembly);
+            p["components"] = Json::UInt64(components);
+            p["files"] = Json::UInt64(files);
+            p["installed_marks"] = Json::UInt64(registry.retire_installed_marks(payload, child));
+            removed.append(std::move(p));
+        }
+        registry.deselect_feature(f.package, f.name, content);
+        J result;
+        result["feature"] = f.name;
+        result["package"] = f.package;
+        result["content"] = std::move(removed);
+        result["registry"] = registry.commit();
+        result["migration_manifests"] = Json::UInt64(disk.remove_migration_manifests(migration));
+        return result;
+    };
+    uint64_t trial_bytes = 0;
+    {
+        Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+        require(disk.n >= 0, "cannot open " + a[1]);
+        ServicingDisk trial(disk.n);
+        (void)disable(trial);
+        trial_bytes = trial.changed_bytes();
+    }
+    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    auto raw = open_writable_disk(disk.n);
+    const auto layout = read_layout(*raw);
+    ServicingDisk image(layout);
+    J out = disable(image);
     raw->sync();
     out["trial_changed_bytes"] = Json::UInt64(trial_bytes);
     return out;
@@ -5374,6 +5531,7 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"reset-specialize", image_reset_specialize},
         {"add-package", image_add_package},
         {"enable-feature", image_enable_feature},
+        {"disable-feature", image_disable_feature},
         {"set-registry", image_set_registry},
         {"add-certificate", image_add_certificate},
         {"stage-driver", image_stage_driver}};
