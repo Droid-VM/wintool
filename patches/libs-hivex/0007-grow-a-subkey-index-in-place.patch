@@ -1,0 +1,42 @@
+--- a/lib/write.c	2026-12-09 19:05:11.854334467 +0800
++++ b/lib/write.c	2026-12-09 19:05:11.883470420 +0800
+@@ -328,7 +328,11 @@
+ }
+ 
+ /* Insert node into existing lf/lh-record at position.
+- * This allocates a new record and marks the old one as unused.
++ * The record grows in place when its block has room; otherwise this
++ * allocates a new record and marks the old one as unused.  Freed blocks
++ * are never reused, so a large record is allocated with room to grow:
++ * adding thousands of subkeys to one key (a driver package's descriptors)
++ * would otherwise copy the whole record each time, quadratic in size.
+  */
+ static size_t
+ insert_lf_record (hive_h *h, size_t old_offs, size_t posn,
+@@ -352,9 +356,25 @@
+                nr_keys);
+     return 0;
+   }
++  size_t room = (block_len (h, old_offs, NULL) -
++                 offsetof (struct ntreg_lf_record, keys)) / 8;
++  if (nr_keys < room) {
++    memmove (&old_lf->keys[posn+1], &old_lf->keys[posn],
++             (nr_keys - posn) * sizeof old_lf->keys[0]);
++    old_lf->keys[posn].offset = htole32 (node - 0x1000);
++    calc_hash (old_lf->id, name, old_lf->keys[posn].hash);
++    old_lf->nr_keys = htole16 (nr_keys + 1);
++    return old_offs;
++  }
++
+   nr_keys++; /* in new record ... */
+ 
+-  size_t seg_len = sizeof (struct ntreg_lf_record) + (nr_keys-1) * 8;
++  room = nr_keys;
++  if (room >= 64)
++    room += room / 2;
++  if (room > UINT16_MAX)
++    room = UINT16_MAX;
++  size_t seg_len = sizeof (struct ntreg_lf_record) + (room-1) * 8;
+ 
+   /* Copy the old_lf->id in case it moves during allocate_block. */
+   char id[2];
