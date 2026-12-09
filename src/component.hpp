@@ -311,6 +311,10 @@ std::optional<RegistryEntry> declared_registry_value(std::span<const uint8_t> ma
 // Declared registry keys (lowercase keyName) and their value names (lowercase).
 using ManifestRegistry = std::map<std::string, std::set<std::string>>;
 ManifestRegistry manifest_registry(std::span<const uint8_t> manifest);
+// The event publishers a manifest declares, with only their GUID, name and
+// channel names (imported or owned) filled in: enough to find what their
+// registration wrote, whatever the component's architecture.
+std::vector<EventProvider> manifest_event_publishers(std::span<const uint8_t> manifest);
 std::optional<std::array<uint8_t, 32>> installed_upgrade_migration(std::span<const uint8_t> manifest,
                                                                    const CsiIdentity &expected);
 bool manifest_declares_os_loader(std::span<const uint8_t> manifest, const CsiIdentity &expected);

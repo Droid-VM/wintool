@@ -63,9 +63,23 @@ class RegistryTransaction {
     void deselect_feature(const std::string &package, const std::string &feature,
                           const std::vector<std::pair<std::string, std::string>> &content);
     // Uninstall bookkeeping of a component: its Winners version (the keys stay).
-    void retire_winner(const CsiIdentity &id);
+    bool retire_winner(const CsiIdentity &id); // false: that version is not a winner
     // The installed marks (i!CBS_) a package holds on its live deployments.
     size_t retire_installed_marks(const CbsPayload &payload, const std::string &package);
+    // Whether a deployment that owns the stored component (its c! marks) is
+    // still installed (has an i! mark).
+    bool installed_owner(const std::string &store_name);
+    // The registrations a live component's installers wrote: its scheduled
+    // tasks (TaskCache), event publishers with their own channels and
+    // EventLog autologger entries, and services with their svchost group
+    // membership. Returns how many were removed.
+    size_t uninstall_declarations(const CbsComponent &c, std::span<const uint8_t> dictionary);
+    // CSI's uninstall of a component's declared HKLM registry (an upgrade to
+    // nothing): deepest keys first, a key with no subkeys whose values all
+    // come from the declaration loses them and goes. A key another component
+    // family declares stays; `leaving` names the components uninstalled with it.
+    size_t uninstall_registry(const CbsComponent &c, std::span<const uint8_t> dictionary,
+                              const std::set<std::string> &leaving);
     void register_installed_leaf(const CbsPayload &payload);
     void register_staged_package(const CbsPayload &payload);
     void require_driver_upgrade(const CbsComponent &driver);

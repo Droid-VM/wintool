@@ -4940,14 +4940,18 @@ J image_enable_feature(const std::vector<S> &a) {
 // What image servicing cannot yet take back from a live component: only
 // projected files, Winners and installed marks are removed.
 static S uninstall_blocker(const CbsComponent &c) {
-    if (!c.registry.empty() || !c.registry_policies.empty() || !c.profile_actions.empty())
-        return "registry";
-    if (!c.services.empty() || !c.service_groups.empty())
-        return "services";
-    if (!c.tasks.empty())
-        return "tasks";
-    if (!c.event_providers.empty() || !c.performance.empty() || c.event_message_table)
-        return "event or performance providers";
+    if (!c.registry_policies.empty() || !c.profile_actions.empty())
+        return "registry policies or profiles";
+    // A svchost group membership goes with its own service.
+    for (const auto &g : c.service_groups)
+        if (std::none_of(c.services.begin(), c.services.end(),
+                         [&](const auto &s) { return lowercase(s.name) == lowercase(g.service); }))
+            return "service group " + g.group;
+    for (const auto &s : c.services)
+        if (!s.triggers.empty() || s.inherited_driver || !s.alias.empty() || !s.group_sibling.empty())
+            return "service " + s.name;
+    if (!c.performance.empty())
+        return "performance providers";
     if (!c.transports.empty() || c.namespace_service || c.winsock_application || !c.network_protocols.empty() ||
         !c.network_filters.empty())
         return "network registrations";
@@ -4959,7 +4963,12 @@ static S uninstall_blocker(const CbsComponent &c) {
         return "driver or boot";
     if (!c.sysprep_hooks.empty() || c.sysprep_registry || !c.setup_exports.empty() || c.appx_inbox)
         return "sysprep or setup";
-    if (c.mui_cache || !c.classic_counter_inis.empty() || c.data_migration || !c.other_actions.empty() ||
+    // Uninstall reads publishers back from the manifest and removes native
+    // tasks from TaskCache itself.
+    for (const auto &action : c.other_actions)
+        if (action != "event provider registration" && action != "retained task needs a native owner")
+            return "advanced installer " + action;
+    if (c.mui_cache || !c.classic_counter_inis.empty() || c.data_migration ||
         !c.deferred_directories.empty() || c.time_zone_update || !c.timezone_resources.empty())
         return "advanced installer";
     for (const auto &[_, f] : c.files)
@@ -4983,22 +4992,53 @@ J image_disable_feature(const std::vector<S> &a) {
         require(f.state == "Enabled", "feature is " + f.state + ": " + f.name);
         auto content = feature_content(disk, f.name, true);
         require(!content.empty(), "feature content is not installed in the image: " + f.name);
+        // The hives stay in memory for the whole uninstall; the cache also
+        // holds the index of registry keys the store's manifests declare.
+        HiveCache hive_cache;
+        disk.use_hive_cache(&hive_cache);
+        struct DetachHives {
+            ServicingDisk &d;
+            ~DetachHives() { d.use_hive_cache(nullptr); }
+        } detach_hives{disk};
         StagedContents meta(disk);
         const auto dictionary = installed_manifest_dictionary(disk);
         RegistryTransaction registry(disk);
         std::vector<S> migration;
         J removed(Json::arrayValue);
-        for (const auto &[owner, child] : content) {
-            auto payload = resolve_payload(meta, dictionary, child, false);
+        std::vector<std::pair<S, CbsPayload>> payloads;
+        for (const auto &[owner, child] : content)
+            payloads.emplace_back(child, resolve_payload(meta, dictionary, child, false));
+        // CSI counts a component's owners: the deployments holding it (c!
+        // marks). Once these packages' installed marks are gone, a component
+        // another installed deployment still owns stays as it is
+        // (EnterpriseClientSync-Host-Adm 26100.1, also under an 8036
+        // deployment: DISM keeps its Winners and PolicyDefinitions files).
+        size_t marks = 0;
+        for (const auto &[child, payload] : payloads)
+            marks += registry.retire_installed_marks(payload, child);
+        std::set<S> going;
+        for (const auto &[child, payload] : payloads)
+            for (const auto &c : payload.components)
+                if (payload.live_components.contains(c.identity) && !registry.installed_owner(c.identity))
+                    going.insert(c.identity);
+        size_t registry_keys = 0, declarations = 0, kept = 0;
+        std::set<S> retired;
+        for (const auto &[child, payload] : payloads) {
             J p;
             p["package"] = child;
             size_t files = 0, components = 0;
-            std::set<S> retired;
             for (const auto &c : payload.components) {
                 if (!payload.live_components.contains(c.identity))
                     continue;
+                if (!going.contains(c.identity)) {
+                    ++kept;
+                    continue;
+                }
+                if (!retired.insert(c.identity).second)
+                    continue;
                 auto why = uninstall_blocker(c);
-                require(why.empty(), "cannot uninstall " + c.identity + " yet: " + why);
+                require(why.empty(),
+                        "cannot uninstall " + c.identity + " yet: " + why);
                 ++components;
                 for (const auto &[name, file] : c.files) {
                     std::set<S> seen;
@@ -5018,8 +5058,10 @@ J image_disable_feature(const std::vector<S> &a) {
                         ++files;
                     }
                 }
-                if (retired.insert(c.assembly.store_name()).second)
-                    registry.retire_winner(c.assembly);
+                registry.retire_winner(c.assembly);
+                if (!c.registry.empty())
+                    registry_keys += registry.uninstall_registry(c, dictionary, going);
+                declarations += registry.uninstall_declarations(c, dictionary);
                 if (c.migration_manifest)
                     migration.push_back(c.identity + ".manifest");
             }
@@ -5028,7 +5070,6 @@ J image_disable_feature(const std::vector<S> &a) {
                     registry.retire_winner(d.assembly);
             p["components"] = Json::UInt64(components);
             p["files"] = Json::UInt64(files);
-            p["installed_marks"] = Json::UInt64(registry.retire_installed_marks(payload, child));
             removed.append(std::move(p));
         }
         registry.deselect_feature(f.package, f.name, content);
@@ -5036,7 +5077,12 @@ J image_disable_feature(const std::vector<S> &a) {
         result["feature"] = f.name;
         result["package"] = f.package;
         result["content"] = std::move(removed);
+        result["registry_keys_removed"] = Json::UInt64(registry_keys);
+        result["installed_marks"] = Json::UInt64(marks);
+        result["kept_components"] = Json::UInt64(kept);
+        result["registrations_removed"] = Json::UInt64(declarations);
         result["registry"] = registry.commit();
+        disk.flush_hives();
         result["migration_manifests"] = Json::UInt64(disk.remove_migration_manifests(migration));
         return result;
     };

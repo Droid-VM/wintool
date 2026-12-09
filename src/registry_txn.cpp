@@ -4092,6 +4092,8 @@ void index_declared_keys(ServicingDisk &disk, std::span<const uint8_t> dictionar
             if (key.starts_with("hkey_local_machine\\")) {
                 out[key].insert(family);
                 own.push_back(key);
+            } else if (key.starts_with("hkey_classes_root\\")) {
+                out[key].insert(family); // for uninstall; upgrades look up HKLM keys only
             }
             p = end;
         }
@@ -6746,6 +6748,10 @@ void RegistryTransaction::deselect_feature(const S &package, const S &feature,
                 continue;
             const auto own = pk + fod + "\\Owners";
             bool wrapped = false;
+            if (edit.read(own, fod) == reg_dword(0x20070)) {
+                edit.set(own, fod, reg_dword(0x20040));
+                wrapped = true;
+            }
             for (const auto &name : edit.values(own)) {
                 if ((number(edit.read(own, name)) >> 16) != 4)
                     continue;
@@ -6779,14 +6785,14 @@ void RegistryTransaction::deselect_feature(const S &package, const S &feature,
     edit.set(note, "LastModified", reg_string(stamp));
     edit.set(root + "Notifications\\OptionalFeatures", "LastModified", reg_string(stamp));
 }
-void RegistryTransaction::retire_winner(const CsiIdentity &id) {
+bool RegistryTransaction::retire_winner(const CsiIdentity &id) {
     auto wanted = parse_version(id.version, 4);
     const S branch = std::to_string(wanted[0]) + "." + std::to_string(wanted[1]);
     auto &edit = impl->state("SOFTWARE").edit;
     const S family = "Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners\\" + id.family_name();
     const S group = family + "\\" + branch;
     if (!edit.has_key(group) || !edit.read(group, id.version))
-        return;
+        return false;
     (void)edit.retire_value(group, id.version, true);
     std::optional<decltype(parse_version(S(), 4))> best;
     S best_name;
@@ -6801,12 +6807,161 @@ void RegistryTransaction::retire_winner(const CsiIdentity &id) {
     }
     if (best) {
         edit.set(group, "", reg_string(best_name));
-        return;
+        return true;
     }
     (void)edit.retire_value(group, "", true);
     if (auto current = edit.read(family, ""); current && ascii_sz(current) == branch)
         (void)edit.retire_value(family, "", true);
     ++impl->winners;
+    return true;
+}
+size_t RegistryTransaction::uninstall_registry(const CbsComponent &c, std::span<const uint8_t> dictionary,
+                                               const std::set<S> &leaving) {
+    auto *cache = impl->disk.hive_cache();
+    need(cache && !dictionary.empty(), "registry uninstall needs the component store index");
+    if (!cache->declared_keys) {
+        cache->declared_keys = std::make_shared<std::map<S, std::set<S>>>();
+        cache->manifest_keys = std::make_shared<std::map<S, std::vector<S>>>();
+        index_declared_keys(impl->disk, dictionary, *cache->manifest_keys, *cache->declared_keys);
+    }
+    const auto &declared = *cache->declared_keys;
+    std::set<S> families;
+    for (const auto &id : leaving)
+        families.insert(store_family(id));
+    auto manifest = impl->disk.read("/Windows/WinSxS/Manifests/" + c.identity + ".manifest", 32U << 20);
+    if (manifest.size() >= 4 && !memcmp(manifest.data(), "DCM\1", 4))
+        manifest = decode_manifest(dictionary, manifest);
+    const auto registry = manifest_registry(manifest);
+    std::vector<std::pair<S, std::set<S>>> keys(registry.begin(), registry.end());
+    auto depth = [](const S &k) { // HKCR\X is HKLM\Software\Classes\X
+        return std::count(k.begin(), k.end(), '\\') + (k.starts_with("hkey_classes_root\\") ? 2 : 0);
+    };
+    std::stable_sort(keys.begin(), keys.end(),
+                     [&](const auto &a, const auto &b) { return depth(a.first) > depth(b.first); });
+    size_t removed = 0;
+    // HKCR\X and HKLM\Software\Classes\X name the same key.
+    const S cr = "hkey_classes_root\\", classes = "hkey_local_machine\\software\\classes\\";
+    auto shared = [&](const S &key) {
+        auto other = declared.find(key);
+        return other != declared.end() && std::any_of(other->second.begin(), other->second.end(),
+                                                      [&](const S &f) { return !families.contains(f); });
+    };
+    for (const auto &[key, names] : keys) {
+        if ((!key.starts_with("hkey_local_machine\\") && !key.starts_with(cr)) || key.find("$(") != S::npos)
+            continue;
+        S alias;
+        if (key.starts_with(cr))
+            alias = classes + key.substr(cr.size());
+        else if (key.starts_with(classes))
+            alias = cr + key.substr(classes.size());
+        if (shared(key) || (!alias.empty() && shared(alias)))
+            continue;
+        if (key.starts_with("hkey_local_machine\\system\\currentcontrolset"))
+            impl->select_control();
+        auto t = machine_key_view(key, impl->control, c.assembly.arch);
+        auto &e = impl->state(t.hive).edit;
+        if (!e.has_key(t.key) || !e.children(t.key).empty())
+            continue;
+        auto present = e.values(t.key);
+        if (!std::all_of(present.begin(), present.end(), [&](const S &n) { return names.contains(folded(n)); }))
+            continue;
+        for (const auto &n : present)
+            e.retire_value(t.key, n);
+        if (present.empty())
+            e.delete_empty_key(t.key);
+        ++removed;
+    }
+    return removed;
+}
+size_t RegistryTransaction::uninstall_declarations(const CbsComponent &c, std::span<const uint8_t> dictionary) {
+    auto &sw = impl->state("SOFTWARE").edit;
+    size_t n = 0;
+    const S tree = "Microsoft\\Windows NT\\CurrentVersion\\Schedule\\TaskCache\\Tree";
+    for (const auto &t : c.tasks)
+        if (sw.has_key(tree + t.uri)) {
+            remove_task_registration(sw, t.uri);
+            ++n;
+        }
+    const S winevt = "Microsoft\\Windows\\CurrentVersion\\WINEVT\\";
+    // The native (amd64) parser leaves a component's publishers unmodelled;
+    // read them back from its manifest.
+    auto providers = c.event_providers;
+    if (providers.empty() && c.other_actions.contains("event provider registration")) {
+        auto manifest = impl->disk.read("/Windows/WinSxS/Manifests/" + c.identity + ".manifest", 32U << 20);
+        if (manifest.size() >= 4 && !memcmp(manifest.data(), "DCM", 4))
+            manifest = decode_manifest(dictionary, manifest);
+        providers = manifest_event_publishers(manifest);
+    }
+    for (const auto &p : providers) {
+        const S pub = winevt + "Publishers\\" + p.guid;
+        if (!sw.has_key(pub))
+            continue;
+        need(sw.read(pub, "") == reg_string(p.provider), "WINEVT publisher belongs to another provider");
+        for (const auto &ch : p.channels)
+            if (!ch.imported && sw.has_key(winevt + "Channels\\" + ch.name))
+                sw.retire_event_channel(ch.name, p.guid);
+        // The EventLog sessions (EventLog-Application, EventLog-System) list
+        // the publisher in their autologger entries; DISM drops those with it
+        // (WorkFolders: EventLog-Application, though no channel imports it).
+        impl->select_control();
+        auto loggers = machine_key_view("hkey_local_machine\\system\\currentcontrolset\\control\\wmi\\autologger",
+                                        impl->control, "amd64");
+        auto &sys = impl->state(loggers.hive).edit;
+        if (sys.has_key(loggers.key))
+            for (const auto &session : sys.children(loggers.key)) {
+                if (!folded(session).starts_with("eventlog-"))
+                    continue;
+                const S entry = loggers.key + "\\" + session + "\\" + p.guid;
+                if (!sys.has_key(entry))
+                    continue;
+                need(sys.children(entry).empty(), "unexpected EventLog autologger provider subkeys");
+                sys.delete_tree(entry);
+            }
+        sw.delete_tree(pub);
+        ++n;
+    }
+    for (const auto &svc : c.services) {
+        impl->select_control();
+        auto key = machine_key_view("hkey_local_machine\\system\\currentcontrolset\\services\\" + folded(svc.name),
+                                    impl->control, "amd64");
+        auto &sys = impl->state(key.hive).edit;
+        if (!sys.has_key(key.key))
+            continue;
+        sys.delete_tree(key.key);
+        // svchost.exe -k GROUP [-p]: the group lists the service.
+        const auto cmd = folded(svc.command);
+        if (auto k = cmd.find("svchost.exe -k "); k != S::npos) {
+            auto group = svc.command.substr(k + 15);
+            group = group.substr(0, group.find(' '));
+            const S host = "Microsoft\\Windows NT\\CurrentVersion\\Svchost";
+            if (auto members = sw.read(host, group); members && members->type == 7) {
+                bool listed = false;
+                for (const auto &item : registry_multi_items(*members))
+                    listed |= folded(reg_text({1, item})) == folded(svc.name);
+                if (listed)
+                    remove_svchost_member(sw, group, svc.name);
+            }
+        }
+        ++n;
+    }
+    return n;
+}
+bool RegistryTransaction::installed_owner(const S &store_name) {
+    auto &edit = impl->state("COMPONENTS").edit;
+    const auto key = "DerivedData\\Components\\" + store_name;
+    if (!edit.has_key(key))
+        return true; // not stored here: leave its bookkeeping alone
+    for (const auto &name : edit.values(key)) {
+        if (!name.starts_with("c!"))
+            continue;
+        const auto deployment = "CanonicalData\\Deployments\\" + name.substr(2);
+        if (!edit.has_key(deployment))
+            continue;
+        for (const auto &mark : edit.values(deployment))
+            if (mark.starts_with("i!"))
+                return true;
+    }
+    return false;
 }
 size_t RegistryTransaction::retire_installed_marks(const CbsPayload &payload, const S &package) {
     auto &edit = impl->state("COMPONENTS").edit;

@@ -4015,6 +4015,48 @@ ManifestRegistry manifest_registry(std::span<const uint8_t> manifest) {
     }
     return out;
 }
+std::vector<EventProvider> manifest_event_publishers(std::span<const uint8_t> manifest) {
+    constexpr auto evt = "http://schemas.microsoft.com/win/2004/08/events";
+    auto doc = document(manifest, true);
+    auto root = xmlDocGetRootElement(doc.get());
+    std::vector<EventProvider> out;
+    for (auto inst = xmlFirstElementChild(root); inst; inst = xmlNextElementSibling(inst)) {
+        if (!is(inst, asm3, "instrumentation"))
+            continue;
+        for (auto events = xmlFirstElementChild(inst); events; events = xmlNextElementSibling(events)) {
+            if (!is(events, evt, "events"))
+                continue;
+            for (auto p = xmlFirstElementChild(events); p; p = xmlNextElementSibling(p)) {
+                if (!is(p, evt, "provider"))
+                    continue;
+                EventProvider provider;
+                provider.guid = lower(attr(p, "guid"));
+                provider.provider = attr(p, "name");
+                need(provider.guid.size() == 38 && provider.guid.front() == '{' && provider.guid.back() == '}' &&
+                         provider.guid.find_first_not_of("{}0123456789abcdef-") == S::npos &&
+                         !provider.provider.empty(),
+                     "invalid event provider declaration");
+                for (auto group = xmlFirstElementChild(p); group; group = xmlNextElementSibling(group)) {
+                    if (!is(group, evt, "channels"))
+                        continue;
+                    for (auto ch = xmlFirstElementChild(group); ch; ch = xmlNextElementSibling(ch)) {
+                        const bool imported = is(ch, evt, "importChannel");
+                        if (!imported && !is(ch, evt, "channel"))
+                            continue;
+                        EventReference ref{};
+                        ref.name = attr(ch, "name");
+                        ref.imported = imported;
+                        need(!ref.name.empty() && ref.name.size() <= 255 && ref.name.find('\\') == S::npos,
+                             "invalid event channel declaration");
+                        provider.channels.push_back(std::move(ref));
+                    }
+                }
+                out.push_back(std::move(provider));
+            }
+        }
+    }
+    return out;
+}
 bool manifest_declares_file(std::span<const uint8_t> manifest, const S &name) {
     auto doc = document(manifest, true);
     auto root = xmlDocGetRootElement(doc.get());
