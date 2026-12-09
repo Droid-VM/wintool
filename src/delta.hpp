@@ -18,4 +18,9 @@ std::vector<uint8_t> apply_from_store(std::span<const uint8_t> delta, const Basi
 std::vector<uint8_t> unpack_cix(std::span<const uint8_t> delta);
 // A named CAB CIX basis is another verified member of the same cabinet.
 std::vector<uint8_t> unpack_cix(std::span<const uint8_t> basis, std::span<const uint8_t> delta);
+// A file CBS keeps compressed in the component store while its component is
+// only staged: "DCS\x01", the block count and the file size, then each block
+// as its length, its expanded size and raw LZMS.
+std::vector<uint8_t> unpack_dcs(std::span<const uint8_t> file);
+bool is_dcs(std::span<const uint8_t> file);
 } // namespace psfx

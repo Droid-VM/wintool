@@ -236,6 +236,40 @@ std::vector<uint8_t> apply_delta(View source, View delta, bool baseless) {
 std::vector<uint8_t> apply_from_store(View delta, const BasisResolver &resolve, Bytes *reversal) {
     return decode({}, checked_patch(delta), false, false, &resolve, reversal);
 }
+bool is_dcs(View file) {
+    return file.size() >= 12 && le(file.first(4)) == 0x01534344;
+}
+std::vector<uint8_t> unpack_dcs(View p) {
+    auto h = take(p, 12);
+    need(le(h.first(4)) == 0x01534344, "not a DCS store file");
+    const auto blocks = le(h.subspan(4, 4)), total = le(h.subspan(8, 4));
+    need(blocks && blocks <= 65536 && total <= max_file, "invalid DCS store file size");
+    Bytes out;
+    out.reserve(total);
+    std::unique_ptr<wimlib_decompressor, decltype(&wimlib_free_decompressor)> dec(nullptr,
+                                                                                    wimlib_free_decompressor);
+    uint64_t made = 0;
+    for (uint64_t i = 0; i < blocks; ++i) {
+        auto n = le(take(p, 4));
+        need(n > 4, "invalid DCS block");
+        auto block = take(p, n);
+        auto size = le(block.first(4));
+        auto packed = block.subspan(4);
+        need(size && size <= total - out.size(), "DCS block exceeds its file");
+        if (size > made) {
+            wimlib_decompressor *raw = nullptr;
+            need(!wimlib_create_decompressor(WIMLIB_COMPRESSION_TYPE_LZMS, size, &raw), "create LZMS decoder");
+            dec.reset(raw);
+            made = size;
+        }
+        auto pos = out.size();
+        out.resize(pos + size);
+        need(!wimlib_decompress(packed.data(), packed.size(), out.data() + pos, size, dec.get()),
+             "corrupt DCS block");
+    }
+    need(p.empty() && out.size() == total, "DCS store file size mismatch");
+    return out;
+}
 std::vector<uint8_t> unpack_cix(View delta) {
     return decode({}, delta, true, true);
 }

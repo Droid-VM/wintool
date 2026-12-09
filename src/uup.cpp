@@ -1259,7 +1259,10 @@ struct LcuSource {
     ExpressPayload express{};
     std::unique_ptr<PackageMetadata> owned;
     PackageMetadata &metadata;
-    const PackageCabinet *cabinet = nullptr;
+    // A source holding every file whole under its store name (a package
+    // cabinet, or the image's own component store).
+    const PackageMetadata *cabinet = nullptr;
+    bool staged_store = false; // the cabinet is the image's own component store
     std::optional<std::map<S, PatchRange>> index;
     void index_payloads() {
         if (!index) {
@@ -1271,9 +1274,8 @@ struct LcuSource {
         : fd(f), parts(locate_msu(f)), dictionary(manifest_dictionary(f, parts.deployment)),
           express(open_express_payload(f)), owned(std::make_unique<UpdateMetadata>(f, parts.metadata, parts.mumx)),
           metadata(*owned) {}
-    LcuSource(std::unique_ptr<PackageCabinet> cab, std::vector<uint8_t> dict)
-        : dictionary(std::move(dict)), owned(std::move(cab)), metadata(*owned),
-          cabinet(static_cast<const PackageCabinet *>(owned.get())) {}
+    LcuSource(std::unique_ptr<PackageMetadata> whole, std::vector<uint8_t> dict)
+        : dictionary(std::move(dict)), owned(std::move(whole)), metadata(*owned), cabinet(owned.get()) {}
 };
 struct RestoredLcuFile {
     unsigned kind;
@@ -1284,7 +1286,7 @@ RestoredLcuFile restore_lcu_file(LcuSource &source, const BasisReader &basis,
                                  const std::map<S, PatchRange> &ranges, const S &component,
                                  const S &name, const ComponentFile &file) {
     if (source.cabinet) {
-        // A complete package cabinet holds each file whole under its store name.
+        // A complete package cabinet (or the store) holds each file whole under its store name.
         std::vector<uint8_t> data;
         try {
             data = source.cabinet->read(component + "/" + name, size_t(1) << 30);
@@ -1449,6 +1451,8 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
     RegistryTransaction registry(trial);
     if (feature)
         registry.register_feature_install();
+    if (source.staged_store)
+        registry.expand_staged_store();
     std::set<S> active;
     std::map<S, std::map<S, bool>> nested_driver_files;
     std::set<S> labels;
@@ -1621,6 +1625,13 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
     uint64_t sidecar_bytes = 0;
     uint64_t bytes = 0;
     std::set<S> projected;
+    if (source.staged_store) {
+        std::vector<S> members;
+        for (const auto &c : payload.components)
+            for (const auto &[name, file] : c.files)
+                members.push_back(c.identity + "/" + name);
+        source.metadata.prefetch_members(members);
+    }
     RestorePipeline pipeline(source, trial, ranges);
     for (auto &c : payload.components)
         for (auto &[name, file] : c.files)
@@ -3123,7 +3134,8 @@ std::map<S, OfflineFeature> offline_features(ServicingDisk &image) {
             return f.state;
         if (f.value != 255) {
             switch (f.value) {
-            case 0x70: case 0x80: return f.state = "Enabled";
+            // 1 is an explicit selection (DISM /Enable-Feature), 0 a removal.
+            case 0x01: case 0x70: case 0x80: return f.state = "Enabled";
             case 0x00: case 0x40: return f.state = "Disabled";
             case 0x60: return f.state = "Enable Pending";
             case 0x05: return f.state = "Disable Pending";
@@ -4624,6 +4636,266 @@ std::vector<uint8_t> installed_manifest_dictionary(ServicingDisk &disk) {
             "unexpected servicing stack location: " + stack);
     return wcp_manifest_dictionary(disk.read("/Windows/WinSxS/" + stack + "/wcp.dll", 32U << 20));
 }
+// The packages an image already stages (CurrentState 0x40): each .mum and .cat
+// in servicing\Packages (or its MumX container), the component manifests in
+// WinSxS\Manifests and every file whole in its component's WinSxS folder. As
+// with a package cabinet, the catalogs and the owning manifests' digests
+// verify the members, not where they are read from.
+class StagedContents final : public PackageMetadata {
+    ServicingDisk &disk;
+    mutable std::optional<std::map<S, S>> manifests; // lowercase store name to its spelling
+    mutable std::set<S> used;                        // members read, for names()
+    // Component files, read on the calling thread before the restore pipeline
+    // hands them to its workers: the NTFS layer is not reentrant.
+    mutable std::map<S, std::vector<uint8_t>> files;
+    static bool plain(const S &s) {
+        return !s.empty() && s.size() <= 255 && s != "." && s != ".." &&
+               s.find_first_of("/\\:*?\"<>|") == S::npos;
+    }
+    const std::map<S, S> &store() const {
+        if (!manifests) {
+            manifests.emplace();
+            for (auto &n : disk.list_files("/Windows/WinSxS/Manifests"))
+                manifests->emplace(lowercase(n), n);
+        }
+        return *manifests;
+    }
+    S path(const S &name) const {
+        auto slash = name.find('/');
+        if (slash != S::npos) {
+            require(name.find('/', slash + 1) == S::npos && plain(name.substr(0, slash)) &&
+                        plain(name.substr(slash + 1)),
+                    "invalid staged component member: " + name);
+            return "/Windows/WinSxS/" + name;
+        }
+        require(plain(name), "invalid staged package member: " + name);
+        auto key = lowercase(name);
+        if (key.ends_with(".mum") || key.ends_with(".cat"))
+            return "/Windows/servicing/Packages/" + name;
+        if (key.ends_with(".manifest"))
+            return "/Windows/WinSxS/Manifests/" + name;
+        return {};
+    }
+
+  public:
+    explicit StagedContents(ServicingDisk &d) : disk(d) {}
+    void prefetch_members(const std::vector<std::string> &members) const override {
+        for (const auto &name : members) {
+            if (name.find('/') == S::npos || files.contains(name))
+                continue;
+            auto data = disk.read(path(name), 256U << 20);
+            // A staged component keeps its files compressed in the store.
+            if (psfx::is_dcs(data))
+                data = psfx::unpack_dcs(data);
+            files.emplace(name, std::move(data));
+        }
+    }
+    std::string exact_manifest(const std::string &prefix) const override {
+        auto key = lowercase(prefix);
+        S match;
+        const auto &m = store();
+        for (auto it = m.lower_bound(key); it != m.end() && it->first.starts_with(key); ++it) {
+            if (it->first.size() != key.size() + 16 + 9 || !it->first.ends_with(".manifest"))
+                continue;
+            require(match.empty(), "ambiguous component store identity");
+            match = it->second.substr(0, it->second.size() - 9);
+        }
+        return match;
+    }
+    bool contains(const std::string &name) const override {
+        auto key = lowercase(name);
+        if (key.ends_with(".manifest") && name.find('/') == S::npos)
+            return plain(name) && store().contains(key);
+        auto p = path(name);
+        if (p.empty())
+            return false;
+        try {
+            (void)disk.read(p, 256U << 20);
+            return true;
+        } catch (const std::runtime_error &) {
+            return (key.ends_with(".mum") || key.ends_with(".cat")) && !disk.container_metadata(name).empty();
+        }
+    }
+    std::vector<uint8_t> read(const std::string &name, size_t limit) const override {
+        if (name.find('/') != S::npos) {
+            auto it = files.find(name);
+            require(it != files.end() && it->second.size() <= limit, "store file was not prefetched: " + name);
+            return it->second;
+        }
+        auto p = path(name);
+        require(!p.empty(), "unknown staged member: " + name);
+        auto key = lowercase(name);
+        std::vector<uint8_t> data;
+        try {
+            data = disk.read(p, std::min(limit, size_t(256U << 20)));
+        } catch (const std::runtime_error &) {
+            if (!key.ends_with(".mum") && !key.ends_with(".cat"))
+                throw;
+            data = disk.container_metadata(name);
+            require(!data.empty() && data.size() <= limit, "missing staged package member: " + name);
+        }
+        used.insert(name);
+        return data;
+    }
+    // Only the members this installation has read: the store holds every
+    // other component and package too, which this package does not carry.
+    std::vector<std::string> names(const std::string &suffix) const override {
+        auto wanted = lowercase(suffix);
+        std::vector<S> out;
+        for (const auto &n : used)
+            if (lowercase(n).ends_with(wanted))
+                out.push_back(n);
+        return out;
+    }
+};
+// The staged packages an optional feature brings in: an installed package's
+// update that detects the feature (<detectUpdate><parent name="TelnetClient"/>)
+// names its content package by a hidden edge, which the image keeps staged
+// (0x40) with that owner's mark 0x30040 until the feature is selected.
+std::vector<std::pair<S, S>> feature_content(ServicingDisk &disk, const S &feature) {
+    HiveEdit software(disk.hive("SOFTWARE"));
+    const S root = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\Packages";
+    auto dword = [&](const S &key, const S &name) -> std::optional<uint32_t> {
+        auto v = software.read(key, name);
+        if (!v || v->type != 4 || v->bytes.size() != 4)
+            return std::nullopt;
+        return uint32_t(v->bytes[0]) | uint32_t(v->bytes[1]) << 8 | uint32_t(v->bytes[2]) << 16 |
+               uint32_t(v->bytes[3]) << 24;
+    };
+    std::map<S, std::set<S>> staged_by_owner; // installed owner to its staged children (lowercase)
+    for (const auto &package : software.children(root)) {
+        const S key = root + "\\" + package;
+        if (dword(key, "CurrentState") != 0x40U || !software.has_key(key + "\\Owners"))
+            continue;
+        for (const auto &owner : software.values(key + "\\Owners")) {
+            auto state = dword(root + "\\" + owner, "CurrentState");
+            if ((state == 0x70U || state == 0x80U) && dword(key + "\\Owners", owner) == 0x30040U)
+                staged_by_owner[owner].insert(lowercase(package));
+        }
+    }
+    auto text = [](xmlNode *n, const char *name) {
+        S s;
+        if (auto v = xmlGetProp(n, BAD_CAST name)) {
+            s = reinterpret_cast<const char *>(v);
+            xmlFree(v);
+        }
+        return s;
+    };
+    auto kids = [](xmlNode *n, const char *name) {
+        std::vector<xmlNode *> out;
+        for (auto c = n ? xmlFirstElementChild(n) : nullptr; c; c = xmlNextElementSibling(c))
+            if (xmlStrEqual(c->name, BAD_CAST name))
+                out.push_back(c);
+        return out;
+    };
+    // An update detecting the feature can itself be detected: a language
+    // FOD's TelnetClient-Content follows the neutral FOD's update of that name.
+    struct Edge {
+        S owner, update, detects, child;
+    };
+    std::vector<Edge> edges;
+    for (const auto &[owner, staged] : staged_by_owner) {
+        auto mum = disk.package_mum(owner);
+        std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)> doc(
+            xmlReadMemory(reinterpret_cast<const char *>(mum.data()), int(mum.size()), nullptr, nullptr,
+                          XML_PARSE_NONET | XML_PARSE_NOBLANKS),
+            xmlFreeDoc);
+        require(bool(doc), "unreadable package manifest: " + owner);
+        for (auto pkg : kids(xmlDocGetRootElement(doc.get()), "package"))
+            for (auto update : kids(pkg, "update")) {
+                S detects;
+                for (auto applicable : kids(update, "applicable"))
+                    for (auto detect : kids(applicable, "detectUpdate"))
+                        for (auto parent : kids(detect, "parent"))
+                            if (detects.empty())
+                                detects = lowercase(text(parent, "name"));
+                if (detects.empty())
+                    continue;
+                for (auto edge : kids(update, "package")) {
+                    auto ids = kids(edge, "assemblyIdentity");
+                    require(text(edge, "integrate") == "hidden" && ids.size() == 1,
+                            "unsupported feature content edge in " + owner);
+                    auto lang = text(ids[0], "language");
+                    S child = text(ids[0], "name") + "~" + text(ids[0], "publicKeyToken") + "~" +
+                              text(ids[0], "processorArchitecture") + "~" + (lang == "neutral" ? "" : lang) +
+                              "~" + text(ids[0], "version");
+                    // Content another owner already installed, or one this
+                    // owner does not stage, is not this feature's to install.
+                    if (staged.contains(lowercase(child)))
+                        edges.push_back({owner, lowercase(text(update, "name")), detects, child});
+                }
+            }
+    }
+    std::set<S> wanted{lowercase(feature)};
+    std::vector<bool> taken(edges.size());
+    std::vector<std::pair<S, S>> out;
+    for (bool grew = true; grew;) {
+        grew = false;
+        for (size_t i = 0; i < edges.size(); ++i)
+            if (!taken[i] && wanted.contains(edges[i].detects)) {
+                taken[i] = true;
+                out.emplace_back(edges[i].owner, edges[i].child);
+                grew |= wanted.insert(edges[i].update).second;
+            }
+    }
+    return out;
+}
+// DISM /Enable-Feature /FeatureName for a feature whose content the image
+// stages: the declaring package's update is selected (Updates\<feature> 1,
+// Notifications\OptionalFeatures\<feature>), and each staged content package
+// is installed from the image's own store by the engine that installs
+// cumulative updates (projection, CSI registry, winners, deployments), its
+// owner's mark following it to 0x30070.
+J image_enable_feature(const std::vector<S> &a) {
+    require(a.size() == 3 && !a[2].empty() && a[2].size() <= 256,
+            "usage: wintool image enable-feature DISK FEATURE");
+    J out;
+    auto enable = [&](ServicingDisk &disk) {
+        auto features = offline_features(disk);
+        auto it = features.find(lowercase(a[2]));
+        require(it != features.end(), "feature not found: " + a[2]);
+        const auto &f = it->second;
+        require(f.value <= 255, "not an optional feature: " + f.name);
+        require(f.state == "Disabled", "feature is " + f.state + ": " + f.name);
+        auto content = feature_content(disk, f.name);
+        require(!content.empty(), "feature content is not staged in the image: " + f.name);
+        LcuSource source(std::make_unique<StagedContents>(disk), installed_manifest_dictionary(disk));
+        source.staged_store = true;
+        std::map<S, S> prior;
+        J installed(Json::arrayValue);
+        for (const auto &[owner, child] : content) {
+            auto r = apply_package(source, child, disk, prior, [](const char *, uint64_t, uint64_t) {},
+                                   CbsIntent::install);
+            installed.append(std::move(r));
+        }
+        RegistryTransaction registry(disk);
+        registry.select_feature(f.package, f.name, content);
+        J result;
+        result["feature"] = f.name;
+        result["package"] = f.package;
+        result["content"] = std::move(installed);
+        result["registry"] = registry.commit();
+        disk.flush_catalogs();
+        return result;
+    };
+    uint64_t trial_bytes = 0;
+    {
+        Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+        require(disk.n >= 0, "cannot open " + a[1]);
+        ServicingDisk trial(disk.n);
+        (void)enable(trial);
+        trial_bytes = trial.changed_bytes();
+    }
+    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    auto raw = open_writable_disk(disk.n);
+    const auto layout = read_layout(*raw);
+    ServicingDisk image(layout);
+    out = enable(image);
+    raw->sync();
+    out["trial_changed_bytes"] = Json::UInt64(trial_bytes);
+    return out;
+}
 // DISM /Add-Package /PackagePath:CAB for a complete CBS package cabinet (a UUP
 // Feature on Demand such as OpenSSH-Server-Package~31bf3856ad364e35~arm64~~.cab):
 // the package update.mum declares is installed with the closure the cabinet
@@ -5096,6 +5368,7 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"set-unattend", image_set_unattend},
         {"reset-specialize", image_reset_specialize},
         {"add-package", image_add_package},
+        {"enable-feature", image_enable_feature},
         {"set-registry", image_set_registry},
         {"add-certificate", image_add_certificate},
         {"stage-driver", image_stage_driver}};

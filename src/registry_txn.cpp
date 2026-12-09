@@ -12,6 +12,7 @@
 #include "mof_compiler.hpp"
 #include "perf_ini.hpp"
 #include "sysprep.hpp"
+#include <ctime>
 #include <map>
 #include <algorithm>
 #include <chrono>
@@ -201,6 +202,7 @@ struct RegistryTransaction::Impl {
     // component registers the firewall rules it declares, and a new deployment
     // gets the p! mark and the CF flags of the Microsoft-serviced store.
     bool feature = false;
+    bool expand_store = false;
     std::optional<CsiPaths> layout;
     std::map<S, S> previous_winners;
     std::map<S, std::vector<S>> pnp_resource_claims;
@@ -6028,11 +6030,13 @@ void RegistryTransaction::stage_content(const CbsComponent &c, const std::map<S,
         auto old = edit.read(key, name);
         // Never overwrite a conflicting immutable version, or remove its
         // existing catalog/deployment owners.
-        need(!old || *old == v, "conflicting immutable CSI component record");
+        if (old && *old != v)
+            throw std::runtime_error("conflicting immutable CSI component record (" + name + ")");
         edit.set(key, name, v);
     };
     exact("identity", binary(c.assembly.app_id()));
     exact("S256H", registry_data({"", "REG_BINARY", c.manifest_sha256, ""}, {}));
+    bool expanded = false;
     for (const auto &[relative, file] : c.files) {
         // A nested store member of a non-driver component (a system app's
         // package tree, "LKG.AccountsService\x.dll") is referenced by its
@@ -6044,9 +6048,20 @@ void RegistryTransaction::stage_content(const CbsComponent &c, const std::map<S,
              "unsupported CSI file reference form");
         auto flags = file_flags.at(relative);
         need(flags == 1 || flags == 0x101 || flags == 0x201, "unverified CSI file flags");
-        exact(csi_file_reference(file.name), reg_dword(flags));
+        const auto ref = csi_file_reference(file.name);
+        // The recovery deltas the store already keeps for it (r/: 0x100,
+        // n/: 0x200) stay, as DISM leaves them (telnet.exe: 0x121 to 0x101).
+        auto prior = edit.read(key, ref);
+        if (impl->expand_store && prior && prior->type == 4 && (number(prior) & 0x20) &&
+            (number(prior) & ~0x320U) == flags) {
+            edit.set(key, ref, reg_dword(number(prior) & ~0x20U));
+            expanded = true;
+        } else
+            exact(ref, reg_dword(flags));
         ++impl->file_refs;
     }
+    if (expanded && edit.read(key, "CF") == reg_dword(0x200))
+        edit.retire_value(key, "CF", true);
     if (edit.has_key("DerivedData\\VersionedIndex")) {
         auto parent = active_component_families(edit);
         auto key = parent + "\\" + c.assembly.family_name() + "\\v!" + c.assembly.version;
@@ -6475,6 +6490,20 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
             installed[0] = 'i';
             immutable(edit, key, installed, mark.data());
             ++impl->installed_marks;
+            // DISM /Enable-Feature records an installed deployment's catalog on
+            // its version index (CT, UTF-16 without terminator) when it has
+            // none (Telnet-Client-Opt-Deployment-LanguagePack zh-CN).
+            if (impl->expand_store && edit.has_key("DerivedData\\VersionedIndex")) {
+                const auto version = active_component_families(edit) + "\\" + id.family_name() + "\\v!" + id.version;
+                const auto primary = ascii_sz(edit.read(key, "CatalogThumbprint"));
+                need(primary.size() == 64 && edit.has_key(version), "installed deployment has no version index");
+                if (!edit.read(version, "CT")) {
+                    std::vector<uint8_t> wide;
+                    for (char ch : primary)
+                        wide.insert(wide.end(), {uint8_t(ch), 0});
+                    edit.set(version, "CT", HiveValue{3, std::move(wide)});
+                }
+            }
         }
         ++impl->deployments;
         if (entry == bundled.end())
@@ -6600,6 +6629,41 @@ void RegistryTransaction::register_mumx_container(const S &package) {
     const S key = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\MumXContainers\\" + package;
     edit.set(key, "ContainerName", reg_string(package));
     edit.set(key, "VerifySignature", reg_dword(1));
+}
+void RegistryTransaction::expand_staged_store() {
+    impl->expand_store = true;
+}
+void RegistryTransaction::select_feature(const S &package, const S &feature,
+                                         const std::vector<std::pair<S, S>> &content) {
+    need(!feature.empty() && feature.size() <= 256 && feature.find_first_of("/\\:") == S::npos,
+         "invalid feature name");
+    auto &edit = impl->state("SOFTWARE").edit;
+    const S root = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\";
+    const S pk = root + "Packages\\";
+    auto state = number(edit.read(pk + package, "CurrentState"));
+    need(state == 112 || state == 128, "feature package is not installed");
+    const auto updates = pk + package + "\\Updates";
+    need(edit.read(updates, feature) == reg_dword(255), "feature is not at its default selection");
+    for (const auto &[owner, child] : content) {
+        auto installed = number(edit.read(pk + child, "CurrentState"));
+        need(installed == 112 || installed == 128, "feature content has not been installed");
+        need(edit.read(pk + child + "\\Owners", owner) == reg_dword(0x30040),
+             "unexpected feature content owner");
+        edit.set(pk + child + "\\Owners", owner, reg_dword(0x30070));
+    }
+    edit.set(updates, feature, reg_dword(1));
+    const auto note = root + "Notifications\\OptionalFeatures\\" + feature;
+    edit.ensure(note);
+    edit.set(note, "Selection", reg_dword(1));
+    // The notification and its parent carry the change time in local time,
+    // as DISM writes it ("2026/12/08/10:21:01").
+    char stamp[32];
+    const auto now = std::time(nullptr);
+    std::tm local{};
+    need(localtime_r(&now, &local) && std::strftime(stamp, sizeof stamp, "%Y/%m/%d/%H:%M:%S", &local),
+         "cannot format the feature change time");
+    edit.set(note, "LastModified", reg_string(stamp));
+    edit.set(root + "Notifications\\OptionalFeatures", "LastModified", reg_string(stamp));
 }
 void RegistryTransaction::register_installed_leaf(const CbsPayload &payload) {
     auto expected = std::count_if(payload.deployment_roots.begin(), payload.deployment_roots.end(),

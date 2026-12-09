@@ -2042,6 +2042,23 @@ void ServicingDisk::put(const std::string &component, const std::string &member,
         impl->staged.try_emplace(digest, a);
         return;
     }
+    // A staged component keeps the file compressed (DCS) in WinSxS; CBS expands
+    // the store copy when the component is installed, then links it.
+    void *packed = nullptr;
+    size_t packed_size = 0;
+    if (!wt_get_ntfs_file(a.c_str(), &packed, &packed_size, psfx::max_file) && packed) {
+        std::unique_ptr<void, decltype(&free)> mem(packed, free);
+        const Bytes stored((uint8_t *)packed, (uint8_t *)packed + packed_size);
+        if (psfx::is_dcs(stored) && !std::ranges::equal(stored, data)) {
+            if (!std::ranges::equal(psfx::unpack_dcs(stored), data))
+                throw std::runtime_error("conflicting compressed file in existing component: " + a);
+            readonly = false;
+            if (wt_expand_store_file(store.c_str(), file.c_str(), stored.data(), stored.size(), data.data(),
+                                     data.size(), security.data(), security.size()))
+                throw std::system_error(errno, std::generic_category(), "NTFS expand store file: " + a);
+            readonly = true;
+        }
+    }
     if (!security.empty() && !wt_same_ntfs_inode(a.c_str(), a.c_str()))
         verify_security();
     readonly = false;
@@ -2630,6 +2647,8 @@ static int usage(bool requested = false) {
            "                                        /Export-Driver\n"
            "  image add-package DISK CAB            /Add-Package of a complete CBS package cabinet, e.g. a\n"
            "                                        UUP Feature on Demand (OpenSSH-Server-Package~...cab)\n"
+           "  image enable-feature DISK FEATURE     /Enable-Feature of a feature whose content the\n"
+           "                                        image stages (TelnetClient)\n"
            "  image set-registry DISK KEY NAME TYPE DATA\n"
            "                                        reg add KEY /v NAME /t TYPE /d DATA /f: KEY under\n"
            "                                        HKLM\\SOFTWARE or HKLM\\SYSTEM (CurrentControlSet\n"

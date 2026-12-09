@@ -7381,9 +7381,11 @@ CbsPayload resolve_payload(const PackageMetadata &meta, std::span<const uint8_t>
     auto doc = document(mum);
     auto root = xmlDocGetRootElement(doc.get());
     auto id = unique(root, asm3, "assemblyIdentity");
-    auto lang = lower(attr(id, "language"));
+    // CBS spells a language package as its MUM does (DISM's deployment marks
+    // for Telnet-Client-Opt-Package~...~zh-CN~10.0.26100.1).
+    auto lang = attr(id, "language");
     auto full = attr(id, "name") + "~" + attr(id, "publicKeyToken") + "~" +
-                attr(id, "processorArchitecture") + "~" + (lang == "neutral" ? "" : lang) + "~" +
+                attr(id, "processorArchitecture") + "~" + (lower(lang) == "neutral" ? "" : lang) + "~" +
                 attr(id, "version");
     need(lower(full) == lower(owner), "package MUM identity mismatch");
     std::vector<S> work;

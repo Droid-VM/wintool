@@ -912,6 +912,100 @@ int wt_visit_boot_dir(const char *path, int (*visit)(const char *, int, void *),
         errno = saved ? saved : EIO;
     return ret;
 }
+// Names of an inode other than DOS 8.3 aliases (which NTFS counts as links).
+static int long_name_links(ntfs_inode *ni) {
+    ntfs_attr_search_ctx *ctx = ntfs_attr_get_search_ctx(ni, NULL);
+    int n = 0;
+    if (!ctx)
+        return -1;
+    while (!ntfs_attr_lookup(AT_FILE_NAME, NULL, 0, CASE_SENSITIVE, 0, NULL, 0, ctx)) {
+        const FILE_NAME_ATTR *fn =
+            (const FILE_NAME_ATTR *)((const u8 *)ctx->attr + le16_to_cpu(ctx->attr->value_offset));
+        if (fn->file_name_type != FILE_NAME_DOS)
+            ++n;
+    }
+    ntfs_attr_put_search_ctx(ctx);
+    return n;
+}
+int wt_expand_store_file(const char *store_dir, const char *file, const void *packed, size_t packed_size,
+                         const void *data, size_t size, const void *security, size_t security_size) {
+    if (wt_readonly() || !file || !*file || strchr(file, '/') || strchr(file, '\\') || !strcmp(file, ".") ||
+        !strcmp(file, "..")) {
+        errno = EINVAL;
+        return -1;
+    }
+    int rc = -1, saved = 0, l;
+    ntfs_volume *v = wt_mount_windows();
+    ntfs_inode *dir = NULL, *ni = NULL;
+    ntfs_attr *attr = NULL;
+    ntfschar *u = NULL;
+    if (!v)
+        return -1;
+    l = ntfs_mbstoucs(file, &u);
+    if (l <= 0 || l > 255)
+        goto done;
+    dir = projection_dir(v, store_dir, 0);
+    if (!dir)
+        goto done;
+    u64 ref = ntfs_inode_lookup_by_mbsname(dir, file);
+    if (ref == (u64)-1)
+        goto done;
+    ni = ntfs_inode_open(v, ref);
+    if (!ni || (ni->mrec->flags & MFT_RECORD_IS_DIRECTORY) || (ni->flags & FILE_ATTR_REPARSE_POINT) ||
+        long_name_links(ni) != 1) {
+        errno = EEXIST;
+        goto done;
+    }
+    attr = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
+    if (!attr || attr->data_size != (s64)packed_size) {
+        errno = EEXIST;
+        goto done;
+    }
+    char buf[4096];
+    for (size_t pos = 0; pos < packed_size;) {
+        size_t n = packed_size - pos < sizeof buf ? packed_size - pos : sizeof buf;
+        if (ntfs_attr_pread(attr, pos, n, buf) != (s64)n || memcmp(buf, (const char *)packed + pos, n)) {
+            errno = EEXIST;
+            goto done;
+        }
+        pos += n;
+    }
+    if (ntfs_attr_truncate(attr, size))
+        goto done;
+    for (size_t written = 0; written < size;) {
+        s64 n = ntfs_attr_pwrite(attr, written, size - written, (const char *)data + written);
+        if (n <= 0)
+            goto done;
+        written += n;
+    }
+    if (security_size) {
+        struct SECURITY_CONTEXT ctx = {.vol = v};
+        if (!security || security_size > 65536 || ntfs_set_ntfs_acl(&ctx, ni, security, security_size, 0))
+            goto done;
+    }
+    rc = 0;
+done:
+    if (rc)
+        saved = errno;
+    if (attr)
+        ntfs_attr_close(attr);
+    if (ni && ntfs_inode_close(ni) && !rc) {
+        rc = -1;
+        saved = errno;
+    }
+    if (dir && ntfs_inode_close(dir) && !rc) {
+        rc = -1;
+        saved = errno;
+    }
+    free(u);
+    if (ntfs_umount(v, FALSE) && !rc) {
+        rc = -1;
+        saved = errno;
+    }
+    if (rc)
+        errno = saved;
+    return rc;
+}
 int wt_project_file(const char *store_dir, const char *file, const char *dest_dir, const char *dest_name,
                     const void *data, size_t size, const void *security, size_t security_size,
                     const char **step) {

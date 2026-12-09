@@ -37,6 +37,10 @@ class RegistryTransaction {
     // firewall rules it declares (otherwise only rules already registered), and a
     // new deployment gets the p! mark and CF flags of the Microsoft-serviced store.
     void register_feature_install();
+    // Content the image already stages (DISM /Enable-Feature): CBS expands each
+    // compressed store file as it installs it, so its f! reference loses the
+    // compressed bit (0x20) and the component its CF 0x200 mark.
+    void expand_staged_store();
     // PackageDetect, UpdateDetect and CapabilityIndex entries for an installed package.
     void register_package_indexes(const std::string &name, const CbsPackageAction &action);
     // A Feature on Demand container installed by /Add-Package: installed children,
@@ -46,6 +50,11 @@ class RegistryTransaction {
                                     const std::vector<std::string> &children,
                                     const std::vector<std::string> &superseded,
                                     const CbsPackageAction &indexes, bool top_level, bool baseline);
+    // DISM /Enable-Feature: the declaring package's Updates\<feature> and the
+    // OptionalFeatures notification select it; each (owner, content) package
+    // the feature brought from staged to installed takes its owner's 0x30070.
+    void select_feature(const std::string &package, const std::string &feature,
+                        const std::vector<std::pair<std::string, std::string>> &content);
     void register_installed_leaf(const CbsPayload &payload);
     void register_staged_package(const CbsPayload &payload);
     void require_driver_upgrade(const CbsComponent &driver);

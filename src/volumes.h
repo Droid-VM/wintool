@@ -53,6 +53,11 @@ int wt_file_descriptor(const char *path, void *buf, size_t limit);
 int wt_check_recovery_stream(const char *path, size_t size);
 int wt_same_ntfs_inode(const char *a, const char *b);
 int wt_unlink_projection(const char *store, const char *dir, const char *name, int copy);
+// Replace a single-link store file whose stream is exactly `packed` (CBS's
+// compressed form of a staged component's file) with its expanded bytes and,
+// when given, the descriptor its manifest declares.
+int wt_expand_store_file(const char *store_dir, const char *file, const void *packed, size_t packed_size,
+                         const void *data, size_t size, const void *security, size_t security_size);
 int wt_check_mutable_template(const char *source, const char *working);
 // Enumerate actual NTFS boot resources, rejecting links and names FAT cannot represent.
 int wt_visit_boot_dir(const char *path, int (*visit)(const char *, int, void *), void *ctx);
