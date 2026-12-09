@@ -28,7 +28,7 @@ class RegistryTransaction {
                                    const std::vector<std::string> &contained, bool top_level);
     void register_installed_container(const std::string &identity, bool self_update,
                                       const std::vector<std::string> &children, unsigned relation = 3,
-                                      bool visible = false);
+                                      bool visible = false, bool staged_children = false);
     // CBS\MumXContainers\<package>: a MumX v2 update's stored metadata container.
     void register_mumx_container(const std::string &package);
     void register_selected_package(const std::string &name, bool self_update,
@@ -37,10 +37,21 @@ class RegistryTransaction {
     // firewall rules it declares (otherwise only rules already registered), and a
     // new deployment gets the p! mark and CF flags of the Microsoft-serviced store.
     void register_feature_install();
+    // A requested component an installed newer version supersedes (a language pack).
+    void accept_superseded_components();
     // Content the image already stages (DISM /Enable-Feature): CBS expands each
     // compressed store file as it installs it, so its f! reference loses the
     // compressed bit (0x20) and the component its CF 0x200 mark.
     void expand_staged_store();
+    // A staged component's file the store already keeps under the same
+    // manifest stays as it is: not rewritten, its descriptor and f! flags
+    // (0x20 when CSI-compressed) kept (a language pack's en-US resources).
+    bool keep_stored_file(const CbsComponent &c, const std::string &relative, bool live = false);
+    // The store already registers this component under the same manifest.
+    bool stored_component(const CbsComponent &c);
+    // A cached MUI resource installs as a loose file only while the composite
+    // MUI cache (CMF) is empty: there are no merged resources to regenerate.
+    void require_clean_mui_cache(const std::string &arch);
     // PackageDetect, UpdateDetect and CapabilityIndex entries for an installed package.
     void register_package_indexes(const std::string &name, const CbsPackageAction &action);
     // A Feature on Demand container installed by /Add-Package: installed children,

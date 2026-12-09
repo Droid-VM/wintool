@@ -236,6 +236,8 @@ struct RegistryTransaction::Impl {
     unsigned control = 0;
     size_t entries = 0, keys = 0, assemblies = 0, file_refs = 0;
     size_t winners = 0, newer_winners = 0;
+    bool superseded_components = false;
+    std::set<S> kept_files; // component/file a staging left as the store keeps it
     size_t deployments = 0, ownership_edges = 0, source_marks = 0, installed_marks = 0;
     std::optional<uint32_t> package_state;
     S staged_identity;
@@ -968,6 +970,20 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         need(impl->state("SYSTEM").edit.has_key(cs),
              "declared CurrentControlSet has no offline control set");
     }
+    // A component the store already holds under this very manifest (a language
+    // pack's en-US vmsp.resources), staged again: its declarations were bound
+    // when it was first registered. One a newer installed version supersedes
+    // (the pack's en-US kernelbase.resources .1 under the 7920 winner) never
+    // goes live: DISM registers it and binds nothing.
+    if (!install) {
+        if (stored_component(c))
+            return;
+        if (impl->superseded_components)
+            if (auto w = impl->previous_winners.find(c.identity);
+                w != impl->previous_winners.end() &&
+                parse_version(w->second, 4) > parse_version(c.assembly.version, 4))
+                return;
+    }
     if (install) {
         for (const auto &[kind, _] : c.staged_declarations) {
             // An updated MSIL assembly whose directories (PowerShell LocalAccounts'
@@ -1591,8 +1607,50 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             c.tasks.empty() && !c.mui_cache && c.classic_counter_inis.empty() && c.retained_counter_inis.empty() &&
             c.profile_actions.empty() && c.retained_profile_keys.empty() && c.firewall.rules.empty() &&
             c.firewall.authenticated_execute_url.empty() && !deferred;
+        // A new resource component whose only installer is the MUI cache (a
+        // language pack's umpnpmgr.dll.mui): on a clean image the ordinary
+        // projection installs the loose .mui, and CMF stays as it was (ja-JP
+        // DISM reference), as for a changed one.
+        const bool mui_cache_only =
+            install && c.mui_cache && c.inherited_xml.empty() && c.tasks.empty() && !c.os_loader_group &&
+            !c.inherited_directories && !c.language_pack && c.resource_aliases.empty() &&
+            c.classic_counter_inis.empty() && c.retained_counter_inis.empty() && c.profile_actions.empty() &&
+            c.retained_profile_keys.empty() && c.firewall.rules.empty() &&
+            c.firewall.authenticated_execute_url.empty() && !deferred;
+        if (mui_cache_only)
+            require_clean_mui_cache(c.assembly.arch);
+        // A new localized counter text INI (TerminalServices-SessionManager ja-JP:
+        // INF\LSM\0411\lagcounterdef.ini). Offline, lodctr loads no text; the DISM
+        // reference only has the language's empty Perflib\<primary id> key (011),
+        // and MUI resources beside it are as for a resource component. Its INI
+        // directory (INF\LSM\0411) is created from the declaration, as a
+        // directories-only component's.
+        const bool counter_text_only =
+            install && !c.retained_counter_inis.empty() && c.inherited_xml.empty() && c.tasks.empty() &&
+            !c.os_loader_group && !c.language_pack && c.resource_aliases.empty() &&
+            c.classic_counter_inis.empty() && c.profile_actions.empty() && c.retained_profile_keys.empty() &&
+            c.firewall.rules.empty() && c.firewall.authenticated_execute_url.empty() && !deferred;
+        if (counter_text_only) {
+            if (c.mui_cache)
+                require_clean_mui_cache(c.assembly.arch);
+            auto &software = impl->state("SOFTWARE").edit;
+            const S perflib = "Microsoft\\Windows NT\\CurrentVersion\\Perflib";
+            need(software.has_key(perflib), "missing Perflib key");
+            for (const auto &[dir, leaf] : c.retained_counter_inis) {
+                // ...\<lcid>\ : four hex digits.
+                need(dir.size() >= 6 && dir.back() == '\\', "invalid localized counter directory");
+                const auto hex = dir.substr(dir.size() - 5, 4);
+                uint32_t lcid = 0;
+                auto [end, ec] = std::from_chars(hex.data(), hex.data() + hex.size(), lcid, 16);
+                need(ec == std::errc{} && end == hex.data() + hex.size() && (lcid & 0x3ff),
+                     "invalid localized counter language");
+                char id[8];
+                std::snprintf(id, sizeof id, "%03x", unsigned(lcid & 0x3ff));
+                software.ensure(perflib + "\\" + id);
+            }
+        }
         return !install || policy_only || aliases_only || directories_only || migration_only || firewall_only ||
-               wow_shared_only || events_only || wcm_only || mof_only;
+               wow_shared_only || events_only || wcm_only || mof_only || mui_cache_only || counter_text_only;
     }();
     // A new component whose only inherited declaration is its OS Loader category
     // membership (BootEnvironment-DVD-EFISys 7019, new in KB5129195): the category
@@ -2453,26 +2511,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         if (c.mui_cache) {
             need(same_cached_mui_resources(xml, old, *c.mui_cache),
                  "changed MUI cache policy");
-            if (install) {
-                impl->select_control();
-                impl->read_runtime(c.assembly.arch);
-                char cmf[64];
-                std::snprintf(cmf, sizeof cmf, "ControlSet%03u\\Control\\CMF", impl->control);
-                auto &sys = impl->state("SYSTEM").edit;
-                S key = cmf;
-                auto base = sys.read(key + "\\BaseFolder", "SYSTEM");
-                need(base && base->type == 1 &&
-                         folded(reg_text(*base)) ==
-                             folded(impl->runtime.at("runtime.windows") + "\\rescache") &&
-                         sys.read(key + "\\Config", "SYSTEM") == reg_dword(0) &&
-                         sys.has_key(key + "\\LatestIndex") &&
-                         sys.values(key + "\\LatestIndex").empty() &&
-                         sys.children(key + "\\LatestIndex").empty() &&
-                         impl->disk.empty_system_mui_cache(),
-                     "active composite MUI cache needs regeneration");
-                // A clean image has no merged boot resources to invalidate.
-                // The ordinary CSI projection installs the signed loose .mui.
-            }
+            if (install)
+                require_clean_mui_cache(c.assembly.arch);
         }
         // A changed directory declaration needs no inherited contract: the
         // projection amends each existing directory with its new descriptor and
@@ -6026,6 +6066,33 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
         }
     }
 }
+bool RegistryTransaction::stored_component(const CbsComponent &c) {
+    const auto &edit = impl->state("COMPONENTS").edit;
+    const auto key = "DerivedData\\Components\\" + c.identity;
+    return edit.has_key(key) &&
+           edit.read(key, "S256H") == registry_data({"", "REG_BINARY", c.manifest_sha256, ""}, {});
+}
+bool RegistryTransaction::keep_stored_file(const CbsComponent &c, const S &relative, bool live) {
+    if (impl->expand_store)
+        return false;
+    // A live one only when this very version already won (the pack's en-US
+    // ese.resources .1, installed with the image): it is projected already.
+    if (live) {
+        auto w = impl->previous_winners.find(c.identity);
+        if (w == impl->previous_winners.end() || w->second != c.assembly.version)
+            return false;
+    }
+    const auto &edit = impl->state("COMPONENTS").edit;
+    const auto key = "DerivedData\\Components\\" + c.identity;
+    auto file = c.files.find(relative);
+    if (file == c.files.end() || !stored_component(c))
+        return false;
+    auto prior = edit.read(key, csi_file_reference(file->second.name));
+    if (!prior || prior->type != 4 || !(number(prior) & 1))
+        return false;
+    impl->kept_files.insert(c.identity + "/" + relative);
+    return true;
+}
 void RegistryTransaction::stage_content(const CbsComponent &c, const std::map<S, uint32_t> &file_flags) {
     auto &edit = impl->state("COMPONENTS").edit;
     const S parent = "DerivedData\\Components";
@@ -6065,6 +6132,10 @@ void RegistryTransaction::stage_content(const CbsComponent &c, const std::map<S,
         } else if (impl->expand_store && prior && prior->type == 4 && !(number(prior) & 0x20) &&
                    (number(prior) & ~0x300U) == flags) {
             // Expanded by an earlier install (enabled, disabled, enabled again).
+        } else if (!impl->expand_store && prior && prior->type == 4 &&
+                   impl->kept_files.contains(c.identity + "/" + relative)) {
+            // Registered again by another package (a language pack's en-US
+            // vfpext.resources 0x21, ese.resources 0x41): DISM keeps the record.
         } else
             exact(ref, reg_dword(flags));
         ++impl->file_refs;
@@ -6591,7 +6662,7 @@ void RegistryTransaction::register_staged_container(const S &id, bool self_updat
 }
 void RegistryTransaction::register_installed_container(const S &id, bool self_update,
                                                        const std::vector<S> &children, unsigned relation,
-                                                       bool visible) {
+                                                       bool visible, bool staged_children) {
     need(relation >= 2 && relation <= 4, "unsupported CBS owner relation");
     auto flags = uint32_t(relation) << 16;
     need(!children.empty(), "empty installed CBS container");
@@ -6603,7 +6674,7 @@ void RegistryTransaction::register_installed_container(const S &id, bool self_up
     for (const auto &child : children) {
         need(child != id && child.find_first_of("/\\:") == child.npos, "invalid CBS child identity");
         auto state = number(edit.read(packages + child, "CurrentState"));
-        if (state != 112 && state != 128)
+        if (state != 112 && state != 128 && !(staged_children && state == 64))
             throw std::runtime_error("CBS dependency has not been installed: " + child);
         auto mark = edit.read(packages + child + "\\Owners", id);
         if (previous == 112 || previous == 128)
@@ -6649,6 +6720,24 @@ static S feature_stamp() {
     need(localtime_r(&now, &local) && std::strftime(stamp, sizeof stamp, "%Y/%m/%d/%H:%M:%S", &local),
          "cannot format the feature change time");
     return stamp;
+}
+void RegistryTransaction::accept_superseded_components() {
+    impl->superseded_components = true;
+}
+void RegistryTransaction::require_clean_mui_cache(const S &arch) {
+    impl->select_control();
+    impl->read_runtime(arch);
+    char cmf[64];
+    std::snprintf(cmf, sizeof cmf, "ControlSet%03u\\Control\\CMF", impl->control);
+    auto &sys = impl->state("SYSTEM").edit;
+    S key = cmf;
+    auto base = sys.read(key + "\\BaseFolder", "SYSTEM");
+    need(base && base->type == 1 &&
+             folded(reg_text(*base)) == folded(impl->runtime.at("runtime.windows") + "\\rescache") &&
+             sys.read(key + "\\Config", "SYSTEM") == reg_dword(0) && sys.has_key(key + "\\LatestIndex") &&
+             sys.values(key + "\\LatestIndex").empty() && sys.children(key + "\\LatestIndex").empty() &&
+             impl->disk.empty_system_mui_cache(),
+         "active composite MUI cache needs regeneration");
 }
 void RegistryTransaction::expand_staged_store() {
     impl->expand_store = true;
@@ -6994,7 +7083,9 @@ void RegistryTransaction::register_installed_leaf(const CbsPayload &payload) {
     need(!payload.deployment_roots.empty() && impl->installed_marks == size_t(expected) &&
              impl->source_marks == payload.deployment_roots.size() &&
              impl->assemblies == payload.components.size() &&
-             impl->winners == payload.live_components.size() && !impl->newer_winners,
+             impl->winners + (impl->superseded_components ? impl->newer_winners : 0) ==
+                 payload.live_components.size() &&
+             (impl->superseded_components || !impl->newer_winners),
          "incomplete deployment ownership or component winner set");
     // Advanced installers run only for live components; a staged component
     // (an IIS feature's genericCommands) only enters the store.

@@ -1264,6 +1264,10 @@ struct LcuSource {
     // cabinet, or the image's own component store).
     const PackageMetadata *cabinet = nullptr;
     bool staged_store = false; // the cabinet is the image's own component store
+    // A language pack carries components the image already holds newer (its
+    // en-US pnputil.resources at .1 under 7920): DISM installs the package and
+    // records the version, and the newer winner stays.
+    bool superseded_components = false;
     std::vector<S> migration_manifests; // installed manifests that declare <migration>
     std::optional<std::map<S, PatchRange>> index;
     void index_payloads() {
@@ -1455,7 +1459,9 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
         registry.register_feature_install();
     if (source.staged_store)
         registry.expand_staged_store();
-    std::set<S> active;
+    if (source.superseded_components)
+        registry.accept_superseded_components();
+    std::set<S> active, superseded;
     std::map<S, std::map<S, bool>> nested_driver_files;
     std::set<S> labels;
     size_t total = 0;
@@ -1504,6 +1510,8 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
         auto winning = requested && registry.select_winner(c.assembly, native);
         if (winning)
             active.insert(c.identity);
+        else if (requested && source.superseded_components)
+            superseded.insert(c.identity);
         if (winning)
             for (auto &[dir, descriptor] : c.directories) {
                 auto dest = trial.destination(dir, c.assembly.arch);
@@ -1615,8 +1623,28 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
     // been checked. Keep the originals for the same NTFS/registry transaction.
     trial.metadata("/Windows/servicing/Packages", payload.package_identity + ".mum", payload.mum);
     trial.package_catalog(payload.package_identity, payload.catalog);
+    // An image with WinSxS\Backup (a client install.wim) keeps a copy of each
+    // BootRecovery component there: its manifest as <store name>.manifest and
+    // each file as <store name>_<file>_<low 32 bits of its CSI name hash>,
+    // owned by SYSTEM with the folder's inherited DACL (ja-JP language pack,
+    // DISM reference: eventlog.resources ..._wevtsvc.dll.mui_f41bf7b7).
+    const S backup_dir = "/Windows/WinSxS/Backup";
+    const bool backup = trial.has_directory(backup_dir);
+    std::vector<uint8_t> backup_sd;
+    std::vector<S> backups;
+    if (backup)
+        backup_sd = inherited_security_descriptor(trial.directory_security(backup_dir), false, "SY");
+    // A component the store already holds (and backs up) is not copied again.
+    std::set<S> already_stored;
+    for (const auto &c : payload.components)
+        if (backup && c.boot_recovery && registry.stored_component(c))
+            already_stored.insert(c.identity);
     for (const auto &c : payload.components) {
         trial.metadata("/Windows/WinSxS/Manifests", c.identity + ".manifest", c.stored_manifest);
+        if (backup && c.boot_recovery && !already_stored.contains(c.identity)) {
+            trial.store_file(backup_dir, c.identity + ".manifest", c.stored_manifest, backup_sd);
+            backups.push_back(c.identity + ".manifest");
+        }
     }
     std::map<S, PatchRange> local;
     if (!source.index && !source.cabinet && !labels.empty())
@@ -1779,7 +1807,12 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                         sd = inherited_file_security_descriptor(def->second, trial.directory_security(parent));
                 }
             }
-            if (staged_template) {
+            if ((!active.contains(c.identity) || source.superseded_components) && !file.mutable_system_data &&
+                !nested && c.driver_inf.empty() &&
+                registry.keep_stored_file(c, name, active.contains(c.identity))) {
+                // Staged again; the store keeps its copy (the payload was
+                // verified above against the signed manifest's digest).
+            } else if (staged_template) {
                 trial.versioned_file(c.identity, file.name, data, sd);
             } else if (file.mutable_system_data) {
                 trial.versioned_file(c.identity, file.name, data, sd);
@@ -1861,7 +1894,20 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                     require((kind == 1 || kind == 2) && !sidecar.empty(),
                             "unsupported BootRecovery payload without a verified delta: " + name);
                 }
-                trial.check_recovery_stream(c.identity, file.name, data.size());
+                if (backup && already_stored.contains(c.identity)) {
+                    // Its copy is already in WinSxS\Backup.
+                } else if (backup) {
+                    // Only a whole payload has been seen to get a copy; a delta's
+                    // recovery data under Backup is not modelled.
+                    require(kind == 0 || kind == 4, "unsupported BootRecovery backup of a delta payload: " + name);
+                    const S leaf = lowercase(file.name);
+                    require(leaf.find_first_of("/\\") == S::npos, "unsupported nested BootRecovery backup: " + name);
+                    char tag[9];
+                    std::snprintf(tag, sizeof tag, "%08x", unsigned(csi_string_hash(leaf) & 0xffffffffU));
+                    trial.store_file(backup_dir, c.identity + "_" + leaf + "_" + tag, data, backup_sd);
+                    backups.push_back(c.identity + "_" + leaf + "_" + tag);
+                } else
+                    trial.check_recovery_stream(c.identity, file.name, data.size());
             }
             file_flags.emplace(name, flags);
             bytes += data.size();
@@ -1891,13 +1937,21 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
     }
     out["reverse_files"] = Json::UInt64(reverse_files);
     out["null_delta_files"] = Json::UInt64(null_files);
+    if (!backups.empty()) {
+        out["recovery_backups"] = Json::Value(Json::arrayValue);
+        for (const auto &b : backups)
+            out["recovery_backups"].append(b);
+    }
     out["recovery_bytes"] = Json::UInt64(sidecar_bytes);
     out["package"] = owner;
     out["previous_projection_dependencies"] = std::move(previous);
-    const bool activate =
-        intent == CbsIntent::install && active.size() == payload.live_components.size();
+    const bool activate = intent == CbsIntent::install &&
+                          active.size() + superseded.size() == payload.live_components.size();
     registry.stage_deployments(payload, external, activate);
-    require(intent != CbsIntent::install || activate, "required component is not the winning version");
+    if (intent == CbsIntent::install && !activate)
+        for (const auto &c : payload.live_components)
+            if (!active.contains(c) && !superseded.contains(c))
+                throw std::runtime_error("required component is not the winning version: " + owner + " / " + c);
     if (action) {
         registry.register_selected_package(payload.package_identity, payload.self_update, *action,
                                            &payload);
@@ -5164,6 +5218,92 @@ static bool request_lcu_reoffer(ServicingDisk &disk, const S &package) {
     disk.replace_hive("SOFTWARE", before, software.finish());
     return true;
 }
+static bool language_pack(PackageMetadata &contents, const S &root) {
+    auto mum = contents.read(root + ".mum", 32U << 20);
+    static const S tag = "releaseType=\"Language Pack\"";
+    return std::search(mum.begin(), mum.end(), tag.begin(), tag.end()) != mum.end();
+}
+// DISM /Add-Package of a language pack (Microsoft-Windows-Client-LanguagePack-
+// Package): each package it names, but for those of neutral packages the image
+// lacks, is installed or staged as its own parents decide, the way the
+// cumulative update engine executes a planned transaction; the pack then owns
+// them as hidden children (0x30070, staged ones included) and is visible itself.
+static J install_language_pack(std::unique_ptr<PackageCabinet> contents, const S &root, ServicingDisk &disk) {
+    CbsPackages installed;
+    CbsFeatures features;
+    CbsOwners owners;
+    auto id = read_cbs_identity([&](const S &p) { return disk.read(p, 256U << 20); }, "", &installed, &features,
+                                &owners);
+    require(!id["reboot_pending"].asBool() && !id["packages_pending"].asBool(), "unfinished CBS transaction");
+    const S arch = id["architecture"].asString();
+    require(lowercase(root).find("~" + arch + "~") != S::npos, "language pack architecture mismatch");
+    auto *meta = contents.get();
+    LcuSource source(std::move(contents), installed_manifest_dictionary(disk));
+    source.superseded_components = true;
+    CbsPackages required;
+    CbsExecution execution;
+    auto plan = select_language_pack(*meta, installed, root, features, owners,
+                                     [&](const S &p) { return disk.read(p, 256U << 20); },
+                                     lowercase(id["edition"].asString()), &required, &execution);
+    auto &graph = plan["payload_graph"];
+    if (auto rules = graph["unresolved_rules"].getMemberNames(); !rules.empty())
+        throw std::runtime_error("unresolved language pack condition: CBS rule " + rules.front() + " for " +
+                                 graph["unresolved_rules"][rules.front()]["example"].asString());
+    require(!execution.order.empty(), "language pack applies to nothing in this image");
+    for (const auto &[name, wanted] : required) {
+        if (execution.packages.contains(name))
+            continue;
+        auto mum = disk.package_mum(name);
+        auto cat = disk.read("/Windows/servicing/Packages/" + name + ".cat", 64U << 20);
+        (void)verify_cbs_package_metadata(name, mum, cat);
+    }
+    source.index_payloads();
+    HiveCache hive_cache;
+    hive_cache.live_edits = true;
+    disk.use_hive_cache(&hive_cache);
+    struct DetachHives {
+        ServicingDisk &d;
+        ~DetachHives() { d.use_hive_cache(nullptr); }
+    } detach_hives{disk};
+    std::map<S, S> prior;
+    J backups(Json::arrayValue);
+    for (const auto &name : execution.order) {
+        auto r = execute_selected(source, name, execution.packages.at(name), disk, prior,
+                                  [](const char *, uint64_t, uint64_t) {}, arch);
+        for (const auto &b : r["recovery_backups"])
+            backups.append(b);
+        malloc_trim(0);
+    }
+    std::vector<S> children;
+    for (const char *bucket : {"installed_parent_children", "staged_parent_children", "other_parent_children"})
+        for (const auto &c : plan[bucket])
+            if (execution.packages.contains(c.asString()))
+                children.push_back(c.asString());
+    auto mum = meta->read(root + ".mum", 32U << 20), cat = meta->catalog(root);
+    S name = root;
+    (void)package_indexes(mum, nullptr, &name);
+    require(lowercase(name) == lowercase(root), "package MUM identity mismatch");
+    bool self = verify_cbs_package_metadata(name, mum, cat);
+    disk.metadata("/Windows/servicing/Packages", name + ".mum", mum);
+    disk.package_catalog(name, cat);
+    J out;
+    {
+        RegistryTransaction reg(disk);
+        reg.register_installed_container(name, self, children, 3, true, true);
+        out["registry"] = reg.commit();
+    }
+    disk.flush_hives();
+    disk.flush_catalogs();
+    J states(Json::objectValue);
+    for (const auto &[n, action] : execution.packages)
+        states[std::to_string(action.state)] = states.get(std::to_string(action.state), 0).asUInt() + 1;
+    out["package_states"] = states;
+    out["children"] = Json::UInt64(children.size());
+    out["recovery_backups"] = std::move(backups);
+    out["scope"] = "cbs_language_pack_install";
+    out["migration_manifests"] = Json::UInt64(disk.add_migration_manifests(source.migration_manifests));
+    return out;
+}
 // DISM /Add-Package /PackagePath:CAB for a complete CBS package cabinet (a UUP
 // Feature on Demand such as OpenSSH-Server-Package~31bf3856ad364e35~arm64~~.cab):
 // the package update.mum declares is installed with the closure the cabinet
@@ -5172,13 +5312,15 @@ static bool request_lcu_reoffer(ServicingDisk &disk, const S &package) {
 // installed on private changed sectors over the read-only disk, and written
 // only if that completed.
 J image_add_package(const std::vector<S> &a) {
-    require(a.size() == 3, "usage: wintool image add-package DISK CAB");
+    require(a.size() == 3, "usage: wintool image add-package DISK PACKAGE");
     Fd cab(open(a[2].c_str(), O_RDONLY | O_CLOEXEC));
     require(cab.n >= 0, "cannot open " + a[2]);
     S root;
     auto install = [&](ServicingDisk &disk) {
-        auto contents = std::make_unique<PackageCabinet>(cab.n);
+        std::unique_ptr<PackageCabinet> contents = open_package_file(cab.n);
         root = contents->root_package();
+        if (language_pack(*contents, root))
+            return install_language_pack(std::move(contents), root, disk);
         LcuSource source(std::move(contents), installed_manifest_dictionary(disk));
         std::map<S, S> prior;
         auto r = apply_package(source, root, disk, prior, [](const char *, uint64_t, uint64_t) {},

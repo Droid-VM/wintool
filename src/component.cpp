@@ -2236,7 +2236,11 @@ std::optional<MuiCachePolicy> mui_cache_policy(xmlNode *root, const CsiIdentity 
     auto installer = unique(root, cmf_ns, "rescache", false);
     auto lang = lower(id.language);
     if ((installer && (xmlChildElementCount(installer) || !only_attrs(installer, {}))) ||
-        (id.arch != "arm64" && id.arch != "arm64.x86" && id.arch != "x86") || lang.empty() || lang == "neutral" ||
+        // amd64 too: the ja-JP language pack's resources (umpnpmgr.dll.mui)
+        // leave CMF as it was in the DISM reference.
+        (id.arch != "arm64" && id.arch != "arm64.x86" && id.arch != "x86" && id.arch != "amd64" &&
+         id.arch != "wow64") ||
+        lang.empty() || lang == "neutral" ||
         lang.size() > 85 || lang.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") != S::npos)
         return {};
     MuiCachePolicy policy;
@@ -2271,7 +2275,7 @@ std::optional<MuiCachePolicy> mui_cache_policy(xmlNode *root, const CsiIdentity 
                                 auto sub = dir.substr(root.size(), dir.size() - root.size() - localized.size() - 1);
                                 return service_name(sub);
                             }();
-        const bool driver = id.arch == "arm64" && name.ends_with(".sys.mui") &&
+        const bool driver = (id.arch == "arm64" || id.arch == "amd64") && name.ends_with(".sys.mui") &&
                             (dir == "$(runtime.system32)\\drivers\\" + localized ||
                              dir == "$(runtime.drivers)\\" + localized);
         if (xmlChildElementCount(action) || attr(action, "cached") != "true" || !service_name(name) ||
@@ -2353,8 +2357,8 @@ std::optional<LanguagePackPolicy> read_language_pack(xmlNode *root, const CsiIde
     auto seq = unique(n, internal_v1, "sequence", false),
          list = unique(n, internal_v1, "bilingualComponents", false);
     if (!seq || !list || !only_attrs(seq, {"type", "value"}) || seq->children ||
-        attr(seq, "type") != "full" || !only_attrs(list, {}) || !xmlChildElementCount(list) ||
-        xmlChildElementCount(list) > 8192)
+        // The list may be empty (Foundation-LanguagePack ja-JP: no family in both).
+        attr(seq, "type") != "full" || !only_attrs(list, {}) || xmlChildElementCount(list) > 8192)
         return {};
     auto tokens = lower(attr(seq, "value"));
     auto split = tokens.find(';');
@@ -2380,7 +2384,10 @@ std::optional<LanguagePackPolicy> read_language_pack(xmlNode *root, const CsiIde
     // in both languages must be declared bilingual.
     std::map<std::array<S, 6>, unsigned> locales;
     for (auto child = xmlFirstElementChild(root); child; child = xmlNextElementSibling(child)) {
-        if (child == n || is(child, asm3, "assemblyIdentity") || is(child, asm3, "deployment"))
+        // Its registry keys (MUI\UILanguages\<lang>) are an ordinary registry
+        // projection, checked as any component's.
+        if (child == n || is(child, asm3, "assemblyIdentity") || is(child, asm3, "deployment") ||
+            is(child, asm3, "registryKeys"))
             continue;
         if (!is(child, asm3, "dependency") || !only_attrs(child, {"discoverable"}) ||
             (xmlHasProp(child, BAD_CAST "discoverable") &&
@@ -2399,7 +2406,10 @@ std::optional<LanguagePackPolicy> read_language_pack(xmlNode *root, const CsiIde
         locales[{lower(i.name), lower(i.arch), lower(i.token), lower(i.scope), lower(i.type),
                  lower(i.type_name)}] |= culture == policy.language ? 1U : 2U;
     }
-    if (locales.empty())
+    // A pack's own deployment may name no edges at all (WindowsFoundation-
+    // LanguagePack ja-JP 26100.1: only its sequence, bilingual list and the
+    // MUI\UILanguages key); its packages carry the components.
+    if (locales.empty() && !unique(root, asm3, "registryKeys", false))
         return {};
     for (const auto &[family, flags] : locales)
         if ((flags & 1) && bilingual.contains(family[0]) != bool(flags & 2))
@@ -5357,8 +5367,8 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         // The time zone resource installer refreshes the cached display names
         // (Display, Std and Dlt of each time zone) from a language's tzres.dll.mui.
         if (is(f, asm3, "timezoneresourceAI") && only_attrs(f, {}) && !xmlChildElementCount(f) &&
-            out.assembly.arch == "arm64" && lower(out.assembly.language) != "neutral" &&
-            out.timezone_resources.empty()) {
+            (out.assembly.arch == "arm64" || out.assembly.arch == "amd64") &&
+            lower(out.assembly.language) != "neutral" && out.timezone_resources.empty()) {
             out.timezone_resources = "tzres.dll.mui";
             continue;
         }
@@ -6387,10 +6397,21 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                     bool mutable_default = is(v, asm3, "registryValue") &&
                                            attr(v, "mutable") == "true" &&
                                            only_attrs(v, {"name", "value", "valueType", "mutable"});
+                    // A value's WRP marker (the language pack's MUI\UILanguages\<lang>
+                    // values: readOnlyFailWrites) stores nothing offline; the DISM
+                    // reference has the plain values.
+                    auto value_protection = [](xmlNode *v) {
+                        auto p = xmlFirstElementChild(v);
+                        return p && !xmlNextElementSibling(p) && is(p, asm3, "systemProtection") &&
+                               !xmlFirstElementChild(p) &&
+                               only_attrs(p, {"behavior", "noJournaling", "noPerUserVirtualization"}) &&
+                               attr(p, "behavior") == "readOnlyFailWrites" && attr(p, "noJournaling") == "false" &&
+                               attr(p, "noPerUserVirtualization") == "false";
+                    };
                     if (!is(v, asm3, "registryValue") ||
                         (!mutable_default &&
                          !only_attrs(v, {"name", "value", "valueType", "operationHint", "IEDownlevelValue"})) ||
-                        xmlFirstElementChild(v) || !xmlHasProp(v, BAD_CAST "value")) {
+                        (xmlFirstElementChild(v) && !value_protection(v)) || !xmlHasProp(v, BAD_CAST "value")) {
                         out.other_actions.insert("registry_key_security_or_operation");
                         continue;
                     }
@@ -6589,8 +6610,8 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             }
             // A localized counter text INI ($(runtime.inf)\<service>\<lcid>\).
             if (is(child, asm3, "lodctr") && only_attrs(child, {}) && !xmlChildElementCount(child) &&
-                out.assembly.arch == "arm64" && out.assembly.language != "neutral" &&
-                out.retained_counter_inis.size() < 32) {
+                (out.assembly.arch == "arm64" || out.assembly.arch == "amd64") &&
+                out.assembly.language != "neutral" && out.retained_counter_inis.size() < 32) {
                 auto leaf = lower(attr(f, "name")), dest = lower(attr(f, "destinationPath"));
                 constexpr std::string_view inf = "$(runtime.inf)\\";
                 auto rest = dest.starts_with(inf) ? dest.substr(inf.size()) : S();
@@ -6772,6 +6793,11 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                                   // A mixed-mode arm64 assembly (AdmTmplEditor 9278) lands in GAC_Arm64.
                                   (out.assembly.arch == "arm64" && is(child, asm3, "gac") &&
                                    !xmlHasProp(child, BAD_CAST "clrarch")) ||
+                                  // An x64 (or WOW) satellite lands in GAC_64 (GAC_32): the
+                                  // ja-JP AppvClientComConsumer.Resources in the DISM reference.
+                                  ((out.assembly.arch == "amd64" || out.assembly.arch == "wow64") &&
+                                   is(child, asm3, "gac") && !xmlHasProp(child, BAD_CAST "clrarch") &&
+                                   !attr(child, "managedculture").empty()) ||
                                   (out.assembly.arch == "arm64" && !gac_version.empty() && is(child, asm3, "ngen"));
             if (is(child, asm3, "gac") &&
                 (msil_module    ? only_attrs(child, {"clrversion", "managedversion", "clrarch", "managedculture"})
@@ -6853,7 +6879,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                  "unsupported GAC file name");
             const S dir = "$(runtime.windows)\\Microsoft.NET\\assembly\\" +
                           S(out.assembly.arch == "msil" || gac_msil      ? "GAC_MSIL"
-                            : gac_amd64                                  ? "GAC_64"
+                            : gac_amd64 || out.assembly.arch == "amd64"  ? "GAC_64"
                             : gac_native || out.assembly.arch == "arm64" ? "GAC_Arm64"
                                                                          : "GAC_32") +
                           "\\" +

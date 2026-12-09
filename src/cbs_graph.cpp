@@ -268,6 +268,22 @@ bool localized_strings(xmlNode *n) {
 }
 // These declarations describe the feature's UI or the targeted OS partition.
 // The MUM itself retains them. None is authority to enable a Windows feature.
+// The features a language pack's feature package localizes (MSXML6 ja-JP:
+// <featureDependencies><feature name="Microsoft-Win2-Feature"/>). CBS keeps it
+// in the package metadata; installing the package records nothing more.
+bool language_feature_dependencies(xmlNode *n) {
+    if (!is(n, "featureDependencies") || !attributes(n, {}) || !xmlChildElementCount(n))
+        return false;
+    for (auto c = n->children; c; c = c->next) {
+        if (c->type != XML_ELEMENT_NODE)
+            continue;
+        auto name = attr(c, "name");
+        if (!is(c, "feature") || !attributes(c, {"name"}) || xmlChildElementCount(c) || name.empty() ||
+            name.size() > 200)
+            return false;
+    }
+    return true;
+}
 bool desktop_metadata(xmlNode *n) {
     if (is(n, "FodInformation")) {
         auto id = attr(n, "Id");
@@ -1564,7 +1580,8 @@ Json::Value content_graph(PackageMetadata &meta, const Versions &inventory, cons
                 }
                 if (is(n, "customInformation") && attributes(n, {})) {
                     for (auto c = n->children; c; c = c->next)
-                        if (c->type == XML_ELEMENT_NODE && !desktop_metadata(c))
+                        if (c->type == XML_ELEMENT_NODE && !desktop_metadata(c) &&
+                            !language_feature_dependencies(c))
                             pending["staged_metadata"].insert(name);
                     continue;
                 }
@@ -1591,6 +1608,25 @@ Json::Value content_graph(PackageMetadata &meta, const Versions &inventory, cons
                                        : std::vector<xmlNode *>{};
                     if (markers.size() == 1 && attributes(markers[0], {}) && !xmlChildElementCount(markers[0]))
                         op = xmlNextElementSibling(info);
+                }
+                if (!op && !install && is(n, "update")) {
+                    std::vector<xmlNode *> ops;
+                    for (auto c = xmlFirstElementChild(n); c; c = xmlNextElementSibling(c))
+                        if (!is(c, "customInformation") && !is(c, "applicable") && !is(c, "selectable"))
+                            ops.push_back(c);
+                    if (ops.empty())
+                        continue;
+                    if (std::all_of(ops.begin(), ops.end(),
+                                    [](xmlNode *c) { return is(c, "component") || is(c, "driver"); })) {
+                        for (auto c : ops)
+                            (void)id(one(c, "assemblyIdentity"));
+                        if (action)
+                            action->component_updates[attr(n, "name")] = 64;
+                        leaf = true;
+                        continue;
+                    }
+                    if (ops.size() == 1)
+                        op = ops[0];
                 }
                 if (!op) {
                     pending["staged_update_schema"].insert(name);
@@ -1770,7 +1806,7 @@ Json::Value payload_graph(PackageMetadata &meta, const Versions &inventory, cons
                           const CbsFeatures &features, const CbsOwners &owners, const Identity &rollup,
                           const CbsPackages &packages, const CbsReader &base_metadata, const S &edition,
                           CbsPackages *required, const Json::Value *potential_roots,
-                          CbsExecution *execution) {
+                          CbsExecution *execution, bool new_roots = false) {
     FixedEditionFeatures edition_features(edition, packages, owners, base_metadata, meta, features);
     OwnerUpgrades upgrades(packages, owners, base_metadata, inventory, roots, meta);
     std::vector<S> work;
@@ -1778,6 +1814,14 @@ Json::Value payload_graph(PackageMetadata &meta, const Versions &inventory, cons
         work.push_back(n.asString());
     Ids seen, components, drivers, external, separate, introduced, active, disabled, conditional,
         capabilities;
+    // A language pack's packages are new to the image: each root whose family
+    // the image lacks is introduced, as a new hidden split of an LCU is.
+    if (new_roots)
+        for (auto &n : roots) {
+            auto key = n.asString();
+            if (!inventory.contains(key.substr(0, key.rfind('~'))))
+                introduced.insert(key);
+        }
     std::map<S, Ids> pending, retained;
     struct FeatureDeclaration {
         Identity owner;
@@ -1883,6 +1927,108 @@ Json::Value payload_graph(PackageMetadata &meta, const Versions &inventory, cons
         }
         return state;
     };
+    // The state of update `feature` of the installed packages a package names as
+    // parents, from the image's own MUMs: a recorded selection, the selection's
+    // default, an unconditional update (installed with its package), or an
+    // applicability that detects its own parent's update (Browser-Package's
+    // SMB1Browser detects SMB1-Package's SMB1Protocol).
+    // The state of update `feature` of the installed packages a package names as
+    // parents, from the image's own MUMs (language packs only). An update's state
+    // is its recorded selection, else its default selection; one selected (or
+    // with no selection) follows its applicability: installed when any detection
+    // finds an installed update, of its own package or of a parent
+    // (Browser-Package's SMB1Browser detects SMB1-Package's SMB1Protocol), and
+    // staged when all of them are resolved and none is.
+    std::map<S, std::shared_ptr<Mum>> installed_mums;
+    std::function<std::optional<uint32_t>(xmlNode *, const S &, unsigned)> installed_feature;
+    std::function<std::optional<uint32_t>(const S &, const Mum &, const S &, unsigned)> update_state =
+        [&](const S &owner_key, const Mum &owner, const S &feature, unsigned depth) -> std::optional<uint32_t> {
+        if (depth > 8)
+            return {};
+        if (auto f = features.find(owner_key); f != features.end())
+            if (auto h = f->second.find(lower(feature)); h != f->second.end() && h->second != 255)
+                return h->second;
+        xmlNode *u = nullptr;
+        for (auto c : children(owner.pkg, "update"))
+            if (lower(attr(c, "name")) == lower(feature))
+                u = c;
+        if (!u)
+            return {};
+        auto sel = children(u, "selectable"), app = children(u, "applicable");
+        if (sel.size() > 1 || app.size() > 1)
+            return {};
+        if (sel.size() == 1) {
+            auto dn = children(sel[0], "detectNone");
+            if (xmlChildElementCount(sel[0]) != 1 || dn.size() != 1 || !attributes(dn[0], {"default"}))
+                return {};
+            if (attr(dn[0], "default") != "true")
+                return 64;
+        }
+        if (app.empty())
+            return 112;
+        if (attr(app[0], "disposition") != "detect" && attr(app[0], "disposition") != "staged")
+            return {};
+        bool unresolved = false;
+        for (auto d = xmlFirstElementChild(app[0]); d; d = xmlNextElementSibling(d)) {
+            if (!is(d, "detectUpdate") || xmlChildElementCount(d) != 1)
+                return {};
+            auto ref = xmlFirstElementChild(d);
+            auto name = attr(ref, "name");
+            std::optional<uint32_t> r;
+            if (is(ref, "update"))
+                r = update_state(owner_key, owner, name, depth + 1);
+            else if (is(ref, "parent"))
+                r = installed_feature(owner.pkg, name, depth + 1);
+            else
+                return {};
+            if (r && installed_state(*r))
+                return 112;
+            if (!r)
+                unresolved = true;
+        }
+        if (unresolved)
+            return {};
+        return 64;
+    };
+    installed_feature = [&](xmlNode *pkg, const S &feature, unsigned depth) -> std::optional<uint32_t> {
+        if (depth > 8 || !base_metadata)
+            return {};
+        std::optional<uint32_t> found;
+        for (auto p : children(pkg, "parent"))
+            for (auto ref : children(p, "assemblyIdentity")) {
+                const auto family = id(ref).family;
+                for (const auto &[name, st] : packages) {
+                    auto low = lower(name);
+                    if (!installed_state(st) || !low.starts_with(family + "~") ||
+                        low.find('~', family.size() + 1) != S::npos)
+                        continue;
+                    auto &owner = installed_mums[low];
+                    if (!owner) {
+                        std::vector<uint8_t> bytes;
+                        try {
+                            bytes = base_metadata("/Windows/servicing/Packages/" + name + ".mum");
+                        } catch (const std::exception &) {
+                            continue;
+                        }
+                        need(installed_mums.size() <= 4096, "excessive installed feature parents");
+                        owner = std::make_shared<Mum>(std::move(bytes));
+                    }
+                    // A parent without the update passes the detection on to its own
+                    // parents (NetFx4-WCF-US-OC's NetFx4-AdvSrvs is NetFx4-US-OC's).
+                    bool declared = false;
+                    for (auto c : children(owner->pkg, "update"))
+                        declared = declared || lower(attr(c, "name")) == lower(feature);
+                    auto s = declared ? update_state(low, *owner, feature, depth)
+                                      : installed_feature(owner->pkg, feature, depth + 1);
+                    if (!s)
+                        continue;
+                    if (found && *found != *s)
+                        return {};
+                    found = s;
+                }
+            }
+        return found;
+    };
     CbsExecution draft;
     // Feature states decided per package family and lowercase update name: a
     // language package detects its neutral parent's decision, even when the
@@ -1909,7 +2055,9 @@ Json::Value payload_graph(PackageMetadata &meta, const Versions &inventory, cons
             // parent. Only admit an explicitly required hidden package whose
             // family was absent and whose MUM is actually in this MSU. Its own
             // parent predicates and payload still have to pass independently.
-            if (supplied && new_hidden_edge && !inventory.contains(i.family))
+            // A language pack supplies every package it names: each is new and
+            // its own parents decide whether it is installed or staged.
+            if (supplied && (new_hidden_edge || new_roots) && !inventory.contains(i.family))
                 introduced.insert(key);
             else if (!supplied || !same_state(i, false, 112)) {
                 if (supplied && (same_state(i, true, 64) || same_state(i, false, 64)))
@@ -2016,6 +2164,11 @@ Json::Value payload_graph(PackageMetadata &meta, const Versions &inventory, cons
                         for (auto c = n->children; c; c = c->next)
                             if (c->type == XML_ELEMENT_NODE) {
                                 auto tag = S(reinterpret_cast<const char *>(c->name));
+                                if (new_roots && !inventory.contains(m.identity.family) &&
+                                    is(c, "featureDependencies") && !feature_names(c).empty()) {
+                                    retained["new_language_feature_requirements"].insert(key);
+                                    continue;
+                                }
                                 if (base_metadata && is(c, "featureDependencies") && attributes(n, {}) &&
                                     (attr(m.pkg, "releaseType") == "Feature Pack" ||
                                      (attr(m.pkg, "releaseType") == "Language Pack" &&
@@ -2067,6 +2220,21 @@ Json::Value payload_graph(PackageMetadata &meta, const Versions &inventory, cons
                 S feature;
                 std::optional<uint32_t> fixed_state;
                 bool detect_parent = false, staged_applicable = false, default_installed = false;
+                // A language pack's new package: each conditional update follows
+                // the installed updates it detects (NetFx4-WCF ja-JP's
+                // WCF-HTTP-Activation45 detects its own WCF-Services45 and
+                // NetFx4's NetFx4-AdvSrvs), and its descriptions are display data.
+                const bool new_language_package = new_roots && !inventory.contains(m.identity.family);
+                bool language_decided = false;
+                if (new_language_package &&
+                    (!children(n, "applicable").empty() || !children(n, "selectable").empty())) {
+                    if (auto st = update_state(key, m, attr(n, "name"), 0)) {
+                        feature = attr(n, "name");
+                        fixed_state = st;
+                        language_decided = true;
+                        retained["language_update_detection"].insert(key + " / " + feature);
+                    }
+                }
                 std::vector<S> staged_detects;
                 bool supported = true, no_merge = false, fixed_required = false;
                 // Applicable and selectable can occur on the SAME update.
@@ -2076,7 +2244,7 @@ Json::Value payload_graph(PackageMetadata &meta, const Versions &inventory, cons
                     retained["unchanged_feature_alias"].insert(key + " / " + attr(n, "name"));
                     continue;
                 }
-                const bool joint =
+                const bool joint = !language_decided &&
                     children(n, "applicable").size() == 1 && children(n, "selectable").size() == 1;
                 if (joint) {
                     auto name = attr(n, "name");
@@ -2108,6 +2276,12 @@ Json::Value payload_graph(PackageMetadata &meta, const Versions &inventory, cons
                         continue;
                     if (joint && (is(x, "applicable") || is(x, "selectable")))
                         continue;
+                    if (language_decided && (is(x, "applicable") || is(x, "selectable")))
+                        continue;
+                    if (new_language_package && is(x, "customInformation")) {
+                        retained["language_update_description"].insert(key + " / " + attr(n, "name"));
+                        continue;
+                    }
                     if (is(x, "customInformation") &&
                         edition_features.historical_server_metadata(m, n, x)) {
                         retained["unchanged_server_feature_description"].insert(key);
@@ -2276,6 +2450,11 @@ Json::Value payload_graph(PackageMetadata &meta, const Versions &inventory, cons
                     }
                     if (detect_parent && !fixed_state && !state)
                         fixed_state = edition_features.parent_state(meta, m, feature);
+                    if (new_roots && detect_parent && !fixed_state && !state) {
+                        fixed_state = installed_feature(m.pkg, feature, 0);
+                        if (fixed_state)
+                            retained["installed_parent_feature"].insert(key + " / " + feature);
+                    }
                     if (detect_parent && !fixed_state && !state)
                         for (auto p : children(m.pkg, "parent"))
                             for (auto ref : children(p, "assemblyIdentity"))
@@ -2355,6 +2534,11 @@ Json::Value payload_graph(PackageMetadata &meta, const Versions &inventory, cons
                         continue;
                     auto i = id(one(x, "assemblyIdentity"));
                     auto contained = attr(x, "contained"), mode = attr(x, "integrate");
+                    if (mode.empty() && attributes(x, {}) && xmlChildElementCount(x) == 1 && new_roots &&
+                        !inventory.contains(i.family)) {
+                        mode = "visible";
+                        retained["language_visible_edge"].insert(i.str());
+                    }
                     if (mode.empty() && attributes(x, {}) && xmlChildElementCount(x) == 1 &&
                         prior_visible_edge(m.identity, i)) {
                         mode = "visible";
@@ -2427,13 +2611,50 @@ Json::Value payload_graph(PackageMetadata &meta, const Versions &inventory, cons
         }
         auto reachable = potential_roots ? possible_families(meta, *potential_roots) : Ids{};
         for (auto &[key, m] : waiting) {
-            if (potential_roots && absent_satellite(*m, inventory, reachable)) {
+            // A parent declared with disposition="staged" stages its package
+            // when it does not apply (NetFx2-OC ja-JP, whose neutral NetFx2-OC
+            // package a client does not carry).
+            auto parents_staged = [&] {
+                auto all = children(m->pkg, "parent");
+                if (all.empty())
+                    return false;
+                for (auto p : all)
+                    if (attr(p, "disposition") != "staged")
+                        return false;
+                return true;
+            };
+            if (new_roots && !inventory.contains(m->identity.family) && parents_staged() &&
+                nested_parents(m->pkg, inventory, possible) != Match::installed) {
+                staged_roots.insert(key);
+                retained["staged_parent_disposition"].insert(key);
+            } else if (potential_roots && absent_satellite(*m, inventory, reachable)) {
                 satellites.insert(key);
                 inapplicable.insert(key);
             } else if (!same_state(m->identity, false, 112) &&
                        nested_parents(m->pkg, inventory, possible) == Match::absent)
                 inapplicable.insert(key);
-            else
+            // A language pack's package whose neutral package is only staged
+            // (Hyper-V, MSMQ, Containers on a client) is staged with it.
+            else if (new_roots && !inventory.contains(m->identity.family) && [&] {
+                         auto match = nested_parents(m->pkg, inventory, possible);
+                         if (match == Match::staged)
+                             return true;
+                         bool any = false;
+                         for (auto p : children(m->pkg, "parent"))
+                             for (auto ref : children(p, "assemblyIdentity")) {
+                                 auto f = inventory.find(id(ref).family);
+                                 if (f == inventory.end())
+                                     continue;
+                                 any = true;
+                                 for (auto &[v, st] : f->second)
+                                     if (installed_state(st))
+                                         return false;
+                             }
+                         return any;
+                     }()) {
+                staged_roots.insert(key);
+                retained["staged_neutral_parent"].insert(key);
+            } else
                 pending["unsatisfied_or_ambiguous_parent"].insert(key);
         }
     }
@@ -2709,6 +2930,56 @@ Json::Value select_cbs_roots(PackageMetadata &metadata, const CbsPackages &packa
     return out;
 }
 
+Json::Value select_language_pack(PackageMetadata &metadata, const CbsPackages &packages, const S &root_name,
+                                 const CbsFeatures &features, const CbsOwners &owners,
+                                 const CbsReader &base_metadata, const S &edition, CbsPackages *required,
+                                 CbsExecution *execution) {
+    Versions inventory;
+    for (auto &[k, state] : packages) {
+        auto pos = k.rfind('~');
+        if (pos == S::npos)
+            continue;
+        inventory[lower(k.substr(0, pos))].emplace_back(version(k.substr(pos + 1)), state);
+    }
+    Mum root(metadata.read(root_name + ".mum", 32U << 20));
+    need(root.identity.str() == lower(root_name), "language pack identity mismatch");
+    need(attr(root.pkg, "releaseType") == "Language Pack", "not a language pack");
+    Json::Value out;
+    out["root"] = root.identity.str();
+    out["root_parents"] = int(nested_parents(root.pkg, inventory, {}, true));
+    out["installed_parent_children"] = Json::Value(Json::arrayValue);
+    out["staged_parent_children"] = Json::Value(Json::arrayValue);
+    out["absent_parent_children"] = Json::Value(Json::arrayValue);
+    out["other_parent_children"] = Json::Value(Json::arrayValue);
+    std::vector<S> children_ids;
+    for (auto update : children(root.pkg, "update")) {
+        auto ref = one(update, "package");
+        need(attr(ref, "integrate") == "hidden", "unsupported language pack edge");
+        children_ids.push_back(id(one(ref, "assemblyIdentity")).str());
+    }
+    metadata.prefetch_mums(children_ids);
+    for (const auto &name : children_ids) {
+        Mum child(metadata.read(name + ".mum", 4U << 20));
+        need(child.identity.str() == name, "language pack child identity mismatch");
+        auto match = nested_parents(child.pkg, inventory, {}, true);
+        const char *bucket = match == Match::installed ? "installed_parent_children"
+                             : match == Match::staged  ? "staged_parent_children"
+                             : match == Match::absent  ? "absent_parent_children"
+                                                       : "other_parent_children";
+        out[bucket].append(name);
+    }
+    auto potential = out["installed_parent_children"];
+    for (const auto &p : out["staged_parent_children"])
+        potential.append(p);
+    for (const auto &p : out["other_parent_children"])
+        potential.append(p);
+    // Every package the pack names, but for those of absent neutral packages, is
+    // a root: its own parents decide whether it is installed or staged.
+    out["payload_graph"] = payload_graph(metadata, inventory, potential, features, owners,
+                                         root.identity, packages, base_metadata, edition, required, &potential,
+                                         execution, true);
+    return out;
+}
 // Execution accepts the documented static PSFX rollup shape. Diagnostics
 // may inspect more graphs, but no unknown installer is run or discarded.
 void verify_rollup_container(PackageMetadata &meta, const S &name, bool root, const S &arch) {

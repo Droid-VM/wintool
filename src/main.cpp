@@ -419,6 +419,93 @@ struct UpdateMetadata::Impl {
 UpdateMetadata::UpdateMetadata(int fd, UpdateRange range, UpdateRange container)
     : impl(std::make_unique<Impl>(fd, range, container)) {}
 UpdateMetadata::~UpdateMetadata() = default;
+std::unique_ptr<PackageCabinet> open_package_file(int fd) {
+    char magic[8]{};
+    if (pread(fd, magic, sizeof magic, 0) != ssize_t(sizeof magic) || memcmp(magic, "MSWIM\0\0\0", 8))
+        return std::make_unique<PackageCabinet>(fd);
+    struct stat st{};
+    if (fstat(fd, &st) || st.st_size <= 0)
+        throw std::runtime_error("cannot size package WIM");
+    Source source(fd, 0, uint64_t(st.st_size));
+    Wim wim(source);
+    if (wim.info.image_count != 1)
+        throw std::runtime_error("a package WIM has one image");
+    using Digest = std::array<uint8_t, 20>;
+    struct Member {
+        std::string name;
+        Digest hash;
+        uint64_t length;
+    };
+    struct Scan {
+        std::vector<Member> members;
+        uint64_t total = 0;
+        std::exception_ptr error;
+    } scan;
+    auto visit = +[](const wimlib_dir_entry *e, void *ctx) {
+        auto &s = *static_cast<Scan *>(ctx);
+        try {
+            if (e->attributes & WIMLIB_FILE_ATTRIBUTE_DIRECTORY)
+                return 0;
+            const auto &r = e->streams[0].resource;
+            if ((e->attributes & WIMLIB_FILE_ATTRIBUTE_REPARSE_POINT) || e->num_named_streams || r.is_missing ||
+                !e->full_path)
+                throw std::runtime_error("unexpected reparse point, stream or missing resource in package WIM");
+            std::string name = e->full_path;
+            while (!name.empty() && name.front() == '/')
+                name.erase(0, 1);
+            s.total += r.uncompressed_size;
+            if (name.empty() || name.size() > 1024 || s.total > (1ULL << 30) || s.members.size() >= 262144)
+                throw std::runtime_error("package WIM exceeds 1 GiB");
+            Member m{std::move(name), {}, r.uncompressed_size};
+            std::copy_n(r.sha1_hash, 20, m.hash.begin());
+            s.members.push_back(std::move(m));
+            return 0;
+        } catch (...) {
+            s.error = std::current_exception();
+            return 1;
+        }
+    };
+    auto rc = wimlib_iterate_dir_tree(wim.w, 1, "/", WIMLIB_ITERATE_DIR_TREE_FLAG_RECURSIVE, visit, &scan);
+    if (scan.error)
+        std::rethrow_exception(scan.error);
+    wc(rc, "index package WIM");
+    // Each blob once, read in batches: wt_wim_read_blobs takes ascending digests.
+    std::map<Digest, std::vector<uint8_t>> blobs;
+    std::map<Digest, size_t> uses;
+    for (const auto &m : scan.members)
+        if (m.length) {
+            blobs[m.hash].resize(m.length);
+            ++uses[m.hash];
+        }
+    constexpr size_t batch_limit = 256U << 20;
+    for (auto it = blobs.begin(); it != blobs.end();) {
+        std::vector<Digest> hashes;
+        std::vector<size_t> sizes;
+        std::vector<void *> destinations;
+        size_t total = 0;
+        for (; it != blobs.end() && hashes.size() < 65536 &&
+               (hashes.empty() || total + it->second.size() <= batch_limit);
+             ++it) {
+            hashes.push_back(it->first);
+            sizes.push_back(it->second.size());
+            destinations.push_back(it->second.data());
+            total += it->second.size();
+        }
+        using Raw = uint8_t[20];
+        wc(wt_wim_read_blobs(wim.w, reinterpret_cast<const Raw *>(hashes.data()), sizes.data(),
+                             destinations.data(), hashes.size()),
+           "read package WIM");
+    }
+    std::map<std::string, std::vector<uint8_t>> files;
+    for (const auto &m : scan.members) {
+        std::vector<uint8_t> data;
+        if (m.length)
+            data = --uses[m.hash] ? blobs.at(m.hash) : std::move(blobs.at(m.hash));
+        if (!files.emplace(m.name, std::move(data)).second)
+            throw std::runtime_error("duplicate package WIM member: " + m.name);
+    }
+    return std::make_unique<PackageCabinet>(std::move(files));
+}
 extern "C" int wt_wim_read_blobs(WIMStruct *, const uint8_t (*)[20], const size_t *, void *const *,
                                  size_t);
 void UpdateMetadata::prefetch_members(const std::vector<std::string> &members) const {
@@ -2692,8 +2779,9 @@ static int usage(bool requested = false) {
            "                                        which PnP binds to a staged driver at first boot\n"
            "  image export-driver DISK DEST [oemN.inf...]\n"
            "                                        /Export-Driver\n"
-           "  image add-package DISK CAB            /Add-Package of a complete CBS package cabinet, e.g. a\n"
-           "                                        UUP Feature on Demand (OpenSSH-Server-Package~...cab)\n"
+           "  image add-package DISK PACKAGE        /Add-Package of a complete CBS package cabinet or ESD,\n"
+           "                                        e.g. a UUP Feature on Demand (OpenSSH-Server-Package~...cab)\n"
+           "                                        or language pack (...Client-LanguagePack-Package~...esd)\n"
            "  image capabilities DISK               /Get-Capabilities (the image's CapabilityIndex)\n"
            "  image add-capability DISK NAME SOURCE /Add-Capability /Source:SOURCE /LimitAccess: the\n"
            "                                        cabinet under SOURCE declaring NAME (OpenSSH.Server,\n"

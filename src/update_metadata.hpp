@@ -81,6 +81,8 @@ class PackageCabinet final : public PackageMetadata {
 
   public:
     explicit PackageCabinet(int fd);
+    // Members already read, by their path in the package (a package ESD's image).
+    explicit PackageCabinet(std::map<std::string, std::vector<uint8_t>> members);
     std::string exact_manifest(const std::string &prefix) const override;
     bool contains(const std::string &name) const override;
     std::vector<uint8_t> read(const std::string &name, size_t limit) const override;
@@ -88,6 +90,10 @@ class PackageCabinet final : public PackageMetadata {
     // The package update.mum declares, by its <identity>.mum twin in the cabinet.
     std::string root_package() const;
 };
+// A complete CBS package file: a cabinet, or a WIM/ESD of one image with the
+// same members (a UUP language pack such as
+// Microsoft-Windows-Client-LanguagePack-Package~31bf3856ad364e35~amd64~zh-CN~.esd).
+std::unique_ptr<PackageCabinet> open_package_file(int fd);
 std::vector<uint8_t> manifest_dictionary(int fd, UpdateRange deployment);
 // The DCM manifest dictionary of a servicing stack's wcp.dll.
 std::vector<uint8_t> wcp_manifest_dictionary(std::span<const uint8_t> wcp_dll);

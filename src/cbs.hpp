@@ -24,6 +24,13 @@ Json::Value select_cbs_roots(PackageMetadata &, const CbsPackages &, const std::
                              const CbsFeatures &features = {}, const CbsOwners &owners = {},
                              const CbsReader &base_metadata = {}, const std::string &edition = {},
                              CbsPackages *required = nullptr, CbsExecution *execution = nullptr);
+// A language pack (Microsoft-Windows-Client-LanguagePack-Package~...~ja-JP~):
+// its root's hidden children, by whether the neutral package each localizes
+// is installed, staged or absent, and the payload graph of the applicable ones.
+Json::Value select_language_pack(PackageMetadata &, const CbsPackages &, const std::string &root,
+                                 const CbsFeatures &features, const CbsOwners &owners,
+                                 const CbsReader &base_metadata, const std::string &edition,
+                                 CbsPackages *required, CbsExecution *execution);
 Json::Value select_package_content(PackageMetadata &metadata, const CbsPackages &inventory,
                                    const std::string &root, bool install, const CbsOwners &owners);
 // The discovery indexes a package's MUM declares: PackageDetect per parent

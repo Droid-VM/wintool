@@ -42,6 +42,17 @@ PackageCabinet::PackageCabinet(int fd) {
         spelled.emplace(key, slashed(name));
     }
 }
+PackageCabinet::PackageCabinet(std::map<std::string, std::vector<uint8_t>> members) {
+    need(!members.empty() && members.size() <= 262144, "unsupported number of package members");
+    uint64_t total = 0;
+    for (auto &[name, data] : members) {
+        total += data.size();
+        need(!name.empty() && total <= (1ULL << 30), "package exceeds 1 GiB");
+        auto key = key_name(name);
+        need(files.emplace(key, std::move(data)).second, "duplicate package member: " + name);
+        spelled.emplace(key, slashed(name));
+    }
+}
 bool PackageCabinet::contains(const std::string &name) const {
     return files.contains(key_name(name));
 }
