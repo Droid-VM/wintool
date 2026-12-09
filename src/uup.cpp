@@ -23,6 +23,7 @@
 #include "inf.hpp"
 #include "registry_action.hpp"
 #include <malloc.h>
+#include <dirent.h>
 #include <curl/curl.h>
 #include <libxml/parser.h>
 #include <libxml/xmlreader.h>
@@ -1626,6 +1627,10 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
     uint64_t sidecar_bytes = 0;
     uint64_t bytes = 0;
     std::set<S> projected;
+    if (!source.staged_store)
+        for (const auto &c : payload.components)
+            if (c.migration_manifest && intent == CbsIntent::install && payload.live_components.contains(c.identity))
+                source.migration_manifests.push_back(c.identity + ".manifest");
     if (source.staged_store) {
         std::vector<S> members;
         for (const auto &c : payload.components) {
@@ -5104,6 +5109,47 @@ J image_disable_feature(const std::vector<S> &a) {
     out["trial_changed_bytes"] = Json::UInt64(trial_bytes);
     return out;
 }
+// A package older than the installed OS build (an FOD at 26100.1 on 26100.8037)
+// is brought up to date by the next cumulative update: DISM sets LCUReoffer and
+// the OS product's ReofferUpdate so Windows Update offers that update again.
+static bool request_lcu_reoffer(ServicingDisk &disk, const S &package) {
+    auto revision = [](const S &v) {
+        std::array<unsigned long, 4> n{};
+        size_t pos = 0;
+        for (auto &x : n) {
+            auto dot = v.find('.', pos);
+            x = std::strtoul(v.substr(pos, dot - pos).c_str(), nullptr, 10);
+            if (dot == S::npos)
+                break;
+            pos = dot + 1;
+        }
+        return n;
+    };
+    const auto before = disk.hive("SOFTWARE");
+    HiveEdit software(before);
+    const S targeting = "Microsoft\\Windows NT\\CurrentVersion\\Update\\TargetingInfo\\Installed";
+    S product;
+    if (software.has_key(targeting))
+        for (const auto &p : software.children(targeting))
+            if (auto primary = software.read(targeting + "\\" + p, "PrimaryOSProduct");
+                primary && primary->type == 1 && reg_text(*primary) == "1")
+                product = targeting + "\\" + p;
+    if (product.empty())
+        return false;
+    auto os = software.read(product, "Version");
+    if (!os || os->type != 1)
+        return false;
+    const auto pv = revision(package.substr(package.rfind('~') + 1)), ov = revision(reg_text(*os));
+    // Same major.minor and an older revision (the build may differ: 26100 FODs
+    // serve 26200, whose packages keep 26100 versions).
+    if (pv[0] != ov[0] || pv[1] != ov[1] || pv[3] >= ov[3])
+        return false;
+    const S cbs = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing";
+    software.set(cbs, "LCUReoffer", reg_dword(1));
+    software.set(product, "ReofferUpdate", reg_string("1"));
+    disk.replace_hive("SOFTWARE", before, software.finish());
+    return true;
+}
 // DISM /Add-Package /PackagePath:CAB for a complete CBS package cabinet (a UUP
 // Feature on Demand such as OpenSSH-Server-Package~31bf3856ad364e35~arm64~~.cab):
 // the package update.mum declares is installed with the closure the cabinet
@@ -5124,6 +5170,8 @@ J image_add_package(const std::vector<S> &a) {
         auto r = apply_package(source, root, disk, prior, [](const char *, uint64_t, uint64_t) {},
                                CbsIntent::install, true);
         disk.flush_catalogs();
+        r["migration_manifests"] = Json::UInt64(disk.add_migration_manifests(source.migration_manifests));
+        r["lcu_reoffer"] = request_lcu_reoffer(disk, root);
         return r;
     };
     uint64_t trial_bytes = 0;
@@ -5144,6 +5192,200 @@ J image_add_package(const std::vector<S> &a) {
     out["result"] = install(image);
     raw->sync();
     out["trial_changed_bytes"] = Json::UInt64(trial_bytes);
+    return out;
+}
+// The capabilities CBS indexes (CapabilityIndex), with the state of each
+// package providing one: DISM /Get-Capabilities for what the image holds.
+static J installed_capabilities(const HiveEdit &software) {
+    const S root = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\";
+    J out(Json::arrayValue);
+    if (!software.has_key(root + "CapabilityIndex"))
+        return out;
+    for (const auto &cap : software.children(root + "CapabilityIndex")) {
+        const S key = root + "CapabilityIndex\\" + cap;
+        for (const auto &package : software.values(key)) {
+            auto identity = software.read(key, package);
+            if (!identity || identity->type != 1)
+                continue;
+            J c;
+            c["capability"] = reg_text(*identity);
+            c["package"] = package;
+            auto state = software.read(root + "Packages\\" + package, "CurrentState");
+            uint32_t code = 0;
+            if (state && state->type == 4 && state->bytes.size() == 4)
+                memcpy(&code, state->bytes.data(), 4);
+            c["state"] = code == 0x70 ? "Installed" : code == 0x40 ? "Staged" : code ? "Other" : "Not Present";
+            c["state_code"] = Json::UInt(code);
+            out.append(std::move(c));
+        }
+    }
+    return out;
+}
+J image_capabilities(const std::vector<S> &a) {
+    require(a.size() == 2, "usage: wintool image capabilities DISK");
+    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + a[1]);
+    ServicingDisk image(disk.n);
+    HiveEdit software(image.hive("SOFTWARE"));
+    // DISM lists a capability once: Installed when a providing package is.
+    std::map<S, J> merged;
+    for (const auto &c : installed_capabilities(software)) {
+        auto &m = merged[c["capability"].asString()];
+        if (m.isNull()) {
+            m["capability"] = c["capability"];
+            m["state"] = "Not Present";
+            m["packages"] = J(Json::arrayValue);
+        }
+        m["packages"].append(c["package"]);
+        auto state = c["state"].asString();
+        if (state == "Installed" || (state == "Staged" && m["state"].asString() != "Installed"))
+            m["state"] = state;
+    }
+    J out;
+    out["capabilities"] = J(Json::arrayValue);
+    for (auto &[_, m] : merged)
+        out["capabilities"].append(std::move(m));
+    return out;
+}
+// A capability as DISM names it, Name~~~Language~Version, or its Name alone:
+// whether a declared identity (capability_identity's spelling) is that one.
+static bool capability_matches(const S &wanted, const S &identity) {
+    auto w = lowercase(wanted), id = lowercase(identity);
+    if (w.find('~') == S::npos)
+        return id.substr(0, id.find('~')) == w;
+    return w == id;
+}
+// DISM /Add-Capability /CapabilityName:NAME /Source:SOURCE /LimitAccess. SOURCE
+// is a directory of Feature on Demand cabinets (a UUP download, an FOD ISO's
+// root) or one cabinet. The package whose MUM declares NAME is installed as
+// image add-package installs it, after the capabilities it depends on that the
+// image does not have installed yet. A capability the image already has
+// installed is left as it is, as DISM does.
+J image_add_capability(const std::vector<S> &a) {
+    require(a.size() == 4 && !a[2].empty() && a[2].size() <= 256,
+            "usage: wintool image add-capability DISK CAPABILITY SOURCE");
+    J installed;
+    S arch;
+    {
+        Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+        require(disk.n >= 0, "cannot open " + a[1]);
+        ServicingDisk image(disk.n);
+        HiveEdit software(image.hive("SOFTWARE"));
+        installed = installed_capabilities(software);
+        auto id = read_cbs_identity([&](const S &p) { return image.read(p, 256U << 20); }, "");
+        arch = lowercase(id["architecture"].asString());
+    }
+    auto has = [&](const S &name) {
+        for (const auto &c : installed)
+            if (c["state"].asString() == "Installed" && capability_matches(name, c["capability"].asString()))
+                return true;
+        return false;
+    };
+    struct Offer {
+        S path, package;
+        std::map<S, S> provides, depends; // capability name -> identity
+        bool satellites = false;
+    };
+    std::vector<Offer> offers;
+    std::vector<S> cabs;
+    constexpr std::string_view satellite_tag = "<satelliteInfo";
+    struct stat st{};
+    require(stat(a[3].c_str(), &st) == 0, "cannot open " + a[3]);
+    if (S_ISDIR(st.st_mode)) {
+        std::unique_ptr<DIR, int (*)(DIR *)> dir(opendir(a[3].c_str()), closedir);
+        require(dir != nullptr, "cannot open " + a[3]);
+        // Cabinets by content: a UUP download names its files by hash.
+        while (auto *e = readdir(dir.get())) {
+            S name = e->d_name, path = a[3] + "/" + name;
+            struct stat fs{};
+            if (name == "." || name == ".." || stat(path.c_str(), &fs) != 0 || !S_ISREG(fs.st_mode) ||
+                fs.st_size < 64)
+                continue;
+            Fd fd(open(path.c_str(), O_RDONLY | O_CLOEXEC));
+            char magic[4]{};
+            if (fd.n >= 0 && pread(fd.n, magic, 4, 0) == 4 && !memcmp(magic, "MSCF", 4))
+                cabs.push_back(path);
+        }
+        std::sort(cabs.begin(), cabs.end());
+    } else
+        cabs.push_back(a[3]);
+    require(cabs.size() <= 20000, "too many cabinets under " + a[3]);
+    for (const auto &path : cabs) {
+        Fd fd(open(path.c_str(), O_RDONLY | O_CLOEXEC));
+        if (fd.n < 0)
+            continue;
+        std::vector<uint8_t> mum;
+        try {
+            Cabinet cab(fd.n);
+            bool listed = false;
+            for (size_t i = 0; i < cab.count() && !listed; ++i)
+                listed = lowercase(cab.name(i)) == "update.mum";
+            if (!listed)
+                continue;
+            mum = cab.member("update.mum", 16U << 20);
+        } catch (const std::exception &) {
+            continue; // not a package cabinet
+        }
+        Offer o;
+        o.path = path;
+        bool on_demand = false;
+        auto action = package_indexes(mum, &on_demand, &o.package);
+        if (action.capabilities.empty())
+            continue;
+        // name~token~arch~language~version: only packages for the image's architecture.
+        auto first = o.package.find('~'), second = first == S::npos ? S::npos : o.package.find('~', first + 1);
+        if (second == S::npos ||
+            lowercase(o.package.substr(second + 1, o.package.find('~', second + 1) - second - 1)) != arch)
+            continue;
+        o.provides = action.capabilities;
+        o.depends = action.capability_dependencies;
+        o.satellites = std::search(mum.begin(), mum.end(), satellite_tag.begin(), satellite_tag.end()) != mum.end();
+        offers.push_back(std::move(o));
+    }
+    auto find_offer = [&](const S &wanted) -> const Offer * {
+        const Offer *found = nullptr;
+        for (const auto &o : offers)
+            for (const auto &[_, identity] : o.provides)
+                if (capability_matches(wanted, identity)) {
+                    require(!found || found->package == o.package,
+                            "several packages under " + a[3] + " declare capability " + wanted);
+                    found = &o;
+                }
+        return found;
+    };
+    // Dependencies first; each package once.
+    std::vector<const Offer *> order;
+    std::set<S> visiting;
+    std::function<void(const S &)> visit = [&](const S &wanted) {
+        if (has(wanted))
+            return;
+        auto *o = find_offer(wanted);
+        require(o != nullptr, "capability not found under " + a[3] + ": " + wanted);
+        if (std::find(order.begin(), order.end(), o) != order.end())
+            return;
+        require(visiting.insert(o->package).second, "capability dependency cycle at " + wanted);
+        // DISM installs such a capability with its WOW64 and language
+        // satellites, and only from a UUP source ("Skip non UUP local source
+        // when installing FOD with satellite": Tpm.TpmDiagnostics 26100).
+        require(!o->satellites, "capability " + wanted + " has architecture or language satellites (" + o->package +
+                                    "), which add-capability does not install yet");
+        for (const auto &[_, identity] : o->depends)
+            visit(identity);
+        order.push_back(o);
+    };
+    J out;
+    out["capability"] = a[2];
+    out["installed"] = J(Json::arrayValue);
+    if (has(a[2])) {
+        out["already_installed"] = true;
+        return out;
+    }
+    visit(a[2]);
+    for (const auto *o : order) {
+        J r = image_add_package({"add-package", a[1], o->path});
+        r["cabinet"] = o->path;
+        out["installed"].append(std::move(r));
+    }
     return out;
 }
 // `reg add KEY /v NAME /t TYPE /d DATA /f` on an offline image: HKLM\SOFTWARE or
@@ -5576,6 +5818,8 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"set-unattend", image_set_unattend},
         {"reset-specialize", image_reset_specialize},
         {"add-package", image_add_package},
+        {"capabilities", image_capabilities},
+        {"add-capability", image_add_capability},
         {"enable-feature", image_enable_feature},
         {"disable-feature", image_disable_feature},
         {"set-registry", image_set_registry},

@@ -6499,10 +6499,11 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
             installed[0] = 'i';
             immutable(edit, key, installed, mark.data());
             ++impl->installed_marks;
-            // DISM /Enable-Feature records an installed deployment's catalog on
-            // its version index (CT, UTF-16 without terminator) when it has
-            // none (Telnet-Client-Opt-Deployment-LanguagePack zh-CN).
-            if (impl->expand_store && edit.has_key("DerivedData\\VersionedIndex")) {
+            // DISM /Enable-Feature and /Add-Package record an installed
+            // deployment's catalog on its version index (CT, UTF-16 without
+            // terminator) when it has none (Telnet-Client-Opt-Deployment-
+            // LanguagePack zh-CN, OpenSSH-ServerOnly-Deployment 26100.1).
+            if ((impl->expand_store || impl->feature) && edit.has_key("DerivedData\\VersionedIndex")) {
                 const auto version = active_component_families(edit) + "\\" + id.family_name() + "\\v!" + id.version;
                 const auto primary = ascii_sz(edit.read(key, "CatalogThumbprint"));
                 need(primary.size() == 64 && edit.has_key(version), "installed deployment has no version index");
@@ -7084,8 +7085,14 @@ void RegistryTransaction::register_feature_container(const S &id, bool self_upda
     register_installed_container(id, self_update, children, 3, top_level);
     if (fresh && baseline)
         edit.set(packages + id, "Baseline", reg_dword(1));
-    for (const auto &child : superseded)
+    // A staged version the installed package now owns, beside its newer
+    // installed version, becomes Superseded (DISM 26100 OpenSSH-Server: LibreSSL
+    // and OpenSSH-Common 26100.1 go 0x40 -> 0x50 with 26100.7705 installed).
+    for (const auto &child : superseded) {
         edit.set(packages + child + "\\Owners", id, reg_dword(0x30070));
+        if (number(edit.read(packages + child, "CurrentState")) == 64)
+            edit.set(packages + child, "CurrentState", reg_dword(0x50));
+    }
     register_package_indexes(id, indexes);
 }
 uint32_t RegistryTransaction::record_package_state(const S &id, bool self_update, uint32_t desired,

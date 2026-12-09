@@ -5372,7 +5372,8 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         }
         // Firewall rules live in the SYSTEM hive (no WOW view); the x86 build
         // declares its own rules (WMP-In-UDP-x86) for the SysWOW64 binary.
-        if ((out.assembly.arch == "arm64" || (out.assembly.arch == "arm64.x86" && is(f, asm3, "firewallRule"))) &&
+        if ((out.assembly.arch == "arm64" || out.assembly.arch == "amd64" ||
+             ((out.assembly.arch == "arm64.x86" || out.assembly.arch == "wow64") && is(f, asm3, "firewallRule"))) &&
             ((is(f,asm3,"firewallRule") && read_firewall_rule(f,out.firewall)) ||
              (is(f,asm3,"HTTPAI") && read_http_reservation(f,out.firewall))))
             continue;
