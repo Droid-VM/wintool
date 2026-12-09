@@ -4429,6 +4429,20 @@ J image_add_driver(const std::vector<S> &a) {
     } else
         infs.push_back(a[2]);
     require(!infs.empty(), "no INF found in " + a[2]);
+    // A trial over private changed sectors of the read-only disk first: a
+    // package that fails (an unsupported INF directive) leaves the image as
+    // it was, rather than its files staged without their registry.
+    {
+        Fd ro(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+        require(ro.n >= 0, "cannot open " + a[1]);
+        ServicingDisk trial(ro.n);
+        const auto sys_bytes = trial.hive("SYSTEM"), soft_bytes = trial.hive("SOFTWARE");
+        HiveEdit system(sys_bytes), software(soft_bytes);
+        for (const auto &inf : infs)
+            (void)add_driver_package(trial, system, software, inf);
+        (void)system.finish();
+        (void)software.finish();
+    }
     Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
     require(disk.n >= 0, "cannot open " + a[1] + " for writing");
     auto raw = open_writable_disk(disk.n);

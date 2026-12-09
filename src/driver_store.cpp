@@ -332,6 +332,46 @@ void write_global(Install &in, const RegLine &r, const S &raw_subkey) {
         owners.push_back(in.published);
     in.software.replace(owner, "Owners", multi_sz(owners));
 }
+// The HKR lines of a section's DelReg directives: HKR,subkey[,value[,flags]].
+// No value name deletes the key; FLG_DELREG_KEYONLY_COMMON (0x2000) is that
+// too. Other flags (FLG_DELREG_MULTI_SZ_DELSTRING) change what is deleted and
+// are refused, as are roots other than HKR.
+void apply_delreg(Install &in, const S &section,
+                  const std::function<void(const S &subkey, const S &value)> &hkr) {
+    for (const auto &sec : directive_sections(in.inf, section, "DelReg")) {
+        auto *s = in.inf.section(sec);
+        need(s != nullptr, "missing DelReg section [" + sec + "]");
+        for (const auto &l : *s) {
+            need(!l.has_key && !l.fields.empty() && l.fields.size() <= 4,
+                 "unsupported DelReg line in [" + sec + "]");
+            need(inf_fold(l.fields[0]) == "hkr", "unsupported DelReg root " + l.fields[0] + " in [" + sec + "]");
+            const S subkey = expand(in, l.fields.size() > 1 ? l.fields[1] : S());
+            S value = l.fields.size() > 2 ? expand(in, l.fields[2]) : S();
+            const S flag_field = l.fields.size() > 3 ? l.fields[3] : S();
+            const auto flags = flag_field.empty() ? 0 : number(flag_field);
+            need(flags == 0 || (flags == 0x2000 && value.empty()),
+                 "unsupported DelReg flags " + flag_field + " in [" + sec + "]");
+            hkr(subkey, value);
+        }
+    }
+}
+// A DelReg kept in a driver package configuration (Driver or Device key): a
+// deleted key is a value named after it on its parent, type 0x00100000, and a
+// deleted value keeps its name with type 0x00200000, as the inbox DriverDatabase
+// records them (monitor.inf [DCR]: HKR,MODES and HKR,,MaxResolution).
+void record_delreg(Install &in, const S &base, const S &subkey, const S &value) {
+    if (value.empty()) {
+        need(!subkey.empty(), "DelReg of the configuration key itself");
+        const auto slash = subkey.rfind('\\');
+        const S parent = join(base, slash == S::npos ? S() : subkey.substr(0, slash));
+        in.system.ensure(parent);
+        in.system.replace(parent, slash == S::npos ? subkey : subkey.substr(slash + 1), {0x00100000, {}});
+        return;
+    }
+    const S key = join(base, subkey);
+    in.system.ensure(key);
+    in.system.replace(key, value, {0x00200000, {}});
+}
 // AddReg sections applied under `base` for HKR (base empty: HKR unsupported here).
 void apply_addreg(Install &in, const S &section, HiveEdit &hive, const S &hkr_base,
                   const std::function<void(const RegLine &)> &hkr = {}) {
@@ -470,6 +510,19 @@ void add_service(Install &in, const S &config, const InfLine &line) {
                 in.system.replace(key, "DependOnService", multi_sz(deps));
             }
     in.system.replace(key, "Owners", multi_sz({in.published}));
+    // The service's HKR DelReg runs on the service key first (an absent key or
+    // value is no error, as in SetupAPI). Only the first configuration that
+    // installs the service deletes: later ones would delete what this package's
+    // own AddReg just wrote, and write again.
+    apply_delreg(in, section, [&](const S &subkey, const S &value) {
+        const S target = join(key, subkey);
+        if (!first || !in.system.has_key(target))
+            return;
+        if (value.empty())
+            in.system.delete_tree(target);
+        else
+            (void)in.system.retire_value(target, value, true);
+    });
     // The service's HKR AddReg lands on the service and is kept in the package.
     apply_addreg(in, section, in.system, "", [&](const RegLine &r) {
         write_value(in.system, join(key, r.subkey), r);
@@ -488,7 +541,11 @@ void expand_configuration(Install &in, const S &config) {
     in.system.ensure(in.config_key);
     in.system.set(in.config_key, "ConfigFlags", reg_dword(0));
     in.system.set(in.config_key, "ConfigScope", reg_dword(0xf7f));
-    // DDInstall: global AddReg, HKR into the driver key, AddProperty.
+    // DDInstall: DelReg (recorded, before AddReg), global AddReg, HKR into the
+    // driver key, AddProperty.
+    apply_delreg(in, config, [&](const S &subkey, const S &value) {
+        record_delreg(in, in.config_key + "\\Driver", subkey, value);
+    });
     apply_addreg(in, config, in.system, in.config_key + "\\Driver");
     for (const auto &sec : directive_sections(in.inf, config, "AddProperty")) {
         auto *s = in.inf.section(sec);
@@ -505,6 +562,11 @@ void expand_configuration(Install &in, const S &config) {
     // security property. Values written with a directory ID are listed for
     // path resolution.
     std::map<S, std::vector<S>> resolve;
+    // DDInstall.HW DelReg, recorded in the Device key before its AddReg (qcpep:
+    // HKR,HWDRIPS\Sensors; rt640: HKR,"DMA Management",RemappingSupported).
+    apply_delreg(in, config + ".HW", [&](const S &subkey, const S &value) {
+        record_delreg(in, in.config_key + "\\Device", subkey, value);
+    });
     apply_addreg(in, config + ".HW", in.system, "", [&](const RegLine &r) {
         if (r.subkey.empty() && inf_fold(r.name) == "security") {
             auto k = in.config_key + "\\Properties\\{a45c254e-df1c-4efd-8020-67d146a850e0}\\0019";
@@ -516,22 +578,6 @@ void expand_configuration(Install &in, const S &config) {
         if (r.dirid)
             resolve[join("Device", r.subkey)].push_back(r.name);
     });
-    // DDInstall.HW DelReg: a key delete is recorded on its parent as a value
-    // named after the key, type 0x00100000 (qcpep: HKR,HWDRIPS\Sensors).
-    for (const auto &sec : directive_sections(in.inf, config + ".HW", "DelReg")) {
-        auto *s = in.inf.section(sec);
-        need(s != nullptr, "missing DelReg section [" + sec + "]");
-        for (const auto &l : *s) {
-            need(!l.fields.empty() && inf_fold(l.fields[0]) == "hkr" && l.fields.size() <= 2,
-                 "unsupported DelReg line in [" + sec + "]");
-            const S sub = expand(in, l.fields.size() > 1 ? l.fields[1] : S());
-            need(!sub.empty(), "DelReg of the device key itself");
-            const auto slash = sub.rfind('\\');
-            const S parent = join(in.config_key + "\\Device", slash == S::npos ? S() : sub.substr(0, slash));
-            in.system.ensure(parent);
-            in.system.replace(parent, slash == S::npos ? sub : sub.substr(slash + 1), {0x00100000, {}});
-        }
-    }
     for (const auto &[path, names] : resolve) {
         in.system.ensure(in.config_key + "\\Setup\\ResolveFilePaths");
         in.system.replace(in.config_key + "\\Setup\\ResolveFilePaths", path, multi_sz(names));
