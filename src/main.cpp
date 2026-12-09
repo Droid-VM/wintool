@@ -19,6 +19,7 @@
 #include <sys/mman.h>
 #include <map>
 #include <set>
+#include <cctype>
 #include "delta.hpp"
 #include "reversal.hpp"
 #include "file_security.hpp"
@@ -2002,6 +2003,44 @@ void ServicingDisk::replace_unattend(std::span<const uint8_t> before, std::span<
         throw std::system_error(errno, std::generic_category(), "update the offline answer file");
     if (!std::ranges::equal(read("/Windows/Panther/unattend.xml", 4U << 20), after))
         throw std::runtime_error("answer file readback mismatch");
+}
+// Setup reads WinSxS\migration.xml (<migrationManifests><file>NAME</file>...,
+// no whitespace) for the installed manifests that carry migration rules; CBS
+// appends a manifest it installs.
+size_t ServicingDisk::add_migration_manifests(const std::vector<std::string> &names) {
+    if (names.empty())
+        return 0;
+    auto lowercase = [](std::string v) {
+        for (auto &ch : v)
+            ch = (char)std::tolower((unsigned char)ch);
+        return v;
+    };
+    const std::string path = "/Windows/WinSxS/migration.xml", close = "</migrationManifests>";
+    auto before = read(path, 16U << 20);
+    std::string text(before.begin(), before.end()), lower = lowercase(text);
+    if (!text.starts_with("<migrationManifests>") || !text.ends_with(close))
+        throw std::runtime_error("unexpected WinSxS migration list");
+    std::string add;
+    size_t n = 0;
+    for (const auto &name : names) {
+        if (name.empty() || name.find_first_of("<>&") != std::string::npos)
+            throw std::runtime_error("invalid migration manifest name");
+        const auto entry = "<file>" + name + "</file>";
+        if (lower.find(lowercase(entry)) != std::string::npos || lowercase(add).find(lowercase(entry)) != std::string::npos)
+            continue;
+        add += entry;
+        ++n;
+    }
+    if (!n)
+        return 0;
+    text.insert(text.size() - close.size(), add);
+    std::vector<uint8_t> after(text.begin(), text.end());
+    TargetScope scope(impl->layout, false);
+    if (wt_replace_migration_list(before.data(), before.size(), after.data(), after.size()))
+        throw std::system_error(errno, std::generic_category(), "update WinSxS migration.xml");
+    if (!std::ranges::equal(read(path, 16U << 20), after))
+        throw std::runtime_error("WinSxS migration.xml readback mismatch");
+    return n;
 }
 void ServicingDisk::put(const std::string &component, const std::string &member, const std::string &dir,
                         std::span<const uint8_t> data, std::span<const uint8_t> security,

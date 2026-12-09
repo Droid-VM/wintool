@@ -1263,6 +1263,7 @@ struct LcuSource {
     // cabinet, or the image's own component store).
     const PackageMetadata *cabinet = nullptr;
     bool staged_store = false; // the cabinet is the image's own component store
+    std::vector<S> migration_manifests; // installed manifests that declare <migration>
     std::optional<std::map<S, PatchRange>> index;
     void index_payloads() {
         if (!index) {
@@ -1627,9 +1628,12 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
     std::set<S> projected;
     if (source.staged_store) {
         std::vector<S> members;
-        for (const auto &c : payload.components)
+        for (const auto &c : payload.components) {
             for (const auto &[name, file] : c.files)
                 members.push_back(c.identity + "/" + name);
+            if (c.migration_manifest)
+                source.migration_manifests.push_back(c.identity + ".manifest");
+        }
         source.metadata.prefetch_members(members);
     }
     RestorePipeline pipeline(source, trial, ranges);
@@ -4875,6 +4879,7 @@ J image_enable_feature(const std::vector<S> &a) {
         result["package"] = f.package;
         result["content"] = std::move(installed);
         result["registry"] = registry.commit();
+        result["migration_manifests"] = Json::UInt64(disk.add_migration_manifests(source.migration_manifests));
         disk.flush_catalogs();
         return result;
     };

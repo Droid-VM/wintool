@@ -6016,6 +6016,8 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             out.dependencies.push_back(std::move(edge));
             continue;
         }
+        if (is(f, asm3, "migration"))
+            out.migration_manifest = true;
         if (is(f, asm3, "migration") && collection_migration(f, out.assembly))
             continue;
         if (is(f, asm3, "migration") && (out.data_migration = data_migration(f, out.assembly))) {

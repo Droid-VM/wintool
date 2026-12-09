@@ -1641,6 +1641,15 @@ int wt_replace_unattend(const void *before, size_t old_size, const void *after, 
     }
     return wt_replace_checked_file("/Windows/Panther/unattend.xml", before, old_size, after, new_size);
 }
+// CBS's list of installed manifests with migration rules, WinSxS\migration.xml.
+int wt_replace_migration_list(const void *before, size_t old_size, const void *after, size_t new_size) {
+    if (wt_readonly() || !before || !after || !old_size || !new_size || old_size > 16U << 20 ||
+        new_size > 16U << 20) {
+        errno = EINVAL;
+        return -1;
+    }
+    return wt_replace_checked_file("/Windows/WinSxS/migration.xml", before, old_size, after, new_size);
+}
 
 // Version-addressed metadata is immutable. Reuse an existing identical blob;
 // never truncate or repair an existing manifest or package catalog in place.

@@ -202,6 +202,8 @@ struct CbsComponent {
     bool retained_network_components = false;
     FirewallRegistration firewall;
     std::optional<DataMigration> data_migration;
+    // Any <migration>: DISM lists the installed manifest in WinSxS\migration.xml.
+    bool migration_manifest = false;
     std::optional<LanguagePackPolicy> language_pack;
     // Non-live NetSetup and publisher declarations are retained by CSI in the
     // versioned manifest. Never use them to synthesize live registrations.

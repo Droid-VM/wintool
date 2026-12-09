@@ -159,5 +159,7 @@ class ServicingDisk {
                          std::span<const uint8_t> after);
     // Setup's first-boot answer file, \Windows\Panther\unattend.xml (checked replacement, read back).
     void replace_unattend(std::span<const uint8_t> before, std::span<const uint8_t> after);
+    // Appends store manifest names to WinSxS\migration.xml; returns how many were new.
+    size_t add_migration_manifests(const std::vector<std::string> &names);
     size_t changed_bytes() const;
 };

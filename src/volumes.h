@@ -33,6 +33,7 @@ int wt_replace_catalog_db(int map, const void *before, size_t old_size, const vo
                           size_t new_size);
 int wt_replace_sysprep(const char *stage,const void *before, size_t old_size, const void *after, size_t new_size);
 int wt_replace_unattend(const void *before, size_t old_size, const void *after, size_t new_size);
+int wt_replace_migration_list(const void *before, size_t old_size, const void *after, size_t new_size);
 int wt_remove_driver_repository(const char *repository);
 int wt_remove_oem_inf(const char *name);
 int wt_remove_driver_binary(const char *name);
