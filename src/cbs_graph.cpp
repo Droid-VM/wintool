@@ -1392,9 +1392,15 @@ class FixedEditionFeatures {
     }
     std::optional<uint32_t> parent_state(PackageMetadata &meta, const Mum &m, const S &name) {
         std::optional<uint32_t> found;
+        // Several parents may be named (the ADAM-Client FOD package: its optional
+        // feature package and Foundation); only those declaring `name` give
+        // evidence, and they must agree.
         auto parents = children(m.pkg, "parent");
-        if (parents.size() != 1 || xmlChildElementCount(parents[0]) != 1)
+        if (parents.empty() || parents.size() > 8)
             return {};
+        for (auto parent : parents)
+            if (xmlChildElementCount(parent) != 1)
+                return {};
         for (auto parent : parents)
             for (auto ref : children(parent, "assemblyIdentity")) {
                 auto key = id(ref).str();
@@ -2037,6 +2043,46 @@ Json::Value payload_graph(PackageMetadata &meta, const Versions &inventory, cons
             }
         return found;
     };
+    // A detected update declared by a parent the image only stages (every version
+    // 0x40, none installed) cannot be installed, so its content stays staged:
+    // ADAM-Client-Package is staged on the arm64 26100.1 client, and the x64
+    // reference stages every ADAM-Client-OptGroup package even with it installed.
+    auto staged_parent_feature = [&](xmlNode *pkg, const S &feature) -> std::optional<uint32_t> {
+        if (!base_metadata)
+            return {};
+        std::optional<uint32_t> found;
+        for (auto p : children(pkg, "parent"))
+            for (auto ref : children(p, "assemblyIdentity")) {
+                const auto family = id(ref).family;
+                bool installed = false;
+                S staged;
+                for (const auto &[name, st] : packages) {
+                    auto low = lower(name);
+                    if (!low.starts_with(family + "~") || low.find('~', family.size() + 1) != S::npos)
+                        continue;
+                    if (installed_state(st))
+                        installed = true;
+                    else if (st == 64)
+                        staged = name;
+                }
+                if (installed || staged.empty())
+                    continue;
+                std::vector<uint8_t> bytes;
+                try {
+                    bytes = base_metadata("/Windows/servicing/Packages/" + staged + ".mum");
+                } catch (const std::exception &) {
+                    continue;
+                }
+                Mum owner(std::move(bytes));
+                bool declared = false;
+                for (auto c : children(owner.pkg, "update"))
+                    declared = declared || lower(attr(c, "name")) == lower(feature);
+                if (!declared)
+                    continue;
+                found = 64;
+            }
+        return found;
+    };
     CbsExecution draft;
     // Feature states decided per package family and lowercase update name: a
     // language package detects its neutral parent's decision, even when the
@@ -2116,6 +2162,22 @@ Json::Value payload_graph(PackageMetadata &meta, const Versions &inventory, cons
             if (defer_languages && !m.identity.family.ends_with("~")) {
                 auto prefix = m.identity.family.substr(0, m.identity.family.rfind('~') + 1) + "~";
                 if (auto n = waiting.lower_bound(prefix); n != waiting.end() && n->first.starts_with(prefix)) {
+                    deferred = true;
+                    ++it;
+                    continue;
+                }
+            }
+            // Likewise a package detecting a feature of a parent named with
+            // disposition="detect" (ADAM-Client-FOD arm64.x86 of its arm64 package)
+            // waits until that parent decided it.
+            if (defer_languages) {
+                bool parent_waiting = false;
+                for (auto p : children(m.pkg, "parent"))
+                    if (attr(p, "disposition") == "detect")
+                        for (auto ref : children(p, "assemblyIdentity"))
+                            if (auto k = id(ref).str(); k != key && waiting.contains(k))
+                                parent_waiting = true;
+                if (parent_waiting) {
                     deferred = true;
                     ++it;
                     continue;
@@ -2462,6 +2524,11 @@ Json::Value payload_graph(PackageMetadata &meta, const Versions &inventory, cons
                         fixed_state = installed_feature(m.pkg, feature, 0);
                         if (fixed_state)
                             retained["installed_parent_feature"].insert(key + " / " + feature);
+                    }
+                    if (detect_parent && !fixed_state && !state) {
+                        fixed_state = staged_parent_feature(m.pkg, feature);
+                        if (fixed_state)
+                            retained["staged_parent_feature"].insert(key + " / " + feature);
                     }
                     if (detect_parent && !fixed_state && !state)
                         for (auto p : children(m.pkg, "parent"))

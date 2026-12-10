@@ -3017,7 +3017,11 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
                                                        " affected packages); no disk published");
         }
         if (selection["other_parent_states"].asUInt() || !selection["staged_parent_children"].empty())
-            throw UupBuildError("needs_servicing", "unresolved outer rollup wrapper state");
+            throw UupBuildError("needs_servicing",
+                                "unresolved outer rollup wrapper state: " +
+                                    std::to_string(selection["other_parent_states"].asUInt()) +
+                                    " other parent states, staged parent children " +
+                                    Json::FastWriter().write(selection["staged_parent_children"]));
         verify_rollup_container(metadata, selection["rollup"].asString(), true, arch);
     }
     report.removeMember("deployable");
