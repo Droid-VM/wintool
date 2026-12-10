@@ -150,6 +150,10 @@ class Repository {
     std::set<uint32_t> used_ids;
     // Physical pages this generation wrote: no committed mapping refers to them.
     std::set<uint32_t> written_data, written_index;
+    // Single-page object pages this generation created, still with room for
+    // more records: add_object packs small records into them, as repdrvfs
+    // does, instead of giving each record a page of its own.
+    std::vector<uint32_t> open_pages;
     bool dirty = false;
 
     Bytes page(bool is_index, uint32_t logical) const;

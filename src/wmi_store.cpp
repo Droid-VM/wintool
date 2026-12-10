@@ -1054,6 +1054,46 @@ S Repository::add_object(View blob) {
     }
     constexpr size_t head = 32; // one table row and the terminator
     auto span = std::max<size_t>(1, (head + blob.size() + block - 1) / block);
+    // A record that fits joins a page this generation created (first fit):
+    // the page is rewritten in place with one more table row.
+    if (span == 1)
+        for (size_t k = 0; k < open_pages.size(); k++) {
+            const auto logical = open_pages[k];
+            if (data.entries[logical][2] < blob.size() + 16)
+                continue;
+            auto pg = page(false, logical);
+            View v(pg);
+            std::vector<std::pair<uint32_t, Bytes>> rows;
+            for (size_t p = 0;; p += 16) {
+                need(p + 16 <= block, "object table overrun");
+                const uint32_t rid = u32(v, p), off = u32(v, p + 4), len = u32(v, p + 8);
+                if (!(rid | off | len | u32(v, p + 12)))
+                    break;
+                need(size_t(off) + len <= block, "packed record outside its page");
+                rows.emplace_back(rid, Bytes(pg.begin() + off, pg.begin() + off + len));
+            }
+            rows.emplace_back(id, Bytes(blob.begin(), blob.end()));
+            Bytes out;
+            size_t at = 16 * (rows.size() + 1);
+            for (const auto &[rid, b] : rows) {
+                for (uint32_t f : {rid, uint32_t(at), uint32_t(b.size()), 0U})
+                    put32(out, f);
+                at += b.size();
+            }
+            out.resize(out.size() + 16);
+            for (const auto &[rid, b] : rows)
+                out.insert(out.end(), b.begin(), b.end());
+            need(out.size() <= block, "object page overflow");
+            const auto free_bytes = uint32_t(block - out.size());
+            out.resize(block);
+            write_page(false, logical, out, free_bytes);
+            // A page too full for another small record leaves the list.
+            if (free_bytes < 64) {
+                open_pages[k] = open_pages.back();
+                open_pages.pop_back();
+            }
+            return std::to_string(logical) + "." + std::to_string(id) + "." + std::to_string(blob.size());
+        }
     auto first = uint32_t(data.entries.size());
     for (size_t k = 0; k < span; k++)
         data.entries.push_back({unmapped, 0, 0, 0, new_id, new_id});
@@ -1066,6 +1106,8 @@ S Repository::add_object(View blob) {
     for (size_t k = 0; k < span; k++)
         write_page(false, uint32_t(first + k), View(image).subspan(k * block, block),
                    span == 1 ? uint32_t(block - head - blob.size()) : 0);
+    if (span == 1)
+        open_pages.push_back(first);
     return std::to_string(first) + "." + std::to_string(id) + "." + std::to_string(blob.size());
 }
 
