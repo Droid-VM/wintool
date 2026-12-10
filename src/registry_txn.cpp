@@ -92,6 +92,19 @@ void verify_retained_mof_classes(ServicingDisk &disk, const std::vector<std::spa
 void verify_retained_mof_classes(ServicingDisk &disk, std::span<const uint8_t> source) {
     verify_retained_mof_classes(disk, std::vector<std::span<const uint8_t>>{source});
 }
+// A source's entry in the autorecover list: its directory macro as the
+// variable CSI writes, the rest lower case
+// ("%windir%\system32\wbem\ja-jp\cimwin32.mfl", "%ProgramFiles%\windows defender\...").
+S autorecover_name(const S &dir, const S &leaf) {
+    static const std::pair<std::string_view, std::string_view> roots[] = {
+        {"$(runtime.wbem)\\", "%windir%\\system32\\wbem\\"},
+        {"$(runtime.system32)\\", "%windir%\\system32\\"},
+        {"$(runtime.programfiles)\\", "%ProgramFiles%\\"}};
+    for (auto [macro, var] : roots)
+        if (dir.starts_with(macro))
+            return S(var) + dir.substr(macro.size()) + leaf;
+    throw std::runtime_error("MOF source outside the autorecover roots: " + dir + leaf);
+}
 // The manifest form of a file digest: base64 of its SHA-256.
 S base64_sha256(std::span<const uint8_t> bytes) {
     unsigned char hash[32], encoded[45]{};
@@ -160,17 +173,27 @@ S staged_family_version(const HiveEdit &inventory, const S &family,
     }
     return result;
 }
+// A changed MOF/MFL source the mof installer compiles into the native WMI
+// repository once its file is projected.
+struct PendingMofSource {
+    S path, digest, label;
+    std::vector<wmi::MofInstance> instances; // of the registered predecessor
+    std::vector<std::pair<wmi::U16, wmi::U16>> deleted_instances; // likewise
+    // A new component's source (a language pack's MFL): compiled whole,
+    // its namespaces too, and appended to the autorecover list as this.
+    S autorecover;
+    // Signed files of its component beside it that it may #include, by
+    // folded name: their digests.
+    std::map<S, S> includes;
+};
+// New sources left for compile_deferred_mofs() while defer_new_mofs(true).
+std::optional<std::vector<PendingMofSource>> deferred_new_mofs;
 } // namespace
 struct RegistryTransaction::Impl {
     ServicingDisk &disk;
     std::map<S, std::unique_ptr<State>> states;
-    // Changed MOF/MFL sources the mof installer compiles into the native WMI
-    // repository once their files are projected (in commit order).
-    struct PendingMof {
-        S path, digest, label;
-        std::vector<wmi::MofInstance> instances; // of the registered predecessor
-        std::vector<std::pair<wmi::U16, wmi::U16>> deleted_instances; // likewise
-    };
+    // Sources to compile at commit (in commit order).
+    using PendingMof = PendingMofSource;
     std::vector<PendingMof> pending_mofs;
     std::map<S, S> runtime;
     using Channels = std::map<S, CompiledChannel>;
@@ -1422,7 +1445,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
     const bool new_membership_only = [&] {
         if (c.inherited_xml.size() != 1 || !c.inherited_xml.contains("memberships") || c.os_loader_group ||
             c.inherited_directories || c.language_pack || !c.tasks.empty() ||
-            !c.resource_aliases.empty() || c.mui_cache || !c.classic_counter_inis.empty() ||
+            !c.resource_aliases.empty() || !c.classic_counter_inis.empty() ||
             !c.retained_counter_inis.empty() || !c.profile_actions.empty() || !c.retained_profile_keys.empty() ||
             !c.firewall.rules.empty() || !c.firewall.authenticated_execute_url.empty() || deferred ||
             c.self_category)
@@ -1441,6 +1464,11 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                      !inventory.has_key("DerivedData\\Components\\" + category.store_name()),
                  "category needs a separate store binding");
         }
+        // A language's resources in a category (NDIS-TDI-BindingEngine.Resources
+        // ja-JP: netcfgx.dll.mui, cached): the loose .mui installs while the
+        // composite MUI cache is empty, as for a resource component alone.
+        if (c.mui_cache)
+            require_clean_mui_cache(c.assembly.arch);
         return true;
     }();
     // A new component (OOBE-SetupHelper's OOBEFodSetup, absent from the base)
@@ -1574,6 +1602,9 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             impl->new_wcm_families.insert(c.identity);
         // A new component whose only installer is its MOF (a language resource of
         // a WMI provider: its MFL): the MOF projection compiles and registers it.
+        // Its implicit directories are created from the declaration, as for a
+        // directories-only component (Embedded-LockdownWmi.Resources ja-JP: the
+        // AssignedAccess module's ja-JP folder).
         const bool mof_only =
             install && !c.inherited_xml.empty() &&
             std::ranges::all_of(c.inherited_xml,
@@ -1582,9 +1613,13 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                                                                 !c.self_category && c.services.empty());
                                 }) &&
             c.event_providers.empty() && !c.language_pack && c.resource_aliases.empty() && !c.os_loader_group &&
-            !c.inherited_directories && c.tasks.empty() && !c.mui_cache && c.classic_counter_inis.empty() &&
+            c.tasks.empty() && c.classic_counter_inis.empty() &&
             c.retained_counter_inis.empty() && c.profile_actions.empty() && c.retained_profile_keys.empty() &&
             c.firewall.rules.empty() && c.firewall.authenticated_execute_url.empty() && !deferred;
+        // Its MUI resources (SecurityCenter-Core.Resources ja-JP: wscenter.mfl beside
+        // its .mui) are as for a MUI-cache-only component on a clean image.
+        if (mof_only && c.mui_cache)
+            require_clean_mui_cache(c.assembly.arch);
         // Its versioned category memberships (DNS-Server-WMIv2Provider.Resources in
         // Computer Management) are groupings with no store binding of their own.
         if (mof_only)
@@ -1595,6 +1630,26 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                          !inventory.has_key("DerivedData\\Components\\" + category.store_name()),
                      "category needs a separate store binding");
             }
+        // Its native sources are compiled whole once projected, namespaces
+        // included, and registered for autorecovery (the ja-JP MFLs of a
+        // language pack). CSI compiles no WOW source.
+        if (mof_only && (c.assembly.arch == "amd64" || c.assembly.arch == "arm64") && !c.retained_mofs.empty()) {
+            auto incoming = c.stored_manifest;
+            if (incoming.size() >= 4 && !memcmp(incoming.data(), "DCM\1", 4))
+                incoming = decode_manifest(dictionary, incoming);
+            for (const auto &[dir, leaf] : c.retained_mofs) {
+                auto digest = manifest_wbem_digest(incoming, leaf, dir);
+                if (!digest)
+                    throw std::runtime_error("MOF source is not a single signed member: " + leaf);
+                Impl::PendingMof p{impl->disk.destination(dir, c.assembly.arch) + "/" + leaf, *digest,
+                                   c.identity + "/" + leaf, {}, {}, autorecover_name(dir, leaf), {}};
+                for (const auto &[name, _] : c.files)
+                    if (name != leaf)
+                        if (auto d = manifest_wbem_digest(incoming, name, dir))
+                            p.includes.emplace(name, *d);
+                impl->pending_mofs.push_back(std::move(p));
+            }
+        }
         // A new component whose only installer is its event publisher (MPTF-Events
         // 5074): the publisher is registered from its declaration below and checked
         // against the compiled template of its module, as a changed one is. Its
@@ -3399,7 +3454,11 @@ bool RegistryTransaction::new_mutable_template(const CbsComponent &c, const Comp
         old.version =
             staged_family_version(inv, active_component_families(inv) + "\\" + old.family_name(),
                                   parse_version(c.assembly.version, 4));
-    if (old.version.empty() || old.version == c.assembly.version)
+    // A new family (a language pack's INF\PERFLIB\0411 counter templates): every
+    // template is new.
+    if (old.version.empty())
+        return !inv.has_key(active_component_families(inv) + "\\" + c.assembly.family_name());
+    if (old.version == c.assembly.version)
         return false;
     const auto stem = old.store_name();
     verify_registered_components(inv, [&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
@@ -6196,6 +6255,43 @@ bool RegistryTransaction::installed_family(const CsiIdentity &id) {
     }
     return false;
 }
+// Whether select_winner would keep a newer installed version (read only);
+// `or_same`: or the very version is the winner already.
+bool RegistryTransaction::newer_winner_installed(const CsiIdentity &id, bool or_same) {
+    auto wanted = parse_version(id.version, 4);
+    S branch = std::to_string(wanted[0]) + "." + std::to_string(wanted[1]);
+    auto &edit = impl->state("SOFTWARE").edit;
+    S family = "Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners\\" + id.family_name();
+    auto selected = edit.read(family + "\\" + branch, ""), current = edit.read(family, "");
+    S scope = id.scope;
+    for (auto &ch : scope)
+        if (ch >= 'A' && ch <= 'Z')
+            ch += 32;
+    if (current && scope == "nonsxs") {
+        auto active = parse_version(ascii_sz(current), 2);
+        if (active[0] > wanted[0] || (active[0] == wanted[0] && active[1] > wanted[1]))
+            return true;
+    }
+    if (selected) {
+        auto prior = parse_version(ascii_sz(selected), 4);
+        if (prior[0] == wanted[0] && prior[1] == wanted[1] && (prior > wanted || (or_same && prior == wanted)))
+            return true;
+    }
+    return false;
+}
+void RegistryTransaction::keep_installed_actions(const S &identity) { impl->retained_actions.insert(identity); }
+void RegistryTransaction::defer_new_mofs(bool on) {
+    if (on)
+        deferred_new_mofs.emplace();
+    else
+        deferred_new_mofs.reset();
+}
+void RegistryTransaction::compile_deferred_mofs() {
+    need(deferred_new_mofs.has_value(), "no deferred MOF compilation");
+    for (auto &p : *deferred_new_mofs)
+        impl->pending_mofs.push_back(std::move(p));
+    deferred_new_mofs.reset();
+}
 bool RegistryTransaction::select_winner(const CsiIdentity &id, const S &native_arch) {
     need(native_arch == "arm64" || native_arch == "amd64", "unsupported native winner view");
     auto wanted = parse_version(id.version, 4);
@@ -7343,6 +7439,15 @@ Json::Value RegistryTransaction::commit() {
     r["values"] = Json::UInt64(impl->entries);
     r["versioned_component_records"] = Json::UInt64(impl->assemblies);
     r["file_references"] = Json::UInt64(impl->file_refs);
+    if (deferred_new_mofs) {
+        // A language pack's new sources wait for its last transaction: one
+        // package's MFL may derive from a class another package's declares
+        // (filetrace.mfl's MSNT_FileBaseTrace_Set1 from wmi.mfl's EventTrace).
+        std::vector<Impl::PendingMof> kept;
+        for (auto &p : impl->pending_mofs)
+            (p.autorecover.empty() ? kept : *deferred_new_mofs).push_back(std::move(p));
+        impl->pending_mofs = std::move(kept);
+    }
     if (!impl->pending_mofs.empty()) {
         // The mof installer's work: compile the projected sources' classes, in
         // order, into one new generation of the native repository.
@@ -7352,11 +7457,61 @@ Json::Value RegistryTransaction::commit() {
             before.emplace(leaf, impl->disk.read(root + leaf, 256U << 20));
         wmi::Repository repo({before.at("MAPPING1.MAP"), before.at("MAPPING2.MAP"), before.at("MAPPING3.MAP")},
                              before.at("INDEX.BTR"), before.at("OBJECTS.DATA"));
+        // New sources are compiled, and registered, by their autorecover path, as
+        // the mof installer does with each package's (the ja-JP DISM reference:
+        // eleven runs of sorted entries; cimwin32.mfl before scrcons.mfl).
+        {
+            std::vector<size_t> slots;
+            std::vector<Impl::PendingMof> news;
+            for (size_t i = 0; i < impl->pending_mofs.size(); i++)
+                if (!impl->pending_mofs[i].autorecover.empty()) {
+                    slots.push_back(i);
+                    news.push_back(std::move(impl->pending_mofs[i]));
+                }
+            std::stable_sort(news.begin(), news.end(),
+                             [](const auto &a, const auto &b) { return folded(a.autorecover) < folded(b.autorecover); });
+            for (size_t k = 0; k < slots.size(); k++)
+                impl->pending_mofs[slots[k]] = std::move(news[k]);
+        }
         std::vector<wmi::MofSource> sources;
+        std::vector<const wmi::MofSource *> fresh; // new sources: their namespaces are put too
+        sources.reserve(impl->pending_mofs.size());
         for (const auto &p : impl->pending_mofs) {
             auto bytes = impl->disk.read(p.path, 16U << 20);
             if (base64_sha256(bytes) != p.digest)
                 throw std::runtime_error("projected MOF differs from its signed source: " + p.label);
+            if (!p.autorecover.empty()) {
+                // Includes name signed files of the same component beside it, in any case.
+                const S dir = p.path.substr(0, p.path.rfind('/'));
+                auto include = [&](const wmi::U16 &name) {
+                    const auto want = folded(wmi::narrow(name));
+                    auto signed_digest = p.includes.find(want);
+                    if (signed_digest == p.includes.end())
+                        throw std::runtime_error("MOF includes a file outside its component: " + p.label);
+                    for (const auto &f : impl->disk.list_files(dir))
+                        if (folded(f) == want) {
+                            auto b = impl->disk.read(dir + "/" + f, 16U << 20);
+                            if (base64_sha256(b) != signed_digest->second)
+                                throw std::runtime_error("included MOF differs from its signed source: " + f);
+                            return b;
+                        }
+                    throw std::runtime_error("included MOF is not projected: " + wmi::narrow(name));
+                };
+                auto source = wmi::parse_mof(bytes, include);
+                // A NOFAIL DeleteInstance of an instance the repository does not
+                // hold is a no-op (ncprov.mfl ja-JP: the Standard Non-COM Event
+                // Provider in root\cimv2\ms_411, an amendment namespace of classes).
+                for (const auto &[ns, object] : source.deleted_instances) {
+                    const auto dot = object.find(u'.');
+                    if (dot == wmi::U16::npos || dot == 0 ||
+                        !repo.keys("NS_" + wmi::name_hash(ns) + "/CI_" + wmi::name_hash(object.substr(0, dot)) + "/")
+                             .empty())
+                        throw std::runtime_error("new MOF deletes instances: " + p.label);
+                }
+                sources.push_back(std::move(source));
+                fresh.push_back(&sources.back());
+                continue;
+            }
             auto source = wmi::parse_mof(bytes);
             // Instances are not compiled; they must stay the predecessor's. The one
             // exception is a __namespace instance whose namespace the repository
@@ -7391,14 +7546,91 @@ Json::Value RegistryTransaction::commit() {
                 throw std::runtime_error("changed MOF instances need instance compilation: " + p.label);
             sources.push_back(std::move(source));
         }
+        // New sources go in path order, except that one waits until the
+        // superclasses it derives from are in the repository or declared by a
+        // source before it (restartmanager.mfl after the EventTrace of wmi.mfl).
+        std::vector<size_t> perm(sources.size());
+        for (size_t i = 0; i < perm.size(); i++)
+            perm[i] = i;
+        {
+            auto key = [](const wmi::U16 &ns, const wmi::U16 &name) {
+                return folded(wmi::narrow(ns)) + ":" + folded(wmi::narrow(name));
+            };
+            std::vector<size_t> slots, waiting;
+            for (size_t i = 0; i < sources.size(); i++)
+                if (!impl->pending_mofs[i].autorecover.empty())
+                    slots.push_back(i), waiting.push_back(i);
+            std::set<S> declared;
+            auto ready = [&](size_t i) {
+                std::set<S> own;
+                for (const auto &c : sources[i].classes) {
+                    if (!c.superclass.empty() && !c.superclass.starts_with(u"__") &&
+                        !own.contains(key(c.name_space, c.superclass)) &&
+                        !declared.contains(key(c.name_space, c.superclass)) &&
+                        !repo.class_definition(c.name_space, c.superclass))
+                        return false;
+                    own.insert(key(c.name_space, c.name));
+                }
+                return true;
+            };
+            for (size_t k = 0; k < slots.size(); k++) {
+                auto it = std::find_if(waiting.begin(), waiting.end(), ready);
+                if (it == waiting.end())
+                    it = waiting.begin(); // its compilation names what is missing
+                for (const auto &c : sources[*it].classes)
+                    declared.insert(key(c.name_space, c.name));
+                perm[slots[k]] = *it;
+                waiting.erase(it);
+            }
+        }
+        fresh.clear();
+        for (size_t i : perm)
+            if (!impl->pending_mofs[i].autorecover.empty())
+                fresh.push_back(&sources[i]);
         std::vector<const wmi::MofSource *> order;
-        for (const auto &s : sources)
-            order.push_back(&s);
+        for (size_t i : perm)
+            order.push_back(&sources[i]);
         auto now = std::chrono::duration_cast<std::chrono::microseconds>(
                        std::chrono::system_clock::now().time_since_epoch())
                        .count();
-        auto report = wmi::compile_mof_classes(repo, order, 116444736000000000ULL + uint64_t(now) * 10);
+        const uint64_t timestamp = 116444736000000000ULL + uint64_t(now) * 10;
         Json::Value w;
+        if (!fresh.empty()) {
+            auto ns = wmi::put_mof_namespaces(repo, fresh, timestamp);
+            w["new_namespaces"] = Json::UInt64(ns.created);
+            w["renewed_namespaces"] = Json::UInt64(ns.renewed);
+            // Registered for autorecovery in compilation order, the list's
+            // timestamp renewed with the repository.
+            auto &software = impl->state("SOFTWARE").edit;
+            const S cim = "Microsoft\\WBEM\\CIMOM";
+            auto list = software.read(cim, "Autorecover MOFs");
+            need(list && list->type == 7 && list->bytes.size() % 2 == 0 &&
+                     (list->bytes.size() == 2 || (list->bytes.size() >= 4 &&
+                                                  std::all_of(list->bytes.end() - 4, list->bytes.end(),
+                                                              [](uint8_t b) { return b == 0; }))),
+                 "unsupported autorecover MOF list");
+            S text;
+            for (size_t i = 0; i < list->bytes.size(); i += 2)
+                text += list->bytes[i] || list->bytes[i + 1] ? char(std::tolower(list->bytes[i])) : '\n';
+            Bytes bytes(list->bytes.begin(), list->bytes.end() - 2); // without the list's terminator
+            size_t added = 0;
+            for (size_t i : perm) {
+                const auto &p = impl->pending_mofs[i];
+                if (p.autorecover.empty() || text.find("\n" + folded(p.autorecover) + "\n") != S::npos ||
+                    text.starts_with(folded(p.autorecover) + "\n"))
+                    continue;
+                text += folded(p.autorecover) + "\n";
+                for (char ch : p.autorecover)
+                    bytes.push_back(uint8_t(ch)), bytes.push_back(0);
+                bytes.push_back(0), bytes.push_back(0);
+                added++;
+            }
+            bytes.push_back(0), bytes.push_back(0);
+            software.set(cim, "Autorecover MOFs", HiveValue{7, std::move(bytes)});
+            software.set(cim, "Autorecover MOFs timestamp", reg_string(std::to_string(timestamp)));
+            w["autorecover_added"] = Json::UInt64(added);
+        }
+        auto report = wmi::compile_mof_classes(repo, order, timestamp);
         w["sources"] = Json::UInt64(sources.size());
         w["new_classes"] = Json::UInt64(report.added);
         w["changed_classes"] = Json::UInt64(report.changed);

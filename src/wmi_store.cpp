@@ -752,7 +752,10 @@ Repository::Repository(std::vector<std::optional<Bytes>> mappings, Bytes idx, By
         mine->id = new_id;
         mine->prev = theirs->id;
     }
-    need(data.pages <= object_bytes.size() / block && index.pages <= index_bytes.size() / block,
+    // A section may count a page past its file end (DISM leaves INDEX.BTR one
+    // page short of its map); page() checks every page actually read, and
+    // write_page appends past both.
+    need(data.pages <= object_bytes.size() / block + 1 && index.pages <= index_bytes.size() / block + 1,
          "mapping refers beyond the page files");
     need(!index.entries.empty() && root() < index.entries.size(), "missing index root");
 }
@@ -775,14 +778,29 @@ void Repository::write_page(bool is_index, uint32_t logical, View pg, uint32_t f
     auto &s = is_index ? index : data;
     auto &buf = is_index ? index_bytes : object_bytes;
     need(logical < s.entries.size(), "unmapped logical page");
-    // Every written page lands past the file end: nothing a previous generation
-    // references is ever overwritten.
+    auto &written = is_index ? written_index : written_data;
+    auto &e = s.entries[logical];
+    // A page this generation already wrote is overwritten in place: no
+    // committed mapping refers to it (a language pack's thousands of class
+    // inserts otherwise copy each index page again and again).
+    if (e[0] != unmapped && written.contains(e[0] & 0x3fffffff)) {
+        const size_t at = size_t(e[0] & 0x3fffffff) * block;
+        need(at + block <= buf.size(), "physical page outside its file");
+        std::copy(pg.begin(), pg.end(), buf.begin() + at);
+        e[1] = page_checksum(pg);
+        e[2] = free_bytes;
+        e[5] = new_id;
+        dirty = true;
+        return;
+    }
+    // Every other written page lands past the file end: nothing a previous
+    // generation references is ever overwritten.
     auto phys = uint32_t(std::max<size_t>(s.pages, buf.size() / block));
     need(phys < 0x3fffffff, "page file too large");
     buf.resize(size_t(phys) * block);
     buf.insert(buf.end(), pg.begin(), pg.end());
     s.pages = phys + 1;
-    auto &e = s.entries[logical];
+    written.insert(phys);
     if (e[0] != unmapped) {
         s.free.push_back(e[0] & 0x3fffffff);
         e[0] = phys | (e[0] & 0xc0000000);
@@ -1059,6 +1077,44 @@ void Repository::replace_key(const S &old_key, const S &new_key) {
     p.keys[i] = new_key;
     need((!i || p.keys[i - 1] < new_key) && (i + 1 == p.keys.size() || new_key < p.keys[i + 1]),
          "replacement changes the key order");
+    store_index_page(lp, std::move(p));
+}
+
+void Repository::remove_key(const S &key) {
+    auto path = locate(key);
+    need(path.found, "missing index key");
+    auto [lp, i] = path.nodes.back();
+    auto p = index_page(lp);
+    // A child slot is empty when it is 0 (the base root page) or unmapped (leaves).
+    auto empty = [](uint32_t c) { return !c || c == unmapped; };
+    // The key goes with an empty child beside it; a page keeps one key at least
+    // (pages are not merged).
+    auto drop = [&](IndexPage &page, size_t k) {
+        need(page.keys.size() > 1, "index page would become empty");
+        if (empty(page.children[k + 1]))
+            page.children.erase(page.children.begin() + ptrdiff_t(k + 1));
+        else {
+            need(empty(page.children[k]), "index key between two subtrees");
+            page.children.erase(page.children.begin() + ptrdiff_t(k));
+        }
+        page.keys.erase(page.keys.begin() + ptrdiff_t(k));
+    };
+    if (empty(p.children[i]) || empty(p.children[i + 1])) {
+        drop(p, i);
+        store_index_page(lp, std::move(p));
+        return;
+    }
+    // Between two subtrees: the left subtree's last key takes its place.
+    uint32_t at = p.children[i];
+    auto q = index_page(at);
+    for (size_t depth = 0; !empty(q.children.back()); depth++) {
+        need(depth < 64, "index too deep");
+        at = q.children.back();
+        q = index_page(at);
+    }
+    p.keys[i] = q.keys.back();
+    drop(q, q.keys.size() - 1);
+    store_index_page(at, std::move(q));
     store_index_page(lp, std::move(p));
 }
 

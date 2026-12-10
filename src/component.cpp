@@ -2266,14 +2266,26 @@ std::optional<MuiCachePolicy> mui_cache_policy(xmlNode *root, const CsiIdentity 
         const S localized = lang + "\\";
         // System32\<lang>\, or \Windows\<lang>\ for a Windows-directory
         // program (hh.exe.mui).
-        // A System32 subdirectory too (Com for comrepl.exe.mui).
+        // A System32 subdirectory too (Com for comrepl.exe.mui), or a Windows
+        // one (Speech\Common for sapisvr.exe.mui).
         const bool system = dir == "$(runtime.system32)\\" + localized || dir == "$(runtime.windows)\\" + localized ||
                             [&] {
-                                constexpr std::string_view root = "$(runtime.system32)\\";
-                                if (!dir.starts_with(root) || !dir.ends_with("\\" + localized))
-                                    return false;
-                                auto sub = dir.substr(root.size(), dir.size() - root.size() - localized.size() - 1);
-                                return service_name(sub);
+                                for (std::string_view root : {"$(runtime.system32)\\", "$(runtime.windows)\\"}) {
+                                    if (!dir.starts_with(root) || !dir.ends_with("\\" + localized))
+                                        continue;
+                                    auto sub = dir.substr(root.size(), dir.size() - root.size() - localized.size() - 1);
+                                    size_t pos = 0, depth = 0;
+                                    for (;;) {
+                                        auto sep = sub.find('\\', pos);
+                                        if (!service_name(sub.substr(pos, sep == S::npos ? sep : sep - pos)) ||
+                                            ++depth > 2)
+                                            return false;
+                                        if (sep == S::npos)
+                                            return true;
+                                        pos = sep + 1;
+                                    }
+                                }
+                                return false;
                             }();
         const bool driver = (id.arch == "arm64" || id.arch == "amd64") && name.ends_with(".sys.mui") &&
                             (dir == "$(runtime.system32)\\drivers\\" + localized ||
@@ -5373,7 +5385,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             continue;
         }
         if (is(f, asm3, "mvid") && only_attrs(f, {"value"}) && !xmlChildElementCount(f) &&
-            (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86") &&
+            (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86" || out.assembly.arch == "amd64") &&
             lower(out.assembly.scope) == "nonsxs" &&
             attr(f, "value") == "00112233445566778899aabbccddeeff" &&
             unique(root, asm3, "mvid") == f) {
@@ -5722,24 +5734,32 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         // directory (or one locale subdirectory of it). It needs no new
         // compilation when the registered predecessor compiled identical bytes;
         // registry_txn compares both signed digests before retaining it.
-        if (is(f, asm3, "mof") && (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86") &&
+        if (is(f, asm3, "mof") &&
+            (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86" || out.assembly.arch == "amd64" ||
+             out.assembly.arch == "wow64" ||
+             out.assembly.arch == "x86") && // a pure x86 build's MFL (ie-feedsbs ja-JP, WOW64 package)
             only_attrs(f, {"name", "uninstallmof"}) && !xmlChildElementCount(f)) {
             auto path = wbem_path(attr(f, "name"));
-            constexpr std::string_view wbem = "$(runtime.wbem)\\";
             auto slash = path.rfind('\\');
             S dir = path.substr(0, slash + 1), leaf = path.substr(slash + 1);
-            auto sub = path.starts_with(wbem) ? dir.substr(wbem.size()) : S("\\");
-            bool locale = sub.empty() || (sub.size() <= 86 && sub.ends_with('\\') &&
-                                          service_name(sub.substr(0, sub.size() - 1)));
+            // In WBEM, directly in System32 (psmodulediscoveryprovider.mof) or
+            // beside its provider (Defender: ProtectionManagement.mof), or in a
+            // language subdirectory of one (their MFLs: wbem\ja-JP\cimwin32.mfl,
+            // System32\ja-JP\restartmanager.mfl, Windows Defender\ja-JP).
+            bool placed = false;
+            for (std::string_view base :
+                 {"$(runtime.wbem)\\", "$(runtime.system32)\\", "$(runtime.programfiles)\\windows defender\\"})
+                if (dir.starts_with(base)) {
+                    auto sub = dir.substr(base.size());
+                    placed = sub.empty() || (sub.size() <= 86 && sub.ends_with('\\') &&
+                                             service_name(sub.substr(0, sub.size() - 1)));
+                    break;
+                }
             bool owned = false;
             for (auto n = xmlFirstElementChild(root); n; n = xmlNextElementSibling(n))
                 owned |= is(n, asm3, "file") && lower(attr(n, "name")) == leaf &&
                          wbem_path(attr(n, "destinationPath")) == dir;
-            // Or directly in System32 (psmodulediscoveryprovider.mof).
-            const bool system32 = dir == "$(runtime.system32)\\" ||
-                                  // or beside its provider (Defender: ProtectionManagement.mof)
-                                  dir == "$(runtime.programfiles)\\windows defender\\";
-            if ((path.starts_with(wbem) ? locale : system32) && service_name(leaf) &&
+            if (placed && service_name(leaf) &&
                 (leaf.ends_with(".mof") || leaf.ends_with(".mfl")) && owned &&
                 out.retained_mofs.size() < 64) {
                 out.retained_mofs.emplace_back(dir, leaf);
@@ -5858,7 +5878,8 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                     attr(ident, "publicKeyToken") == "31bf3856ad364e35" &&
                     attr(ident, "publicKeyToken") == out.assembly.token &&
                     (attr(ident, "processorArchitecture") == out.assembly.arch ||
-                     ((mui_category || inventory_category) && out.assembly.arch == "arm64.x86" &&
+                     ((mui_category || inventory_category) &&
+                      (out.assembly.arch == "arm64.x86" || out.assembly.arch == "wow64") &&
                       attr(ident, "processorArchitecture") == "x86"))) {
                     if (attr(ident, "name") == out.assembly.name)
                         out.self_category = true;
@@ -6541,8 +6562,13 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                 out.inherited_xml[tag] = alias_hash(f, out.assembly);
                 continue;
             }
+            // The CLR image version of a .NET Framework 4 assembly (NetFx4 satellites:
+            // imageVersion v4.0.30319): read by the loader, nothing installs it.
+            const bool clr_image_version = is(f, asm2, "runtime") && only_attrs(f, {"imageVersion"}) &&
+                                           !xmlChildElementCount(f) && !f->children &&
+                                           attr(f, "imageVersion") == "v4.0.30319";
             if (!is(f, asm3, "assemblyIdentity") && !is(f, asm3, "deployment") &&
-                !is(f, asm3, "localization") && !is(f, asm3, "trustInfo"))
+                !is(f, asm3, "localization") && !is(f, asm3, "trustInfo") && !clr_image_version)
                 out.other_actions.insert(tag);
             continue;
         }
@@ -6556,6 +6582,8 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         const bool system_data = attr(f, "writeableType") == "systemData" &&
                                  !xmlHasProp(f, BAD_CAST "compress") &&
                                  (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86" ||
+                                  out.assembly.arch == "amd64" || // a ja-JP Perflib 0411 template
+                                  out.assembly.arch == "wow64" || // PowerShell PSGet resources (ja-JP)
                                   out.assembly.arch == "x86" || // vulkan-loader 7705 (WOW64 package)
                                   out.assembly.arch == "msil") &&
                                  !attr(f, "destinationPath").empty() && plain_leaf(attr(f, "name")) &&
@@ -6575,6 +6603,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         bool gac_msil = false; // a native component's msil module (GAC_MSIL)
         bool gac_amd64 = false; // a native component's x64 module (GAC_64)
         S legacy_gac_version;  // managedversion of a CLR 2 GAC installation
+        S linked_gac;          // a fileCopy="false" satellite's GAC_MSIL link (lowercase)
         if (xmlHasProp(f, BAD_CAST "attributes")) {
             const S flags = attr(f, "attributes");
             size_t pos = 0;
@@ -6617,8 +6646,15 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                 auto rest = dest.starts_with(inf) ? dest.substr(inf.size()) : S();
                 auto slash = rest.find('\\');
                 auto lcid = slash == S::npos ? S() : rest.substr(slash + 1);
+                // The counter set's directory: a service name, or a .NET one
+                // (".NET Data Provider for SqlServer", "SMSvcHost 4.0.0.0").
+                auto counter_dir = [](const S &d) {
+                    return !d.empty() && d.size() <= 128 && d != "." && d != ".." && !d.ends_with(' ') &&
+                           !d.ends_with('.') && !d.starts_with(' ') &&
+                           d.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789 ._-") == S::npos;
+                };
                 if (service_name(leaf) && leaf.ends_with(".ini") && slash != S::npos &&
-                    service_name(rest.substr(0, slash)) && lcid.size() == 5 && lcid.back() == '\\' &&
+                    counter_dir(rest.substr(0, slash)) && lcid.size() == 5 && lcid.back() == '\\' &&
                     lcid.find_first_not_of("0123456789abcdef") == 4 && lcid.substr(0, 4) != "0000") {
                     out.retained_counter_inis.emplace_back(dest, leaf);
                     continue;
@@ -6829,6 +6865,28 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             if (is(child, asm3, "ngen") && only_attrs(child, {"managedversion", "parameter"}) &&
                 !xmlChildElementCount(child) && gac_arch)
                 continue;
+            // A .NET Framework 4 satellite (NetFx4 ja-JP: System.Workflow.ComponentModel
+            // .resources): fileCopy="false", its GAC_MSIL copy one of its own links,
+            // checked below once the links are read.
+            if (is(child, asm3, "gac") &&
+                (out.assembly.arch == "amd64" || out.assembly.arch == "wow64" || out.assembly.arch == "x86") &&
+                only_attrs(child, {"clrarch", "clrversion", "fileCopy", "managedculture", "managedversion"}) &&
+                !xmlChildElementCount(child) && attr(child, "clrarch") == "msil" &&
+                attr(child, "clrversion") == "4.0" && attr(child, "fileCopy") == "false" &&
+                lower(out.assembly.language) != "neutral" && !attr(child, "managedculture").empty() &&
+                linked_gac.empty() && gac_version.empty() && legacy_gac_version.empty()) {
+                const auto culture = attr(child, "managedculture"), version = attr(child, "managedversion");
+                need(culture.size() <= 32 &&
+                         culture.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-") ==
+                             S::npos &&
+                         !version.empty() && version.size() <= 32 &&
+                         version.find_first_not_of("0123456789.") == S::npos,
+                     "invalid linked GAC satellite");
+                linked_gac = lower("$(runtime.windows)\\Microsoft.NET\\assembly\\GAC_MSIL\\" + out.assembly.name +
+                                   "\\v4.0_" + version + "_" + culture + "_" + out.assembly.token + "\\" +
+                                   attr(f, "name"));
+                continue;
+            }
             if (is(child, asm3, "infFile") && !xmlChildElementCount(child) && only_attrs(child, {}) &&
                 out.assembly.type == "dualModeDriver") {
                 need(!file.inf_file, "duplicate driver INF marker");
@@ -6853,6 +6911,10 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             start = slash + 1;
         }
         file.destination = attr(f, "destinationPath");
+        if (!linked_gac.empty() &&
+            (file.destination.empty() || file.name.find('\\') != S::npos ||
+             std::ranges::none_of(file.links, [&](const S &l) { return lower(l) == linked_gac; })))
+            out.other_actions.insert("gac (" + file.name + ")");
         if (!legacy_gac_version.empty()) {
             auto stem = file.name.substr(0, file.name.rfind('.'));
             need(lower(file.name).ends_with(".dll") && service_name(stem) && file.name.find('\\') == S::npos,
@@ -7001,8 +7063,17 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             return e.first.ends_with(ext) && lower(e.second.destination) == "$(runtime.system32)\\";
         });
     };
+    // A language's resources (fdPHost.Resources ja-JP): only MUI files, no
+    // module for the placeholder MVID to name, so its installer has no work.
+    if (out.inherited_xml.contains("mvid") && lower(out.assembly.language) != "neutral" && !out.files.empty() &&
+        std::ranges::all_of(out.files, [&](const auto &e) {
+            return e.first.ends_with(".mui") &&
+                   lower(e.second.destination).ends_with("\\" + lower(out.assembly.language) + "\\");
+        }))
+        out.inherited_xml.erase("mvid");
     if (out.inherited_xml.contains("mvid") &&
-        system32_modules(".dll") != 1 && !(system32_modules(".dll") == 0 && system32_modules(".exe") == 1)) {
+        (out.assembly.arch == "amd64" ||
+         (system32_modules(".dll") != 1 && !(system32_modules(".dll") == 0 && system32_modules(".exe") == 1)))) {
         out.inherited_xml.erase("mvid");
         out.other_actions.insert("mvid");
     }

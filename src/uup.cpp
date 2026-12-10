@@ -1476,7 +1476,15 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
         // those declarations as they are, as offline DISM does (com-dtc-runtime
         // 7920: sysprep providers, <msdtc/>, HKCR keys unchanged in the reference).
         S retained_why;
-        if (may_install && (!c.other_actions.empty() || c.specialize_policy) &&
+        // A component a newer installed version keeps superseded (a language
+        // pack's BootManager-EFI.Resources ja-JP 1 under the image's 7920), or
+        // one installed already (BootMemoryDiagnostic.Resources ja-JP 1), runs
+        // none of its installers.
+        const bool kept_superseded =
+            may_install && source.superseded_components && registry.newer_winner_installed(c.assembly, true);
+        if (kept_superseded && (!c.other_actions.empty() || c.specialize_policy))
+            registry.keep_installed_actions(c.identity);
+        if (may_install && !kept_superseded && (!c.other_actions.empty() || c.specialize_policy) &&
             !registry.unchanged_declarations(c, dict, &retained_why)) {
             S missing;
             for (const auto &kind : c.other_actions)
@@ -1514,7 +1522,18 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
             superseded.insert(c.identity);
         if (winning)
             for (auto &[dir, descriptor] : c.directories) {
-                auto dest = trial.destination(dir, c.assembly.arch);
+                // Setup media's \sources (SKU-Foundation-Extra-Security.Resources:
+                // sources\en-US, sources\etwproviders\en-US): the installed image
+                // registers the component but has no \sources (the x64 base, and
+                // the ja-JP DISM reference built on it).
+                if (lowercase(dir).starts_with("$(runtime.bootdrive)\\sources\\"))
+                    continue;
+                S dest;
+                try {
+                    dest = trial.destination(dir, c.assembly.arch);
+                } catch (const std::runtime_error &e) {
+                    throw std::runtime_error(S(e.what()) + " [" + c.identity + " directory]");
+                }
                 // A partial descriptor (a DACL only, no owner) only amends an
                 // existing directory; offline CSI does not create it. The
                 // Microsoft-serviced 1742 image has no \PerfLogs\Admin although
@@ -1737,10 +1756,14 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
             }
             // An x86 driver staged for x86 clients lives only in the DriverStore
             // (ntprint.inf_x86_...\\I386) and WinSxS, never in a live directory.
-            auto dest = file.destination.empty() || !active.contains(c.identity) ||
-                                (c.assembly.arch == "x86" && !c.driver_inf.empty())
-                            ? S{}
-                            : trial.destination(file.destination, c.assembly.arch);
+            S dest;
+            try {
+                if (!file.destination.empty() && active.contains(c.identity) &&
+                    !(c.assembly.arch == "x86" && !c.driver_inf.empty()))
+                    dest = trial.destination(file.destination, c.assembly.arch);
+            } catch (const std::runtime_error &e) {
+                throw std::runtime_error(S(e.what()) + " [" + c.identity + "/" + file.name + "]");
+            }
             const bool nested = name.find('/') != S::npos;
             // An INF-staged driver keeps its flat files in its repository, as a
             // declared driver's destination would; nested ones are aliased below.
@@ -1770,7 +1793,13 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
             // the store copy and a separate working copy.
             const bool fresh_template = file.mutable_system_data && !staged_template && file.links.empty() &&
                                         c.driver_inf.empty() && registry.new_mutable_template(c, file, dict);
-            if (file.mutable_system_data && !staged_template && !fresh_template) {
+            // A language pack's en-US copy of a template the store already
+            // registers (PerformanceCounterInfrastructureExecutable.Resources:
+            // INF\PERFLIB\0409\perfc.dat; PackageManagement's resources DLLs)
+            // is kept like any stored file.
+            const bool stored_template = file.mutable_system_data && source.superseded_components &&
+                                         !fresh_template && registry.stored_component(c);
+            if (file.mutable_system_data && !staged_template && !fresh_template && !stored_template) {
                 // Unchanged (kind 3), or a changed template with its PSFX
                 // recovery delta (kind 1/2): only the store copy changes.
                 // A lodctr template (INF\PERFLIB\0000\perfc.dat) changes only in the
@@ -1801,17 +1830,26 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                     const auto target = trial.destination(file.links.front(), c.assembly.arch);
                     parent = target.substr(0, target.rfind('/'));
                 }
+                // A new template's working copy in a directory the image lacks
+                // (INF\PERFLIB\0411 of a language pack): CSI creates it, its
+                // security inherited from its parent.
+                if (fresh_template && !parent.empty() && !trial.has_directory(parent))
+                    trial.directory(parent, {}, false, false, 0);
                 if (def->second != "(inherit)") {
                     sd = file_security_descriptor(def->second);
                     if (!parent.empty() && !(sd[3] & 0x10)) // unprotected DACL (SE_DACL_PROTECTED clear)
                         sd = inherited_file_security_descriptor(def->second, trial.directory_security(parent));
                 }
             }
-            if ((!active.contains(c.identity) || source.superseded_components) && !file.mutable_system_data &&
+            if ((!active.contains(c.identity) || source.superseded_components) &&
+                (!file.mutable_system_data || stored_template) &&
                 !nested && c.driver_inf.empty() &&
                 registry.keep_stored_file(c, name, active.contains(c.identity))) {
                 // Staged again; the store keeps its copy (the payload was
                 // verified above against the signed manifest's digest).
+            } else if (stored_template) {
+                throw std::runtime_error("stored mutable template differs from the store: " + c.identity + "/" +
+                                         file.name);
             } else if (staged_template) {
                 trial.versioned_file(c.identity, file.name, data, sd);
             } else if (file.mutable_system_data) {
@@ -5267,6 +5305,10 @@ static J install_language_pack(std::unique_ptr<PackageCabinet> contents, const S
     } detach_hives{disk};
     std::map<S, S> prior;
     J backups(Json::arrayValue);
+    struct DeferMofs {
+        DeferMofs() { RegistryTransaction::defer_new_mofs(true); }
+        ~DeferMofs() { RegistryTransaction::defer_new_mofs(false); }
+    } defer_mofs;
     for (const auto &name : execution.order) {
         auto r = execute_selected(source, name, execution.packages.at(name), disk, prior,
                                   [](const char *, uint64_t, uint64_t) {}, arch);
@@ -5289,6 +5331,7 @@ static J install_language_pack(std::unique_ptr<PackageCabinet> contents, const S
     J out;
     {
         RegistryTransaction reg(disk);
+        reg.compile_deferred_mofs();
         reg.register_installed_container(name, self, children, 3, true, true);
         out["registry"] = reg.commit();
     }

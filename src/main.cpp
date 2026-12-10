@@ -86,6 +86,12 @@ extern "C" uint64_t wt_start(int i) {
 extern "C" uint32_t wt_sector_size() {
     return target->sector;
 }
+// A failed NTFS file replacement, with the device layer's own reason when it
+// threw (the trial overlay's budget surfaces only as EIO otherwise).
+[[noreturn]] static void replace_failed(const std::string &what) {
+    const int code = errno;
+    throw std::system_error(code, std::generic_category(), what + (failure.empty() ? "" : " (" + failure + ")"));
+}
 template <class F> static int adapter(F f) noexcept {
     try {
         f();
@@ -915,8 +921,10 @@ class ChangedSectors final : public Disk {
         auto data = static_cast<const uint8_t *>(p);
         while (n) {
             auto i = pos / page, off = pos % page, run = std::min(n, page - off);
-            if (dirty.size() >= 65536 && !dirty.contains(i))
-                throw std::runtime_error("file projection exceeds 256 MiB trial budget");
+            // A language pack (ja-JP: 241 MB of files, its MFLs' WMI repository
+            // and every hive rewritten) changes more than 256 MiB.
+            if (dirty.size() >= 262144 && !dirty.contains(i))
+                throw std::runtime_error("file projection exceeds 1 GiB trial budget");
             auto [it, created] = dirty.try_emplace(i);
             if (created) {
                 // A block device need not end on a 4 KiB boundary.
@@ -1693,6 +1701,8 @@ void ServicingDisk::check_mutable_template(const std::string &component, const s
                                           const std::string &working_dir, const std::string &working_name) const {
     if (!template_leaf(component) || component.find(' ') != component.npos ||
         !(component.starts_with("arm64_") || component.starts_with("arm64.x86_") || component.starts_with("msil_") ||
+          component.starts_with("amd64_") || // a language pack's Perflib counter templates
+          component.starts_with("wow64_") || // and its WOW64 PowerShell resources
           component.starts_with("x86_")) || // a pure x86 template (vulkan-1.dll in SysWOW64)
         !template_leaf(file) || (!working_name.empty() && !template_leaf(working_name)) ||
         sd.empty() || !working_dir.starts_with("/") || working_dir.find_first_of(":\\") != working_dir.npos)
@@ -1910,9 +1920,13 @@ void ServicingDisk::poison_live_hives() {
 }
 std::vector<uint8_t> ServicingDisk::read(const std::string &path, size_t limit) const {
     // \Windows, or another CSI destination root (Program Files\Windows Defender).
+    // The roots are loaded again after a committed SOFTWARE hive (a language
+    // pack's deferred MFLs, read after its last package).
+    if (!path.starts_with("/Windows/") && !impl->paths)
+        (void)destination("$(runtime.windows)", "amd64");
     if ((!path.starts_with("/Windows/") && (!impl->paths || !impl->paths->permits(path))) ||
         path.find_first_of(":\\") != path.npos || limit > (256U << 20))
-        throw std::runtime_error("invalid offline Windows read");
+        throw std::runtime_error("invalid offline Windows read: " + path);
     for (auto &p : fs::path(path))
         if (p == "." || p == "..")
             throw std::runtime_error("invalid offline Windows path");
@@ -2018,8 +2032,9 @@ void ServicingDisk::replace_hive(const std::string &name, std::span<const uint8_
     if (replayed != impl->replayed.end() && std::ranges::equal(replayed->second.second, before))
         stored = replayed->second.first;
     TargetScope scope(impl->layout, false);
+    failure.clear();
     if (wt_replace_hive(name.c_str(), stored.data(), stored.size(), after.data(), after.size()))
-        throw std::system_error(errno, std::generic_category(), "replace offline " + name + " hive");
+        replace_failed("replace offline " + name + " hive");
     if (replayed != impl->replayed.end())
         impl->replayed.erase(replayed);
     if (!std::ranges::equal(hive(name), after))
@@ -2045,8 +2060,9 @@ void ServicingDisk::flush_hives() {
         }
         {
             TargetScope scope(impl->layout, false);
+            failure.clear();
             if (wt_replace_hive(name.c_str(), stored->data(), stored->size(), current->data(), current->size()))
-                throw std::system_error(errno, std::generic_category(), "replace offline " + name + " hive");
+                replace_failed("replace offline " + name + " hive");
         }
         impl->replayed.erase(ascii_lower("/Windows/System32/config/" + name));
         TargetScope scope(impl->layout, true);
@@ -2060,8 +2076,10 @@ void ServicingDisk::replace_wmi_file(const std::string &leaf, std::span<const ui
                                      std::span<const uint8_t> after) {
     {
         TargetScope scope(impl->layout, false);
+        failure.clear();
         if (wt_replace_wmi(leaf.c_str(), before.data(), before.size(), after.data(), after.size()))
-            throw std::system_error(errno, std::generic_category(), "replace WMI repository file " + leaf);
+            replace_failed("replace WMI repository file " + leaf + " (" + std::to_string(before.size()) + " -> " +
+                           std::to_string(after.size()) + " bytes)");
     }
     if (!std::ranges::equal(read("/Windows/System32/wbem/Repository/" + leaf, 256U << 20), after))
         throw std::runtime_error("WMI repository readback mismatch: " + leaf);

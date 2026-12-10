@@ -1,6 +1,7 @@
 #include "mof_compiler.hpp"
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -19,6 +20,23 @@ bool is_alpha(char16_t c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= '
 bool is_digit(char16_t c) { return c >= '0' && c <= '9'; }
 bool is_hex(char16_t c) { return is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
 int hex_value(char16_t c) { return is_digit(c) ? c - '0' : (c | 0x20) - 'a' + 10; }
+
+// UTF-16LE with a BOM, or UTF-8.
+U16 decode_mof_text(View bytes) {
+    need(bytes.size() <= 64U << 20, "MOF source too large");
+    U16 text;
+    if (bytes.size() >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe) {
+        need(bytes.size() % 2 == 0, "odd UTF-16 MOF source");
+        for (size_t p = 2; p < bytes.size(); p += 2)
+            text += char16_t(bytes[p] | bytes[p + 1] << 8);
+    } else {
+        std::string s(bytes.begin(), bytes.end());
+        if (s.starts_with("\xef\xbb\xbf"))
+            s.erase(0, 3);
+        text = widen(s);
+    }
+    return text;
+}
 
 // -- tokens -------------------------------------------------------------------------------------
 struct Token {
@@ -83,6 +101,10 @@ std::vector<Token> tokenize(const U16 &t) {
             size_t d = p;
             while (p < t.size() && is_alpha(t[p]))
                 p++;
+            if (folded(t.substr(d, p - d)) == u"include") { // #include ("file"), resolved by the parser
+                out.push_back({Token::pragma, u"include"});
+                continue;
+            }
             need(folded(t.substr(d, p - d)) == u"pragma", "unknown directive");
             while (p < t.size() && is_space(t[p]))
                 p++;
@@ -346,8 +368,12 @@ class Parser {
         return f;
     }
 
+    MofIncluder includer;
+    size_t included = 0;
+    uint32_t classflags = 0;
+
   public:
-    explicit Parser(const U16 &text) : t(tokenize(text)) {}
+    Parser(const U16 &text, MofIncluder inc) : t(tokenize(text)), includer(std::move(inc)) {}
     MofSource parse() {
         MofSource out;
         while (i < t.size()) {
@@ -363,6 +389,16 @@ class Parser {
                         take();
                     }
                     take(u")");
+                }
+                if (word == u"include") {
+                    // The named file's text continues this one, in its namespace
+                    // (subscrpt.mfl includes wbemcons.mfl, smtpcons.mfl, scrcons.mfl).
+                    need(arg.kind == Value::text && !arg.s.empty() && rest.empty(), "unsupported include");
+                    need(bool(includer), "MOF include without a source directory: " + narrow(arg.s));
+                    need(++included <= 16, "too many MOF includes");
+                    auto more = tokenize(decode_mof_text(includer(arg.s)));
+                    t.insert(t.begin() + ptrdiff_t(i), more.begin(), more.end());
+                    continue;
                 }
                 if (word == u"namespace") {
                     need(arg.kind == Value::text, "namespace pragma needs a string");
@@ -396,9 +432,19 @@ class Parser {
                              std::find(rest.begin(), rest.end(), U16(u"nofail")) != rest.end(),
                          "unsupported DeleteClass pragma");
                     out.deleted_classes.emplace_back(current_ns(), arg.s);
+                } else if (word == u"classflags") {
+                    // WBEM_FLAG_UPDATE_SAFE_MODE (32), _FORCE_MODE (64), or their names.
+                    if (arg.kind == Value::integer && arg.i >= 0 && arg.i <= 0xffff)
+                        classflags = uint32_t(arg.i);
+                    else if (arg.kind == Value::text && same_name(arg.s, u"forceupdate"))
+                        classflags = 0x40;
+                    else if (arg.kind == Value::text && same_name(arg.s, u"safeupdate"))
+                        classflags = 0x20;
+                    else
+                        need(false, "unsupported classflags pragma");
+                    need(!(classflags & ~0x60U), "unsupported classflags " + std::to_string(classflags));
                 } else
-                    need(word == u"classflags" || word == u"autorecover" || word == u"locale",
-                         "unsupported pragma " + narrow(word));
+                    need(word == u"autorecover" || word == u"locale", "unsupported pragma " + narrow(word));
                 continue;
             }
             auto quals = qualifiers();
@@ -407,6 +453,7 @@ class Parser {
                 MofClass c;
                 c.name = identifier();
                 c.name_space = current_ns();
+                c.flags = classflags;
                 c.qualifiers = std::move(quals);
                 if (at(u":")) {
                     take(u":");
@@ -551,7 +598,7 @@ U16 cimtype(const MofFeature &f) {
         for (const auto &q : f.qualifiers)
             if (folded(q.name) == u"embeddedinstance" && q.value.kind == Value::text)
                 return u"object:" + q.value.s;
-        return u"object";
+        return f.type; // as spelled too (Msft_WmiProvider_PutInstanceAsyncEvent_Post: "Object")
     }
     if (cim_types.contains(t))
         return f.type; // mofcomp keeps the type keyword as spelled ("String", "STRING")
@@ -616,9 +663,12 @@ Value convert(const Value &v, uint32_t type) {
     need(v.kind == Value::integer, "integer default expected");
     return v;
 }
+// Present and not set false (CIM_EnabledLogicalElement.RequestStateChange,
+// root\Hardware: "[IN(false), OUT] Job" is an output parameter only).
 bool has_qualifier(const MofFeature &f, std::u16string_view name) {
-    return std::any_of(f.qualifiers.begin(), f.qualifiers.end(),
-                       [&](const auto &q) { return folded(q.name) == U16(name); });
+    return std::any_of(f.qualifiers.begin(), f.qualifiers.end(), [&](const auto &q) {
+        return folded(q.name) == U16(name) && !(q.value.kind == Value::boolean && !q.value.b);
+    });
 }
 void sort_by_name(std::vector<Property> &v) {
     std::stable_sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return folded(a.name) < folded(b.name); });
@@ -704,6 +754,12 @@ class Compiler {
         return *d.state;
     }
     void put(Def d) { cache[folded(d.name)] = std::move(d); }
+    // A class deleted from the repository.
+    void forget(const U16 &name) {
+        cache.erase(folded(name));
+        preloaded.erase(folded(name));
+        old_slots.erase(folded(name));
+    }
     // Direct subclasses, by name (repository CR_<parent>/C_<child> keys).
     std::vector<U16> subclasses(const U16 &name) {
         std::vector<U16> out;
@@ -768,14 +824,29 @@ class Compiler {
         };
         const auto [old_index, old_offset] = extent(old_parent->second);
         const auto [new_index, new_offset] = extent(slots(d.superclass));
-        need(new_index >= old_index && new_offset >= old_offset, "parent layout shrinks under " + narrow(name));
         auto parents = chain(d.superclass);
         std::vector<Qualifier> propagated;
         for (auto it = parents.rbegin(); it != parents.rend(); ++it)
             for (const auto &q : (*it)->qualifiers)
                 if (q.flavor & flavor_to_subclass)
                     upsert(propagated, q);
-        d.qualifiers = local_qualifiers(d.qualifiers, propagated, true);
+        d.qualifiers = local_qualifiers(d.qualifiers, propagated, true, true);
+        // Property qualifiers likewise: CIMTYPE, overrides, then the rest by name
+        // (Win32_CacheMemory.CacheSpeed, root\cimv2\ms_411: Description before Units).
+        for (auto &p : d.properties) {
+            std::vector<Qualifier> chained, head, others;
+            for (auto it = parents.rbegin(); it != parents.rend(); ++it)
+                for (const auto &x : (*it)->properties)
+                    if (same_name(x.name, p.name))
+                        for (const auto &q : x.qualifiers)
+                            if ((q.flavor & flavor_to_subclass) && q.name != u"CIMTYPE")
+                                upsert(chained, q);
+            for (auto &q : p.qualifiers)
+                (q.name == u"CIMTYPE" ? head : others).push_back(std::move(q));
+            auto rest = local_qualifiers(others, chained, true, true);
+            head.insert(head.end(), rest.begin(), rest.end());
+            p.qualifiers = std::move(head);
+        }
         DefaultState st;
         for (const auto &[i, sv] : state(d.superclass))
             st[i] = {uint8_t(sv.first | 2), sv.second};
@@ -788,6 +859,7 @@ class Compiler {
             return nullptr;
         };
         std::vector<Property *> own;
+        std::set<uint16_t> orphaned; // old indexes of overrides whose base is gone
         for (auto &p : d.properties) {
             // An overridden property, or one the parent now declares too
             // (Win32_ClassicCOMClass.Name once CIM_ManagedSystemElement has Name),
@@ -802,8 +874,18 @@ class Compiler {
                 p.level = base->level;
                 continue;
             }
-            need(!(p.type & override_flag), "overridden property has no parent: " + narrow(p.name));
-            need(p.index >= old_index && p.offset >= old_offset, "own slot inside the parent layout: " + narrow(p.name));
+            if (p.type & override_flag) {
+                // The parent no longer declares it (a force-mode amendment emptied
+                // CIM_ManagedSystemElement): the subclass declares it itself now
+                // (Win32_CodecFile.Description, root\cimv2\ms_411).
+                need(p.index < old_index, "overridden property outside the parent layout: " + narrow(p.name));
+                orphaned.insert(p.index);
+                p.type &= ~override_flag;
+                p.level = uint32_t(parents.size());
+            } else {
+                need(p.index >= old_index && p.offset >= old_offset,
+                     "own slot inside the parent layout: " + narrow(p.name));
+            }
             own.push_back(&p);
         }
         // WMI lays the own slots out again in name order after the parent's.
@@ -818,6 +900,10 @@ class Compiler {
         }
         for (const auto &[i, sv] : *d.state) {
             if (auto m = moved.find(i); m != moved.end()) {
+                if (orphaned.contains(i)) {
+                    st[m->second] = {uint8_t(sv.first & ~2), sv.second};
+                    continue;
+                }
                 // An overridden inherited default keeps the subclass's own value.
                 if (!(sv.first & 2) || i >= old_index)
                     st[m->second] = sv;
@@ -831,16 +917,29 @@ class Compiler {
         return d;
     }
 
+    // A local qualifier overriding a propagated one takes the parent's spelling of
+    // the name and its place (Win32_SecuritySetting, root\cimv2\ms_411: "description"
+    // in the MOF, Description as CIM_Setting has it). `sorted`: the rest by name,
+    // as WMI leaves a subclass it rebuilds on a changed parent.
     static std::vector<Qualifier> local_qualifiers(const std::vector<Qualifier> &local,
-                                                   const std::vector<Qualifier> &propagated, bool update) {
+                                                   const std::vector<Qualifier> &propagated, bool update,
+                                                   bool sorted = false) {
         std::vector<Qualifier> first, rest;
         for (const auto &q : local) {
             auto p = std::find_if(propagated.begin(), propagated.end(),
                                   [&](const auto &x) { return same_name(x.name, q.name); });
             if (p != propagated.end() && (p->flavor & flavor_disable_override))
                 continue; // the parent fixes it
-            (p != propagated.end() ? first : rest).push_back(q);
+            if (p != propagated.end()) {
+                first.push_back(q);
+                first.back().name = p->name;
+            } else {
+                rest.push_back(q);
+            }
         }
+        if (sorted)
+            std::stable_sort(rest.begin(), rest.end(),
+                             [](const auto &a, const auto &b) { return folded(a.name) < folded(b.name); });
         auto rank = [&](const Qualifier &q) {
             return std::find_if(propagated.begin(), propagated.end(),
                                 [&](const auto &x) { return same_name(x.name, q.name); }) -
@@ -871,8 +970,17 @@ class Compiler {
                 e.index = uint16_t(entries.size());
                 e.offset = off;
                 e.qualifiers.push_back({u"CIMTYPE", 3, 8, Value{Value::text, false, 0, 0, cimtype(p), {}, 0}});
-                for (const auto &q : p.qualifiers)
+                // An [in,out] parameter carries only its side's direction in each
+                // signature (MSFT_StorageTier.Resize Size, Storage MS_411).
+                // The direction itself is stored without flavor (Win32_UserAccount.Rename,
+                // root\cimv2\ms_411: "In : ToSubclass" in the MOF, In:0 stored).
+                for (const auto &q : p.qualifiers) {
+                    if (folded(q.name) == (side ? u"in" : u"out"))
+                        continue;
                     e.qualifiers.push_back(qualifier(q));
+                    if (folded(q.name) == u"in" || folded(q.name) == u"out")
+                        e.qualifiers.back().flavor = 0;
+                }
                 Value id{Value::integer};
                 id.i = int64_t(pos);
                 e.qualifiers.push_back({u"ID", 0x11, 3, id});
@@ -888,7 +996,8 @@ class Compiler {
                 r.offset = off;
                 // An unknown return type is an embedded object, as for properties
                 // (tscfgwmi.mof: "unint32 SetProgramList").
-                const U16 rtype = it == cim_types.end() ? u"object:" + m.type : folded(m.type);
+                // The return type keeps its spelling (MSFT_SomFilter, Root\Policy: "Uint32").
+                const U16 rtype = it == cim_types.end() ? u"object:" + m.type : m.type;
                 r.qualifiers.push_back({u"CIMTYPE", 3, 8, Value{Value::text, false, 0, 0, rtype, {}, 0}});
                 r.qualifiers.push_back({u"out", 0, 11, Value{Value::boolean, true}});
                 entries.push_back(std::move(r));
@@ -901,9 +1010,12 @@ class Compiler {
     }
 
     Def compile(const MofClass &cls, bool update) {
-        bool amendment = update && std::any_of(cls.qualifiers.begin(), cls.qualifiers.end(), [](const auto &q) {
-                             return folded(q.name) == u"amendment";
-                         });
+        // Force mode (classflags 64) puts the declaration as it stands: an empty
+        // amendment empties the stored class (CIM_LogicalElement, root\cimv2\ms_411:
+        // ntevt.mfl after cimwin32.mfl leaves only AMENDMENT and LOCALE).
+        bool amendment = update && !(cls.flags & 0x40) &&
+                         std::any_of(cls.qualifiers.begin(), cls.qualifiers.end(),
+                                     [](const auto &q) { return folded(q.name) == u"amendment"; });
         std::optional<Def> old;
         if (amendment) {
             state(cls.name);
@@ -931,7 +1043,29 @@ class Compiler {
                         quals.push_back(q);
                 merged.qualifiers = std::move(quals);
             }
+            // An amendment declaring every stored property and more, where the
+            // stored slots cannot stay (MSFT_Disk, Storage MS_411: iscsiwmiv2.mfl,
+            // then storagewmi.mfl with AdapterSerialNumber): mofcomp lays the
+            // class out afresh; stored-only qualifiers still follow.
+            const bool covers = std::all_of(old->properties.begin(), old->properties.end(), [&](const auto &x) {
+                return std::any_of(out.properties.begin(), out.properties.end(),
+                                   [&](const auto &p) { return same_name(x.name, p.name); });
+            });
+            if (!extends && covers) {
+                auto props = out.properties;
+                for (auto &p : props)
+                    for (const auto &x : old->properties)
+                        if (same_name(x.name, p.name))
+                            for (const auto &q : x.qualifiers)
+                                if (std::none_of(p.qualifiers.begin(), p.qualifiers.end(),
+                                                 [&](const auto &y) { return same_name(y.name, q.name); }))
+                                    p.qualifiers.push_back(q);
+                merged.properties = std::move(props);
+                merged.state = out.state;
+            }
             for (const auto &p : out.properties) {
+                if (!extends && covers)
+                    break;
                 auto it = std::find_if(merged.properties.begin(), merged.properties.end(),
                                        [&](const auto &x) { return same_name(x.name, p.name); });
                 if (it == merged.properties.end()) {
@@ -939,8 +1073,15 @@ class Compiler {
                     // DisplayLocalAddress, which the neutral class gains too): mofcomp's
                     // update adds it. Only when the new compilation keeps every stored
                     // slot where it was; a class with subclasses is refused at commit.
-                    need(extends,
-                         "amendment adds a property: " + narrow(p.name) + " to " + narrow(cls.name));
+                    if (!extends) {
+                        S lost;
+                        for (const auto &x : old->properties)
+                            if (std::none_of(out.properties.begin(), out.properties.end(),
+                                             [&](const auto &y) { return same_name(x.name, y.name); }))
+                                lost += " " + narrow(x.name);
+                        need(false, "amendment adds a property: " + narrow(p.name) + " to " + narrow(cls.name) +
+                                        (lost.empty() ? S() : "; it lacks stored" + lost));
+                    }
                     merged.properties.push_back(p);
                     if (merged.state && out.state)
                         if (auto s = out.state->find(p.index); s != out.state->end())
@@ -1016,7 +1157,9 @@ class Compiler {
             local.push_back(qualifier(q));
         Def out;
         out.name = cls.name;
-        out.superclass = cls.superclass;
+        // The superclass is recorded as the parent names itself (MSFC_TargetEvent,
+        // Root\WMI\ms_411: "WmiEvent" in the MOF, WMIEvent stored).
+        out.superclass = parents.empty() ? cls.superclass : parents.front()->name;
         out.qualifiers = local_qualifiers(local, propagated, update);
 
         std::map<U16, Property> inherited;
@@ -1109,8 +1252,33 @@ class Compiler {
         out.state = std::move(st);
         sort_by_name(out.properties);
         for (const auto &f : cls.features)
-            if (f.method)
-                out.methods.push_back(method(f, depth));
+            if (f.method) {
+                auto m = method(f, depth);
+                // A method a parent declares keeps its origin, flagged inherited
+                // (Win32_LogicalFileSecuritySetting.GetSecurityDescriptor,
+                // root\cimv2\ms_411: origin 1, Win32_SecuritySetting's).
+                for (const auto *p : parents) {
+                    auto b = std::find_if(p->methods.begin(), p->methods.end(),
+                                          [&](const auto &x) { return same_name(x.name, m.name); });
+                    if (b != p->methods.end()) {
+                        m.origin = b->origin;
+                        m.flags = 0x20;
+                        // Parameter qualifiers take the parent's spelling too
+                        // (Win32_LogicalFileSecuritySetting: "out", stored OUT).
+                        for (auto [mine, theirs] : {std::pair{&m.in, &b->in}, std::pair{&m.out, &b->out}})
+                            if (*mine && *theirs)
+                                for (auto &e : **mine)
+                                    for (const auto &x : **theirs)
+                                        if (same_name(x.name, e.name))
+                                            for (auto &q : e.qualifiers)
+                                                for (const auto &y : x.qualifiers)
+                                                    if (same_name(y.name, q.name))
+                                                        q.name = y.name;
+                        break;
+                    }
+                }
+                out.methods.push_back(std::move(m));
+            }
         put(out); // later classes of this compilation see it (an overlay)
         return out;
     }
@@ -1268,20 +1436,8 @@ std::string parent_hash(const U16 &parent) {
 }
 } // namespace
 
-MofSource parse_mof(View bytes) {
-    need(bytes.size() <= 64U << 20, "MOF source too large");
-    U16 text;
-    if (bytes.size() >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe) {
-        need(bytes.size() % 2 == 0, "odd UTF-16 MOF source");
-        for (size_t p = 2; p < bytes.size(); p += 2)
-            text += char16_t(bytes[p] | bytes[p + 1] << 8);
-    } else {
-        std::string s(bytes.begin(), bytes.end());
-        if (s.starts_with("\xef\xbb\xbf"))
-            s.erase(0, 3);
-        text = widen(s);
-    }
-    return Parser(text).parse();
+MofSource parse_mof(View bytes, MofIncluder include) {
+    return Parser(decode_mof_text(bytes), std::move(include)).parse();
 }
 
 MofCompileReport compile_mof_classes(Repository &repo, const std::vector<const MofSource *> &sources,
@@ -1294,21 +1450,58 @@ MofCompileReport compile_mof_classes(Repository &repo, const std::vector<const M
     // localized TerminalServices class) is replaced by a fresh compilation.
     std::set<std::pair<U16, U16>> redefined;
     std::set<std::string> redefined_hashes; // per namespace hash: "NS/C"
-    for (const auto *src : sources)
-        for (const auto &[ns, name] : src->deleted_classes) {
-            bool again = false;
-            for (const auto *other : sources)
-                for (const auto &cls : other->classes)
-                    again = again || (same_name(cls.name_space, ns) && same_name(cls.name, name));
-            if (again) {
+    // A class an earlier source of these declared and a later one deletes for
+    // good (offlinefileswmiprovider_uninstall.mfl after offlinefileswmiprovider.mfl,
+    // root\cimv2\ms_411): deleted when the deleting source comes up.
+    std::map<size_t, std::vector<std::pair<U16, U16>>> deletions;
+    auto declares = [&](size_t from, size_t to, const U16 &ns, const U16 &name) {
+        for (size_t j = from; j < to; j++)
+            for (const auto &cls : sources[j]->classes)
+                if (same_name(cls.name_space, ns) && same_name(cls.name, name))
+                    return true;
+        return false;
+    };
+    for (size_t i = 0; i < sources.size(); i++)
+        for (const auto &[ns, name] : sources[i]->deleted_classes) {
+            if (declares(i, sources.size(), ns, name)) {
                 redefined.emplace(folded(ns), folded(name));
                 redefined_hashes.insert(name_hash(ns) + "/" + name_hash(name));
+                continue;
+            }
+            if (declares(0, i, ns, name)) {
+                deletions[i].emplace_back(ns, name);
                 continue;
             }
             need(repo.keys("NS_" + name_hash(ns) + "/CD_" + name_hash(name) + ".").empty(),
                  "MOF DeleteClass of an existing class: " + narrow(ns) + " " + narrow(name));
         }
-    for (const auto *src : sources)
+    for (size_t i = 0; i < sources.size(); i++) {
+        for (const auto &[ns, name] : deletions[i]) {
+            const auto nsh = "NS_" + name_hash(ns), label = narrow(ns) + " " + narrow(name);
+            auto keys = repo.keys(nsh + "/CD_" + name_hash(name) + ".");
+            if (keys.empty())
+                continue; // NOFAIL
+            need(keys.size() == 1, "ambiguous class to delete: " + label);
+            need(repo.keys(nsh + "/CR_" + name_hash(name) + "/C_").empty(), "MOF DeleteClass of a class with subclasses: " + label);
+            need(repo.keys(nsh + "/CI_" + name_hash(name) + "/").empty(), "MOF DeleteClass of a class with instances: " + label);
+            auto &comp = compilers[folded(ns)];
+            if (!comp)
+                comp = std::make_unique<Compiler>(repo, ns);
+            const Def d = comp->record(name);
+            std::vector<Def *> parents;
+            if (!d.superclass.empty())
+                parents = comp->chain(d.superclass);
+            for (const auto &target : ref_targets(d, parents))
+                repo.remove_key(nsh + "/CR_" + name_hash(target) + "/R_" + name_hash(name));
+            repo.remove_key(nsh + "/CR_" + parent_hash(d.superclass) + "/C_" + name_hash(name));
+            repo.remove_object(keys[0].substr(keys[0].find('.', keys[0].rfind('/')) + 1));
+            repo.remove_key(keys[0]);
+            comp->forget(name);
+            written.erase({folded(ns), folded(name)});
+            report.deleted++;
+            report.lines.push_back("deleted " + label);
+        }
+        const auto *src = sources[i];
         for (const auto &cls : src->classes) {
         try {
             const auto &ns = cls.name_space;
@@ -1333,7 +1526,11 @@ MofCompileReport compile_mof_classes(Repository &repo, const std::vector<const M
             if (before && !repo.keys("NS_" + name_hash(ns) + "/CR_" + name_hash(cls.name) + "/C_").empty())
                 comp->preload(cls.name);
             std::vector<U16> rederived;
-            const bool redefine = redefined.contains(slot) && !written.contains(slot);
+            // Force mode replaces a stored class it cannot merge into; here one
+            // whose superclass it changes (MSFT_Disk, Storage MS_411: iscsiwmiv2.mfl
+            // declares a root class, storagewmi.mfl one below MSFT_StorageObject).
+            const bool force = (cls.flags & 0x40) != 0 && before && !same_name(before->superclass, cls.superclass);
+            const bool redefine = (redefined.contains(slot) && !written.contains(slot)) || force;
             auto compiled = comp->compile(cls, before.has_value() && !redefine);
             if (before && same_definition(*before, compiled)) {
                 report.unchanged++;
@@ -1345,9 +1542,16 @@ MofCompileReport compile_mof_classes(Repository &repo, const std::vector<const M
             std::vector<Def *> parents;
             if (!compiled.superclass.empty())
                 parents = comp->chain(compiled.superclass);
+            std::optional<U16> moved_from; // a forced class's previous superclass
             if (before) {
-                need(same_name(before->superclass, compiled.superclass), "class changes its superclass: " + label);
-                need(ref_targets(*before, parents) == ref_targets(compiled, parents),
+                if (!same_name(before->superclass, compiled.superclass)) {
+                    need(force, "class changes its superclass: " + label);
+                    moved_from = before->superclass;
+                }
+                std::vector<Def *> old_parents;
+                if (!before->superclass.empty())
+                    old_parents = comp->chain(before->superclass);
+                need(ref_targets(*before, moved_from ? old_parents : parents) == ref_targets(compiled, parents),
                      "class changes its references: " + label);
                 // Subclass records copy inherited slots and default values.
                 auto layout = [](const Def &d) {
@@ -1381,6 +1585,12 @@ MofCompileReport compile_mof_classes(Repository &repo, const std::vector<const M
             if (old_key) {
                 repo.remove_object(old_key->substr(prefix.size()));
                 repo.replace_key(*old_key, prefix + address);
+                if (moved_from) {
+                    repo.remove_key("NS_" + name_hash(ns) + "/CR_" + parent_hash(*moved_from) + "/C_" +
+                                    name_hash(cls.name));
+                    repo.insert_key("NS_" + name_hash(ns) + "/CR_" + parent_hash(compiled.superclass) + "/C_" +
+                                    name_hash(cls.name));
+                }
                 report.changed++;
                 report.lines.push_back("changed " + label);
             } else {
@@ -1415,6 +1625,282 @@ MofCompileReport compile_mof_classes(Repository &repo, const std::vector<const M
         } catch (const std::runtime_error &e) {
             throw std::runtime_error(std::string(e.what()) + " [" + narrow(cls.name_space) + " " + narrow(cls.name) + "]");
         }
+        }
+    }
+    return report;
+}
+
+namespace {
+// -- instance records ------------------------------------------------------------------------
+// An instance record: its class's name hash in UTF-16 hex (128 bytes), the
+// instance's and the class's FILETIMEs, the extent of the rest, the class
+// name's heap offset (0), a zero byte, the property states and value table, the
+// qualifier set, a 1 and the heap (extent with the top bit set). Only the
+// fixed frames of three system classes are handled here.
+uint32_t get32(const Bytes &b, size_t p) {
+    need(p + 4 <= b.size(), "instance record too short");
+    return b[p] | b[p + 1] << 8 | b[p + 2] << 16 | uint32_t(b[p + 3]) << 24;
+}
+void set32(Bytes &b, size_t p, uint32_t v) {
+    for (int k = 0; k < 4; k++)
+        b[p + k] = uint8_t(v >> (8 * k));
+}
+void put32(Bytes &b, uint32_t v) {
+    for (int k = 0; k < 4; k++)
+        b.push_back(uint8_t(v >> (8 * k)));
+}
+void stamp(Bytes &b, uint64_t t) {
+    need(b.size() >= 0x90, "instance record too short");
+    for (int k = 0; k < 8; k++)
+        b[0x80 + k] = uint8_t(t >> (8 * k));
+}
+// The heap offset of a record of `cls` with `table` bytes of property states
+// and values and no qualifiers; checks the whole frame.
+size_t instance_heap(const Bytes &b, const U16 &cls, size_t table) {
+    const auto hash = name_hash(cls);
+    need(b.size() > 0xa0, "instance record too short");
+    for (size_t i = 0; i < 64; i++)
+        need(b[2 * i] == uint8_t(hash[i]) && b[2 * i + 1] == 0, "instance of another class");
+    need(get32(b, 0x90) == b.size() - 0x90 && get32(b, 0x94) == 0 && b[0x98] == 0, "unexpected instance frame");
+    const size_t p = 0x99 + table;
+    need(get32(b, p) == 4 && b.at(p + 4) == 1, "instance carries qualifiers");
+    const auto extent = get32(b, p + 5);
+    const size_t heap = p + 9;
+    need((extent >> 31) && (extent & 0x7fffffff) == b.size() - heap, "unexpected instance heap");
+    need(heap + cls.size() + 2 <= b.size() && b[heap] == 0 && b[heap + cls.size() + 1] == 0,
+         "unexpected instance class name");
+    for (size_t i = 0; i < cls.size(); i++)
+        need(folded(U16(1, char16_t(b[heap + 1 + i]))) == folded(U16(1, cls[i])), "unexpected instance class name");
+    return heap;
+}
+std::string address_of(const std::string &key) { return key.substr(key.find('.', key.rfind('/')) + 1); }
+// Store one instance record under both its class-instance and key-instance entries.
+void store_instance(Repository &repo, const std::string &ns, const std::string &cls, const std::string &id,
+                    const Bytes &record) {
+    const auto ci = "NS_" + ns + "/CI_" + cls + "/IL_" + id + ".", ki = "NS_" + ns + "/KI_" + cls + "/I_" + id + ".";
+    const auto a = repo.keys(ci), b = repo.keys(ki);
+    const auto at = repo.add_object(record);
+    if (a.empty()) {
+        need(b.empty(), "key instance entry without its instance");
+        repo.insert_key(ci + at);
+        repo.insert_key(ki + at);
+        return;
+    }
+    need(a.size() == 1 && b.size() == 1 && address_of(a[0]) == address_of(b[0]), "inconsistent instance entries");
+    repo.remove_object(address_of(a[0]));
+    repo.replace_key(a[0], ci + at);
+    repo.replace_key(b[0], ki + at);
+}
+// The one instance of a singleton system class in a namespace: (id, record).
+std::pair<std::string, Bytes> singleton(const Repository &repo, const U16 &ns, const U16 &cls) {
+    const auto prefix = "NS_" + name_hash(ns) + "/CI_" + name_hash(cls) + "/IL_";
+    auto keys = repo.keys(prefix);
+    need(keys.size() == 1, "namespace " + narrow(ns) + " has no single " + narrow(cls));
+    const auto &k = keys[0];
+    return {k.substr(prefix.size(), k.find('.', prefix.size()) - prefix.size()), repo.record(address_of(k))};
+}
+// The self-relative descriptor WMI gives a new child namespace of one with
+// descriptor `d`: a DACL (128 bytes at least) holding the parent's container-inherited
+// ACEs, marked inherited (an empty one below DesiredStateConfiguration,
+// whose protected ACEs inherit nothing), then the parent's owner and group.
+Bytes child_descriptor(View d) {
+    auto u16 = [&](size_t p) {
+        need(p + 2 <= d.size(), "namespace security descriptor too short");
+        return size_t(d[p] | d[p + 1] << 8);
+    };
+    auto u32 = [&](size_t p) {
+        need(p + 4 <= d.size(), "namespace security descriptor too short");
+        return size_t(d[p] | d[p + 1] << 8 | d[p + 2] << 16 | uint32_t(d[p + 3]) << 24);
+    };
+    need(d.size() >= 20 && d[0] == 1, "invalid namespace security descriptor");
+    const auto control = u16(2);
+    // Protected (DesiredStateConfiguration) or auto-inherit-requested (cimv2\mdm)
+    // DACLs alike: the child's descriptor is always a plain 0x8004 one.
+    need((control & ~0x1100U) == 0x8004 && u32(12) == 0,
+         "unsupported namespace security descriptor control " + std::to_string(control));
+    auto sid = [&](size_t off) {
+        need(off >= 20 && off + 8 <= d.size() && d[off] == 1 && off + 8 + 4 * size_t(d[off + 1]) <= d.size(),
+             "invalid namespace owner or group");
+        return Bytes(d.begin() + ptrdiff_t(off), d.begin() + ptrdiff_t(off + 8 + 4 * d[off + 1]));
+    };
+    const auto owner = sid(u32(4)), group = sid(u32(8));
+    const size_t dacl = u32(16);
+    need(dacl >= 20 && d.size() >= dacl + 8 && d[dacl] == 2, "unsupported namespace DACL");
+    const size_t size = u16(dacl + 2), count = u16(dacl + 4);
+    need(dacl + size <= d.size(), "namespace DACL outside its descriptor");
+    Bytes aces;
+    size_t inherited = 0;
+    for (size_t i = 0, p = dacl + 8; i < count; i++) {
+        need(p + 4 <= dacl + size, "namespace ACE outside its DACL");
+        const uint8_t flags = d[p + 1];
+        const size_t ace = u16(p + 2);
+        need(ace >= 8 && p + ace <= dacl + size, "invalid namespace ACE");
+        // Only CONTAINER_INHERIT ones reach a child namespace; the rest of
+        // the inheritance flags are not supported here.
+        need(!(flags & 0x0d), "unsupported namespace ACE inheritance");
+        if (flags & 0x02) {
+            aces.insert(aces.end(), d.begin() + ptrdiff_t(p), d.begin() + ptrdiff_t(p + ace));
+            aces[aces.size() - ace + 1] = uint8_t(flags | 0x10);
+            inherited++;
+        }
+        p += ace;
+    }
+    // At least 128 bytes, or exactly its ACEs (TerminalServices: seven, 0xa4).
+    const size_t acl = std::max<size_t>(0x80, 8 + aces.size());
+    need(acl <= 0xffff, "inherited namespace DACL too large");
+    Bytes out{1, 0, 0x04, 0x80};
+    put32(out, uint32_t(20 + acl));
+    put32(out, uint32_t(20 + acl + owner.size()));
+    put32(out, 0);
+    put32(out, 20);
+    out.insert(out.end(), {2, 0, uint8_t(acl), uint8_t(acl >> 8), uint8_t(inherited), uint8_t(inherited >> 8), 0, 0});
+    out.insert(out.end(), aces.begin(), aces.end());
+    out.resize(20 + acl);
+    out.insert(out.end(), owner.begin(), owner.end());
+    out.insert(out.end(), group.begin(), group.end());
+    return out;
+}
+} // namespace
+
+MofNamespaceReport put_mof_namespaces(Repository &repo, const std::vector<const MofSource *> &sources,
+                                      uint64_t timestamp) {
+    MofNamespaceReport report;
+    const U16 nsclass = u"__NAMESPACE", thisclass = u"__thisNAMESPACE", security = u"__SystemSecurity";
+    for (const auto *src : sources)
+        for (const auto &i : src->instances) {
+            need(same_name(i.class_name, nsclass) && i.alias.empty() && i.qualifiers.empty() &&
+                     i.properties.size() == 1 && same_name(i.properties[0].first, u"Name") &&
+                     i.properties[0].second.kind == Value::text && !i.properties[0].second.s.empty() &&
+                     i.properties[0].second.s.find(u'\\') == U16::npos,
+                 "unsupported MOF instance of " + narrow(i.class_name) + " in " + narrow(i.name_space));
+            const U16 &parent = i.name_space, &child = i.properties[0].second.s;
+            const U16 full = parent + u"\\" + child;
+            const auto ph = name_hash(parent), cls = name_hash(nsclass), id = name_hash(child);
+            auto registered = [&](const U16 &n) { // as an instance in its own parent
+                auto cut = n.rfind(u'\\');
+                return cut != U16::npos && !repo.keys("NS_" + name_hash(n.substr(0, cut)) + "/CI_" + cls + "/IL_" +
+                                                       name_hash(n.substr(cut + 1)) + ".")
+                                                .empty();
+            };
+            // A hollow parent: registered, but holding no objects, not even its
+            // own singletons (EventTracingManagement, whose MOF the image never
+            // compiled). DISM stores no instance in it and gives the child the
+            // singletons of the nearest ancestor holding them.
+            const bool hollow = repo.keys("NS_" + ph + "/").empty();
+            need(!hollow || registered(parent), "MOF namespace parent does not exist: " + narrow(parent));
+            if (hollow && !repo.keys("NS_" + name_hash(full) + "/").empty()) {
+                report.lines.push_back("kept " + narrow(full));
+                continue;
+            }
+            U16 source = parent;
+            while (repo.keys("NS_" + name_hash(source) + "/").empty()) {
+                auto cut = source.rfind(u'\\');
+                need(cut != U16::npos, "no ancestor namespace of " + narrow(full));
+                source.resize(cut);
+            }
+            const auto ci = "NS_" + ph + "/CI_" + cls + "/IL_" + id + ".";
+            if (auto keys = repo.keys(ci); !keys.empty()) {
+                need(keys.size() == 1, "ambiguous namespace instance " + narrow(full));
+                auto record = repo.record(address_of(keys[0]));
+                (void)instance_heap(record, nsclass, 5);
+                stamp(record, timestamp);
+                store_instance(repo, ph, cls, id, record);
+                report.renewed++;
+                report.lines.push_back("renewed " + narrow(full));
+                continue;
+            }
+            need(repo.keys("NS_" + name_hash(full) + "/").empty(), "namespace without its instance: " + narrow(full));
+            // The frame of another __namespace instance: one in the parent, or
+            // the parent's own.
+            auto siblings = repo.keys("NS_" + ph + "/CI_" + cls + "/IL_");
+            Bytes model;
+            if (!siblings.empty())
+                model = repo.record(address_of(siblings[0]));
+            else {
+                auto cut = parent.rfind(u'\\');
+                need(cut != U16::npos, "no __namespace instance to model on");
+                auto own = repo.keys("NS_" + name_hash(parent.substr(0, cut)) + "/CI_" + cls + "/IL_" +
+                                     name_hash(parent.substr(cut + 1)) + ".");
+                need(own.size() == 1, "no __namespace instance to model on");
+                model = repo.record(address_of(own[0]));
+            }
+            const auto heap = instance_heap(model, nsclass, 5);
+            need(get32(model, 0x9a) == nsclass.size() + 2, "unexpected __namespace value table");
+            Bytes record(model.begin(), model.begin() + 0x99);
+            record.push_back(0); // Name has a value
+            put32(record, uint32_t(nsclass.size() + 2));
+            put32(record, 4); // no qualifiers
+            record.push_back(1);
+            Bytes text(model.begin() + heap, model.begin() + heap + nsclass.size() + 2);
+            const bool latin = std::all_of(child.begin(), child.end(), [](char16_t c) { return c < 0x100; });
+            text.push_back(latin ? 0 : 1);
+            for (auto c : child) {
+                text.push_back(uint8_t(c));
+                if (!latin)
+                    text.push_back(uint8_t(c >> 8));
+            }
+            text.push_back(0);
+            if (!latin)
+                text.push_back(0);
+            put32(record, 0x80000000U | uint32_t(text.size()));
+            record.insert(record.end(), text.begin(), text.end());
+            set32(record, 0x90, uint32_t(record.size() - 0x90));
+            stamp(record, timestamp);
+            if (!hollow)
+                store_instance(repo, ph, cls, id, record);
+            // The new namespace's own singletons, from the parent's.
+            const auto fh = name_hash(full);
+            {
+                auto [sid, r] = singleton(repo, source, thisclass);
+                size_t h = 0;
+                try {
+                    h = instance_heap(r, thisclass, 5);
+                } catch (const std::runtime_error &e) {
+                    throw std::runtime_error(S(e.what()) + " (__thisNAMESPACE of " + narrow(source) + ")");
+                }
+                // The heap: the class name, then the descriptor (a byte array).
+                const size_t sd = h + get32(r, 0x9a);
+                need(sd + 4 + get32(r, sd) == r.size(), "unexpected __thisNAMESPACE heap");
+                Bytes desc;
+                try {
+                    desc = child_descriptor(View(r).subspan(sd + 4));
+                } catch (const std::runtime_error &e) {
+                    throw std::runtime_error(S(e.what()) + " (" + narrow(source) + ")");
+                }
+                r.resize(sd);
+                put32(r, uint32_t(desc.size()));
+                r.insert(r.end(), desc.begin(), desc.end());
+                set32(r, h - 4, 0x80000000U | uint32_t(r.size() - h));
+                set32(r, 0x90, uint32_t(r.size() - 0x90));
+                stamp(r, timestamp);
+                store_instance(repo, fh, name_hash(thisclass), sid, r);
+            }
+            {
+                // Always a plain instance, whatever qualifiers the parent's
+                // carries (TerminalServices: RequiresEncryption): no
+                // properties, no qualifiers, the class name alone on its heap.
+                auto [sid, parent_record] = singleton(repo, source, security);
+                need(parent_record.size() > 0x90 && get32(parent_record, 0x90) == parent_record.size() - 0x90,
+                     "unexpected __SystemSecurity of " + narrow(source));
+                Bytes r(parent_record.begin(), parent_record.begin() + 0x90);
+                put32(r, 0);
+                put32(r, 0); // the class name's heap offset
+                r.push_back(0);
+                put32(r, 4); // no qualifiers
+                r.push_back(1);
+                Bytes text{0};
+                for (auto c : security)
+                    text.push_back(uint8_t(c));
+                text.push_back(0);
+                put32(r, 0x80000000U | uint32_t(text.size()));
+                r.insert(r.end(), text.begin(), text.end());
+                set32(r, 0x90, uint32_t(r.size() - 0x90));
+                (void)instance_heap(r, security, 0);
+                stamp(r, timestamp);
+                store_instance(repo, fh, name_hash(security), sid, r);
+            }
+            report.created++;
+            report.lines.push_back((hollow ? "created (hollow parent) " : "created ") + narrow(full));
         }
     return report;
 }
@@ -1464,6 +1950,104 @@ int wmi_command(int argc, char **argv) {
         auto repo = open_repository(argv[2]);
         for (const auto &k : repo.keys(argc > 3 ? argv[3] : "NS_"))
             std::cout << k << '\n';
+        return 0;
+    }
+    if (argc == 4 && S(argv[1]) == "record") {
+        // Raw bytes of one record, by its "logical.id.size" address.
+        auto repo = open_repository(argv[2]);
+        auto raw = repo.record(argv[3]);
+        std::cout.write(reinterpret_cast<const char *>(raw.data()), std::streamsize(raw.size()));
+        return 0;
+    }
+    if (argc == 3 && S(argv[1]) == "dump") {
+        // Every keyed record: "path<TAB>hex" (the key without its address).
+        auto repo = open_repository(argv[2]);
+        for (const auto &k : repo.keys("NS_")) {
+            auto dot = k.find('.', k.rfind('/'));
+            if (dot == S::npos)
+                continue;
+            std::cout << k.substr(0, dot) << '\t';
+            for (auto b : repo.record(k.substr(dot + 1)))
+                std::cout << "0123456789abcdef"[b >> 4] << "0123456789abcdef"[b & 15];
+            std::cout << '\n';
+        }
+        return 0;
+    }
+    if (argc == 3 && S(argv[1]) == "classes") {
+        // Every class definition decoded, one line each: "path<TAB>model", the
+        // model without timestamps, layout padding or heap slack.
+        auto repo = open_repository(argv[2]);
+        std::function<S(const Value &)> value = [&](const Value &v) -> S {
+            switch (v.kind) {
+            case Value::none: return "null";
+            case Value::boolean: return v.b ? "true" : "false";
+            case Value::integer: return std::to_string(v.i);
+            case Value::real: return std::to_string(v.d);
+            case Value::text: {
+                S s = "\"";
+                for (char c : narrow(v.s))
+                    s += c == '\n' ? S("\\n") : c == '\r' ? S("\\r") : c == '\t' ? S("\\t") : S(1, c);
+                return s + "\"";
+            }
+            case Value::object: return "obj";
+            case Value::alias: return "$" + narrow(v.s);
+            case Value::list: {
+                S s = "{";
+                for (const auto &x : v.items)
+                    s += value(x) + ",";
+                return s + "}";
+            }
+            }
+            return "?";
+        };
+        auto quals = [&](const std::vector<Qualifier> &qs) {
+            S s = "[";
+            for (const auto &q : qs)
+                s += narrow(q.name) + ":" + std::to_string(q.flavor) + ":" + std::to_string(q.type) + "=" +
+                     value(q.value) + ";";
+            return s + "]";
+        };
+        auto props = [&](const std::vector<Property> &ps) {
+            S s;
+            for (const auto &p : ps)
+                s += " " + narrow(p.name) + "/" + std::to_string(p.type) + "/" + std::to_string(p.index) + "/" +
+                     std::to_string(p.offset) + "/" + std::to_string(p.level) + quals(p.qualifiers);
+            return s;
+        };
+        for (const auto &k : repo.keys("NS_")) {
+            auto cd = k.find("/CD_");
+            if (cd == S::npos)
+                continue;
+            auto dot = k.find('.', cd);
+            S line;
+            try {
+                auto r = decode_class(repo.record(k.substr(dot + 1)));
+                Slots slots;
+                for (const auto &p : r.part.properties)
+                    slots[p.index] = {p.type, p.offset};
+                auto state = decode_defaults(r.part, slots);
+                line = "super=" + narrow(r.superclass) + " name=" + (r.part.name ? narrow(*r.part.name) : "-") +
+                       " flags=" + std::to_string(r.part.flags) + " quals=" + quals(r.part.qualifiers) +
+                       " props=" + props(r.part.properties) + " defaults=";
+                for (const auto &[i, sv] : state)
+                    line += std::to_string(i) + ":" + std::to_string(sv.first) + "=" + value(sv.second) + ",";
+                line += " methods=";
+                for (const auto &m : r.methods) {
+                    line += narrow(m.name) + "/" + std::to_string(m.flags) + "/" + std::to_string(m.origin) +
+                            quals(m.qualifiers);
+                    for (const auto *side : {&m.in, &m.out}) {
+                        line += "(";
+                        if (*side && !(*side)->parts.empty())
+                            line += props((*side)->parts.back().first.properties);
+                        line += ")";
+                    }
+                    line += ";";
+                }
+            } catch (const std::exception &e) {
+                line = S("UNDECODABLE ") + e.what();
+            }
+            std::cout << k.substr(0, dot) << '\t' << line << '\n';
+        }
         return 0;
     }
     if (argc == 3 && S(argv[1]) == "roundtrip") {
@@ -1547,18 +2131,43 @@ int wmi_command(int argc, char **argv) {
         std::cout << mode << " " << raw.size() << " -> " << record.size() << '\n';
         return 0;
     }
-    if (argc >= 5 && S(argv[1]) == "compile") {
+    if (argc >= 5 && (S(argv[1]) == "compile" || S(argv[1]) == "install")) {
+        // install: also put the sources' __namespace instances first.
         auto repo = open_repository(argv[2]);
         std::vector<MofSource> sources;
         for (int i = 4; i < argc; i++)
-            sources.push_back(parse_mof(read_file(argv[i])));
+            try {
+                // Includes name files beside the source, in any case.
+                auto dir = std::filesystem::path(argv[i]).parent_path();
+                auto include = [dir](const U16 &name) {
+                    const auto want = folded(name);
+                    need(want.find(u'/') == U16::npos && want.find(u'\\') == U16::npos && want != u"." &&
+                             want != u"..",
+                         "include outside the source directory");
+                    for (const auto &e : std::filesystem::directory_iterator(dir.empty() ? "." : dir))
+                        if (folded(widen(e.path().filename().string())) == want)
+                            return read_file(e.path().string());
+                    need(false, "missing include " + narrow(name));
+                    return Bytes{};
+                };
+                sources.push_back(parse_mof(read_file(argv[i]), include));
+            } catch (const std::runtime_error &e) {
+                throw std::runtime_error(S(argv[i]) + ": " + e.what());
+            }
         std::vector<const MofSource *> ptrs;
         for (const auto &s : sources)
             ptrs.push_back(&s);
         auto now = std::chrono::duration_cast<std::chrono::microseconds>(
                        std::chrono::system_clock::now().time_since_epoch())
                        .count();
-        auto report = compile_mof_classes(repo, ptrs, 116444736000000000ULL + uint64_t(now) * 10);
+        const auto timestamp = 116444736000000000ULL + uint64_t(now) * 10;
+        if (S(argv[1]) == "install") {
+            auto ns = put_mof_namespaces(repo, ptrs, timestamp);
+            for (const auto &l : ns.lines)
+                std::cout << l << '\n';
+            std::cout << "namespaces created " << ns.created << " renewed " << ns.renewed << '\n';
+        }
+        auto report = compile_mof_classes(repo, ptrs, timestamp);
         for (const auto &l : report.lines)
             std::cout << l << '\n';
         std::cout << "new " << report.added << " changed " << report.changed << " unchanged " << report.unchanged
@@ -1574,7 +2183,8 @@ int wmi_command(int argc, char **argv) {
         }
         return 0;
     }
-    std::cerr << "usage: wintool wmi keys DIR [PREFIX] | roundtrip DIR | compile DIR OUT MOF... |\n"
+    std::cerr << "usage: wintool wmi keys DIR [PREFIX] | record DIR ADDRESS | roundtrip DIR |\n"
+                 "       compile|install DIR OUT MOF... |\n"
                  "       rewrite DIR OUT NAMESPACE CLASS raw|class|methods\n";
     return 2;
 }

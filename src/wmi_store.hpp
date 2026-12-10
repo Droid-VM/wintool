@@ -117,6 +117,7 @@ class Repository {
     std::string add_object(View blob);
     void replace_key(const std::string &old_key, const std::string &new_key);
     void insert_key(const std::string &key);
+    void remove_key(const std::string &key);
     bool changed() const { return dirty; }
     uint32_t generation() const { return new_id; }
 
@@ -147,6 +148,8 @@ class Repository {
     size_t current = 0, target = 0;
     uint32_t new_id = 0;
     std::set<uint32_t> used_ids;
+    // Physical pages this generation wrote: no committed mapping refers to them.
+    std::set<uint32_t> written_data, written_index;
     bool dirty = false;
 
     Bytes page(bool is_index, uint32_t logical) const;

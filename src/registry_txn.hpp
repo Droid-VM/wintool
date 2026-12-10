@@ -26,6 +26,10 @@ class RegistryTransaction {
     // Register a fully staged payload, without promoting OS/package install state.
     void register_staged_container(const std::string &identity, bool self_update,
                                    const std::vector<std::string> &contained, bool top_level);
+    // While on, transactions leave new MOF sources (a language pack's MFLs) to
+    // compile_deferred_mofs(), which compiles every one of them together.
+    static void defer_new_mofs(bool on);
+    void compile_deferred_mofs();
     void register_installed_container(const std::string &identity, bool self_update,
                                       const std::vector<std::string> &children, unsigned relation = 3,
                                       bool visible = false, bool staged_children = false);
@@ -115,6 +119,11 @@ class RegistryTransaction {
     // both the store copy and a separate working copy.
     bool new_mutable_template(const CbsComponent &, const ComponentFile &, std::span<const uint8_t> dictionary);
     // The installed predecessor declares exactly this, apart from file hashes.
+    // Whether a newer version of the component's family stays the winner
+    // (`or_same`: or this very version is installed already).
+    bool newer_winner_installed(const CsiIdentity &id, bool or_same = false);
+    // Its actions need not run: an equal or newer version stays installed.
+    void keep_installed_actions(const std::string &identity);
     bool unchanged_declarations(const CbsComponent &, std::span<const uint8_t> dictionary, std::string *why = nullptr);
     std::vector<uint8_t> mutable_template_security(const CbsComponent &, const ComponentFile &,
                                                   std::span<const uint8_t> bytes,

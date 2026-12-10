@@ -373,6 +373,19 @@ void HiveEdit::apply_disable_recurse(const std::string &path) {
 void HiveEdit::require_disable_virtualization(const std::string &path) {
     auto h = impl->h.get();
     auto node = find(h, path);
+    if (!node) {
+        // A key new to the image gets the policy as it is created (netfx4
+        // ja-JP: WOW6432Node\...\DevDiv\netfx\Servicing\4\extendedlp\1041 is
+        // 0x2 in the DISM reference).
+        ensure(path);
+        node = find(h, path);
+        int fresh = node ? wt_hive_virtualization_flags(h, node) : -1;
+        need(fresh >= 0, "missing registry key for its virtualization policy");
+        if (!(fresh & 0x2)) {
+            sys(wt_hive_set_virtualization_flags(h, node, fresh | 0x2) == 0, "set key virtualization policy");
+            ++impl->changes;
+        }
+    }
     int flags = node ? wt_hive_virtualization_flags(h, node) : -1;
     need(flags >= 0 && (flags & 0x2), "existing registry key lacks the no-virtualization policy");
     impl->disable_virtualization.insert(path);

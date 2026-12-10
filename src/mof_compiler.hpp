@@ -4,6 +4,7 @@
 // repositories. Instances are never written; a source whose instances differ
 // from its registered predecessor is refused by the caller.
 #include "wmi_store.hpp"
+#include <functional>
 
 namespace wmi {
 struct MofQualifier {
@@ -23,6 +24,9 @@ struct MofFeature {
 };
 struct MofClass {
     U16 name, superclass, name_space;
+    // The classflags pragma in force at its declaration: 0x40 (force mode)
+    // replaces a stored class instead of merging into it (storagewmi.mfl).
+    uint32_t flags = 0;
     std::vector<MofQualifier> qualifiers;
     std::vector<MofFeature> features;
     bool operator==(const MofClass &) const = default;
@@ -43,18 +47,32 @@ struct MofSource {
     std::vector<std::pair<U16, U16>> deleted_instances;
 };
 
+// The text of a file a source #includes, by the name it gives.
+using MofIncluder = std::function<Bytes(const U16 &name)>;
 // UTF-16LE (with BOM) or UTF-8 text.
-MofSource parse_mof(View bytes);
+MofSource parse_mof(View bytes, MofIncluder include = {});
 
 struct MofCompileReport {
-    size_t added = 0, changed = 0, unchanged = 0;
-    std::vector<std::string> lines; // "new|changed <namespace> <class>"
+    size_t added = 0, changed = 0, unchanged = 0, deleted = 0;
+    std::vector<std::string> lines; // "new|changed|deleted <namespace> <class>"
 };
 // Compile the classes of every source, in order, into one repository
 // transaction. `timestamp` is the FILETIME recorded in new class records.
 MofCompileReport compile_mof_classes(Repository &repo, const std::vector<const MofSource *> &sources,
                                      uint64_t timestamp);
 
-// Developer commands on a repository directory: keys, roundtrip, compile.
+struct MofNamespaceReport {
+    size_t created = 0, renewed = 0;
+    std::vector<std::string> lines; // "created|renewed <namespace>"
+};
+// Put the sources' __namespace instances (the only instances this supports),
+// in order, as mofcomp does: a new namespace gets its __namespace instance in
+// the parent, its __thisNAMESPACE (the parent's security descriptor with every
+// ACE inherited) and its __SystemSecurity; an existing one has its instance
+// rewritten with the new timestamp. Run before compile_mof_classes.
+MofNamespaceReport put_mof_namespaces(Repository &repo, const std::vector<const MofSource *> &sources,
+                                      uint64_t timestamp);
+
+// Developer commands on a repository directory: keys, record, roundtrip, compile.
 int wmi_command(int argc, char **argv);
 } // namespace wmi
