@@ -957,8 +957,10 @@ class HiveCompactor {
     std::unordered_map<uint32_t, size_t> seen; // old offset -> cells index
     std::vector<uint32_t> sk_order;            // old sk offsets, first-use order
     std::unordered_map<uint32_t, uint32_t> sk_refs;
-    uint32_t cursor = 0, bin_start = 0, bin_end = 0;
+    uint32_t total_end = 0;
     std::vector<std::pair<uint32_t, uint32_t>> bins; // offset, size
+    std::vector<uint32_t> cursors;                   // per bin: end of its last cell
+    std::multimap<uint32_t, size_t> holes;           // room left -> bin
     static constexpr uint32_t none = 0xffffffffU;
 
     uint32_t rd32(size_t p) const {
@@ -983,23 +985,34 @@ class HiveCompactor {
              "invalid registry cell");
         return uint32_t(-s);
     }
-    // Reserve a new position for a cell, packing 4 KiB hbins.
+    // Reserve a new position for a cell, packing 4 KiB hbins: the bin with the
+    // least room that still holds it (best fit), else a new bin. Filling only
+    // the newest bin left the tail of every earlier one free (COMPONENTS after
+    // the ja-JP language pack: 794 KB free in bins against DISM's 101 KB).
     size_t take(uint32_t off, Role role) {
         if (auto it = seen.find(off); it != seen.end()) {
             need(cells[it->second].role == role, "registry cell reused in another role");
             return it->second;
         }
         uint32_t size = cell_size(off);
-        if (cursor + size > bin_end) {
-            if (bin_end > bin_start)
-                bins.push_back({bin_start, bin_end - bin_start});
+        size_t bin;
+        if (auto hole = holes.lower_bound(size); hole != holes.end()) {
+            bin = hole->second;
+            holes.erase(hole);
+        } else {
             uint32_t span = std::max<uint32_t>(4096, (size + 32 + 4095) & ~4095U);
-            bin_start = bin_end;
-            bin_end = bin_start + span;
-            cursor = bin_start + 32;
+            need(total_end <= UINT32_MAX - span, "registry hive too large");
+            bins.push_back({total_end, span});
+            cursors.push_back(total_end + 32);
+            total_end += span;
+            bin = bins.size() - 1;
         }
-        cells.push_back({off, cursor, size, role});
-        cursor += size;
+        const uint32_t at = cursors[bin];
+        cursors[bin] += size;
+        // Cell sizes and bin offsets are multiples of 8: any room left holds a free cell.
+        if (uint32_t left = bins[bin].first + bins[bin].second - cursors[bin])
+            holes.emplace(left, bin);
+        cells.push_back({off, at, size, role});
         seen.emplace(off, cells.size() - 1);
         return cells.size() - 1;
     }
@@ -1069,9 +1082,7 @@ class HiveCompactor {
     std::vector<uint8_t> run() {
         need(in.size() >= 8192 && !memcmp(in.data(), "regf", 4), "invalid registry hive");
         key(rd32(0x24));
-        if (cursor > bin_start)
-            bins.push_back({bin_start, bin_end - bin_start});
-        const uint32_t total = bin_end;
+        const uint32_t total = total_end;
         out.assign(4096 + size_t(total), 0);
         std::copy_n(in.begin(), 4096, out.begin());
         for (auto [start, size] : bins) {
