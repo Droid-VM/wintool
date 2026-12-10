@@ -4577,6 +4577,76 @@ J image_reset_specialize(const std::vector<S> &a) {
     });
     return out;
 }
+// DISM /Cleanup-Image /StartComponentCleanup on an offline image whose component
+// store is unchanged since its last scavenge (a freshly applied install.wim):
+// SideBySide's LastScavengeCookie still equals PublisherPolicyChangeTime, so CSI
+// skips the scavenge ("Store coherency cookie matches last scavenge cookie"), and
+// no package is Superseded (0x50). DISM 10.0.28000 on 26200.8037 Pro then
+// changes three values and no file: it deletes COMPONENTS\CCPInterface\Progress
+// (the key stays), restamps the active stack's ServicingStackVersions entry
+// ("Y/M/D:h:m:s.ms <version>" in UTC, unpadded) and sets SideBySide's
+// LastSuccessfullScavenge to the current FILETIME. A changed store or superseded
+// packages need the real scavenge, which has no reference yet: both are refused.
+J image_cleanup_components(const std::vector<S> &a) {
+    require(a.size() == 2, "usage: wintool image cleanup-components DISK");
+    const S sxs = "Microsoft\\Windows\\CurrentVersion\\SideBySide";
+    const S packages = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\Packages";
+    J out;
+    {
+        Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+        ServicingDisk image(disk.n);
+        HiveEdit software(image.hive("SOFTWARE"));
+        auto cookie = software.read(sxs, "LastScavengeCookie");
+        auto policy = software.read(sxs, "PublisherPolicyChangeTime");
+        require(cookie && policy && cookie->type == 11 && cookie->bytes.size() == 8 && *cookie == *policy,
+                "component store changed since its last scavenge (unverified cleanup)");
+        unsigned superseded = 0;
+        for (const auto &name : software.children(packages)) {
+            auto state = software.read(packages + "\\" + name, "CurrentState");
+            if (state && *state == reg_dword(0x50))
+                ++superseded;
+        }
+        require(!superseded, std::to_string(superseded) + " superseded packages (unverified cleanup)");
+    }
+    using Ticks = std::chrono::duration<int64_t, std::ratio<1, 10000000>>;
+    const uint64_t now =
+        uint64_t(std::chrono::duration_cast<Ticks>(std::chrono::system_clock::now().time_since_epoch()).count()) +
+        116444736000000000ULL;
+    const time_t seconds = time_t((now - 116444736000000000ULL) / 10000000ULL);
+    struct tm tm {};
+    gmtime_r(&seconds, &tm);
+    char stamp[48];
+    // No field is zero-padded: DISM wrote "2026/12/10:18:0:46.331" and "17:27:57.7".
+    std::snprintf(stamp, sizeof stamp, "%d/%d/%d:%d:%d:%d.%u", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+                  tm.tm_hour, tm.tm_min, tm.tm_sec, unsigned(now / 10000 % 1000));
+    out["changed_components"] = edit_offline_hive(a[1], "COMPONENTS", [&](HiveEdit &components) {
+        auto active = components.read("ServicingStackVersions", "LastWCPVersionToAccessStore");
+        require(active && active->type == 1 && active->bytes.size() >= 2 && active->bytes.size() % 2 == 0,
+                "image has no valid WCP store version");
+        S version;
+        for (size_t i = 0; i + 1 < active->bytes.size() && (active->bytes[i] || active->bytes[i + 1]); i += 2) {
+            require(!active->bytes[i + 1] && active->bytes[i] >= 0x20 && active->bytes[i] < 0x7f,
+                    "invalid WCP store version");
+            version += char(active->bytes[i]);
+        }
+        require(!version.empty() && version.size() < 128, "invalid WCP store version");
+        auto entry = components.read("ServicingStackVersions", version);
+        require(entry && entry->type == 1, "active servicing stack has no ServicingStackVersions entry");
+        components.retire_value("CCPInterface", "Progress", true);
+        components.set("ServicingStackVersions", version, reg_string(S(stamp) + " " + version));
+        out["servicing_stack"] = version;
+        return true;
+    });
+    HiveValue filetime{11, {}};
+    for (unsigned i = 0; i < 8; ++i)
+        filetime.bytes.push_back(uint8_t(now >> (8 * i)));
+    out["changed_software"] = edit_offline_hive(a[1], "SOFTWARE", [&](HiveEdit &software) {
+        software.set(sxs, "LastSuccessfullScavenge", filetime);
+        return true;
+    });
+    out["last_cleanup"] = stamp;
+    return out;
+}
 // DISM /Set-ReservedStorageState /State:Enabled|Disabled on an offline image:
 // ReserveManager's ShippedWithReserves (a REG_DWORD) in the image's SOFTWARE
 // hive. The hive is replaced in place and read back; the sizing policy and
@@ -6116,6 +6186,7 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"set-user-locale", image_set_user_locale},
         {"set-sys-locale", image_set_sys_locale},
         {"set-ui-lang", image_set_ui_lang},
+        {"cleanup-components", image_cleanup_components},
         {"set-input-locale", image_set_input_locale},
         {"drivers", image_drivers},
         {"appx", image_appx},

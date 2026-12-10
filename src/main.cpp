@@ -2791,6 +2791,7 @@ static int usage(bool requested = false) {
            "  image set-reserved-storage DISK enabled|disabled\n"
            "                                        /Set-ReservedStorageState\n"
            "  image set-timezone DISK ZONE          /Set-TimeZone (\"Pacific Standard Time\")\n"
+           "  image cleanup-components DISK         /StartComponentCleanup (unchanged store only)\n"
            "  image add-driver DISK INF|DIR [--recurse]\n"
            "                                        /Add-Driver /ForceUnsigned\n"
            "  image remove-driver DISK oemN.inf...  /Remove-Driver\n"
