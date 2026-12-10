@@ -2784,6 +2784,7 @@ static int usage(bool requested = false) {
            "  image intl DISK                       /Get-Intl\n"
            "  image set-user-locale DISK LOCALE     /Set-UserLocale (default user and .DEFAULT)\n"
            "  image set-sys-locale DISK LOCALE      /Set-SysLocale (code pages, fonts: fontsetup.inf)\n"
+           "  image set-ui-lang DISK LANGUAGE       /Set-UILang (an installed language: fonts, time zone names)\n"
            "  image set-input-locale DISK INPUTS    /Set-InputLocale (LANGID:KLID;LANGID:{TIP}{profile}, or a locale)\n"
            "  image target-editions DISK            /Get-TargetEditions\n"
            "  image reserved-storage DISK           /Get-ReservedStorageState\n"

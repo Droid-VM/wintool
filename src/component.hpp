@@ -229,7 +229,10 @@ struct CbsComponent {
     // Assemblies the component puts in a GAC, by Fusion's change-notification
     // name "<name>,<version>,<culture>,<token>,<arch>"; true for a CLR 4 GAC,
     // whose assemblies also get the .NET Framework Redist Setup reference.
-    std::map<std::string, bool> gac_assemblies;    bool os_loader_group = false;
+    std::map<std::string, bool> gac_assemblies;
+    // Declares a <gac clrversion="2.0"> file (VersionedIndex SxS flag 0x400).
+    bool clr2_gac = false;
+    bool os_loader_group = false;
     // <SecureBoot UpdateType="..."/>: offline, the Secure Boot installer
     // (securebootai.dll BasicInstaller::Install) ignores the declaration and sets
     // Control\SecureBoot AvailableUpdates to 0x402 (the DISM reference value).

@@ -6791,6 +6791,8 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             // "msil" (Microsoft.ConfigCI.Commands); it lands in GAC_MSIL.
             const bool msil_module = is(child, asm3, "gac") && attr(child, "clrarch") == "msil" &&
                                      out.assembly.arch == "arm64";
+            if (is(child, asm3, "gac") && attr(child, "clrversion") == "2.0")
+                out.clr2_gac = true;
             // A CLR 2 GAC member of a native component (Microsoft.Ink: no
             // clrversion): \Windows\assembly\GAC_Arm64\<name>\<ver>__<token>\.
             // (GAC_32 for the WOW build, as in the Microsoft-serviced image.)
@@ -7529,13 +7531,12 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         out.version_index_flags |= 0x2000;
     // A Win32 side-by-side assembly is installed by its store payload and its
     // SideBySide winner (select_winner); it is never projected.
-    // So is a side-by-side CLR 2 GAC assembly (the PowerShell 1.0.0.0 satellites,
-    // without versionScope: 0x44e in DISM's ja-JP and the base's zh-CN; the
-    // NetFx msil satellites, also scopeless but CLR 4, keep 0x4e).
-    const bool clr2_gac = std::any_of(out.gac_assemblies.begin(), out.gac_assemblies.end(),
-                                      [](const auto &g) { return !g.second; });
+    // So is a scopeless assembly declaring an explicit CLR 2 GAC (the PowerShell
+    // 1.0.0.0 satellites, <gac clrversion="2.0">: 0x44e in DISM's ja-JP and the
+    // base's zh-CN); a legacy <gac> without clrversion (NetFx 2.0/3.x
+    // satellites) keeps 0x4e.
     if (lower(out.assembly.type) == "win32" ||
-        (out.assembly.arch == "msil" && out.assembly.scope.empty() && clr2_gac))
+        (out.assembly.arch == "msil" && out.assembly.scope.empty() && out.clr2_gac))
         out.version_index_flags |= 0x400;
     return out;
 }

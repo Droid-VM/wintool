@@ -4217,6 +4217,103 @@ J image_set_sys_locale(const std::vector<S> &a) {
     out["registry_lines"] = Json::UInt64(soft.applied + hw.applied + sys.applied);
     return out;
 }
+// DISM /Set-UILang: the default system UI language of an image that has it
+// installed (MUI\UILanguages\<lang>). As DISM does on 26200.8037 (ja-JP over
+// zh-CN): Nls\Language InstallLanguage, fontsetup.inf's install language
+// steps 5 and 6 ([DefaultInstallSettings], [Install.CP.<ANSI CP>] with HKR
+// at SOFTWARE\Microsoft: GUIFont, MS Shell Dlg, the Notepad font), and the
+// cached Display, Std and Dlt names of every time zone from the language's
+// tzres.dll.mui. Nls\Language Default (the system locale's) is left alone.
+J image_set_ui_lang(const std::vector<S> &a) {
+    require(a.size() == 3, "usage: wintool image set-ui-lang DISK LANGUAGE");
+    const auto &row = locale_row(a[2]);
+    const S name = row.at("name");
+    const unsigned long lcid = std::stoul(row.at("lcid"), nullptr, 16);
+    S ansi = row.at("ACP") == "0" ? S{} : lcid == 0x0c04 ? "950.HK" : row.at("ACP");
+    if (ansi.empty()) {
+        const auto &scripts = row.at("Scripts");
+        const S script = scripts.substr(0, scripts.find(';'));
+        require(script.size() == 4, "no script for Unicode-only language " + name);
+        ansi = "0." + script;
+    }
+    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    auto raw = open_writable_disk(disk.n);
+    const auto layout = read_layout(*raw);
+    ServicingDisk image(layout);
+    const auto soft_before = image.hive("SOFTWARE"), sys_before = image.hive("SYSTEM");
+    HiveEdit software(soft_before), system(sys_before);
+    const S cs = control_set(system);
+    S installed;
+    for (const auto &lang : system.children(cs + "\\Control\\MUI\\UILanguages"))
+        if (lowercase(lang) == lowercase(name))
+            installed = lang;
+    require(!installed.empty(), "UI language not installed in the image: " + name);
+    const Inf inf(image.read("/Windows/INF/fontsetup.inf", 16U << 20));
+    const auto mui = image.read("/Windows/System32/" + installed + "/tzres.dll.mui", 16U << 20);
+    const auto names = pe_string_table(mui, uint32_t(lcid & 0xffff));
+    require(!names.empty(), "tzres.dll.mui has no " + name + " string table");
+    RegistryOverlay soft_reg{software};
+    FontSetup soft{inf, soft_reg, "Microsoft"};
+    J sections(Json::arrayValue);
+    auto run = [&](const S &section) {
+        if (soft.install(section))
+            sections.append(section);
+    };
+    run("DefaultInstallSettings");
+    // A Unicode-only language without its script's section retries "0".
+    if (soft.install("Install.CP." + ansi))
+        sections.append("Install.CP." + ansi);
+    else if (ansi.starts_with("0.")) {
+        ansi = "0";
+        run("Install.CP.0");
+    }
+    soft_reg.commit();
+    char lang[8];
+    std::snprintf(lang, sizeof lang, "%04lx", lcid & 0xffff);
+    const bool language_changed = set_text(system, cs + "\\Control\\Nls\\Language", "InstallLanguage", lang);
+    const S zones = "Microsoft\\Windows NT\\CurrentVersion\\Time Zones";
+    size_t zone_names = 0, zone_names_missing = 0;
+    for (const auto &zone : software.children(zones)) {
+        const S key = zones + "\\" + zone;
+        for (auto [source, cached] : {std::pair{"MUI_Display", "Display"}, std::pair{"MUI_Std", "Std"},
+                                      std::pair{"MUI_Dlt", "Dlt"}}) {
+            auto ref = software.read(key, source);
+            if (!ref || (ref->type != 1 && ref->type != 2))
+                continue;
+            const auto text = lowercase(reg_text(*ref));
+            constexpr std::string_view prefix = "@tzres.dll,-";
+            if (!text.starts_with(prefix))
+                continue;
+            uint32_t id = 0;
+            const auto digits = text.substr(prefix.size());
+            auto [last, err] = std::from_chars(digits.data(), digits.data() + digits.size(), id);
+            require(!digits.empty() && err == std::errc{} && last == digits.data() + digits.size(),
+                    "invalid time zone name reference: " + zone);
+            // A name the language's table lacks keeps its cached text (DISM
+            // ja-JP: Central Asia's Display, @tzres.dll,-3351, stays zh-CN).
+            auto it = names.find(id);
+            if (it == names.end()) {
+                ++zone_names_missing;
+                continue;
+            }
+            if (set_text(software, key, cached, it->second))
+                ++zone_names;
+        }
+    }
+    image.replace_hive("SOFTWARE", soft_before, software.finish());
+    image.replace_hive("SYSTEM", sys_before, system.finish());
+    raw->sync();
+    J out;
+    out["ui_language"] = installed;
+    out["install_language_id"] = lang;
+    out["install_language_changed"] = language_changed;
+    out["sections"] = sections;
+    out["registry_lines"] = Json::UInt64(soft.applied);
+    out["time_zone_names"] = Json::UInt64(zone_names);
+    out["time_zone_names_missing"] = Json::UInt64(zone_names_missing);
+    return out;
+}
 // DISM /Get-Intl for an offline image: default UI language and its fallback,
 // installed UI languages, system locale and time zone (SYSTEM), and the
 // default user's locale and keyboard layouts (DEFAULT).
@@ -6018,6 +6115,7 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"intl", image_intl},
         {"set-user-locale", image_set_user_locale},
         {"set-sys-locale", image_set_sys_locale},
+        {"set-ui-lang", image_set_ui_lang},
         {"set-input-locale", image_set_input_locale},
         {"drivers", image_drivers},
         {"appx", image_appx},
