@@ -1595,6 +1595,14 @@ Json::Value content_graph(PackageMetadata &meta, const Versions &inventory, cons
                     capability_declaration(n, nullptr, provided);
                     continue;
                 }
+                // A staged package's detected updates are indexed as an installed
+                // one's (DISM ja-JP: UpdateDetect\NetFx2 names the staged NetFx2-OC
+                // ja-JP, MicrosoftWindowsPowerShellV2 PowerShell-V2-Client ja-JP).
+                if (action && is(n, "update"))
+                    for (auto policy : children(n, "applicable"))
+                        for (auto g : children(policy, "detectUpdate"))
+                            for (auto ref : children(g, "parent"))
+                                action->detect_updates.insert(attr(ref, "name"));
                 // A noAutoMerge marker only keeps the child a distinct planner node
                 // (Hyper-V's Undocked-Hypervisor-* edges in KB5129195).
                 xmlNode *op = nullptr;

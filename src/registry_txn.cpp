@@ -188,6 +188,10 @@ struct PendingMofSource {
 };
 // New sources left for compile_deferred_mofs() while defer_new_mofs(true).
 std::optional<std::vector<PendingMofSource>> deferred_new_mofs;
+// Component records the running language pack created: a component one of its
+// staged packages registered first is still new when another installs it
+// (wow64 AppID.Resources ja-JP gets CF 0x100 in DISM's).
+std::set<std::string> language_pack_records;
 } // namespace
 struct RegistryTransaction::Impl {
     ServicingDisk &disk;
@@ -6152,7 +6156,8 @@ bool RegistryTransaction::keep_stored_file(const CbsComponent &c, const S &relat
     impl->kept_files.insert(c.identity + "/" + relative);
     return true;
 }
-void RegistryTransaction::stage_content(const CbsComponent &c, const std::map<S, uint32_t> &file_flags) {
+void RegistryTransaction::stage_content(const CbsComponent &c, const std::map<S, uint32_t> &file_flags,
+                                        bool winning) {
     auto &edit = impl->state("COMPONENTS").edit;
     const S parent = "DerivedData\\Components";
     need(edit.has_key(parent), "missing installed component index");
@@ -6166,8 +6171,27 @@ void RegistryTransaction::stage_content(const CbsComponent &c, const std::map<S,
             throw std::runtime_error("conflicting immutable CSI component record (" + name + ")");
         edit.set(key, name, v);
     };
+    bool fresh = !edit.read(key, "identity");
+    if (impl->superseded_components) {
+        if (fresh)
+            language_pack_records.insert(c.identity);
+        else
+            fresh = language_pack_records.contains(c.identity);
+    }
     exact("identity", binary(c.assembly.app_id()));
     exact("S256H", registry_data({"", "REG_BINARY", c.manifest_sha256, ""}, {}));
+    // A language pack's new record of an installed component carries its kind:
+    // 0x100 for a BootRecovery member (LSA.Resources), 0x80 with mutable system
+    // data (PowerShell module resources, the Perflib 0411 templates), as in
+    // DISM's; a staged (IIS) or superseded (BootManager-EFI) one has neither.
+    if (fresh && winning && impl->superseded_components) {
+        // A fileless member too (wow64 AppID.Resources ja-JP).
+        uint32_t kind = c.boot_recovery_member ? 0x100 : 0;
+        if (std::any_of(c.files.begin(), c.files.end(), [](const auto &f) { return f.second.mutable_system_data; }))
+            kind |= 0x80;
+        if (kind)
+            edit.set(key, "CF", reg_dword(kind));
+    }
     bool expanded = false;
     for (const auto &[relative, file] : c.files) {
         // A nested store member of a non-driver component (a system app's
@@ -6199,7 +6223,11 @@ void RegistryTransaction::stage_content(const CbsComponent &c, const std::map<S,
             exact(ref, reg_dword(flags));
         ++impl->file_refs;
     }
-    if (expanded && edit.read(key, "CF") == reg_dword(0x200))
+    // So does a language pack installing an existing record (DISM ja-JP: en-US
+    // mdmmot64.inf.resources and PrintDialogs appxmain.resources; the staged
+    // Hyper-V and MSMQ en-US resources keep it).
+    if ((expanded || (impl->superseded_components && !fresh && winning)) &&
+        edit.read(key, "CF") == reg_dword(0x200))
         edit.retire_value(key, "CF", true);
     if (edit.has_key("DerivedData\\VersionedIndex")) {
         auto parent = active_component_families(edit);
@@ -6285,6 +6313,7 @@ void RegistryTransaction::defer_new_mofs(bool on) {
         deferred_new_mofs.emplace();
     else
         deferred_new_mofs.reset();
+    language_pack_records.clear();
 }
 void RegistryTransaction::compile_deferred_mofs() {
     need(deferred_new_mofs.has_value(), "no deferred MOF compilation");
@@ -6569,6 +6598,12 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
                     // A new driver too: on an online x64 26100 store, hidi3c.inf
                     // 9549 came with Package0412 and Package0419 of one update and
                     // kept 0412, the first to install it, as primary.
+                    // A language pack's shared deployment takes the last
+                    // package's catalog instead (DISM ja-JP: 16 of them, IIS
+                    // WebServer-Package after AddOn, HypervisorPlatform after
+                    // its prerequisite Vpci-VSP).
+                    if (impl->superseded_components)
+                        edit.set(key, "CatalogThumbprint", reg_string(thumb));
                 } else {
                 auto parent = deployments + "\\" + old.deployment_name();
                 auto old_binding = "c!" + old.deployment_name();
@@ -6653,9 +6688,10 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
         }
         CbsSourceMark mark{payload.package_identity, update, *separator};
         immutable(edit, key, mark.key(), mark.data());
-        if (impl->feature) {
-            // Every s! mark of the Microsoft-serviced 28000.2269 store (4503) and
-            // of DISM's 26100 OpenSSH-Server deployment has an identical p! mark.
+        if (impl->feature || impl->superseded_components) {
+            // Every s! mark of the Microsoft-serviced 28000.2269 store (4503), of
+            // DISM's 26100 OpenSSH-Server deployment and of its ja-JP language
+            // pack (6836 of both) has an identical p! mark.
             auto paired = mark.key();
             paired[0] = 'p';
             immutable(edit, key, paired, mark.data());
@@ -6666,21 +6702,25 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
             installed[0] = 'i';
             immutable(edit, key, installed, mark.data());
             ++impl->installed_marks;
-            // DISM /Enable-Feature and /Add-Package record an installed
-            // deployment's catalog on its version index (CT, UTF-16 without
-            // terminator) when it has none (Telnet-Client-Opt-Deployment-
-            // LanguagePack zh-CN, OpenSSH-ServerOnly-Deployment 26100.1).
-            if ((impl->expand_store || impl->feature) && edit.has_key("DerivedData\\VersionedIndex")) {
-                const auto version = active_component_families(edit) + "\\" + id.family_name() + "\\v!" + id.version;
-                const auto primary = ascii_sz(edit.read(key, "CatalogThumbprint"));
-                need(primary.size() == 64 && edit.has_key(version), "installed deployment has no version index");
-                if (!edit.read(version, "CT")) {
-                    std::vector<uint8_t> wide;
-                    for (char ch : primary)
-                        wide.insert(wide.end(), {uint8_t(ch), 0});
-                    edit.set(version, "CT", HiveValue{3, std::move(wide)});
-                }
-            }
+        }
+        // DISM /Enable-Feature and /Add-Package record an installed
+        // deployment's catalog on its version index (CT, UTF-16 without
+        // terminator) when it has none (Telnet-Client-Opt-Deployment-
+        // LanguagePack zh-CN, OpenSSH-ServerOnly-Deployment 26100.1). A
+        // language pack records it on its staged deployments too and keeps it
+        // equal to the primary thumbprint (ja-JP: acpi.inf-languagepack and its
+        // 733 peers, Containers-ApplicationGuard staged, c_usbfn shared).
+        const bool language_pack = impl->superseded_components;
+        if (((install && live && (impl->expand_store || impl->feature)) || language_pack) &&
+            edit.has_key("DerivedData\\VersionedIndex")) {
+            const auto version = active_component_families(edit) + "\\" + id.family_name() + "\\v!" + id.version;
+            const auto primary = ascii_sz(edit.read(key, "CatalogThumbprint"));
+            need(primary.size() == 64 && edit.has_key(version), "deployment has no version index");
+            std::vector<uint8_t> wide;
+            for (char ch : primary)
+                wide.insert(wide.end(), {uint8_t(ch), 0});
+            if (!edit.read(version, "CT") || language_pack)
+                edit.set(version, "CT", HiveValue{3, std::move(wide)});
         }
         ++impl->deployments;
         if (entry == bundled.end())
@@ -6716,10 +6756,11 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
             }
             need(edit.has_key(components + "\\" + target), "missing CSI content record");
             immutable(edit, components + "\\" + target, binding, *forward);
-            if (impl->feature && dep == root) {
+            if ((impl->feature || impl->superseded_components) && dep == root) {
                 // A deployment's own component carries CF 0xc (0x4c for a driver)
                 // in the Microsoft-serviced store; DISM wrote 0xc for 26100's
-                // OpenSSH-ServerOnly-Deployment.
+                // OpenSSH-ServerOnly-Deployment, and for a language pack's 734
+                // deployments (acpi.inf-languagepack, *-Deployment-LanguagePack).
                 need(here != bundled.end() && here->second->driver_inf.empty(),
                      "Feature on Demand deployment is not a bundled non-driver component");
                 immutable(edit, components + "\\" + target, "CF", reg_dword(0xc));
@@ -7233,6 +7274,99 @@ void RegistryTransaction::register_selected_package(const S &name, bool self_upd
             edit.set(pk + child, "Visibility", reg_dword(1));
     }
     register_package_indexes(name, action);
+}
+// DISM ja-JP: the pack has Baseline 1, and of its packages only
+// Licenses-Professional ja-JP, whose neutral package the image shows, is
+// visible (as zh-CN's is in the base).
+void RegistryTransaction::register_language_pack(const S &root, const std::vector<S> &packages) {
+    auto &edit = impl->state("SOFTWARE").edit;
+    const S pk = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\Packages\\";
+    need(number(edit.read(pk + root, "CurrentState")) == 112, "language pack is not installed");
+    edit.set(pk + root, "Baseline", reg_dword(1));
+    std::set<S> visible;
+    for (const auto &name : edit.children(pk.substr(0, pk.size() - 1))) {
+        if (std::count(name.begin(), name.end(), '~') != 4 || edit.read(pk + name, "Visibility") != reg_dword(1))
+            continue;
+        auto state = number(edit.read(pk + name, "CurrentState"));
+        auto f = folded(name);
+        auto language = f.find('~', f.find('~', f.find('~') + 1) + 1);
+        if ((state == 112 || state == 128) && f[language + 1] == '~')
+            visible.insert(f.substr(0, language + 1)); // "<name>~<token>~<arch>~"
+    }
+    for (const auto &name : packages) {
+        auto f = folded(name);
+        auto language = f.find('~', f.find('~', f.find('~') + 1) + 1);
+        need(language != S::npos, "invalid language pack package name");
+        if (f != folded(root) && f[language + 1] != '~' && visible.contains(f.substr(0, language + 1)))
+            edit.set(pk + name, "Visibility", reg_dword(1));
+    }
+}
+// Each GAC assembly an installed component projects gets a change notification
+// stamped with the install time, and the reference the .NET Framework setup
+// holds on it (DISM ja-JP: 196 of each). A StoreContent
+// member is listed as an isolated assembly by its identity (DISM ja-JP: the
+// twelve License-*.Resources; the base image lists Editions-Professional).
+void RegistryTransaction::register_fusion(const CbsComponent &c) {
+    auto &edit = impl->state("SOFTWARE").edit;
+    if (c.version_index_flags & 0x1000) {
+        const auto text = c.assembly.app_id();
+        edit.set("Microsoft\\Windows\\CurrentVersion\\SideBySide\\IsolatedSxSAssemblies", c.assembly.store_name(),
+                 HiveValue{3, {text.begin(), text.end()}});
+    }
+    if (c.gac_assemblies.empty())
+        return;
+    // DISM ja-JP: a CLR 4 GAC install flags the ngen tickler of its side,
+    // Installers\Ngen TicklerArchNative and (x86 GAC_32) TicklerArchWoW;
+    // no language pack manifest declares <ngen>. Language packs only: no
+    // Feature on Demand reference has the key.
+    if (impl->superseded_components)
+        for (const auto &[name, clr4] : c.gac_assemblies)
+            if (clr4)
+                impl->state("COMPONENTS").edit.set("Installers\\Ngen",
+                                                   name.ends_with(",x86") ? "TicklerArchWoW" : "TicklerArchNative",
+                                                   reg_dword(1));
+    auto now = std::chrono::system_clock::now().time_since_epoch();
+    using Ticks = std::chrono::duration<int64_t, std::ratio<1, 10000000>>;
+    const auto ticks = uint64_t(std::chrono::duration_cast<Ticks>(now).count() + 116444736000000000LL);
+    HiveValue stamp{3, {}};
+    for (unsigned i = 0; i < 8; ++i)
+        stamp.bytes.push_back(uint8_t(ticks >> (8 * i)));
+    // CLR 4 references live under .NETFramework, CLR 2 ones (MMCEx.Resources
+    // 3.0.0.0, Microsoft.Ink.Resources 6.1.0.0) under Microsoft\Fusion.
+    const S references4 = "WOW6432Node\\Microsoft\\.NETFramework\\Fusion\\References",
+            references2 = "WOW6432Node\\Microsoft\\Fusion\\References";
+    // The assembly's own metadata spells the name (RegAsm.Resources for the
+    // Regasm.resources manifest and file); the image's other satellites of it
+    // (zh-HANS in the base) already carry that spelling, so it is taken from them.
+    const S notifications = "Microsoft\\Fusion\\GACChangeNotification\\Default";
+    std::map<S, S> spelled;
+    if (edit.has_key(notifications))
+        for (const auto &v : edit.values(notifications))
+            if (auto comma = v.find(','); comma != S::npos)
+                spelled.emplace(folded(v.substr(0, comma)), v.substr(0, comma));
+    for (const auto &[declared, clr4] : c.gac_assemblies) {
+        auto name = declared;
+        if (auto it = spelled.find(folded(name.substr(0, name.find(',')))); it != spelled.end())
+            name = it->second + name.substr(name.find(','));
+        std::vector<S> f;
+        for (size_t p = 0;;) {
+            auto q = name.find(',', p);
+            f.push_back(name.substr(p, q == S::npos ? S::npos : q - p));
+            if (q == S::npos)
+                break;
+            p = q + 1;
+        }
+        need(f.size() == 5 && !f[0].empty() && f[0].size() <= 200 && f[0].find('\\') == S::npos &&
+                 !f[1].empty() && f[3].size() == 16,
+             "invalid GAC assembly name");
+        edit.set("Microsoft\\Fusion\\GACChangeNotification\\Default", name, stamp);
+        const auto &references = clr4 ? references4 : references2;
+        if (edit.has_key(references))
+            edit.set(references + "\\" + f[0] + ", Version=" + f[1] + ", Culture=" +
+                         (f[2].empty() ? S("Neutral") : f[2]) + ", PublicKeyToken=" + f[3] +
+                         ", processorArchitecture=" + f[4] + "\\{2EC93463-B0C3-45E1-8364-327E96AEA856}",
+                     "{71F8EFBF-09AF-418D-91F1-52707CDFA274}", reg_string(".NET Framework Redist Setup"));
+    }
 }
 void RegistryTransaction::register_package_indexes(const S &name, const CbsPackageAction &action) {
     auto &edit = impl->state("SOFTWARE").edit;

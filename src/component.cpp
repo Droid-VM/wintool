@@ -5786,15 +5786,18 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             };
             for (auto m = xmlFirstElementChild(f); m && understood; m = xmlNextElementSibling(m)) {
                 // A bare SingleInstanceFiles membership (DNS-Client-WMIv2Provider.Resources
-                // 8457 zh-CN) names no instance and installs nothing: the base COMPONENTS,
-                // SOFTWARE and SYSTEM hives carry no trace of it.
+                // 8457 zh-CN) names no instance and installs nothing: SOFTWARE and SYSTEM
+                // carry no trace of it. Its family's version index has 0x200 (a
+                // language pack's new ja-JP resource families: 0x24e in DISM's result).
                 if (auto id = xmlFirstElementChild(m);
                     is(m, asm3, "categoryMembership") && only_attrs(m, {}) && xmlChildElementCount(m) == 1 &&
                     is(id, asm3, "id") && !xmlChildElementCount(id) &&
                     only_attrs(id, {"name", "version", "publicKeyToken", "typeName"}) &&
                     attr(id, "name") == "Microsoft.Windows.Categories" && attr(id, "version") == "1.0.0.0" &&
-                    attr(id, "publicKeyToken") == "365143bb27e7ac8b" && attr(id, "typeName") == "SingleInstanceFiles")
+                    attr(id, "publicKeyToken") == "365143bb27e7ac8b" && attr(id, "typeName") == "SingleInstanceFiles") {
+                    out.version_index_flags |= 0x200;
                     continue;
+                }
                 auto service_count = out.services.size();
                 if (read_service_membership(m, out)) {
                     auto id = xmlFirstElementChild(m);
@@ -5911,7 +5914,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                 else if (kind == "bootcritical")
                     out.version_index_flags |= 0x20;
                 else if (kind == "bootrecovery")
-                    out.boot_recovery = true;
+                    out.boot_recovery = out.boot_recovery_member = true;
                 else
                     retain_unchanged(service_count);
             }
@@ -6885,6 +6888,19 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                 linked_gac = lower("$(runtime.windows)\\Microsoft.NET\\assembly\\GAC_MSIL\\" + out.assembly.name +
                                    "\\v4.0_" + version + "_" + culture + "_" + out.assembly.token + "\\" +
                                    attr(f, "name"));
+                // Fusion spells it as the file, with "Resources" (DISM ja-JP:
+                // Microsoft.JScript.Resources for Microsoft.JScript.resources.dll of
+                // the Microsoft.Jscript.resources manifest; GAC satellites with their
+                // own copy, SrpUxSnapIn.resources, keep the manifest's spelling).
+                auto fusion_name = attr(f, "name");
+                if (lower(fusion_name).ends_with(".dll"))
+                    fusion_name.resize(fusion_name.size() - 4);
+                if (lower(fusion_name) != lower(out.assembly.name))
+                    fusion_name = out.assembly.name;
+                if (lower(fusion_name).ends_with(".resources"))
+                    fusion_name.replace(fusion_name.size() - 9, 9, "Resources");
+                out.gac_assemblies[fusion_name + "," + version + "," + culture + "," + out.assembly.token + ",msil"] =
+                    true;
                 continue;
             }
             if (is(child, asm3, "infFile") && !xmlChildElementCount(child) && only_attrs(child, {}) &&
@@ -6925,6 +6941,12 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                                                                 : "GAC_Arm64") +
                           "\\" + (gac_culture.empty() ? stem : out.assembly.name) + "\\" + legacy_gac_version + "_" +
                           gac_culture + "_" + out.assembly.token + "\\";
+            out.gac_assemblies.emplace((gac_culture.empty() ? stem : out.assembly.name) + "," + legacy_gac_version +
+                                           "," + gac_culture + "," + out.assembly.token + "," +
+                                           (out.assembly.arch == "msil"        ? "msil"
+                                            : out.assembly.arch == "arm64.x86" ? "x86"
+                                                                                : "arm64"),
+                                       false);
             // A managed assembly without its own destination lives in the GAC only.
             if (file.destination.empty())
                 file.destination = dir;
@@ -6950,6 +6972,14 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                           // it declares.
                           (gac_native || !gac_name.empty() ? gac_name : gac_culture.empty() ? stem : out.assembly.name) +
                           "\\v4.0_" + gac_version + "_" + gac_culture + "_" + out.assembly.token + "\\";
+            out.gac_assemblies[(gac_native || !gac_name.empty() ? gac_name
+                                : gac_culture.empty()           ? stem
+                                                                : out.assembly.name) +
+                               "," + gac_version + "," + gac_culture + "," + out.assembly.token + "," +
+                               (out.assembly.arch == "msil" || gac_msil      ? "msil"
+                                : gac_amd64 || out.assembly.arch == "amd64"  ? "amd64"
+                                : gac_native || out.assembly.arch == "arm64" ? "arm64"
+                                                                             : "x86")] = true;
             // Every file of a satellite is linked into its GAC directory as well
             // (the reference keeps Appx.psd1 beside Commands.Resources.dll).
             if (gac_msil || !gac_culture.empty()) {
@@ -7499,7 +7529,13 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         out.version_index_flags |= 0x2000;
     // A Win32 side-by-side assembly is installed by its store payload and its
     // SideBySide winner (select_winner); it is never projected.
-    if (lower(out.assembly.type) == "win32")
+    // So is a side-by-side CLR 2 GAC assembly (the PowerShell 1.0.0.0 satellites,
+    // without versionScope: 0x44e in DISM's ja-JP and the base's zh-CN; the
+    // NetFx msil satellites, also scopeless but CLR 4, keep 0x4e).
+    const bool clr2_gac = std::any_of(out.gac_assemblies.begin(), out.gac_assemblies.end(),
+                                      [](const auto &g) { return !g.second; });
+    if (lower(out.assembly.type) == "win32" ||
+        (out.assembly.arch == "msil" && out.assembly.scope.empty() && clr2_gac))
         out.version_index_flags |= 0x400;
     return out;
 }

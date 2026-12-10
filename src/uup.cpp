@@ -1621,9 +1621,10 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                             projected_nested[member] = true;
                 }
             }
-            if (winning)
+            if (winning) {
                 registry.apply(c, dict);
-            else
+                registry.register_fusion(c);
+            } else
                 registry.verify_bindings(c, false, dict);
         } catch (const std::system_error &e) {
             throw std::system_error(e.code(), "CSI registry " + owner + " / " + c.identity + ": " + e.what());
@@ -1957,7 +1958,7 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
         }
         if (!c.driver_inf.empty() && active.contains(c.identity))
             registry.verify_driver(c);
-        registry.stage_content(c, file_flags);
+        registry.stage_content(c, file_flags, active.contains(c.identity));
         if (active.contains(c.identity) && c.inherited_xml.contains("bfsvc"))
             trial.service_boot_files();
         } catch (const std::system_error &) {
@@ -2122,11 +2123,19 @@ J execute_selected(LcuSource &source, const S &name, const CbsPackageAction &act
     require(hash.finish() == action.mum_sha256, "CBS execution manifest differs from plan: " + name);
     if (action.component_updates.empty()) {
         auto cat = source.metadata.catalog(name);
-        auto self = verify_cbs_package_metadata(name, mum, cat);
-        disk.metadata("/Windows/servicing/Packages", name + ".mum", mum);
-        disk.package_catalog(name, cat);
+        // A language pack's container takes the name its MUM spells, as its
+        // payload packages do (DISM ja-JP: Microsoft-Windows-Telnet-Client-
+        // Package~31bf3856ad364e35~amd64~ja-JP~10.0.26100.1).
+        S id = name;
+        if (source.superseded_components) {
+            (void)package_indexes(mum, nullptr, &id);
+            require(lowercase(id) == lowercase(name), "package MUM identity mismatch");
+        }
+        auto self = verify_cbs_package_metadata(id, mum, cat);
+        disk.metadata("/Windows/servicing/Packages", id + ".mum", mum);
+        disk.package_catalog(id, cat);
         RegistryTransaction reg(disk);
-        reg.register_selected_package(name, self, action, nullptr);
+        reg.register_selected_package(id, self, action, nullptr);
         return reg.commit();
     } else {
         return apply_leaf(source, name, disk, prior, progress,
@@ -5323,7 +5332,9 @@ static J install_language_pack(std::unique_ptr<PackageCabinet> contents, const S
                 children.push_back(c.asString());
     auto mum = meta->read(root + ".mum", 32U << 20), cat = meta->catalog(root);
     S name = root;
-    (void)package_indexes(mum, nullptr, &name);
+    // Its capability (Language.UI.Client~~~ja-JP~) and Foundation parent
+    // (PackageDetect, 2) are indexed, as in DISM's.
+    auto capability = package_indexes(mum, nullptr, &name);
     require(lowercase(name) == lowercase(root), "package MUM identity mismatch");
     bool self = verify_cbs_package_metadata(name, mum, cat);
     disk.metadata("/Windows/servicing/Packages", name + ".mum", mum);
@@ -5333,6 +5344,11 @@ static J install_language_pack(std::unique_ptr<PackageCabinet> contents, const S
         RegistryTransaction reg(disk);
         reg.compile_deferred_mofs();
         reg.register_installed_container(name, self, children, 3, true, true);
+        reg.register_package_indexes(name, capability);
+        std::vector<S> packages;
+        for (const auto &[n, action] : execution.packages)
+            packages.push_back(n);
+        reg.register_language_pack(name, packages);
         out["registry"] = reg.commit();
     }
     disk.flush_hives();

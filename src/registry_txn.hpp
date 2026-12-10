@@ -20,7 +20,9 @@ class RegistryTransaction {
     unsigned supersede_installed_packages();
     explicit RegistryTransaction(ServicingDisk &disk);
     ~RegistryTransaction();
-    void stage_content(const CbsComponent &component, const std::map<std::string, uint32_t> &file_flags);
+    // winning: the component becomes its family's installed version.
+    void stage_content(const CbsComponent &component, const std::map<std::string, uint32_t> &file_flags,
+                       bool winning = false);
     void stage_deployments(const CbsPayload &payload, const std::map<std::string, std::string> &external,
                            bool install = false);
     // Register a fully staged payload, without promoting OS/package install state.
@@ -142,5 +144,11 @@ class RegistryTransaction {
                          std::span<const uint8_t> dictionary = {},
                          std::vector<RegisteredTask> *feature_predecessor = nullptr);
     void apply(const CbsComponent &component, std::span<const uint8_t> dictionary = {});
+    // An installed language pack: the root is a baseline, and each of its
+    // packages whose neutral package is visible becomes visible too.
+    void register_language_pack(const std::string &root, const std::vector<std::string> &packages);
+    // Fusion's record of an installed component: its GAC assemblies, and a
+    // StoreContent member's isolated-assembly entry.
+    void register_fusion(const CbsComponent &component);
     Json::Value commit();
 };

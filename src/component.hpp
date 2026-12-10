@@ -189,6 +189,8 @@ struct CbsComponent {
     std::set<std::string> other_actions;
     uint32_t version_index_flags = 0;
     bool stack_member = false, specialize_policy = false, device_install = false, boot_recovery = false;
+    // Declared a BootRecovery member, with or without files to keep (CF 0x100).
+    bool boot_recovery_member = false;
     std::optional<std::array<uint8_t, 32>> inherited_migration;
     std::optional<std::array<uint8_t, 32>> inherited_directories;
     std::map<std::string, std::array<uint8_t, 32>> inherited_xml;
@@ -224,7 +226,10 @@ struct CbsComponent {
     std::map<std::string, std::array<uint8_t, 32>> staged_clr_files;
     std::map<std::string, std::array<uint8_t, 32>> resource_aliases;
     std::optional<MuiCachePolicy> mui_cache;
-    bool os_loader_group = false;
+    // Assemblies the component puts in a GAC, by Fusion's change-notification
+    // name "<name>,<version>,<culture>,<token>,<arch>"; true for a CLR 4 GAC,
+    // whose assemblies also get the .NET Framework Redist Setup reference.
+    std::map<std::string, bool> gac_assemblies;    bool os_loader_group = false;
     // <SecureBoot UpdateType="..."/>: offline, the Secure Boot installer
     // (securebootai.dll BasicInstaller::Install) ignores the declaration and sets
     // Control\SecureBoot AvailableUpdates to 0x402 (the DISM reference value).
