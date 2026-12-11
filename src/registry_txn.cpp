@@ -6776,8 +6776,11 @@ void RegistryTransaction::register_staged_package(const CbsPayload &payload) {
     record_package_state(payload.package_identity, payload.self_update, 64);
 }
 void RegistryTransaction::register_staged_container(const S &id, bool self_update,
-                                                    const std::vector<S> &children, bool top_level) {
+                                                    const std::vector<S> &children, bool top_level,
+                                                    unsigned relation) {
     need(!children.empty(), "empty CBS container");
+    need(relation == 3 || relation == 4, "unsupported staged CBS owner relation");
+    const uint32_t flags = uint32_t(relation) << 16;
     auto &edit = impl->state("SOFTWARE").edit;
     const S packages = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\Packages\\";
     auto state = record_package_state(id, self_update, 64, top_level);
@@ -6792,9 +6795,9 @@ void RegistryTransaction::register_staged_container(const S &id, bool self_updat
         // records the parent's state, independently of the child's state.
         if (!mark) {
             need(state == 64, "installed container is missing a child owner record");
-            edit.set(owners, id, reg_dword(0x30000 | state));
+            edit.set(owners, id, reg_dword(flags | state));
         } else
-            need(*mark == reg_dword(0x30000 | state), "conflicting hidden CBS package owner");
+            need(*mark == reg_dword(flags | state), "conflicting hidden CBS package owner");
     }
 }
 void RegistryTransaction::register_installed_container(const S &id, bool self_update,
@@ -7730,7 +7733,20 @@ Json::Value RegistryTransaction::commit() {
         const uint64_t timestamp = 116444736000000000ULL + uint64_t(now) * 10;
         Json::Value w;
         if (!fresh.empty()) {
-            auto ns = wmi::put_mof_namespaces(repo, fresh, timestamp);
+            wmi::MofNamespaceReport ns;
+            try {
+                ns = wmi::put_mof_namespaces(repo, fresh, timestamp);
+            } catch (const std::runtime_error &e) {
+                // Name the sources whose namespace instances have no parent yet.
+                S labels;
+                for (size_t i : perm)
+                    for (const auto &inst : sources[i].instances)
+                        if (repo.keys("NS_" + wmi::name_hash(inst.name_space) + "/").empty()) {
+                            labels += (labels.empty() ? "" : ", ") + impl->pending_mofs[i].label;
+                            break;
+                        }
+                throw std::runtime_error(S(e.what()) + " [" + labels + "]");
+            }
             w["new_namespaces"] = Json::UInt64(ns.created);
             w["renewed_namespaces"] = Json::UInt64(ns.renewed);
             // Registered for autorecovery in compilation order, the list's

@@ -26,8 +26,11 @@ class RegistryTransaction {
     void stage_deployments(const CbsPayload &payload, const std::map<std::string, std::string> &external,
                            bool install = false);
     // Register a fully staged payload, without promoting OS/package install state.
+    // relation: the owner mark's high word (3 hidden; 4 a rollup wrapper's
+    // liberated payload, 0x40040 when the wrapper is staged).
     void register_staged_container(const std::string &identity, bool self_update,
-                                   const std::vector<std::string> &contained, bool top_level);
+                                   const std::vector<std::string> &contained, bool top_level,
+                                   unsigned relation = 3);
     // While on, transactions leave new MOF sources (a language pack's MFLs) to
     // compile_deferred_mofs(), which compiles every one of them together.
     static void defer_new_mofs(bool on);

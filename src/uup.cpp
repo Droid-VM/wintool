@@ -2644,7 +2644,11 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
         ~DetachHives() { d.use_hive_cache(nullptr); }
     } detach_hives{disk};
     for (const auto &name : execution.order) {
-        (void)execute_selected(source, name, execution.packages.at(name), disk, prior, progress, arch);
+        try {
+            (void)execute_selected(source, name, execution.packages.at(name), disk, prior, progress, arch);
+        } catch (const std::exception &e) {
+            throw std::runtime_error(name + ": " + e.what());
+        }
         done.insert(name);
         malloc_trim(0); // return the package's freed buffers before the next one
         progress("install_rollup_payloads", done.size(), execution.order.size());

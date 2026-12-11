@@ -1,6 +1,7 @@
 #include "mof_compiler.hpp"
 #include <algorithm>
 #include <chrono>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -1766,8 +1767,67 @@ MofNamespaceReport put_mof_namespaces(Repository &repo, const std::vector<const 
                                       uint64_t timestamp) {
     MofNamespaceReport report;
     const U16 nsclass = u"__NAMESPACE", thisclass = u"__thisNAMESPACE", security = u"__SystemSecurity";
+    // In source order, except that an instance waits for the one, in any
+    // source, that creates its parent namespace.
+    std::vector<const MofInstance *> order, waiting;
     for (const auto *src : sources)
-        for (const auto &i : src->instances) {
+        for (const auto &i : src->instances)
+            waiting.push_back(&i);
+    auto full_name = [](const MofInstance *i) {
+        return i->properties.size() == 1 ? i->name_space + u"\\" + i->properties[0].second.s : U16();
+    };
+    while (!waiting.empty()) {
+        auto it = std::find_if(waiting.begin(), waiting.end(), [&](const MofInstance *i) {
+            return std::none_of(waiting.begin(), waiting.end(), [&](const MofInstance *o) {
+                return o != i && same_name(full_name(o), i->name_space);
+            });
+        });
+        if (it == waiting.end())
+            it = waiting.begin();
+        order.push_back(*it);
+        waiting.erase(it);
+    }
+    auto registered = [&](const U16 &n) { // as an instance in its own parent
+        auto cut = n.rfind(u'\\');
+        return cut != U16::npos && !repo.keys("NS_" + name_hash(n.substr(0, cut)) + "/CI_" + name_hash(nsclass) +
+                                              "/IL_" + name_hash(n.substr(cut + 1)) + ".")
+                                       .empty();
+    };
+    // mofcomp creates the namespace a source's #pragma names when it is
+    // missing, with any missing ancestors: a language resource's MFL whose
+    // provider the image lacks (arm64 26100 Client-Features-Package02 zh-CN:
+    // DhcpServerPSProvider.mfl, its MS_804 under a new, class-less
+    // root\Microsoft\Windows\DHCP with its own singletons, as Microsoft's
+    // 26300 image has it).
+    std::deque<MofInstance> implied;
+    std::vector<U16> planned;
+    std::vector<const MofInstance *> expanded;
+    std::function<void(const U16 &)> ensure = [&](const U16 &ns) {
+        if (!repo.keys("NS_" + name_hash(ns) + "/").empty() || registered(ns) ||
+            std::any_of(planned.begin(), planned.end(), [&](const U16 &p) { return same_name(p, ns); }))
+            return;
+        auto cut = ns.rfind(u'\\');
+        need(cut != U16::npos && cut + 1 < ns.size(), "no ancestor namespace of " + narrow(ns));
+        ensure(ns.substr(0, cut));
+        MofInstance m;
+        m.class_name = nsclass;
+        m.name_space = ns.substr(0, cut);
+        Value v;
+        v.kind = Value::text;
+        v.s = ns.substr(cut + 1);
+        m.properties.emplace_back(u"Name", std::move(v));
+        implied.push_back(std::move(m));
+        expanded.push_back(&implied.back());
+        planned.push_back(ns);
+    };
+    for (const auto *ip : order) {
+        ensure(ip->name_space);
+        expanded.push_back(ip);
+        planned.push_back(full_name(ip));
+    }
+    for (const auto *ip : expanded) {
+        const auto &i = *ip;
+        {
             need(same_name(i.class_name, nsclass) && i.alias.empty() && i.qualifiers.empty() &&
                      i.properties.size() == 1 && same_name(i.properties[0].first, u"Name") &&
                      i.properties[0].second.kind == Value::text && !i.properties[0].second.s.empty() &&
@@ -1776,18 +1836,13 @@ MofNamespaceReport put_mof_namespaces(Repository &repo, const std::vector<const 
             const U16 &parent = i.name_space, &child = i.properties[0].second.s;
             const U16 full = parent + u"\\" + child;
             const auto ph = name_hash(parent), cls = name_hash(nsclass), id = name_hash(child);
-            auto registered = [&](const U16 &n) { // as an instance in its own parent
-                auto cut = n.rfind(u'\\');
-                return cut != U16::npos && !repo.keys("NS_" + name_hash(n.substr(0, cut)) + "/CI_" + cls + "/IL_" +
-                                                       name_hash(n.substr(cut + 1)) + ".")
-                                                .empty();
-            };
             // A hollow parent: registered, but holding no objects, not even its
             // own singletons (EventTracingManagement, whose MOF the image never
             // compiled). DISM stores no instance in it and gives the child the
             // singletons of the nearest ancestor holding them.
             const bool hollow = repo.keys("NS_" + ph + "/").empty();
-            need(!hollow || registered(parent), "MOF namespace parent does not exist: " + narrow(parent));
+            need(!hollow || registered(parent),
+                 "MOF namespace parent does not exist: " + narrow(parent) + " (of " + narrow(child) + ")");
             if (hollow && !repo.keys("NS_" + name_hash(full) + "/").empty()) {
                 report.lines.push_back("kept " + narrow(full));
                 continue;
@@ -1902,6 +1957,7 @@ MofNamespaceReport put_mof_namespaces(Repository &repo, const std::vector<const 
             report.created++;
             report.lines.push_back((hollow ? "created (hollow parent) " : "created ") + narrow(full));
         }
+    }
     return report;
 }
 
