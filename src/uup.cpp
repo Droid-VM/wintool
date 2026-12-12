@@ -6209,6 +6209,265 @@ J image_stage_driver(const std::vector<S> &a) {
     raw->sync();
     return out;
 }
+// The active (winning) version of a component family, as SideBySide\Winners
+// records it: the family key's default names the active major.minor branch,
+// whose default names the version. Empty when the image has no such family.
+static CsiIdentity active_component(HiveEdit &software, const S &name, const S &arch, const S &scope) {
+    CsiIdentity id{name, "neutral", "", "31bf3856ad364e35", arch, scope, "", ""};
+    const S family = "Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners\\" + id.family_name();
+    auto text = [](const std::optional<HiveValue> &v) {
+        S s;
+        if (v && v->type == 1)
+            for (size_t i = 0; i + 1 < v->bytes.size() && (v->bytes[i] || v->bytes[i + 1]); i += 2)
+                s += v->bytes[i + 1] || v->bytes[i] > 0x7e ? '?' : char(v->bytes[i]);
+        return s;
+    };
+    const S branch = text(software.read(family, ""));
+    if (branch.empty())
+        return {};
+    id.version = text(software.read(family + "\\" + branch, ""));
+    require(!id.version.empty() && id.version.find_first_not_of("0123456789.") == S::npos,
+            "invalid winner of " + name);
+    return id;
+}
+// `wintool image component-manifest DISK NAME ARCH`: the decoded manifest of a
+// nonSxS component's winning version (diagnostics for settings overrides).
+J image_component_manifest(const std::vector<S> &a) {
+    require(a.size() == 4, "usage: wintool image component-manifest DISK NAME ARCH");
+    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    ServicingDisk image(disk.n);
+    HiveEdit software(image.hive("SOFTWARE"));
+    auto id = active_component(software, a[2], a[3], "nonSxS");
+    require(!id.version.empty(), "no winning version of " + a[2] + " (" + a[3] + ")");
+    auto xml = image.read("/Windows/WinSxS/Manifests/" + id.store_name() + ".manifest", 32U << 20);
+    if (xml.size() >= 4 && !std::memcmp(xml.data(), "DCM\1", 4))
+        xml = decode_manifest(installed_manifest_dictionary(image), xml);
+    J out;
+    out["identity"] = id.store_name();
+    out["manifest"] = S(xml.begin(), xml.end());
+    return out;
+}
+// One registry write of a settings override: hive, key under it (a SYSTEM key
+// still names CurrentControlSet), value name and data.
+struct SettingWrite {
+    S hive, key, name;
+    HiveValue value;
+    S setting;
+};
+// The registry writes of an answer file's offlineServicing component settings,
+// each through the WCM schema its component's winning manifest declares (a
+// regkey handler, legacyName or the setting's own name, legacyType), as DISM
+// /Apply-Unattend and /Set-Edition's settings override apply them. A component
+// the image does not have is skipped with a warning, as DISM does
+// (hr=0x221006, "Unable to find a component"); an unsupported setting fails.
+static std::vector<SettingWrite> offline_servicing_writes(ServicingDisk &image, xmlNode *root, J &out) {
+    auto local = [](xmlNode *n) { return S(reinterpret_cast<const char *>(n->name)); };
+    auto prop = [](xmlNode *n, const char *name, const char *ns = nullptr) {
+        auto *p = ns ? xmlGetNsProp(n, BAD_CAST name, BAD_CAST ns) : xmlGetProp(n, BAD_CAST name);
+        S s = p ? reinterpret_cast<const char *>(p) : "";
+        xmlFree(p);
+        return s;
+    };
+    constexpr auto wcm = "http://schemas.microsoft.com/WMIConfig/2002/State",
+                   xsd = "http://www.w3.org/2001/XMLSchema";
+    HiveEdit software(image.hive("SOFTWARE"));
+    std::optional<std::vector<uint8_t>> dictionary;
+    std::vector<SettingWrite> writes;
+    out["skipped_components"] = J(Json::arrayValue);
+    for (auto s = xmlFirstElementChild(root); s; s = xmlNextElementSibling(s)) {
+        if (local(s) != "settings" || prop(s, "pass") != "offlineServicing")
+            continue;
+        for (auto c = xmlFirstElementChild(s); c; c = xmlNextElementSibling(c)) {
+            require(local(c) == "component", "unexpected element in offlineServicing settings: " + local(c));
+            const S name = prop(c, "name"), arch = prop(c, "processorArchitecture");
+            require(!name.empty() && (arch == "amd64" || arch == "arm64" || arch == "x86" || arch == "wow64") &&
+                        lowercase(prop(c, "publicKeyToken")) == "31bf3856ad364e35" &&
+                        lowercase(prop(c, "language")) == "neutral" &&
+                        lowercase(prop(c, "versionScope")) == "nonsxs",
+                    "unsupported component identity in offlineServicing settings: " + name + " (" + arch + ")");
+            auto id = active_component(software, name, arch, "nonSxS");
+            if (id.version.empty()) {
+                out["skipped_components"].append(name + " (" + arch + ")");
+                continue;
+            }
+            auto xml = image.read("/Windows/WinSxS/Manifests/" + id.store_name() + ".manifest", 32U << 20);
+            if (xml.size() >= 4 && !std::memcmp(xml.data(), "DCM\1", 4)) {
+                if (!dictionary)
+                    dictionary = installed_manifest_dictionary(image);
+                xml = decode_manifest(*dictionary, xml);
+            }
+            std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)> doc(
+                xmlReadMemory(reinterpret_cast<const char *>(xml.data()), int(xml.size()), "manifest", nullptr,
+                              XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING),
+                xmlFreeDoc);
+            require(bool(doc), "invalid manifest of " + id.store_name());
+            // The schema's top-level elements, by setting name.
+            std::map<S, xmlNode *> schema;
+            std::function<void(xmlNode *)> walk = [&](xmlNode *n) {
+                for (auto e = xmlFirstElementChild(n); e; e = xmlNextElementSibling(e)) {
+                    if (local(e) == "schema" && e->ns && xmlStrEqual(e->ns->href, BAD_CAST xsd)) {
+                        for (auto x = xmlFirstElementChild(e); x; x = xmlNextElementSibling(x))
+                            if (local(x) == "element" && !prop(x, "name").empty())
+                                schema.emplace(prop(x, "name"), x);
+                    } else
+                        walk(e);
+                }
+            };
+            walk(xmlDocGetRootElement(doc.get()));
+            for (auto v = xmlFirstElementChild(c); v; v = xmlNextElementSibling(v)) {
+                const S setting = name + "/" + local(v);
+                auto it = schema.find(local(v));
+                require(it != schema.end(), "component " + id.store_name() + " declares no setting " + local(v));
+                xmlNode *e = it->second;
+                require(!xmlFirstElementChild(v) && !xmlFirstElementChild(e),
+                        "unsupported structured setting " + setting);
+                const S passes = prop(e, "passes", wcm), scope = prop(e, "scope", wcm),
+                        type = prop(e, "type"), legacy = prop(e, "legacyType", wcm);
+                if (!passes.empty() && (" " + passes + " ").find(" offlineServicing ") == S::npos) {
+                    out["not_applied_settings"].append(setting + " (passes: " + passes + ")");
+                    continue;
+                }
+                S handler = prop(e, "handler", wcm);
+                require(handler.starts_with("regkey('") && handler.ends_with("')") && handler.size() > 10,
+                        "unsupported handler of " + setting + ": " + handler);
+                S key = handler.substr(8, handler.size() - 10);
+                require(key.find_first_of("'()/") == S::npos && key.find("\\\\") == S::npos && key.back() != '\\',
+                        "invalid handler key of " + setting + ": " + key);
+                const S folded = lowercase(key);
+                SettingWrite w;
+                w.setting = setting;
+                for (auto [prefix, hive, sub] :
+                     {std::tuple<S, S, S>{"hkey_local_machine\\software\\", "SOFTWARE", ""},
+                      {"hklm\\software\\", "SOFTWARE", ""},
+                      {"hkey_local_machine\\system\\", "SYSTEM", ""},
+                      {"hklm\\system\\", "SYSTEM", ""},
+                      {"hkey_classes_root\\", "SOFTWARE", "Classes\\"},
+                      {"hkey_current_user\\", "NTUSER", ""}})
+                    if (folded.starts_with(prefix)) {
+                        w.hive = hive;
+                        w.key = sub + key.substr(prefix.size());
+                        break;
+                    }
+                require(!w.hive.empty() && (w.hive == "NTUSER") == (scope == "perUser") &&
+                            (scope == "perUser" || scope == "allUsers"),
+                        "unsupported registry scope of " + setting + ": " + key);
+                w.name = xmlHasNsProp(e, BAD_CAST "legacyName", BAD_CAST wcm) ? prop(e, "legacyName", wcm)
+                                                                             : local(v);
+                auto *t = xmlNodeGetContent(v);
+                const S text = t ? reinterpret_cast<const char *>(t) : "";
+                xmlFree(t);
+                if (legacy == "REG_DWORD") {
+                    uint64_t n = 0;
+                    if (type == "xsd:boolean") {
+                        require(text == "true" || text == "false" || text == "1" || text == "0",
+                                "invalid boolean for " + setting + ": " + text);
+                        n = text == "true" || text == "1";
+                    } else {
+                        require(type == "xsd:unsignedInt" || type == "xsd:int" || type == "xsd:integer",
+                                "unsupported type of " + setting + ": " + type);
+                        auto [p, ec] = std::from_chars(text.data(), text.data() + text.size(), n);
+                        require(ec == std::errc{} && p == text.data() + text.size() && n <= 0xffffffffULL,
+                                "invalid number for " + setting + ": " + text);
+                    }
+                    w.value = reg_dword(uint32_t(n));
+                } else if (legacy == "REG_SZ" || legacy == "REG_EXPAND_SZ") {
+                    require(type == "xsd:string", "unsupported type of " + setting + ": " + type);
+                    w.value = {legacy == "REG_SZ" ? 1U : 2U, reg_utf16(text)};
+                } else if (legacy == "REG_MULTI_SZ") {
+                    // A WCM multiString: items separated by spaces, a literal
+                    // space inside an item written &#x20; ("Terminal&#x20;Server").
+                    require(type == "wcm:multiString", "unsupported type of " + setting + ": " + type);
+                    w.value.type = 7;
+                    size_t start = 0;
+                    while (start < text.size()) {
+                        auto end = text.find(' ', start);
+                        S item = text.substr(start, end == S::npos ? S::npos : end - start);
+                        for (size_t at; (at = item.find("&#x20;")) != S::npos;)
+                            item.replace(at, 6, " ");
+                        if (!item.empty()) {
+                            auto u = reg_utf16(item);
+                            w.value.bytes.insert(w.value.bytes.end(), u.begin(), u.end());
+                        }
+                        if (end == S::npos)
+                            break;
+                        start = end + 1;
+                    }
+                    w.value.bytes.push_back(0);
+                    w.value.bytes.push_back(0);
+                } else
+                    throw std::runtime_error("unsupported legacyType of " + setting + ": " + legacy);
+                writes.push_back(std::move(w));
+            }
+        }
+    }
+    return writes;
+}
+// Write settings overrides; returns the changed ones (JSON) per hive.
+static J apply_setting_writes(const S &path, const std::vector<SettingWrite> &writes) {
+    J out(Json::objectValue);
+    for (const char *hive : {"SOFTWARE", "SYSTEM", "NTUSER"}) {
+        J changed(Json::arrayValue);
+        bool any = std::any_of(writes.begin(), writes.end(), [&](const auto &w) { return w.hive == hive; });
+        if (!any)
+            continue;
+        edit_offline_hive(path, hive, [&](HiveEdit &h) {
+            S control;
+            if (S(hive) == "SYSTEM") {
+                auto current = h.read("Select", "Current");
+                require(current && current->type == 4 && current->bytes.size() == 4, "image has no current control set");
+                const unsigned n = current->bytes[0] | current->bytes[1] << 8;
+                require(n >= 1 && n <= 999, "invalid current control set");
+                char cs[24];
+                std::snprintf(cs, sizeof cs, "ControlSet%03u", n);
+                control = cs;
+            }
+            bool edited = false;
+            for (const auto &w : writes) {
+                if (w.hive != hive)
+                    continue;
+                S key = w.key;
+                if (!control.empty() && lowercase(key.substr(0, key.find('\\'))) == "currentcontrolset")
+                    key = control + key.substr(key.find('\\'));
+                if (h.has_key(key) && h.read(key, w.name) == w.value)
+                    continue;
+                h.set(key, w.name, w.value);
+                changed.append(w.setting + " -> " + S(hive) + "\\" + key + "\\" + w.name);
+                edited = true;
+            }
+            return edited;
+        });
+        out[hive] = std::move(changed);
+    }
+    return out;
+}
+// DISM /Apply-Unattend: the offlineServicing pass's component settings, each
+// written through its component's WCM schema. Other passes are not run.
+J image_apply_unattend(const std::vector<S> &a) {
+    require(a.size() == 3, "usage: wintool image apply-unattend DISK FILE");
+    std::ifstream in(a[2], std::ios::binary);
+    require(bool(in), "cannot read " + a[2]);
+    const std::vector<uint8_t> xml((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    require(!xml.empty() && xml.size() <= (4U << 20), "the answer file is empty or larger than 4 MiB");
+    std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)> doc(
+        xmlReadMemory(reinterpret_cast<const char *>(xml.data()), int(xml.size()), "unattend.xml", nullptr,
+                      XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING),
+        xmlFreeDoc);
+    require(bool(doc), a[2] + " is not well-formed XML");
+    auto root = xmlDocGetRootElement(doc.get());
+    require(root && xmlStrEqual(root->name, BAD_CAST "unattend"), a[2] + " is not an answer file");
+    J out;
+    out["not_applied_settings"] = J(Json::arrayValue);
+    std::vector<SettingWrite> writes;
+    {
+        Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+        require(disk.n >= 0, "cannot open " + a[1]);
+        ServicingDisk image(disk.n);
+        writes = offline_servicing_writes(image, root, out);
+    }
+    out["settings"] = Json::UInt64(writes.size());
+    out["changed"] = apply_setting_writes(a[1], writes);
+    return out;
+}
 // `wintool image ACTION DISK ...`: DISM-style operations on a built image.
 // Reads and set-* accept a raw or a standalone QCOW2 v2/v3 disk; set-* edits it in place.
 Json::Value run_image(const std::vector<std::string> &args) {
@@ -6237,6 +6496,8 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"add-root-device", image_add_root_device},
         {"export-driver", image_export_driver},
         {"set-unattend", image_set_unattend},
+        {"component-manifest", image_component_manifest},
+        {"apply-unattend", image_apply_unattend},
         {"reset-specialize", image_reset_specialize},
         {"add-package", image_add_package},
         {"capabilities", image_capabilities},
