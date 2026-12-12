@@ -13,6 +13,16 @@ struct HiveValue {
     std::vector<uint8_t> bytes;
     bool operator==(const HiveValue &) const = default;
 };
+// TimeZoneInformation's StandardStart and DaylightStart are kernel TIME_FIELDS
+// (Year, Month, Day, Hour, Minute, Second, Milliseconds, Weekday), while a
+// zone's TZI holds SYSTEMTIMEs (Year, Month, DayOfWeek, Day, ...): Pacific's
+// 2007 rule 0000 0b00 0000 0100 0200 is active as 0000 0b00 0100 0200 ... 0000.
+inline HiveValue time_fields(std::span<const uint8_t> tzi, size_t at) {
+    std::vector<uint8_t> out(tzi.begin() + at, tzi.begin() + at + 4);
+    out.insert(out.end(), tzi.begin() + at + 6, tzi.begin() + at + 16);
+    out.insert(out.end(), tzi.begin() + at + 4, tzi.begin() + at + 6);
+    return {3, std::move(out)};
+}
 class HiveEdit {
     struct Impl;
     std::unique_ptr<Impl> impl;

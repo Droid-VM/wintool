@@ -1585,9 +1585,15 @@ Json::Value content_graph(PackageMetadata &meta, const Versions &inventory, cons
                     continue;
                 }
                 if (is(n, "customInformation") && attributes(n, {})) {
+                    // A staged Feature on Demand's DetachedOC marker does nothing
+                    // until the package is installed (SmbDirect-FOD under a Home
+                    // image's staged wrapper: only its package record, 0x40).
+                    auto detached = [&](xmlNode *c) {
+                        return !install && is(c, "DetachedOC") && attributes(c, {}) && !xmlChildElementCount(c);
+                    };
                     for (auto c = n->children; c; c = c->next)
                         if (c->type == XML_ELEMENT_NODE && !desktop_metadata(c) &&
-                            !language_feature_dependencies(c))
+                            !language_feature_dependencies(c) && !detached(c))
                             pending["staged_metadata"].insert(name);
                     continue;
                 }
@@ -1596,7 +1602,9 @@ Json::Value content_graph(PackageMetadata &meta, const Versions &inventory, cons
                 // indexed when the package is installed; the rest is display data.
                 if (feature_root && (localized_strings(n) || feature_size_metadata(n)))
                     continue;
-                if (feature_root && is(n, "declareCapability")) {
+                // Any staged package may declare one (Client-Desktop-Required-
+                // WOW64's arm64.x86 satellite under a staged ProfessionalEdition).
+                if (is(n, "declareCapability")) {
                     Ids provided;
                     capability_declaration(n, nullptr, provided);
                     continue;
@@ -1609,6 +1617,20 @@ Json::Value content_graph(PackageMetadata &meta, const Versions &inventory, cons
                         for (auto g : children(policy, "detectUpdate"))
                             for (auto ref : children(g, "parent"))
                                 action->detect_updates.insert(attr(ref, "name"));
+                // A staged package's selectable features are recorded undecided
+                // (Updates\<feature> 255: Hyper-V-ClientEdition's seven under a
+                // Home image's staged ProfessionalEdition). An update that only
+                // declares such a feature has nothing else to stage.
+                if (!install && is(n, "update")) {
+                    if (action && !children(n, "selectable").empty())
+                        action->selectable.insert(attr(n, "name"));
+                    bool declaration = true;
+                    for (auto c = xmlFirstElementChild(n); c; c = xmlNextElementSibling(c))
+                        declaration = declaration &&
+                                      (is(c, "selectable") || is(c, "applicable") || is(c, "customInformation"));
+                    if (declaration && xmlChildElementCount(n))
+                        continue;
+                }
                 // A noAutoMerge marker only keeps the child a distinct planner node
                 // (Hyper-V's Undocked-Hypervisor-* edges in KB5129195).
                 xmlNode *op = nullptr;
@@ -1653,10 +1675,21 @@ Json::Value content_graph(PackageMetadata &meta, const Versions &inventory, cons
                     leaf = true;
                     continue;
                 }
-                if (!is(op, "package") || !attributes(op, {"integrate", "contained"}) ||
-                    attr(op, "integrate") != "hidden" || xmlChildElementCount(op) != 1 ||
-                    (attr(op, "contained") != "" && attr(op, "contained") != "true" &&
-                     attr(op, "contained") != "false")) {
+                // A plain or integrate="visible" edge is visible (relation 2):
+                // Editions-Professional's Licenses-Professional under a Home
+                // image's staged edition (0x40, Visibility 1, owner mark
+                // 0x20040), and a staged ProfessionalEdition's Foundation edge
+                // (Foundation 26100.1 keeps 0x70 and gains 0x20040).
+                const bool plain =
+                    !install && is(op, "package") && xmlChildElementCount(op) == 1 &&
+                    (attributes(op, {}) ||
+                     (attributes(op, {"integrate", "contained"}) && attr(op, "integrate") == "visible" &&
+                      (attr(op, "contained") == "" || attr(op, "contained") == "false")));
+                if (!plain &&
+                    (!is(op, "package") || !attributes(op, {"integrate", "contained"}) ||
+                     attr(op, "integrate") != "hidden" || xmlChildElementCount(op) != 1 ||
+                     (attr(op, "contained") != "" && attr(op, "contained") != "true" &&
+                      attr(op, "contained") != "false"))) {
                     pending["staged_package_edge"].insert(name);
                     continue;
                 }
@@ -1719,11 +1752,20 @@ Json::Value content_graph(PackageMetadata &meta, const Versions &inventory, cons
                         }
                 }
                 if (action)
-                    action->children.emplace(child, CbsOwnership{3, 64});
+                    action->children.emplace(child, CbsOwnership{plain ? 2U : 3U, 64});
                 if (deps.insert(child).second)
                     queue.push_back(child);
             }
-            if (leaf && deps.empty())
+            // A package with no content at all is a payload with nothing to
+            // stage (Client-Features-Package010 7920 under a Home image's staged
+            // ProfessionalEdition: an empty Feature Pack).
+            const bool empty = [&] {
+                for (auto n = xmlFirstElementChild(m.pkg); n; n = xmlNextElementSibling(n))
+                    if (!is(n, "parent"))
+                        return false;
+                return true;
+            }();
+            if ((leaf || empty) && deps.empty())
                 leaves.insert(name);
             // A staged package may carry its own components and staged children
             // together (NetFx3-OnDemand zh-CN 8457: NetFx3-FOD and NetFx3-WPF).
@@ -1820,7 +1862,8 @@ Json::Value payload_graph(PackageMetadata &meta, const Versions &inventory, cons
                           const CbsFeatures &features, const CbsOwners &owners, const Identity &rollup,
                           const CbsPackages &packages, const CbsReader &base_metadata, const S &edition,
                           CbsPackages *required, const Json::Value *potential_roots,
-                          CbsExecution *execution, bool new_roots = false) {
+                          CbsExecution *execution, bool new_roots = false,
+                          const Json::Value *staged_payloads = nullptr) {
     FixedEditionFeatures edition_features(edition, packages, owners, base_metadata, meta, features);
     OwnerUpgrades upgrades(packages, owners, base_metadata, inventory, roots, meta);
     std::vector<S> work;
@@ -2097,6 +2140,12 @@ Json::Value payload_graph(PackageMetadata &meta, const Versions &inventory, cons
         i->second.request = std::max(i->second.request, request);
     };
     Ids staged_roots, staged_components, staged_drivers;
+    // Rollup payloads whose wrapper's parent the image only stages (a Core
+    // image's ProfessionalEdition and SmbDirect-FOD): CBS stages the whole
+    // subtree, as the 26200.8037 Home image records it.
+    if (staged_payloads)
+        for (const auto &p : *staged_payloads)
+            staged_roots.insert(p.asString());
     auto consider = [&](const Identity &i, bool other_package, bool new_hidden_edge) {
         auto key = i.str();
         if (same_state(i, true, 112)) {
@@ -2619,6 +2668,19 @@ Json::Value payload_graph(PackageMetadata &meta, const Versions &inventory, cons
                         mode = "visible";
                         retained["visible_owner_upgrade"].insert(i.str());
                     }
+                    // A plain edge to a family the image only stages installs it
+                    // visibly: a Home image's Editions-Core 8037 gains Licenses-
+                    // Professional, staged at 1742 under Editions-Professional
+                    // (0x40); 8037 is 0x70, Visibility 1, owner mark 0x20070.
+                    if (mode.empty() && attributes(x, {}) && xmlChildElementCount(x) == 1) {
+                        auto f = inventory.find(i.family);
+                        if (f != inventory.end() && !f->second.empty() &&
+                            std::all_of(f->second.begin(), f->second.end(),
+                                        [](const auto &s) { return s.second == 64; })) {
+                            mode = "visible";
+                            retained["staged_family_visible_edge"].insert(i.str());
+                        }
+                    }
                     if ((mode != "visible" && mode != "hidden" && mode != "liberate") ||
                         (contained != "" && contained != "true" && contained != "false")) {
                         pending["integration_mode"].insert(i.str());
@@ -2998,7 +3060,8 @@ Json::Value select_cbs_roots(PackageMetadata &metadata, const CbsPackages &packa
         potential.append(p);
     out["payload_graph"] = payload_graph(metadata, inventory, out["installed_parent_children"], features,
                                          owners, root.identity, packages, base_metadata, edition,
-                                         required, other ? nullptr : &potential, execution);
+                                         required, other ? nullptr : &potential, execution, false,
+                                         &out["staged_parent_children"]);
     out["wrappers"] = seen;
     out["absent_parent_wrappers"] = absent;
     out["other_parent_states"] = other;

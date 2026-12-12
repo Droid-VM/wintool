@@ -28,16 +28,19 @@ class RegistryTransaction {
     // Register a fully staged payload, without promoting OS/package install state.
     // relation: the owner mark's high word (3 hidden; 4 a rollup wrapper's
     // liberated payload, 0x40040 when the wrapper is staged).
+    // self_owned: each child records itself, not the container, as that owner
+    // (a liberated Product payload: an edition package, 0x40040 or 0x40070).
     void register_staged_container(const std::string &identity, bool self_update,
                                    const std::vector<std::string> &contained, bool top_level,
-                                   unsigned relation = 3);
+                                   unsigned relation = 3, bool self_owned = false);
     // While on, transactions leave new MOF sources (a language pack's MFLs) to
     // compile_deferred_mofs(), which compiles every one of them together.
     static void defer_new_mofs(bool on);
     void compile_deferred_mofs();
     void register_installed_container(const std::string &identity, bool self_update,
                                       const std::vector<std::string> &children, unsigned relation = 3,
-                                      bool visible = false, bool staged_children = false);
+                                      bool visible = false, bool staged_children = false,
+                                      bool self_owned = false);
     // CBS\MumXContainers\<package>: a MumX v2 update's stored metadata container.
     void register_mumx_container(const std::string &package);
     void register_selected_package(const std::string &name, bool self_update,

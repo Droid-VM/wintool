@@ -2567,8 +2567,9 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
         source.metadata, installed, kb, target, arch, features, owners,
         [&](const S &p) { return disk.read(p, 256U << 20); }, edition, &required, &execution);
     auto &graph = selection["payload_graph"];
-    if (!graph["unresolved_rules"].empty() || selection["other_parent_states"].asUInt() ||
-        !selection["staged_parent_children"].empty()) {
+    // A wrapper whose parent is only staged is staged with its payload subtree
+    // (applicable_wrappers state 64); one in any other parent state is not handled.
+    if (!graph["unresolved_rules"].empty() || selection["other_parent_states"].asUInt()) {
         // Name what is unresolved: the first rule, or the parent states.
         S detail;
         if (auto rules = graph["unresolved_rules"].getMemberNames(); !rules.empty()) {
@@ -2576,9 +2577,7 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
             detail = "CBS rule " + rules.front() + " for " + blocked["example"].asString() + " (" +
                      std::to_string(blocked["count"].asUInt64()) + " packages)";
         } else
-            detail = std::to_string(selection["other_parent_states"].asUInt()) +
-                     " other parent states, staged parent children " +
-                     Json::FastWriter().write(selection["staged_parent_children"]);
+            detail = std::to_string(selection["other_parent_states"].asUInt()) + " other parent states";
         throw std::runtime_error("unresolved rollup conditions on the applied disk: " + detail);
     }
     source.index_payloads();
@@ -2604,8 +2603,15 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
     std::vector<S> wrappers;
     std::map<S, S> prior;
     std::set<S> done;
+    // staged: a wrapper whose parent the image only stages (Core's
+    // ProfessionalEdition-Wrapper): 0x40, its liberated payload 0x40040.
+    // staged_children: the rollup over such wrappers (its own mark stays 0x30070).
+    // self_owned: a liberated Product payload (an edition package) records
+    // itself as its owner, 0x40070 or 0x40040; a Feature on Demand payload
+    // records its wrapper (the 26200.8037 Professional and Home images).
     auto store_container = [&](const S &name, const S &physical, const std::vector<S> &children,
-                               unsigned relation, bool visible) {
+                               unsigned relation, bool visible, bool staged = false,
+                               bool staged_children = false, bool self_owned = false) {
         auto mum = source.metadata.read(physical + ".mum", 32U << 20),
              cat = source.metadata.catalog(physical);
         bool self = verify_cbs_package_metadata(name, mum, cat);
@@ -2616,10 +2622,15 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
         disk.metadata("/Windows/servicing/Packages", name + ".mum", mum);
         disk.package_catalog(name, cat);
         RegistryTransaction reg(disk);
-        reg.register_installed_container(name, self, children, relation, visible);
+        if (staged)
+            reg.register_staged_container(name, self, children, visible, relation, self_owned);
+        else
+            reg.register_installed_container(name, self, children, relation, visible, staged_children,
+                                             self_owned);
         auto r = reg.commit();
-        require(r["package_state"].asUInt() == 112 || r["package_state"].asUInt() == 128,
-                "rollup container not installed");
+        require(staged ? r["package_state"].asUInt() == 64
+                       : r["package_state"].asUInt() == 112 || r["package_state"].asUInt() == 128,
+                staged ? "rollup wrapper not staged" : "rollup container not installed");
     };
     // Already-present dependencies can satisfy either staged or installed
     // edges. Validate their own catalog before trusting the inventory state.
@@ -2653,14 +2664,24 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
         malloc_trim(0); // return the package's freed buffers before the next one
         progress("install_rollup_payloads", done.size(), execution.order.size());
     }
+    std::map<S, uint32_t> wrapper_state;
     for (const auto &wrap : selection["applicable_wrappers"]) {
         auto name = wrap["package"].asString(), payload = wrap["payload"].asString();
+        const auto state = wrap["state"].asUInt();
+        require(state == 112 || state == 64, "invalid rollup wrapper state");
         verify_rollup_container(source.metadata, name, false, arch);
-        store_container(name, name, {payload}, 4, false);
+        auto payload_mum = source.metadata.read(payload + ".mum", 32U << 20);
+        static const S product = "releaseType=\"Product\"";
+        const bool edition =
+            std::search(payload_mum.begin(), payload_mum.end(), product.begin(), product.end()) != payload_mum.end();
+        store_container(name, name, {payload}, 4, false, state == 64, false, edition);
         wrappers.push_back(name);
+        wrapper_state[name] = state;
     }
     require(!wrappers.empty(), "rollup contains no applicable packages");
-    store_container(root, "update", wrappers, 3, true);
+    store_container(root, "update", wrappers, 3, true, false,
+                    std::any_of(wrapper_state.begin(), wrapper_state.end(),
+                                [](const auto &w) { return w.second == 64; }));
     {
         RegistryTransaction superseded(disk);
         receipt["superseded_packages"] = superseded.supersede_installed_packages();
@@ -2674,7 +2695,7 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
     receipt["installed"] = checkpoint_state(disk, arch, edition, language, target, &installed);
     required[root] = 112;
     for (auto &w : wrappers)
-        required[w] = 112;
+        required[w] = wrapper_state.at(w);
     check_required_states(installed, required);
     receipt["verified_package_states"] = Json::UInt64(required.size());
     receipt["kb"] = kb;
@@ -3020,12 +3041,11 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
                                                        std::to_string(blocked["count"].asUInt64()) +
                                                        " affected packages); no disk published");
         }
-        if (selection["other_parent_states"].asUInt() || !selection["staged_parent_children"].empty())
+        if (selection["other_parent_states"].asUInt())
             throw UupBuildError("needs_servicing",
                                 "unresolved outer rollup wrapper state: " +
                                     std::to_string(selection["other_parent_states"].asUInt()) +
-                                    " other parent states, staged parent children " +
-                                    Json::FastWriter().write(selection["staged_parent_children"]));
+                                    " other parent states");
         verify_rollup_container(metadata, selection["rollup"].asString(), true, arch);
     }
     report.removeMember("deployable");
@@ -4457,8 +4477,9 @@ template <class F> bool edit_offline_hive(const S &path, const S &name, F edit) 
 }
 // DISM /Set-TimeZone on an offline image: the active control set's
 // TimeZoneInformation from the zone's REG_TZI_FORMAT (biases, then the
-// standard and daylight SYSTEMTIMEs) and its MUI names, as the base image
-// holds them for China Standard Time.
+// standard and daylight SYSTEMTIMEs, stored as TIME_FIELDS) and its MUI
+// names. A zone with Dynamic DST uses its newest rule, as the 26100.1 base
+// holds Pacific Standard Time (the 2007 rule, not TZI's 2006 one).
 J image_set_timezone(const std::vector<S> &a) {
     require(a.size() == 3 && !a[2].empty() && a[2].size() <= 128 && a[2].find('\\') == S::npos,
             "usage: wintool image set-timezone DISK \"Time Zone Name\"");
@@ -4479,6 +4500,14 @@ J image_set_timezone(const std::vector<S> &a) {
         require(tzi && tzi->type == 3 && tzi->bytes.size() == 44 && std_name && std_name->type == 1 && dlt_name &&
                     dlt_name->type == 1,
                 "incomplete time zone definition: " + key);
+        const S dynamic = zones + "\\" + key + "\\Dynamic DST";
+        if (auto last = software.read(dynamic, "LastEntry")) {
+            require(last->type == 4 && last->bytes.size() == 4, "invalid dynamic DST range: " + key);
+            uint32_t year = 0;
+            std::memcpy(&year, last->bytes.data(), 4);
+            tzi = software.read(dynamic, std::to_string(year));
+            require(tzi && tzi->type == 3 && tzi->bytes.size() == 44, "missing newest dynamic DST rule: " + key);
+        }
         auto dword = [&](size_t at) {
             return HiveValue{4, {tzi->bytes.begin() + at, tzi->bytes.begin() + at + 4}};
         };
@@ -4486,8 +4515,8 @@ J image_set_timezone(const std::vector<S> &a) {
             {"Bias", dword(0)},
             {"StandardBias", dword(4)},
             {"DaylightBias", dword(8)},
-            {"StandardStart", {3, {tzi->bytes.begin() + 12, tzi->bytes.begin() + 28}}},
-            {"DaylightStart", {3, {tzi->bytes.begin() + 28, tzi->bytes.begin() + 44}}},
+            {"StandardStart", time_fields(tzi->bytes, 12)},
+            {"DaylightStart", time_fields(tzi->bytes, 28)},
             {"StandardName", *std_name},
             {"DaylightName", *dlt_name},
             {"TimeZoneKeyName", reg_string(key)},

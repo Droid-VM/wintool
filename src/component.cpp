@@ -3593,7 +3593,8 @@ bool same_native_contracts(std::span<const uint8_t> raw, const CsiIdentity &expe
     return !wow.native_contracts.empty();
 }
 std::map<S, HiveValue> registered_time_zone_values(std::span<const uint8_t> raw,
-                                                   const CsiIdentity &expected, const S &zone) {
+                                                   const CsiIdentity &expected, const S &zone,
+                                                   const S &dynamic_entry) {
     auto doc = document(raw, true);
     auto root = xmlDocGetRootElement(doc.get());
     need(expected.arch == "arm64" && expected.name == "Microsoft-Windows-International-TimeZones" &&
@@ -3608,6 +3609,20 @@ std::map<S, HiveValue> registered_time_zone_values(std::span<const uint8_t> raw,
         auto path = lower(attr(k, "keyName"));
         if (path.ends_with('\\'))
             path.pop_back();
+        // The newest Dynamic DST rule, returned as "dynamic".
+        if (!dynamic_entry.empty() && path == key + "\\dynamic dst") {
+            for (auto v = xmlFirstElementChild(k); v; v = xmlNextElementSibling(v))
+                if (lower(attr(v, "name")) == lower(dynamic_entry))
+                    need(is(v, asm3, "registryValue") && !xmlChildElementCount(v) &&
+                             only_attrs(v, {"name", "valueType", "value"}) &&
+                             attr(v, "valueType") == "REG_BINARY" &&
+                             out.emplace("dynamic", registry_data({attr(v, "name"), attr(v, "valueType"),
+                                                                   attr(v, "value"), {}},
+                                                                  {}))
+                                 .second,
+                         "invalid registered dynamic DST value");
+            continue;
+        }
         if (path != key)
             continue;
         for (auto v = xmlFirstElementChild(k); v; v = xmlNextElementSibling(v)) {
@@ -3624,7 +3639,7 @@ std::map<S, HiveValue> registered_time_zone_values(std::span<const uint8_t> raw,
                  "invalid registered time zone value");
         }
     }
-    need(out.size() == 3, "incomplete native time zone signature");
+    need(out.size() - out.count("dynamic") == 3, "incomplete native time zone signature");
     return out;
 }
 bool same_staged_declarations(std::span<const uint8_t> raw, const CsiIdentity &expected,

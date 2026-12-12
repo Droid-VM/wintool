@@ -2,6 +2,7 @@
 #include <openssl/evp.h>
 #include <algorithm>
 #include <cstring>
+#include <set>
 #include <stdexcept>
 
 namespace wmi {
@@ -752,11 +753,15 @@ Repository::Repository(std::vector<std::optional<Bytes>> mappings, Bytes idx, By
         mine->id = new_id;
         mine->prev = theirs->id;
     }
-    // A section may count a page past its file end (DISM leaves INDEX.BTR one
-    // page short of its map); page() checks every page actually read, and
-    // write_page appends past both.
-    need(data.pages <= object_bytes.size() / block + 1 && index.pages <= index_bytes.size() / block + 1,
-         "mapping refers beyond the page files");
+    // A section may count free pages past its file end (DISM leaves INDEX.BTR
+    // one page short of its map; the 26100.1 arm64 base is two short, both on
+    // the free list). page() checks every page actually read, and write_page
+    // appends past both.
+    for (auto [s, bytes] : {std::pair{&data, &object_bytes}, {&index, &index_bytes}}) {
+        const std::set<uint32_t> free(s->free.begin(), s->free.end());
+        for (auto p = uint32_t(bytes->size() / block); p < s->pages; p++)
+            need(free.contains(p), "mapping refers beyond the page files");
+    }
     need(!index.entries.empty() && root() < index.entries.size(), "missing index root");
 }
 

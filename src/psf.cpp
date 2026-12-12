@@ -73,11 +73,17 @@ MsuParts locate_msu(int fd) {
         if (r.is_missing || r.packed || r.is_compressed || r.uncompressed_size != r.compressed_size ||
             r.offset > uint64_t(st.st_size) || r.uncompressed_size > uint64_t(st.st_size) - r.offset)
             throw std::runtime_error("MSU payload outside container");
-    return {{data.metadata.offset, data.metadata.uncompressed_size},
-            {data.payload.offset, data.payload.uncompressed_size},
-            {data.deployment.offset, data.deployment.uncompressed_size},
-            {data.stack.offset, data.stack.uncompressed_size},
-            {data.mumx.offset, data.mumx.uncompressed_size}};
+    MsuParts parts{{data.metadata.offset, data.metadata.uncompressed_size},
+                   {data.payload.offset, data.payload.uncompressed_size},
+                   {data.deployment.offset, data.deployment.uncompressed_size},
+                   {data.stack.offset, data.stack.uncompressed_size},
+                   {data.mumx.offset, data.mumx.uncompressed_size}};
+    // A MumX v1 container (26100.9457) beside a WIM that still holds every
+    // .mum and .cat is not a metadata container: the update is serviced from
+    // its loose members, as the packages before 9974 keep theirs.
+    if (parts.mumx.length && !mumx_container_v2(fd, parts.mumx))
+        parts.mumx = {};
+    return parts;
 }
 ExpressPayload open_express_payload(int fd) {
     auto parts = locate_msu(fd);

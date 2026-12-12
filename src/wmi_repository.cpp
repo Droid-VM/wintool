@@ -54,7 +54,9 @@ struct Table {
     WmiPage page(const WmiPageReader &read, WmiFile file, uint32_t logical) const {
         uint32_t physical = entry(logical, 0) & 0x3fffffff;
         need(physical < pages, "invalid physical page");
-        return read(file, physical, pages);
+        // The map may count free pages past the file end (the 26100.1 arm64
+        // base: INDEX.BTR two pages short), so only the page read must exist.
+        return read(file, physical, physical + 1);
     }
 };
 struct Generation {

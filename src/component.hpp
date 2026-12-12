@@ -395,7 +395,8 @@ bool same_native_contracts(std::span<const uint8_t> manifest, const CsiIdentity 
                            const CbsComponent &wow);
 std::map<std::string, HiveValue> registered_time_zone_values(std::span<const uint8_t> manifest,
                                                              const CsiIdentity &expected,
-                                                             const std::string &zone);
+                                                             const std::string &zone,
+                                                             const std::string &dynamic_entry = {});
 std::map<std::string, std::pair<std::string, std::string>>
 changed_controlled_publishers(std::span<const uint8_t> previous, std::span<const uint8_t> updated,
                               const CsiIdentity &old, const CbsComponent &next);

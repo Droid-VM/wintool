@@ -1156,6 +1156,11 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             CsiIdentity prior = c.assembly;
             auto own = "Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners\\" + prior.family_name() +
                        "\\" + std::to_string(expected[0]) + "." + std::to_string(expected[1]);
+            // A WOW family new to this image and without a winner at all (a
+            // staged ApplicationGuard CSP under 26100.1 arm64 Home, whose
+            // native peer has none either) has no predecessor either.
+            if (!sw.read(own, "") && !impl->previous_winners.contains(c.identity))
+                return true;
             prior.version = ascii_sz(sw.read(own, ""));
             need(sw.read(own, prior.version) == HiveValue{3, {1}}, "WOW-only component has no winner");
             // This transaction may already have made the new version the
@@ -2243,19 +2248,19 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             if (!sources.empty())
                 verify_retained_mof_classes(impl->disk, sources);
         }
-        if (!c.firewall.rules.empty() || !c.firewall.authenticated_execute_url.empty()) {
+        // Staging runs no firewall installer: changed rules of a staged
+        // component (Networking-MpsSvc-Rules-RemoteDesktop 7705 under a Core
+        // image's staged EnterpriseEdition rules package) write nothing.
+        if (install && (!c.firewall.rules.empty() || !c.firewall.authenticated_execute_url.empty())) {
             auto prior = registered_firewall(xml, old);
             need(prior.has_value(), "firewall rules or HTTP reservation changed from their signed predecessor");
-            if (install) {
-                impl->select_control();
-                char cs[20];
-                snprintf(cs, sizeof cs, "ControlSet%03u", impl->control);
-                if (*prior == c.firewall)
-                    verify_firewall_registration(impl->state("SYSTEM").edit, cs, c.firewall);
-                else
-                    update_disabled_firewall_rules(impl->state("SYSTEM").edit, cs, *prior, c.firewall);
-            } else
-                need(*prior == c.firewall, "firewall rules or HTTP reservation changed from their signed predecessor");
+            impl->select_control();
+            char cs[20];
+            snprintf(cs, sizeof cs, "ControlSet%03u", impl->control);
+            if (*prior == c.firewall)
+                verify_firewall_registration(impl->state("SYSTEM").edit, cs, c.firewall);
+            else
+                update_disabled_firewall_rules(impl->state("SYSTEM").edit, cs, *prior, c.firewall);
         }
         if (c.inherited_xml.contains("mvid")) {
             // One System32 DLL, or a lone executable (ddodiag.exe 9278).
@@ -2504,10 +2509,36 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             need(tzi && tzi->type == 3 && tzi->bytes.size() == 44,
                  "missing active time zone definition");
             std::set<S> confirmed;
+            // Setup writes the active settings from the zone's newest
+            // Dynamic DST rule (26100.1 arm64 en-US: Pacific Standard Time is
+            // the 2007 rule, March/November, while TZI keeps the 2006 rule
+            // April/October), as TIME_FIELDS.
+            const S dynamic = zone + "\\Dynamic DST";
+            std::optional<HiveValue> latest;
+            S latest_name;
+            if (auto last = sw.read(dynamic, "LastEntry")) {
+                need(last->type == 4 && last->bytes.size() == 4, "invalid dynamic DST range");
+                uint32_t year = 0;
+                std::memcpy(&year, last->bytes.data(), 4);
+                latest_name = std::to_string(year);
+                latest = sw.read(dynamic, latest_name);
+                need(latest && latest->type == 3 && latest->bytes.size() == 44,
+                     "missing newest dynamic DST rule");
+            }
+            bool latest_confirmed = false;
             for (const auto &k : c.registry) {
                 auto path = folded(k.name);
                 if (path.ends_with('\\'))
                     path.pop_back();
+                if (latest && path == folded("HKEY_LOCAL_MACHINE\\SOFTWARE\\" + dynamic)) {
+                    for (const auto &v : k.entries)
+                        if (folded(v.name) == folded(latest_name)) {
+                            need(latest == registry_data(v, {}),
+                                 "active time zone dynamic rule differs from manifest");
+                            latest_confirmed = true;
+                        }
+                    continue;
+                }
                 if (path != folded("HKEY_LOCAL_MACHINE\\SOFTWARE\\" + zone))
                     continue;
                 for (const auto &v : k.entries) {
@@ -2528,23 +2559,33 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                                                      "nt\\currentversion\\time zones"),
                          "WOW64 package also declares native time zone rules");
                 for (const auto &[n, v] :
-                     registered_time_zone_values(native_manifest, native_peer, name)) {
+                     registered_time_zone_values(native_manifest, native_peer, name, latest_name)) {
+                    if (n == "dynamic") {
+                        need(latest == v, "shared native dynamic DST rule differs from its signed manifest");
+                        latest_confirmed = true;
+                        continue;
+                    }
                     need(sw.read(zone, n) == v,
                          "shared native time zone differs from its signed manifest");
                     confirmed.insert(n);
                 }
             }
             need(confirmed.size() == 3, "incomplete active time zone catalog");
-            const auto &b = tzi->bytes;
-            auto field = [&](const char *n, uint32_t type, size_t off, size_t len) {
-                return sys.read(key, n) == HiveValue{type, {b.begin() + off, b.begin() + off + len}};
+            auto matches = [&](const std::vector<uint8_t> &b) {
+                auto field = [&](const char *n, uint32_t type, size_t off, size_t len) {
+                    return sys.read(key, n) == HiveValue{type, {b.begin() + off, b.begin() + off + len}};
+                };
+                return field("Bias", 4, 0, 4) && field("StandardBias", 4, 4, 4) &&
+                       field("DaylightBias", 4, 8, 4) &&
+                       sys.read(key, "StandardStart") == time_fields(b, 12) &&
+                       sys.read(key, "DaylightStart") == time_fields(b, 28);
             };
-            need(field("Bias", 4, 0, 4) && field("StandardBias", 4, 4, 4) &&
-                     field("DaylightBias", 4, 8, 4) && field("StandardStart", 3, 12, 16) &&
-                     field("DaylightStart", 3, 28, 16) &&
-                     sys.read(key, "StandardName") == sw.read(zone, "MUI_Std") &&
-                     sys.read(key, "DaylightName") == sw.read(zone, "MUI_Dlt"),
-                 "active time zone settings differ from the registered rules");
+            const bool rules = matches(tzi->bytes) || (latest_confirmed && matches(latest->bytes));
+            const bool names = sys.read(key, "StandardName") == sw.read(zone, "MUI_Std") &&
+                               sys.read(key, "DaylightName") == sw.read(zone, "MUI_Dlt");
+            if (!rules || !names)
+                throw std::runtime_error("active time zone settings differ from the registered rules (" +
+                                         name + (rules ? "" : ", rules") + (names ? "" : ", names") + ")");
         }
         if (c.language_pack) {
             const auto &policy = *c.language_pack;
@@ -2931,8 +2972,15 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                     } catch (const std::runtime_error &e) {
                         // A staged x86 component may have no satellite at all:
                         // the base stages x86 msmq-runtime without any x86
-                        // msmq.Resources. Only a missing family is tolerated.
-                        if (install || (c.assembly.arch != "x86" && c.assembly.arch != "arm64.x86") ||
+                        // msmq.Resources. Neither may a staged non-driver alias
+                        // whose declaration is its predecessor's (checked above):
+                        // 26100.1 arm64 en-US has no en-US TerminalServices-
+                        // RemoteApplications family for RemoteApplications-
+                        // ClientSku, only its .Resources. Only a missing family
+                        // is tolerated.
+                        if (install ||
+                            (c.assembly.arch != "x86" && c.assembly.arch != "arm64.x86" &&
+                             !c.driver_inf.empty()) ||
                             !S(e.what()).starts_with("staged localization dependency missing"))
                             throw;
                     }
@@ -3036,7 +3084,20 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         need(sys.has_key(key), "missing Secure Boot control key");
         sys.set(key, "AvailableUpdates", reg_dword(0x402));
     }
-    if (!c.inherited_policies.empty()) {
+    // A staged component whose family the image never projected has no
+    // winner: nothing reads its overrides until it installs (TerminalServices-
+    // Publishing-WmiProvider 9278 under a Core image's staged edition).
+    const bool staged_new_family = [&] {
+        if (install || c.inherited_policies.empty() || impl->previous_winners.contains(c.identity))
+            return false;
+        auto id = c.assembly;
+        const auto pos = id.version.find('.', id.version.find('.') + 1);
+        if (pos == S::npos)
+            return false;
+        return !impl->state("SOFTWARE").edit.has_key("Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners\\" +
+                                                     id.family_name());
+    }();
+    if (!c.inherited_policies.empty() && !staged_new_family) {
         auto id = c.assembly;
         bool fresh = false;
         auto known = impl->previous_winners.find(c.identity);
@@ -6777,7 +6838,7 @@ void RegistryTransaction::register_staged_package(const CbsPayload &payload) {
 }
 void RegistryTransaction::register_staged_container(const S &id, bool self_update,
                                                     const std::vector<S> &children, bool top_level,
-                                                    unsigned relation) {
+                                                    unsigned relation, bool self_owned) {
     need(!children.empty(), "empty CBS container");
     need(relation == 3 || relation == 4, "unsupported staged CBS owner relation");
     const uint32_t flags = uint32_t(relation) << 16;
@@ -6790,19 +6851,25 @@ void RegistryTransaction::register_staged_container(const S &id, bool self_updat
         need(current == 64 || current == 112 || current == 128,
              "cannot stage container before its contents");
         auto owners = packages + child + "\\Owners";
-        auto mark = edit.read(owners, id);
+        const S &owner = self_owned ? child : id;
+        auto mark = edit.read(owners, owner);
         // The high word records hidden package ownership. The low word
         // records the parent's state, independently of the child's state.
         if (!mark) {
             need(state == 64, "installed container is missing a child owner record");
-            edit.set(owners, id, reg_dword(flags | state));
+            edit.set(owners, owner, reg_dword(flags | state));
         } else
             need(*mark == reg_dword(flags | state), "conflicting hidden CBS package owner");
+        // A liberated payload is visible even while staged (a Home image's
+        // ProfessionalEdition 8037 and SmbDirect-FOD-Package 8036: 0x40,
+        // Visibility 1, owner mark 0x40040).
+        if (relation == 4)
+            edit.set(packages + child, "Visibility", reg_dword(1));
     }
 }
 void RegistryTransaction::register_installed_container(const S &id, bool self_update,
                                                        const std::vector<S> &children, unsigned relation,
-                                                       bool visible, bool staged_children) {
+                                                       bool visible, bool staged_children, bool self_owned) {
     need(relation >= 2 && relation <= 4, "unsupported CBS owner relation");
     auto flags = uint32_t(relation) << 16;
     need(!children.empty(), "empty installed CBS container");
@@ -6816,7 +6883,7 @@ void RegistryTransaction::register_installed_container(const S &id, bool self_up
         auto state = number(edit.read(packages + child, "CurrentState"));
         if (state != 112 && state != 128 && !(staged_children && state == 64))
             throw std::runtime_error("CBS dependency has not been installed: " + child);
-        auto mark = edit.read(packages + child + "\\Owners", id);
+        auto mark = edit.read(packages + child + "\\Owners", self_owned ? child : id);
         if (previous == 112 || previous == 128)
             need(mark == reg_dword(flags | previous), "installed container has no matching owner edge");
         else if (mark)
@@ -6835,7 +6902,7 @@ void RegistryTransaction::register_installed_container(const S &id, bool self_up
             edit.set(key, id, reg_dword(0x20000 | current));
     }
     for (const auto &child : children) {
-        edit.set(packages + child + "\\Owners", id, reg_dword(flags | current));
+        edit.set(packages + child + "\\Owners", self_owned ? child : id, reg_dword(flags | current));
         // A liberated payload is independently visible after the wrapper is
         // installed. Other hidden owners remain intact.
         if (relation == 4)
@@ -7273,7 +7340,9 @@ void RegistryTransaction::register_selected_package(const S &name, bool self_upd
         record_package_state(name, self_update, action.state);
     for (const auto &[child, edge] : action.children) {
         edit.set(pk + child + "\\Owners", name, reg_dword((edge.relation << 16) | edge.request));
-        if (edge.relation == 4)
+        // A liberated payload, or the child of a visible edge (a staged
+        // Licenses-Professional: Visibility 1, owner mark 0x20040).
+        if (edge.relation == 4 || edge.relation == 2)
             edit.set(pk + child, "Visibility", reg_dword(1));
     }
     register_package_indexes(name, action);

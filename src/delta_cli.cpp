@@ -335,12 +335,11 @@ void CliLayout::normalize_tables(Bytes &image, size_t start, size_t length, cons
     need(count == directory[3] && count <= 8 &&
              (mapped ? !header_shift : int64_t(directory[1]) - int64_t(length) == header_shift),
          "incompatible CLR stream header");
-    // An unmapped layout whose metadata version string changed length (the
-    // IIS WebDAV resources satellite 6584 en-us: "v2.0" to "v4.0.30319") moves
-    // the stream headers and every stream by the same amount: one anchor at
-    // the stream headers (checked against ApplyDeltaB on Windows).
-    if (header_shift)
-        add(int64_t(start + p + 4), int64_t(directory[4]));
+    // An unmapped layout whose metadata version string changed length ("v2.0"
+    // to "v4.0.30319") moves the stream headers and every stream by the same
+    // amount. ApplyDeltaB anchors each heap stream at its target offset, not
+    // the stream headers or #~ (IIS web.management resources satellite 8115
+    // en-us: an anchor at the headers mismatches, stream anchors match).
     p += 4;
     const std::map<std::string, unsigned> slots{
         {"#Strings", 5}, {"#US", 7}, {"#Blob", 9}, {"#GUID", 11}, {"#~", 13}};
@@ -383,6 +382,8 @@ void CliLayout::normalize_tables(Bytes &image, size_t start, size_t length, cons
         if (name == "#~")
             continue;
         unsigned slot = (slots.at(name) - 5) / 2;
+        if (header_shift)
+            add(int64_t(start + span.first), int64_t(directory[slots.at(name)]));
         anchor(start + span.first, directory[slots.at(name)], slot == 3 ? 16 : 1, slot == 3,
                indices[slot]);
         if (slot != 3)

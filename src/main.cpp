@@ -253,6 +253,18 @@ static std::vector<uint8_t> read_wim_file(int fd, uint64_t offset, uint64_t size
         throw std::runtime_error(std::string("WIM resource hash mismatch: ") + path);
     return data;
 }
+// Whether an MSU's .mumx.esd holds a MumX v2 collection. A v1 one (26100.9457
+// KB5129195: "MUMX" version 1, manifests among its members) duplicates the
+// metadata WIM, which still carries every .mum and .cat.
+bool mumx_container_v2(int fd, UpdateRange esd) {
+    auto c = read_wim_file(fd, esd.offset, esd.length, "/collection.mumx", 512U << 20);
+    if (c.size() < 8 || memcmp(c.data(), "MUMX", 4))
+        throw std::runtime_error("invalid MumX container: signature");
+    const uint32_t version = uint32_t(c[4]) << 24 | uint32_t(c[5]) << 16 | uint32_t(c[6]) << 8 | c[7];
+    if (version != 1 && version != 2)
+        throw std::runtime_error("invalid MumX container: version");
+    return version == 2;
+}
 // collection.mumx of a MumX v2 update's .mumx.esd, in the MSU or stored on NTFS.
 static std::unique_ptr<MumxCollection> mumx_collection(int fd, UpdateRange esd) {
     return std::make_unique<MumxCollection>(
