@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cctype>
 #include <cstring>
 #include <map>
 #include <optional>
@@ -84,6 +85,33 @@ uint64_t page_sum(V page, uint32_t id) {
              hi = lo ^ ((std::popcount(words) & 1) ? uint32_t(page.size() * 8 - 1) : 0);
     return (uint64_t((hi << 16) | lo) << 32) | (words ^ id);
 }
+// A clean-shutdown native 4 KiB database (header and its shadow) and its
+// matching flush map; returns the database time. No page is read.
+uint64_t closed_database(V db, V map) {
+    need(db.size() >= pg * 8 && db.size() <= 256U << 20 && !(db.size() % pg) && map.size() >= 2 * fm &&
+             !(map.size() % fm),
+         "invalid store length");
+    auto header = db.first(pg), shadow = db.subspan(pg, pg), mh = map.first(fm);
+    need(same(header, shadow) && get(header, 0) == header_sum(header) && get(header, 4) == 0x89abcdef &&
+             get(header, 8) == 0x620 && get(header, 52) == 3 && get(header, 236) == pg &&
+             get(header, 667) == 1 && !get(header, 296) && !get(header, 300),
+         "requires clean native 4 KiB database and matching shadow");
+    const uint64_t time = u64(header, 16);
+    need(time && time < INT64_MAX, "invalid database time");
+    need(get(mh, 0) == header_sum(mh) && get(mh, 4) == 3 && get(mh, 36) == 1 && !get(mh, 64) && !get(mh, 68) &&
+             get(mh, 667) == 7 &&
+             (same(header.subspan(584, 28), mh.subspan(88, 28)) ||
+              same(header.subspan(612, 28), mh.subspan(116, 28))) &&
+             std::any_of(mh.begin() + 116, mh.begin() + 144, [](auto x) { return x != 0; }),
+         "unrelated or dirty flush map");
+    size_t maps = (db.size() / pg - 2) / ((fm - 64) * 4) + 1;
+    need(maps < map.size() / fm, "short flush map");
+    for (size_t i = 0; i < maps; i++) {
+        auto v = map.subspan((i + 1) * fm, fm);
+        need(get(v, 16) == i && get(v, 36) == 0x2000 && u64(v, 0) == page_sum(v, i), "bad flush-map data checksum");
+    }
+    return time;
+}
 struct Node {
     B key, data;
     unsigned flags = 0;
@@ -155,31 +183,7 @@ struct Store {
         }
         before = nullptr;
     }
-    explicit Store(B d, B f) : db(std::move(d)), map(std::move(f)), time(0) {
-        need(db.size() >= pg * 8 && db.size() <= 256U << 20 && !(db.size() % pg) &&
-                 map.size() >= 2 * fm && !(map.size() % fm),
-             "invalid store length");
-        auto header = V(db).first(pg), shadow = V(db).subspan(pg, pg), mh = V(map).first(fm);
-        need(same(header, shadow) && get(header, 0) == header_sum(header) &&
-                 get(header, 4) == 0x89abcdef && get(header, 8) == 0x620 && get(header, 52) == 3 &&
-                 get(header, 236) == pg && get(header, 667) == 1 && !get(header, 296) &&
-                 !get(header, 300),
-             "requires clean native 4 KiB database and matching shadow");
-        time = u64(header, 16);
-        need(time && time < INT64_MAX, "invalid database time");
-        need(get(mh, 0) == header_sum(mh) && get(mh, 4) == 3 && get(mh, 36) == 1 && !get(mh, 64) &&
-                 !get(mh, 68) && get(mh, 667) == 7 &&
-                 (same(header.subspan(584, 28), mh.subspan(88, 28)) ||
-                  same(header.subspan(612, 28), mh.subspan(116, 28))) &&
-                 std::any_of(mh.begin() + 116, mh.begin() + 144, [](auto x) { return x != 0; }),
-             "unrelated or dirty flush map");
-        size_t maps = (db.size() / pg - 2) / ((fm - 64) * 4) + 1;
-        need(maps < map.size() / fm, "short flush map");
-        for (size_t i = 0; i < maps; i++) {
-            auto v = V(map).subspan((i + 1) * fm, fm);
-            need(get(v, 16) == i && get(v, 36) == 0x2000 && u64(v, 0) == page_sum(v, i),
-                 "bad flush-map data checksum");
-        }
+    explicit Store(B d, B f) : db(std::move(d)), map(std::move(f)), time(closed_database(db, map)) {
         schema();
     }
     size_t page_offset(uint32_t id) const {
@@ -939,6 +943,90 @@ void check_registration(const Store &store, const Enrollment &e) {
 struct CatalogDatabase::Impl : Store {
     using Store::Store;
 };
+std::vector<S> check_catroot2_recovery(const CatRoot2Files &before, const CatRoot2Files &after) {
+    auto fail = [](const S &what, const S &name) { throw std::runtime_error("CatRoot2 recovery: " + what + ": " + name); };
+    const S aux = "{127D0A1D-4EF2-11D1-8608-00C04FC295EE}/catdb", cat = "{F750E6C3-38EE-11D1-85E5-00C04FC295EE}/catdb";
+    const std::set<S> recovered{aux, aux + ".jfm", cat, cat + ".jfm", "edb.log", "edb.chk"};
+    // An archived log, edb<generation in hex>.log, and its generation.
+    auto archived = [](const S &name) -> std::optional<uint32_t> {
+        if (name.size() < 12 || name.size() > 15 || !name.starts_with("edb") || !name.ends_with(".log"))
+            return std::nullopt;
+        uint32_t generation = 0;
+        for (char c : name.substr(3, name.size() - 7)) {
+            if (!std::isxdigit(static_cast<unsigned char>(c)))
+                return std::nullopt;
+            generation = generation * 16 + uint32_t(std::isdigit(static_cast<unsigned char>(c)) ? c - '0'
+                                                                                              : (c | 0x20) - 'a' + 10);
+        }
+        return generation;
+    };
+    for (const auto &name : recovered)
+        if (!before.count(name) || !after.count(name))
+            fail("missing recovery file", name);
+    for (const auto &[name, data] : before) {
+        auto a = after.find(name);
+        if (a == after.end())
+            fail("the recovery removed a file", name);
+        if (a->second != data && !recovered.count(name))
+            fail("the recovery changed a file outside the databases, flush maps, log and checkpoint", name);
+    }
+    std::vector<S> added;
+    for (const auto &[name, data] : after)
+        if (!before.count(name)) {
+            if (!archived(name))
+                fail("the recovery added a file other than an archived log", name);
+            added.push_back(name);
+        }
+    // Both databases clean, with the signature, size and every data page they
+    // had: only their headers and flush maps may change.
+    std::optional<B> stream;
+    std::vector<uint32_t> consistent;
+    for (const S &db : {aux, cat}) {
+        const auto &b = before.at(db), &a = after.at(db);
+        closed_database(a, after.at(db + ".jfm"));
+        if (a.size() != b.size() || !same(V(a).subspan(24, 28), V(b).subspan(24, 28)))
+            fail("database signature or size changed", db);
+        if (!std::equal(a.begin() + 2 * pg, a.end(), b.begin() + 2 * pg))
+            fail("the recovery changed data pages (only a header-only recovery is accepted)", db);
+        auto sign = copy(V(a).subspan(108, 28));
+        if (stream && *stream != sign)
+            fail("the databases are attached to different log streams", db);
+        stream = sign;
+        consistent.push_back(get(a, 60));
+        if (!consistent.back())
+            fail("clean database without a consistent log position", db);
+    }
+    const V sign_log(*stream);
+    if (std::all_of(sign_log.begin(), sign_log.end(), [](auto x) { return !x; }))
+        fail("no log stream signature", cat);
+    const auto &chk = after.at("edb.chk");
+    if (chk.size() != 2 * pg || !same(V(chk).first(pg), V(chk).subspan(pg, pg)) ||
+        get(chk, 0) != header_sum(V(chk).first(pg)) || !same(V(chk).subspan(20, 28), sign_log))
+        fail("invalid checkpoint, or one of another log stream", "edb.chk");
+    auto log_generation = [&](const S &name) {
+        const auto &log = after.at(name);
+        if (log.size() < 2 * pg || log.size() % pg || get(log, 0) != header_sum(V(log).first(pg)) ||
+            !same(V(log).subspan(44, 28), sign_log))
+            fail("invalid log header, or a log of another stream", name);
+        return get(log, 4);
+    };
+    const uint32_t current = log_generation("edb.log"), checkpoint = get(chk, 16);
+    if (!current || checkpoint != current)
+        fail("the checkpoint is not at the current log generation", "edb.chk");
+    for (auto g : consistent)
+        if (g > current)
+            fail("a database is consistent past the current log", "edb.log");
+    for (const auto &name : added)
+        if (log_generation(name) != *archived(name) || *archived(name) >= current)
+            fail("archived log generation does not match its name", name);
+    // New archived logs first, then each flush map before its database, the
+    // log, and the checkpoint last.
+    std::vector<S> order = added;
+    for (const S &name : {aux + ".jfm", aux, cat + ".jfm", cat, S("edb.log"), S("edb.chk")})
+        if (before.at(name) != after.at(name))
+            order.push_back(name);
+    return order;
+}
 CatalogDatabase::CatalogDatabase(B db, B fm)
     : impl(std::make_unique<Impl>(std::move(db), std::move(fm))) {}
 CatalogDatabase::~CatalogDatabase() = default;

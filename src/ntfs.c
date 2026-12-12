@@ -1565,6 +1565,48 @@ int wt_replace_catalog_db(int map, const void *before, size_t old_size, const vo
     }
     return wt_replace_checked_file(path, before, old_size, after, new_size);
 }
+// An archived ESE log of CatRoot2: edb, 5 to 8 hex digits, .log.
+static int catroot2_archived_log(const char *name) {
+    size_t n = strlen(name);
+    return n >= 12 && n <= 15 && !strncmp(name, "edb", 3) && !strcmp(name + n - 4, ".log") &&
+           strspn(name + 3, "0123456789ABCDEFabcdef") == n - 7;
+}
+// A CatRoot2 file an imported ESE recovery rewrites: either catalog database
+// or its flush map, the log, the checkpoint, or an archived log.
+int wt_replace_catroot2_file(const char *rel, const void *before, size_t old_size, const void *after,
+                             size_t new_size) {
+    static const char *const fixed[] = {
+        "{127D0A1D-4EF2-11D1-8608-00C04FC295EE}/catdb", "{127D0A1D-4EF2-11D1-8608-00C04FC295EE}/catdb.jfm",
+        "{F750E6C3-38EE-11D1-85E5-00C04FC295EE}/catdb", "{F750E6C3-38EE-11D1-85E5-00C04FC295EE}/catdb.jfm",
+        "edb.log", "edb.chk"};
+    int known = rel && catroot2_archived_log(rel);
+    for (size_t i = 0; rel && i < sizeof fixed / sizeof fixed[0]; i++)
+        known |= !strcmp(rel, fixed[i]);
+    if (wt_readonly() || !known || !before || !after || !old_size || !new_size || old_size > (256U << 20) ||
+        new_size > (256U << 20)) {
+        errno = EINVAL;
+        return -1;
+    }
+    char path[128];
+    snprintf(path, sizeof path, "/Windows/System32/catroot2/%s", rel);
+    return wt_replace_checked_file(path, before, old_size, after, new_size);
+}
+// Remove an archived CatRoot2 log (rolling back an imported recovery).
+int wt_remove_catroot2_log(const char *name) {
+    if (wt_readonly() || !name || !catroot2_archived_log(name)) {
+        errno = EINVAL;
+        return -1;
+    }
+    ntfs_volume *v = wt_mount_windows();
+    if (!v)
+        return -1;
+    int rc = delete_repo_entry(v, "/Windows/System32/catroot2", name), saved = errno;
+    if (ntfs_umount(v, FALSE))
+        rc = -1;
+    else
+        errno = saved;
+    return rc;
+}
 int wt_replace_hive(const char *name, const void *before, size_t old_size, const void *after,
                     size_t new_size) {
     if (wt_readonly() || !name ||

@@ -22,6 +22,7 @@
 #include "wu_ca.hpp"
 #include "inf.hpp"
 #include "registry_action.hpp"
+#include "catdb.hpp"
 #include <malloc.h>
 #include <dirent.h>
 #include <curl/curl.h>
@@ -6877,6 +6878,133 @@ J image_set_edition(const std::vector<S> &a) {
     out["product_key_installed"] = false;
     return out;
 }
+// A CatRoot2 copy on the host as the image names its files: the catalog
+// database directories as wintool spells them, file names lowercase.
+static CatRoot2Files load_catroot2_copy(const fs::path &root) {
+    static const std::map<S, S> dirs{{"{127d0a1d-4ef2-11d1-8608-00c04fc295ee}", "{127D0A1D-4EF2-11D1-8608-00C04FC295EE}"},
+                                     {"{f750e6c3-38ee-11d1-85e5-00c04fc295ee}", "{F750E6C3-38EE-11D1-85E5-00C04FC295EE}"}};
+    require(fs::is_directory(root), "missing CatRoot2 copy " + root.string());
+    CatRoot2Files out;
+    for (const auto &e : fs::recursive_directory_iterator(root)) {
+        const auto rel = fs::relative(e.path(), root);
+        const S top = lowercase(rel.begin()->string());
+        if (e.is_directory()) {
+            require(std::distance(rel.begin(), rel.end()) == 1 && dirs.count(top),
+                    "unexpected directory in the CatRoot2 copy: " + rel.string());
+            continue;
+        }
+        require(e.is_regular_file() && !e.is_symlink() && e.file_size() <= (256U << 20) && out.size() < 256,
+                "unexpected entry in the CatRoot2 copy: " + rel.string());
+        S name = lowercase(rel.filename().string());
+        if (std::distance(rel.begin(), rel.end()) == 2)
+            name = dirs.at(top) + "/" + name;
+        std::ifstream in(e.path(), std::ios::binary);
+        std::vector<uint8_t> data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        require(in.good() || in.eof(), "cannot read " + e.path().string());
+        require(data.size() == e.file_size(), "short read of " + e.path().string());
+        require(out.emplace(name, std::move(data)).second, "duplicate CatRoot2 name " + name);
+    }
+    return out;
+}
+// Import a recovery of the image's CatRoot2 that Windows' own ESE made:
+// DIR/before is a copy of the image's \Windows\System32\catroot2 and DIR/after
+// the same copy after JetInit (both catalog databases mapped) and JetTerm.
+// Only a header-only recovery is accepted (check_catroot2_recovery). Files
+// are written one at a time, archived logs first and the checkpoint last; a
+// disk whose files are each in the before or the after state (an interrupted
+// import) is completed, and --rollback puts every file back to before.
+J image_import_catroot2(const std::vector<S> &a) {
+    const bool rollback = a.size() == 4 && a[3] == "--rollback";
+    require(a.size() == 3 || rollback, "usage: wintool image import-catroot2 DISK DIR [--rollback]");
+    const auto before = load_catroot2_copy(fs::path(a[2]) / "before");
+    const auto after = load_catroot2_copy(fs::path(a[2]) / "after");
+    const auto order = check_catroot2_recovery(before, after);
+    const auto &from = rollback ? after : before;
+    const auto &to = rollback ? before : after;
+    J out;
+    out["direction"] = rollback ? "rollback" : "import";
+    std::vector<S> pending;
+    bool fresh = !rollback; // every recovered file still as DIR/before has it
+    // The copies' digests, recorded when a fresh import has checked DIR/before
+    // against the disk; a later resume or rollback must use the same copies.
+    J record(Json::objectValue);
+    for (const auto &name : order) {
+        auto b = before.find(name), f = after.find(name);
+        record[name]["before"] = b == before.end() ? S() : bytes_sha256(b->second);
+        record[name]["after"] = f == after.end() ? S() : bytes_sha256(f->second);
+    }
+    const fs::path manifest = fs::path(a[2]) / "wintool-catroot2.json";
+    {
+        Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+        require(disk.n >= 0, "cannot open " + a[1]);
+        ServicingDisk image(disk.n);
+        const auto current = image.catroot2_files();
+        for (const auto &[name, data] : current)
+            require(before.count(name) || after.count(name), "CatRoot2 file outside the recovery: " + name);
+        auto state = [&](const S &name) -> J {
+            auto c = current.find(name);
+            auto b = before.find(name), f = after.find(name);
+            const bool is_before = b == before.end() ? c == current.end() : c != current.end() && c->second == b->second;
+            const bool is_after = f == after.end() ? c == current.end() : c != current.end() && c->second == f->second;
+            require(is_before || is_after, "the image's CatRoot2 " + name + " is neither the recovery's input nor its result");
+            return is_after && !is_before ? "after" : is_before && !is_after ? "before" : "same";
+        };
+        // Every file that the recovery leaves alone must be as both copies have it.
+        for (const auto &[name, data] : before)
+            if (std::find(order.begin(), order.end(), name) == order.end())
+                require(state(name) == "same", "the image's CatRoot2 " + name + " differs from the recovery's");
+        out["files"] = J(Json::objectValue);
+        for (const auto &name : order) {
+            auto s = state(name);
+            out["files"][name] = s;
+            if (s.asString() != (rollback ? "before" : "after"))
+                pending.push_back(name);
+            if (s.asString() == "after")
+                fresh = false;
+        }
+    }
+    if (rollback)
+        std::reverse(pending.begin(), pending.end());
+    out["written"] = J(Json::arrayValue);
+    if (!pending.empty() && fresh) {
+        std::ofstream m(manifest, std::ios::binary | std::ios::trunc);
+        m << compact(record);
+        m.close();
+        require(m.good(), "cannot write " + manifest.string());
+        out["manifest"] = manifest.string();
+    } else if (!pending.empty()) {
+        // DIR/before is no longer what the disk has (rollback, or a resumed
+        // import): only the copies a fresh import recorded are trusted.
+        std::ifstream m(manifest, std::ios::binary);
+        J recorded;
+        Json::CharReaderBuilder rb;
+        S errors;
+        require(m && Json::parseFromStream(rb, m, &recorded, &errors) && recorded == record,
+                "DIR/before or DIR/after are not the copies the disk was imported from (" + manifest.string() +
+                    " missing or different)");
+        out["manifest"] = manifest.string();
+    }
+    if (!pending.empty()) {
+        Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
+        require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+        auto raw = open_writable_disk(disk.n);
+        const auto layout = read_layout(*raw);
+        ServicingDisk image(layout);
+        static const std::vector<uint8_t> none;
+        for (const auto &name : pending) {
+            auto f = from.find(name), t = to.find(name);
+            image.write_catroot2_file(name, f == from.end() ? none : f->second, t == to.end() ? none : t->second);
+            raw->sync();
+            out["written"].append(name);
+        }
+        if (!rollback) // the imported catalog database opens as wintool's own servicing reads it
+            CatalogDatabase reopened(
+                image.read("/Windows/System32/catroot2/{F750E6C3-38EE-11D1-85E5-00C04FC295EE}/catdb", 256U << 20),
+                image.read("/Windows/System32/catroot2/{F750E6C3-38EE-11D1-85E5-00C04FC295EE}/catdb.jfm", 4U << 20));
+    }
+    out["changed"] = !pending.empty();
+    return out;
+}
 // `wintool image ACTION DISK ...`: DISM-style operations on a built image.
 // Reads and set-* accept a raw or a standalone QCOW2 v2/v3 disk; set-* edits it in place.
 Json::Value run_image(const std::vector<std::string> &args) {
@@ -6908,6 +7036,7 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"component-manifest", image_component_manifest},
         {"apply-unattend", image_apply_unattend},
         {"set-edition", image_set_edition},
+        {"import-catroot2", image_import_catroot2},
         {"reset-specialize", image_reset_specialize},
         {"add-package", image_add_package},
         {"capabilities", image_capabilities},

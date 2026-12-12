@@ -98,6 +98,14 @@ class ServicingDisk {
     // Request the boot file servicing (bfsvc) action; it runs in flush_catalogs().
     void service_boot_files();
     void flush_catalogs();
+    // \Windows\System32\catroot2 and its two catalog database directories:
+    // relative path (directory as spelled in catroot2_dirs, file name
+    // lowercase) to contents.
+    std::map<std::string, std::vector<uint8_t>> catroot2_files() const;
+    // Replace a CatRoot2 file checked against `before`, create an archived log
+    // (empty `before`) or remove one (empty `after`); read back.
+    void write_catroot2_file(const std::string &rel, std::span<const uint8_t> before,
+                             std::span<const uint8_t> after);
     const CatalogBindings &catalog_bindings() const;
     void verify_catalog_bindings(const CatalogBindings &bindings) const;
     std::vector<uint8_t> package_mum(const std::string &identity) const;

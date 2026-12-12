@@ -1584,6 +1584,46 @@ void ServicingDisk::flush_catalogs() {
         reopened.verify(name, read("/Windows/servicing/Packages/" + name, 64U << 20), t.first, t.second);
     impl->catalogs.clear();
 }
+static const char *const catroot2_dirs[] = {"", "{127D0A1D-4EF2-11D1-8608-00C04FC295EE}/",
+                                             "{F750E6C3-38EE-11D1-85E5-00C04FC295EE}/"};
+CatRoot2Files ServicingDisk::catroot2_files() const {
+    CatRoot2Files out;
+    for (const char *dir : catroot2_dirs)
+        for (const auto &f : list_files("/Windows/System32/catroot2/" + std::string(dir)))
+            out[dir + f] = read("/Windows/System32/catroot2/" + std::string(dir) + f, 256U << 20);
+    return out;
+}
+void ServicingDisk::write_catroot2_file(const std::string &rel, std::span<const uint8_t> before,
+                                        std::span<const uint8_t> after) {
+    const std::string root = "/Windows/System32/catroot2", path = root + "/" + rel;
+    if (before.empty()) { // a new archived log, as the log's descriptor
+        Bytes sd(64 * 1024);
+        int n;
+        {
+            TargetScope scope(impl->layout, true);
+            n = wt_file_descriptor((root + "/edb.log").c_str(), sd.data(), sd.size());
+        }
+        if (n <= 0 || rel.find('/') != rel.npos)
+            throw std::runtime_error("cannot create CatRoot2 log " + rel);
+        sd.resize(n);
+        store_file(root, rel, after, sd);
+        return;
+    }
+    {
+        TargetScope scope(impl->layout, false);
+        int rc = after.empty() ? wt_remove_catroot2_log(rel.c_str())
+                               : wt_replace_catroot2_file(rel.c_str(), before.data(), before.size(), after.data(),
+                                                          after.size());
+        if (rc)
+            throw std::system_error(errno, std::generic_category(), "write CatRoot2 " + rel);
+    }
+    if (after.empty()) {
+        for (const auto &f : list_files(root + "/"))
+            if (f == rel)
+                throw std::runtime_error("CatRoot2 log still present after removal: " + rel);
+    } else if (read(path, 256U << 20) != Bytes(after.begin(), after.end()))
+        throw std::runtime_error("CatRoot2 readback mismatch: " + rel);
+}
 void ServicingDisk::catalog_link(const std::string &package, const std::string &store_digest) {
     if (package.empty() || package.size() > 250 ||
         std::count(package.begin(), package.end(), '~') != 4 ||
@@ -2844,6 +2884,14 @@ static int usage(bool requested = false) {
            "                                        ID, OS product, ProductPolicy, offlineServicing\n"
            "                                        settings, \\Windows\\EDITION.xml; the key is not\n"
            "                                        installed (no ProductId or DigitalProductId)\n"
+           "  image import-catroot2 DISK DIR [--rollback]\n"
+           "                                        write a header-only recovery of the image's CatRoot2\n"
+           "                                        that Windows' ESE made: DIR/before, a copy of\n"
+           "                                        \\Windows\\System32\\catroot2; DIR/after, that copy\n"
+           "                                        after JetInit and JetTerm. Resumes an interrupted\n"
+           "                                        import; --rollback restores DIR/before (both only\n"
+           "                                        with the copies' digests that the first import\n"
+           "                                        recorded in DIR/wintool-catroot2.json)\n"
            "  image component-manifest DISK NAME ARCH\n"
            "                                        the decoded manifest of a nonSxS component's winner\n"
            "  image reset-specialize DISK          after a failed specialize (\"Windows could not complete\n"

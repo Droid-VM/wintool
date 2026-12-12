@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <span>
 #include <string>
@@ -24,3 +25,12 @@ class CatalogDatabase {
     struct Impl;
     std::unique_ptr<Impl> impl;
 };
+// CatRoot2 relative paths (as on disk, '/'-separated) to contents.
+using CatRoot2Files = std::map<std::string, CatalogDatabase::Bytes>;
+// Check a recovery of the image's CatRoot2 that Windows' own ESE produced
+// (JetInit with both catalog databases mapped, then JetTerm) on a copy of
+// `before`, the image's files. `after` must leave both databases clean with
+// unchanged signatures and data pages, keep one log stream across both
+// databases, the checkpoint and every log, and may add only archived logs
+// (edbNNNNN.log). Returns the paths to write, in the order to write them.
+std::vector<std::string> check_catroot2_recovery(const CatRoot2Files &before, const CatRoot2Files &after);

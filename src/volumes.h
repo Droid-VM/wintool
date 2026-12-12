@@ -31,6 +31,9 @@ int wt_link_metadata(const char *source_dir, const char *source_name, const char
 int wt_catalog_times(const char *path, uint64_t *created, uint64_t *modified);
 int wt_replace_catalog_db(int map, const void *before, size_t old_size, const void *after,
                           size_t new_size);
+int wt_replace_catroot2_file(const char *rel, const void *before, size_t old_size, const void *after,
+                             size_t new_size);
+int wt_remove_catroot2_log(const char *name);
 int wt_replace_sysprep(const char *stage,const void *before, size_t old_size, const void *after, size_t new_size);
 int wt_replace_unattend(const void *before, size_t old_size, const void *after, size_t new_size);
 int wt_replace_migration_list(const void *before, size_t old_size, const void *after, size_t new_size);
