@@ -6468,6 +6468,415 @@ J image_apply_unattend(const std::vector<S> &a) {
     out["changed"] = apply_setting_writes(a[1], writes);
     return out;
 }
+// The local name of an element (licenses and pkeyconfig use prefixed namespaces).
+static bool xml_named(xmlNode *n, const char *name) {
+    return n && n->type == XML_ELEMENT_NODE && xmlStrEqual(n->name, BAD_CAST name);
+}
+static S xml_text(xmlNode *n) {
+    xmlChar *c = xmlNodeGetContent(n);
+    S s = c ? reinterpret_cast<const char *>(c) : "";
+    xmlFree(c);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back())))
+        s.pop_back();
+    size_t b = 0;
+    while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b])))
+        ++b;
+    return s.substr(b);
+}
+static S xml_child_text(xmlNode *n, const char *name) {
+    for (auto c = n->children; c; c = c->next)
+        if (xml_named(c, name))
+            return xml_text(c);
+    return {};
+}
+static S xml_attr(xmlNode *n, const char *name) {
+    xmlChar *p = xmlGetProp(n, BAD_CAST name);
+    S s = p ? reinterpret_cast<const char *>(p) : "";
+    xmlFree(p);
+    return s;
+}
+template <class F> static void xml_walk(xmlNode *n, F f) {
+    for (; n; n = n->next) {
+        if (n->type == XML_ELEMENT_NODE) {
+            f(n);
+            xml_walk(n->children, f);
+        }
+    }
+}
+using XmlDoc = std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)>;
+static XmlDoc parse_xml(std::span<const uint8_t> bytes, const S &what) {
+    XmlDoc doc(xmlReadMemory(reinterpret_cast<const char *>(bytes.data()), int(bytes.size()), what.c_str(), nullptr,
+                             XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING | XML_PARSE_HUGE),
+               xmlFreeDoc);
+    require(doc && xmlDocGetRootElement(doc.get()), what + " is not well-formed XML");
+    return doc;
+}
+static std::vector<uint8_t> base64_decode(S b64) {
+    b64.erase(std::remove_if(b64.begin(), b64.end(), [](char c) { return std::isspace(static_cast<unsigned char>(c)); }),
+              b64.end());
+    require(b64.size() % 4 == 0, "invalid base64 data");
+    std::vector<uint8_t> out(b64.size() / 4 * 3);
+    if (b64.empty())
+        return out;
+    int n = EVP_DecodeBlock(out.data(), reinterpret_cast<const uint8_t *>(b64.data()), int(b64.size()));
+    require(n >= 0 && size_t(n) == out.size(), "invalid base64 data");
+    for (size_t i = b64.size(); i-- > 0 && b64[i] == '=';)
+        out.pop_back();
+    return out;
+}
+// A 5x5 product key in the Windows 8 and later format (one N, whose position
+// carries the key's most significant base-24 digit) to its group and serial.
+static std::pair<uint32_t, uint32_t> product_key_group(const S &key) {
+    static constexpr std::string_view digits = "BCDFGHJKMPQRTVWXY2346789";
+    require(key.size() == 29 && key[5] == '-' && key[11] == '-' && key[17] == '-' && key[23] == '-',
+            "the product key is not XXXXX-XXXXX-XXXXX-XXXXX-XXXXX");
+    S s;
+    for (char c : key)
+        if (c != '-')
+            s += char(std::toupper(static_cast<unsigned char>(c)));
+    const auto n = s.find('N');
+    require(n != S::npos && s.find('N', n + 1) == S::npos, "the product key has no single N");
+    S rest = s.substr(0, n) + s.substr(n + 1);
+    rest = rest.substr(1, n) + rest[0] + rest.substr(n + 1);
+    unsigned __int128 v = n;
+    for (char c : rest) {
+        const auto d = digits.find(c);
+        require(d != std::string_view::npos, "invalid product key character");
+        v = v * 24 + d;
+    }
+    return {uint32_t(v & 0xfffff), uint32_t((v >> 20) & 0x3fffffff)};
+}
+// pkeyconfig.xrm-ms: the key group's configuration (its edition) and the
+// part number of the key range holding the serial.
+struct KeyConfig {
+    S act_config_id, edition, key_type, part_number;
+};
+static KeyConfig key_config(ServicingDisk &image, uint32_t group, uint32_t serial) {
+    const auto license = image.read("/Windows/System32/spp/tokens/pkeyconfig/pkeyconfig.xrm-ms", 16U << 20);
+    auto doc = parse_xml(license, "pkeyconfig.xrm-ms");
+    S data;
+    xml_walk(xmlDocGetRootElement(doc.get()), [&](xmlNode *n) {
+        if (xml_named(n, "infoBin") && xml_attr(n, "name") == "pkeyConfigData")
+            data = xml_text(n);
+    });
+    require(!data.empty(), "pkeyconfig.xrm-ms has no pkeyConfigData");
+    auto config = parse_xml(base64_decode(data), "pkeyConfigData");
+    KeyConfig k;
+    xml_walk(xmlDocGetRootElement(config.get()), [&](xmlNode *n) {
+        if (xml_named(n, "Configuration") && xml_child_text(n, "RefGroupId") == std::to_string(group)) {
+            require(k.act_config_id.empty(), "product key group " + std::to_string(group) + " is ambiguous");
+            k.act_config_id = lowercase(xml_child_text(n, "ActConfigId"));
+            k.edition = xml_child_text(n, "EditionId");
+            k.key_type = xml_child_text(n, "ProductKeyType");
+        }
+    });
+    require(!k.act_config_id.empty(), "the image's pkeyconfig has no product key group " + std::to_string(group));
+    xml_walk(xmlDocGetRootElement(config.get()), [&](xmlNode *n) {
+        if (!xml_named(n, "KeyRange") || lowercase(xml_child_text(n, "RefActConfigId")) != k.act_config_id)
+            return;
+        const auto start = std::stoull(xml_child_text(n, "Start")), end = std::stoull(xml_child_text(n, "End"));
+        if (serial >= start && serial <= end && xml_child_text(n, "IsValid") == "true")
+            k.part_number = xml_child_text(n, "PartNumber");
+    });
+    require(!k.part_number.empty(), "the product key's serial is in no valid key range");
+    if (k.part_number.starts_with("[") && k.part_number.find(']') != S::npos)
+        k.part_number = k.part_number.substr(k.part_number.find(']') + 1);
+    return k;
+}
+// pkeyhelper.dll's table of OS products: package family name, store content
+// ID and generic key, as consecutive UTF-16 strings.
+static S os_product_content_id(ServicingDisk &image, const S &pfn) {
+    const auto dll = image.read("/Windows/System32/pkeyhelper.dll", 64U << 20);
+    auto wide = reg_utf16(pfn);
+    auto at = std::search(dll.begin(), dll.end(), wide.begin(), wide.end());
+    require(at != dll.end() && (at - dll.begin()) % 2 == 0 && at - dll.begin() >= 2 && !at[-1] && !at[-2] &&
+                std::search(at + 1, dll.end(), wide.begin(), wide.end()) == dll.end(),
+            "pkeyhelper.dll has no single entry for " + pfn);
+    size_t p = size_t(at - dll.begin()) + wide.size();
+    while (p + 1 < dll.size() && !dll[p] && !dll[p + 1])
+        p += 2;
+    S id;
+    for (; p + 1 < dll.size() && (dll[p] || dll[p + 1]) && id.size() <= 36; p += 2)
+        id += dll[p + 1] ? '?' : char(dll[p]);
+    bool guid = id.size() == 36;
+    for (size_t i = 0; guid && i < id.size(); ++i)
+        guid = (i == 8 || i == 13 || i == 18 || i == 23) ? id[i] == '-' : std::isxdigit(static_cast<unsigned char>(id[i]));
+    require(guid, "pkeyhelper.dll has no content ID after " + pfn);
+    return lowercase(id);
+}
+// The policies of an edition's SKU licenses
+// (\Windows\System32\spp\tokens\skus\<ID>\*-ppdlic.xrm-ms): each name's value
+// from the highest-priority license declaring it, as ProductPolicy stores it.
+struct PolicyValue {
+    unsigned priority = 0;
+    uint16_t type = 0;
+    std::vector<uint8_t> data;
+};
+static std::map<S, PolicyValue> edition_policies(ServicingDisk &image, const S &edition, J &out) {
+    const S dir = "/Windows/System32/spp/tokens/skus/" + edition;
+    require(image.has_directory(dir), "the image has no licenses for " + edition);
+    std::map<S, PolicyValue> policies;
+    out["licenses"] = J(Json::arrayValue);
+    for (const auto &file : image.list_files(dir)) {
+        if (!lowercase(file).ends_with("-ppdlic.xrm-ms"))
+            continue;
+        auto doc = parse_xml(image.read(dir + "/" + file, 16U << 20), file);
+        unsigned priority = 0;
+        bool has_priority = false;
+        xml_walk(xmlDocGetRootElement(doc.get()), [&](xmlNode *n) {
+            if (xml_named(n, "priority")) {
+                priority = unsigned(std::stoul(xml_text(n)));
+                has_priority = true;
+            }
+        });
+        require(has_priority, file + " has no priority");
+        J lic;
+        lic["file"] = file;
+        lic["priority"] = priority;
+        out["licenses"].append(lic);
+        xml_walk(xmlDocGetRootElement(doc.get()), [&](xmlNode *n) {
+            static const std::map<S, uint16_t> kinds{
+                {"policyInt", 4}, {"policySum", 4}, {"policyStr", 1}, {"policyBin", 3}};
+            if (n->type != XML_ELEMENT_NODE)
+                return;
+            auto kind = kinds.find(reinterpret_cast<const char *>(n->name));
+            if (kind == kinds.end())
+                return;
+            const S name = xml_attr(n, "name"), text = xml_text(n);
+            require(!name.empty(), file + " has a policy without a name");
+            auto &slot = policies[name];
+            if (slot.type && slot.priority >= priority)
+                return;
+            PolicyValue v{priority, kind->second, {}};
+            if (kind->second == 4) {
+                const auto n32 = uint32_t(std::stoll(text, nullptr, 0));
+                v.data = reg_dword(n32).bytes;
+            } else if (kind->second == 1)
+                v.data = text.empty() ? std::vector<uint8_t>{} : reg_utf16(text);
+            else
+                v.data = base64_decode(text);
+            slot = std::move(v);
+        });
+    }
+    require(!policies.empty(), "the image has no product policy licenses for " + edition);
+    return policies;
+}
+// ProductOptions\ProductPolicy with the same names, each taking the edition's
+// license value: a 20-byte header (size, value bytes, trailer bytes, 0, 1),
+// entries sorted by name (size, name size, type, data size, flags, reserved,
+// name, data, 1-4 zero bytes to a 4-byte boundary), and the trailer.
+static std::vector<uint8_t> product_policy(std::span<const uint8_t> blob, const std::map<S, PolicyValue> &policies,
+                                           J &out) {
+    auto u16 = [&](size_t at) { return uint16_t(blob[at] | blob[at + 1] << 8); };
+    auto u32 = [&](size_t at) { return uint32_t(u16(at) | uint32_t(u16(at + 2)) << 16); };
+    require(blob.size() >= 20 && u32(0) == blob.size() && u32(16) == 1 &&
+                uint64_t(20) + u32(4) + u32(8) == blob.size(),
+            "unsupported ProductPolicy layout");
+    const size_t end = 20 + u32(4);
+    std::vector<uint8_t> values;
+    out["kept_policies"] = J(Json::arrayValue);
+    size_t count = 0;
+    S previous;
+    for (size_t p = 20; p < end;) {
+        require(p + 16 <= end, "truncated ProductPolicy entry");
+        const size_t size = u16(p), nsize = u16(p + 2), dsize = u16(p + 6);
+        const uint16_t type = u16(p + 4);
+        require(size >= 16 + nsize + dsize && p + size <= end && nsize % 2 == 0, "invalid ProductPolicy entry");
+        S name;
+        for (size_t i = 0; i < nsize; i += 2) {
+            require(!blob[p + 17 + i] && blob[p + 16 + i] >= 0x20 && blob[p + 16 + i] < 0x7f,
+                    "non-ASCII ProductPolicy name");
+            name += char(blob[p + 16 + i]);
+        }
+        require(name > previous, "ProductPolicy names are not sorted");
+        previous = name;
+        std::vector<uint8_t> data(blob.begin() + p + 16 + nsize, blob.begin() + p + 16 + nsize + dsize);
+        auto v = policies.find(name);
+        if (v == policies.end())
+            out["kept_policies"].append(name);
+        else {
+            require(v->second.type == type, "policy " + name + " changes its type");
+            data = v->second.data;
+        }
+        require(data.size() <= 0xffff, "oversized policy " + name);
+        // At least one byte of zero padding, up to a 4-byte boundary.
+        size_t entry = (16 + nsize + data.size() + 4) & ~size_t(3);
+        std::vector<uint8_t> e(entry, 0);
+        auto put16 = [&](size_t at, size_t x) {
+            e[at] = uint8_t(x);
+            e[at + 1] = uint8_t(x >> 8);
+        };
+        put16(0, entry);
+        put16(2, nsize);
+        put16(4, type);
+        put16(6, data.size());
+        std::copy(blob.begin() + p + 8, blob.begin() + p + 16 + nsize, e.begin() + 8);
+        std::copy(data.begin(), data.end(), e.begin() + 16 + nsize);
+        values.insert(values.end(), e.begin(), e.end());
+        ++count;
+        p += size;
+    }
+    out["policies"] = Json::UInt64(count);
+    std::vector<uint8_t> result(20);
+    result.insert(result.end(), values.begin(), values.end());
+    result.insert(result.end(), blob.begin() + end, blob.end());
+    auto put32 = [&](size_t at, uint32_t x) {
+        for (unsigned i = 0; i < 4; ++i)
+            result[at + i] = uint8_t(x >> (8 * i));
+    };
+    put32(0, uint32_t(result.size()));
+    put32(4, uint32_t(values.size()));
+    put32(8, uint32_t(blob.size() - end));
+    put32(12, 0);
+    put32(16, 1);
+    return result;
+}
+// DISM /Set-Edition /ProductKey to a virtual edition (EditionMappings.xml:
+// Enterprise, Education, ... over Professional), which changes no package:
+// the edition ID, the key's OS product (package family name from the
+// license's Kernel-ProductInfo and the key range's part number, content ID
+// from pkeyhelper.dll), ProductPolicy from the edition's SKU licenses, the
+// edition answer file's offlineServicing settings, and \Windows\<ID>.xml.
+// The key itself is not installed: ProductId and the DigitalProductIds (a
+// signed, time-stamped PidGenX value) are left to the key's first install.
+J image_set_edition(const std::vector<S> &a) {
+    require(a.size() == 4, "usage: wintool image set-edition DISK EDITION PRODUCT_KEY");
+    J out;
+    S target, pfn, content_id, current;
+    std::vector<uint8_t> answer, policy;
+    std::vector<SettingWrite> writes;
+    {
+        Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+        require(disk.n >= 0, "cannot open " + a[1]);
+        ServicingDisk image(disk.n);
+        HiveEdit software(image.hive("SOFTWARE"));
+        auto edition = software.read("Microsoft\\Windows NT\\CurrentVersion", "EditionID");
+        require(edition && edition->type == 1, "missing current edition");
+        current = reg_text(*edition);
+        out["current_edition"] = current;
+        auto mappings = parse_xml(image.read("/Windows/servicing/Editions/EditionMappings.xml", 4U << 20),
+                                  "EditionMappings.xml");
+        std::map<S, std::pair<S, S>> virtuals; // lowercase name -> name, parent
+        xml_walk(xmlDocGetRootElement(mappings.get()), [&](xmlNode *n) {
+            if (xml_named(n, "Edition") && xml_attr(n, "virtual") == "true")
+                virtuals[lowercase(xml_child_text(n, "Name"))] = {xml_child_text(n, "Name"),
+                                                                  xml_child_text(n, "ParentEdition")};
+        });
+        auto t = virtuals.find(lowercase(a[2]));
+        require(t != virtuals.end(), a[2] + " is not a virtual edition of this image (EditionMappings.xml); "
+                                             "changing to it needs edition packages");
+        target = t->second.first;
+        const S parent = t->second.second;
+        auto c = virtuals.find(lowercase(current));
+        const S current_parent = c != virtuals.end() ? c->second.second : current;
+        require(lowercase(current) != lowercase(target), "the image is already " + target);
+        require(lowercase(parent) == lowercase(current_parent),
+                target + " is a virtual edition of " + parent + ", not of the image's " + current_parent);
+        out["target_edition"] = target;
+        out["parent_edition"] = parent;
+        S answer_name;
+        for (const auto &f : image.list_files("/Windows/servicing/Editions"))
+            if (lowercase(f) == lowercase(target + "Edition.xml"))
+                answer_name = f;
+        require(!answer_name.empty(), "the image has no " + target + "Edition.xml");
+        answer = image.read("/Windows/servicing/Editions/" + answer_name, 4U << 20);
+
+        const auto [group, serial] = product_key_group(a[3]);
+        const auto key = key_config(image, group, serial);
+        require(lowercase(key.edition) == lowercase(target),
+                "the product key is for " + key.edition + ", not " + target);
+        out["product_key_type"] = key.key_type;
+        out["part_number"] = key.part_number;
+        out["act_config_id"] = key.act_config_id;
+
+        auto policies = edition_policies(image, target, out);
+        auto info = policies.find("Kernel-ProductInfo");
+        require(info != policies.end() && info->second.type == 4, "the licenses of " + target + " have no Kernel-ProductInfo");
+        const auto &d = info->second.data;
+        const uint32_t product_info = d[0] | d[1] << 8 | d[2] << 16 | uint32_t(d[3]) << 24;
+        pfn = "Microsoft.Windows." + std::to_string(product_info) + "." + key.part_number + "_8wekyb3d8bbwe";
+        content_id = os_product_content_id(image, pfn);
+        out["os_product_pfn"] = pfn;
+        out["os_product_content_id"] = content_id;
+
+        HiveEdit system(image.hive("SYSTEM"));
+        auto cs = system.read("Select", "Current");
+        require(cs && cs->type == 4 && cs->bytes.size() == 4, "image has no current control set");
+        char control[64];
+        std::snprintf(control, sizeof control, "ControlSet%03u\\Control\\ProductOptions",
+                      unsigned(cs->bytes[0] | cs->bytes[1] << 8));
+        auto blob = system.read(control, "ProductPolicy");
+        require(blob && blob->type == 3, "the image has no ProductPolicy");
+        policy = product_policy(blob->bytes, policies, out);
+
+        auto doc = parse_xml(answer, answer_name);
+        out["not_applied_settings"] = J(Json::arrayValue);
+        writes = offline_servicing_writes(image, xmlDocGetRootElement(doc.get()), out);
+        // Checked before anything is written.
+        for (const auto &f : image.list_files("/Windows/"))
+            if (lowercase(f) == lowercase(target + ".xml"))
+                require(image.read("/Windows/" + f, 4U << 20) == answer,
+                        "\\Windows\\" + f + " exists with other content");
+    }
+    out["changed"] = J(Json::objectValue);
+    const S dpk2 = "Microsoft\\Windows NT\\CurrentVersion\\DefaultProductKey2";
+    out["changed"]["SOFTWARE"] = edit_offline_hive(a[1], "SOFTWARE", [&](HiveEdit &h) {
+        require(h.has_key(dpk2), "the image has no DefaultProductKey2");
+        bool changed = false;
+        for (const auto &[key, name, value] :
+             std::vector<std::tuple<S, S, HiveValue>>{{"Microsoft\\Windows NT\\CurrentVersion", "EditionID", reg_string(target)},
+                                                      {dpk2, "EditionId", reg_string(target)},
+                                                      {dpk2, "OSProductPfn", reg_string(pfn)},
+                                                      {dpk2, "OSProductContentId", reg_string(content_id)}})
+            if (h.read(key, name) != value) {
+                h.set(key, name, value);
+                changed = true;
+            }
+        return changed;
+    });
+    out["changed"]["SYSTEM"] = edit_offline_hive(a[1], "SYSTEM", [&](HiveEdit &h) {
+        auto cs = h.read("Select", "Current");
+        char control[64];
+        std::snprintf(control, sizeof control, "ControlSet%03u\\Control\\ProductOptions",
+                      unsigned(cs->bytes[0] | cs->bytes[1] << 8));
+        bool changed = false;
+        for (const auto &[name, value] : std::vector<std::pair<S, HiveValue>>{
+                 {"ProductPolicy", HiveValue{3, policy}},
+                 {"OSProductPfn", reg_string(pfn)},
+                 {"OSProductContentId", reg_string(content_id)}})
+            if (h.read(control, name) != value) {
+                h.set(control, name, value);
+                changed = true;
+            }
+        return changed;
+    });
+    out["settings"] = Json::UInt64(writes.size());
+    out["changed_settings"] = apply_setting_writes(a[1], writes);
+    {
+        Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
+        require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+        auto raw = open_writable_disk(disk.n);
+        const auto layout = read_layout(*raw);
+        ServicingDisk image(layout);
+        const S name = target + ".xml";
+        out["edition_file"] = "\\Windows\\" + name;
+        std::optional<std::vector<uint8_t>> before;
+        for (const auto &f : image.list_files("/Windows/"))
+            if (lowercase(f) == lowercase(name))
+                before = image.read("/Windows/" + f, 4U << 20);
+        if (!before) {
+            image.store_file("/Windows", name, answer,
+                             inherited_security_descriptor(image.directory_security("/Windows"), false));
+            raw->sync();
+            out["edition_file_action"] = "created";
+        } else {
+            require(*before == answer, "\\Windows\\" + name + " exists with other content");
+            out["edition_file_action"] = "unchanged";
+        }
+    }
+    out["product_key_installed"] = false;
+    return out;
+}
 // `wintool image ACTION DISK ...`: DISM-style operations on a built image.
 // Reads and set-* accept a raw or a standalone QCOW2 v2/v3 disk; set-* edits it in place.
 Json::Value run_image(const std::vector<std::string> &args) {
@@ -6498,6 +6907,7 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"set-unattend", image_set_unattend},
         {"component-manifest", image_component_manifest},
         {"apply-unattend", image_apply_unattend},
+        {"set-edition", image_set_edition},
         {"reset-specialize", image_reset_specialize},
         {"add-package", image_add_package},
         {"capabilities", image_capabilities},
