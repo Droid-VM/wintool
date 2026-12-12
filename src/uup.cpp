@@ -6234,12 +6234,20 @@ static CsiIdentity active_component(HiveEdit &software, const S &name, const S &
 // `wintool image component-manifest DISK NAME ARCH`: the decoded manifest of a
 // nonSxS component's winning version (diagnostics for settings overrides).
 J image_component_manifest(const std::vector<S> &a) {
-    require(a.size() == 4, "usage: wintool image component-manifest DISK NAME ARCH");
+    require(a.size() == 4 || (a.size() == 5 && !a[4].empty() &&
+                              a[4].find_first_not_of("0123456789.") == S::npos),
+            "usage: wintool image component-manifest DISK NAME ARCH [VERSION]");
     Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
     ServicingDisk image(disk.n);
     HiveEdit software(image.hive("SOFTWARE"));
     auto id = active_component(software, a[2], a[3], "nonSxS");
     require(!id.version.empty(), "no winning version of " + a[2] + " (" + a[3] + ")");
+    // Another registered version of the same component (a predecessor).
+    if (a.size() == 5) {
+        id.version = a[4];
+        require(HiveEdit(image.hive("COMPONENTS")).has_key("DerivedData\\Components\\" + id.store_name()),
+                "the store has no " + id.store_name());
+    }
     auto xml = image.read("/Windows/WinSxS/Manifests/" + id.store_name() + ".manifest", 32U << 20);
     if (xml.size() >= 4 && !std::memcmp(xml.data(), "DCM\1", 4))
         xml = decode_manifest(installed_manifest_dictionary(image), xml);

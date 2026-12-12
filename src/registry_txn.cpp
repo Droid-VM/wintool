@@ -5616,6 +5616,10 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
     // value declared exactly as before keeps the machine's data
     // (reg-folder-settings 9278 and its predecessor both declare an empty
     // Autorecover MOFs list; the DISM reference keeps the MOFs registered since).
+    // Any type outside driver packages: SKU-Enterprise-Default 26100.1591 -> 7705 rewrites ProductPolicy
+    // (its blob changed) but Microsoft's Pro 26200.8037 media keep Pro's
+    // OSProductPfn and OSProductContentId, which both versions declare as
+    // Enterprise's.
     std::optional<Bytes> predecessor_manifest;
     bool predecessor_read = false;
     auto declared_before = [&](const S &key, const RegistryEntry &v) {
@@ -5641,8 +5645,17 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
         if (!predecessor_manifest)
             return false;
         auto was = declared_registry_value(*predecessor_manifest, key, v.name);
-        return was && folded(was->type) == folded(v.type) && was->hint == v.hint &&
-               registry_data(*was, impl->runtime) == registry_data(v, impl->runtime);
+        if (!was || folded(was->type) != folded(v.type) || was->hint != v.hint)
+            return false;
+        // The same declaration text needs no evaluation (a value with a
+        // $(runtime.system32) macro this check cannot expand).
+        if (was->value == v.value)
+            return true;
+        try {
+            return registry_data(*was, impl->runtime) == registry_data(v, impl->runtime);
+        } catch (const std::runtime_error &) {
+            return false;
+        }
     };
     for (const auto &a : c.registry) {
         if (foreign.contains(folded(a.name)))
@@ -5778,8 +5791,11 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             if (model && target.hive == driver_db && folded(target.key) == strings_key &&
                 !model->strings.contains(folded(v.name)))
                 continue;
-            if (v.type == "REG_MULTI_SZ" && v.hint.empty() && edit.read(target.key, v.name) &&
-                declared_before(a.name, v))
+            // A driver package's service and class values follow its INF's
+            // install, not this rule (tsusbhub 26100.1 -> 9974 declares the
+            // same DisplayName, and DISM still writes it over the base's).
+            if ((v.type == "REG_MULTI_SZ" || c.driver_inf.empty()) && v.hint.empty() &&
+                edit.read(target.key, v.name) && declared_before(a.name, v))
                 continue;
             need(++impl->entries <= 1000000, "excessive registry values");
             if (a.shared_provider_order) {
