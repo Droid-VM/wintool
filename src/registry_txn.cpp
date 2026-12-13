@@ -22,6 +22,7 @@
 #include <array>
 #include <openssl/evp.h>
 #include "driver_inf.hpp"
+#include "inf.hpp"
 #include <stdexcept>
 
 namespace {
@@ -5445,6 +5446,127 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             }
         }
     }
+    // How the INF installs each service it names (AddService flags). SetupAPI
+    // changes an existing service only through an associated install
+    // (SPSVCINST_ASSOCSERVICE 0x2, which also makes the INF one of its Owners)
+    // and keeps the values its NOCLOBBER flags (0x8..0x100) name: wpdmtp.inf
+    // adds WinUsb with 0x1f8 and hidbthle.inf mshidumdf with 0x1fa, and the
+    // base and the reference keep winusb.inf's and mshidumdf.sys's values.
+    // An associated install without NOCLOBBER replaces the service's values
+    // and clears an undeclared Description and Group (tsusbhub.inf, 0x2: the
+    // reference has no Description; mshidkmdf.inf neither, nor a Group). The
+    // new INF is not read before its registry; the installed predecessor's
+    // INF gives the flags.
+    struct InfService {
+        bool assoc = false;
+        uint32_t noclobber = 0;
+    };
+    std::optional<std::map<S, InfService>> inf_services;
+    S inf_services_source = "no driver repository";
+    if (!c.driver_inf.empty() && !c.driver_repository.empty()) {
+        auto &drv = impl->state(driver_db).edit;
+        auto active = drv.read("DriverDatabase\\DriverInfFiles\\" + c.driver_inf, "Active");
+        const S repo = active && (active->type == 1 || active->type == 2) ? folded(ascii_sz(*active)) : S{};
+        const S folder = "/Windows/System32/DriverStore/FileRepository/" + repo;
+        inf_services_source = driver_db + " active '" + repo + "', new '" + c.driver_repository + "'";
+        // The store already names the new package as Active when the
+        // repository is staged first (input.inf, pci.inf, hidbthle.inf in the
+        // 26200 rollup); the installed copy in \Windows\INF is still the
+        // predecessor's, since files are projected after the registry.
+        std::vector<uint8_t> bytes;
+        if (!repo.empty() && repo != c.driver_repository && repo.starts_with(c.driver_inf + "_") &&
+            repo.find_first_of("/\\:") == S::npos && impl->disk.has_directory(folder))
+            bytes = impl->disk.read(folder + "/" + c.driver_inf, 16U << 20);
+        else
+            try {
+                bytes = impl->disk.read("/Windows/INF/" + c.driver_inf, 16U << 20);
+                inf_services_source += ", \\Windows\\INF copy";
+            } catch (const std::runtime_error &) {
+                bytes.clear();
+            }
+        if (!bytes.empty()) {
+            const Inf inf(bytes);
+            std::map<S, std::vector<uint32_t>> lines;
+            for (const auto &section : inf.section_names())
+                for (const auto &line : *inf.section(section)) {
+                    if (!line.has_key || folded(line.key) != "addservice" || line.fields.empty() ||
+                        line.fields[0].empty())
+                        continue;
+                    S text = line.fields.size() > 1 ? line.fields[1] : S{};
+                    // SetupAPI's own name, when [Strings] does not define it.
+                    if (folded(text) == "%spsvcinst_assocservice%" && !inf.has_string("SPSVCINST_ASSOCSERVICE"))
+                        text = "2";
+                    else
+                        text = inf.expand(text);
+                    uint32_t flags = 0;
+                    if (!text.empty()) {
+                        size_t used = 0;
+                        unsigned long n = std::stoul(text, &used, 0);
+                        if (used != text.size() || n > 0xffffffffUL)
+                            throw std::runtime_error("invalid AddService flags in " + c.driver_inf + ": " + text);
+                        flags = uint32_t(n);
+                    }
+                    // The name may be a [Strings] key (netwmbclass.inf: %ServiceName%).
+                    lines[folded(inf.expand(line.fields[0]))].push_back(flags);
+                }
+            inf_services.emplace();
+            for (const auto &[name, all] : lines) {
+                // The associated install defines the service; NOCLOBBER holds
+                // only where every such install asks for it.
+                InfService s;
+                s.assoc = std::any_of(all.begin(), all.end(), [](uint32_t f) { return f & 2; });
+                s.noclobber = 0x1f8;
+                for (auto f : all)
+                    if (!s.assoc || (f & 2))
+                        s.noclobber &= f;
+                (*inf_services)[name] = s;
+            }
+        }
+    }
+    // The service a driver manifest key configures (ControlSetNNN\Services\NAME), or "".
+    auto driver_service = [&](const S &hive, const S &key) -> S {
+        if (c.driver_inf.empty() || hive != "SYSTEM")
+            return {};
+        auto k = folded(key);
+        auto at = k.find("\\services\\");
+        if (!k.starts_with("controlset") || at == S::npos || k.find('\\') != at)
+            return {};
+        auto name = k.substr(at + 10);
+        return name.empty() || name.find('\\') != S::npos ? S{} : name;
+    };
+    // A service value that names the INF ("@AcpiDev.inf,%...%;text") and an
+    // Owners entry keep the spelling the machine already has for this INF
+    // (@acpidev.inf, @ChargeArbitration.inf in the base; 291 such values in
+    // the reference, none respelled), and a new one is lowercase (174 in the
+    // reference: @acpiaudiocompositor.inf where the manifest has
+    // @AcpiAudioCompositor.inf).
+    auto inf_spelling = [&](const std::optional<HiveValue> &installed) -> S {
+        if (installed && (installed->type == 1 || installed->type == 2)) {
+            auto text = reg_text(*installed);
+            if (text.size() > c.driver_inf.size() + 1 && text[0] == '@' &&
+                text[c.driver_inf.size() + 1] == ',' && folded(text.substr(1, c.driver_inf.size())) == c.driver_inf)
+                return text.substr(1, c.driver_inf.size());
+        }
+        if (installed && installed->type == 7)
+            for (const auto &item : registry_multi_items(*installed)) {
+                auto owner = reg_text({1, item});
+                if (folded(owner) == c.driver_inf)
+                    return owner;
+            }
+        return c.driver_inf;
+    };
+    auto installed_inf_name = [&](HiveValue value, const S &spelling) {
+        if (value.type != 1 && value.type != 2)
+            return value;
+        auto text = reg_text(value);
+        const S prefix = "@" + c.driver_inf + ",";
+        if (text.size() <= prefix.size() || folded(text.substr(0, prefix.size())) != prefix)
+            return value;
+        const S spelled = "@" + spelling + ",";
+        if (text.substr(0, prefix.size()) == spelled)
+            return value;
+        return HiveValue{value.type, reg_utf16(spelled + text.substr(prefix.size()))};
+    };
     // A driver package declares some of its registry as PnP resources: a
     // Setup\PnpResources owner key naming its INF next to the live value. PnP
     // writes such a value when it installs a device with the INF. If no device
@@ -5720,6 +5842,33 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 continue;
         }
         auto &edit = impl->state(target.hive).edit;
+        const S service = driver_service(target.hive, target.key);
+        const bool service_existed =
+            !service.empty() && edit.has_key(target.key) && edit.read(target.key, "Type").has_value();
+        const InfService *install = nullptr;
+        if (service_existed && inf_services) {
+            auto it = inf_services->find(service);
+            if (it != inf_services->end())
+                install = &it->second;
+        }
+        // An update changes an existing service only through an INF among its
+        // Owners: one that adds it without associating it (wpdmtp.inf's WinUsb)
+        // or that a device never installed it with (mdmbtmdm.inf's BTHMODEM,
+        // microsoft_bluetooth_a2dp.inf's BthA2dp: the reference lists neither;
+        // TsUsbFlt has no owners and keeps system32\drivers\tsusbflt.sys)
+        // leaves it as it is.
+        if (service_existed) {
+            bool owned = false;
+            if (auto owners = edit.read(target.key, "Owners"); owners && owners->type == 7)
+                for (const auto &item : registry_multi_items(*owners))
+                    owned |= folded(reg_text({1, item})) == c.driver_inf;
+            if (!owned || (install && !install->assoc))
+                continue;
+            if (!install)
+                fprintf(stderr, "wintool: %s: no AddService flags for owned service %s (predecessor INF %s: %s)\n",
+                        c.identity.c_str(), service.c_str(), inf_services ? "read" : "not read",
+                        inf_services_source.c_str());
+        }
         if (!unowned_values.empty()) {
             size_t unowned = 0;
             for (const auto &v : a.entries)
@@ -5779,6 +5928,16 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                                                                !impl->whole_generic_registry_aces()));
             }
         }
+        if (install) {
+            auto declares = [&](const char *name) {
+                return std::any_of(a.entries.begin(), a.entries.end(),
+                                   [&](const auto &v) { return folded(v.name) == name; });
+            };
+            if (!(install->noclobber & 0x100) && !declares("description"))
+                edit.retire_value(target.key, "Description", true);
+            if (!(install->noclobber & 0x40) && !declares("group"))
+                edit.retire_value(target.key, "Group", true);
+        }
         for (const auto &v : a.entries) {
             if (unowned_values.contains({folded(a.name), folded(v.name)}))
                 continue;
@@ -5794,7 +5953,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             // A driver package's service and class values follow its INF's
             // install, not this rule (tsusbhub 26100.1 -> 9974 declares the
             // same DisplayName, and DISM still writes it over the base's).
-            if ((v.type == "REG_MULTI_SZ" || c.driver_inf.empty()) && v.hint.empty() &&
+            if ((v.type == "REG_MULTI_SZ" || c.driver_inf.empty()) && service.empty() && v.hint.empty() &&
                 edit.read(target.key, v.name) && declared_before(a.name, v))
                 continue;
             need(++impl->entries <= 1000000, "excessive registry values");
@@ -5856,6 +6015,52 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             if (!c.driver_inf.empty()) {
                 auto value = driver_registry_data(v, impl->runtime);
                 auto path = folded(target.key);
+                if (!service.empty()) {
+                    const auto installed = edit.read(target.key, v.name);
+                    // The value itself, else the service's owner list, spells the INF.
+                    S spelling = inf_spelling(installed);
+                    if (spelling == c.driver_inf)
+                        spelling = inf_spelling(edit.read(target.key, "Owners"));
+                    value = installed_inf_name(std::move(value), spelling);
+                    const auto name = folded(v.name);
+                    if (name == "owners" && value.type == 7) {
+                        // The INF joins the service's owners, last (usbstor.inf
+                        // after v_mscdsc.inf in the reference); the others stay.
+                        std::vector<S> declared;
+                        for (const auto &item : registry_multi_items(value)) {
+                            auto owner = reg_text({1, item});
+                            declared.push_back(folded(owner) == c.driver_inf ? spelling : owner);
+                        }
+                        HiveValue merged{7, {}};
+                        auto add = [&](const S &owner) {
+                            auto text = reg_utf16(owner);
+                            merged.bytes.insert(merged.bytes.end(), text.begin(), text.end());
+                        };
+                        if (service_existed)
+                            if (auto old = edit.read(target.key, v.name); old && old->type == 7)
+                                for (const auto &item : registry_multi_items(*old)) {
+                                    auto owner = reg_text({1, item});
+                                    if (std::none_of(declared.begin(), declared.end(),
+                                                     [&](const S &d) { return folded(d) == folded(owner); }))
+                                        add(owner);
+                                }
+                        for (const auto &owner : declared)
+                            add(owner);
+                        if (merged.bytes.empty())
+                            merged.bytes.resize(2);
+                        merged.bytes.resize(merged.bytes.size() + 2);
+                        edit.set(target.key, v.name, merged);
+                        continue;
+                    }
+                    static const std::map<S, uint32_t> noclobber = {
+                        {"displayname", 0x8},  {"start", 0x10},           {"errorcontrol", 0x20},
+                        {"group", 0x40},       {"dependonservice", 0x80}, {"dependongroup", 0x80},
+                        {"description", 0x100}};
+                    auto bit = noclobber.find(name);
+                    if (install && bit != noclobber.end() && (install->noclobber & bit->second) &&
+                        edit.read(target.key, v.name))
+                        continue;
+                }
                 // The INF's Configurations list names the same carried models
                 // (monitor.inf: NonPnPMonitor.Install, PnPMonitor.Install).
                 if (carried && target.hive == driver_db && value.type == 7 &&

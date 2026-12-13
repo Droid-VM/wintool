@@ -6213,8 +6213,9 @@ J image_stage_driver(const std::vector<S> &a) {
 // The active (winning) version of a component family, as SideBySide\Winners
 // records it: the family key's default names the active major.minor branch,
 // whose default names the version. Empty when the image has no such family.
-static CsiIdentity active_component(HiveEdit &software, const S &name, const S &arch, const S &scope) {
-    CsiIdentity id{name, "neutral", "", "31bf3856ad364e35", arch, scope, "", ""};
+static CsiIdentity active_component(HiveEdit &software, const S &name, const S &arch, const S &scope,
+                                    const S &type = "") {
+    CsiIdentity id{name, "neutral", "", "31bf3856ad364e35", arch, scope, type, ""};
     const S family = "Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners\\" + id.family_name();
     auto text = [](const std::optional<HiveValue> &v) {
         S s;
@@ -6241,6 +6242,9 @@ J image_component_manifest(const std::vector<S> &a) {
     ServicingDisk image(disk.n);
     HiveEdit software(image.hive("SOFTWARE"));
     auto id = active_component(software, a[2], a[3], "nonSxS");
+    // A driver package (dual_NAME.inf in the store).
+    if (id.version.empty() && lowercase(a[2]).ends_with(".inf"))
+        id = active_component(software, a[2], a[3], "nonSxS", "dualModeDriver");
     require(!id.version.empty(), "no winning version of " + a[2] + " (" + a[3] + ")");
     // Another registered version of the same component (a predecessor).
     if (a.size() == 5) {
