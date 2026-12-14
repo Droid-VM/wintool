@@ -4625,10 +4625,25 @@ J image_reset_specialize(const std::vector<S> &a) {
 // ("Y/M/D:h:m:s.ms <version>" in UTC, unpadded) and sets SideBySide's
 // LastSuccessfullScavenge to the current FILETIME. A changed store or superseded
 // packages need the real scavenge, which has no reference yet: both are refused.
+//
+// --reset-base (/StartComponentCleanup /ResetBase) on the same image also runs
+// CBS's deep clean: it "prunes" visible packages that have a higher installed
+// version of name~key~arch~lang (88 of the 90 there, all Staged) by staging
+// them again, which changes no package and no file, and the scavenge is skipped
+// as above. On top of the three values it sets Component Based Servicing's
+// LastModified_UTC and LastResetBase_UTC ("YYYY/MM/DD/hh:mm:ss" UTC) and
+// increments NextExecutionSequence (the prune session uses the old one). The
+// session's history (SessionsPending\<id> and an entry in
+// \Windows\servicing\Sessions\Sessions.xml, whose Resolve list comes from CBS's
+// planner) is not written. A visible package with a higher version that is not
+// Staged, or whose higher versions are not installed, would really be removed
+// or staged: refused as unverified.
 J image_cleanup_components(const std::vector<S> &a) {
-    require(a.size() == 2, "usage: wintool image cleanup-components DISK");
+    const bool reset_base = a.size() == 3 && a[2] == "--reset-base";
+    require(a.size() == 2 || reset_base, "usage: wintool image cleanup-components DISK [--reset-base]");
     const S sxs = "Microsoft\\Windows\\CurrentVersion\\SideBySide";
-    const S packages = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\Packages";
+    const S cbs = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing";
+    const S packages = cbs + "\\Packages";
     J out;
     {
         Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
@@ -4645,6 +4660,46 @@ J image_cleanup_components(const std::vector<S> &a) {
                 ++superseded;
         }
         require(!superseded, std::to_string(superseded) + " superseded packages (unverified cleanup)");
+        if (reset_base) {
+            auto dword = [&](const S &key, const S &name) -> uint32_t {
+                auto v = software.read(key, name);
+                if (!v || v->type != 4 || v->bytes.size() != 4)
+                    return 0;
+                return uint32_t(v->bytes[0]) | uint32_t(v->bytes[1]) << 8 | uint32_t(v->bytes[2]) << 16 |
+                       uint32_t(v->bytes[3]) << 24;
+            };
+            struct Entry {
+                std::array<unsigned, 4> version;
+                uint32_t state, visibility;
+                S name;
+            };
+            std::map<S, std::vector<Entry>> families;
+            for (const auto &name : software.children(packages)) {
+                const auto cut = name.rfind('~');
+                Entry e{{}, dword(packages + "\\" + name, "CurrentState"),
+                        dword(packages + "\\" + name, "Visibility"), name};
+                if (cut == S::npos || sscanf(name.c_str() + cut + 1, "%u.%u.%u.%u", &e.version[0], &e.version[1],
+                                             &e.version[2], &e.version[3]) != 4)
+                    continue;
+                families[lowercase(name.substr(0, cut))].push_back(std::move(e));
+            }
+            unsigned candidates = 0;
+            for (const auto &[family, entries] : families)
+                for (const auto &e : entries) {
+                    bool higher = false, installed = false;
+                    for (const auto &o : entries)
+                        if (o.version > e.version) {
+                            higher = true;
+                            installed |= o.state == 0x70;
+                        }
+                    if (e.visibility != 1 || !higher)
+                        continue;
+                    require(e.state == 0x40 && installed,
+                            e.name + " is superseded but not a staged older version (unverified reset base)");
+                    ++candidates;
+                }
+            out["superseded_staged"] = candidates;
+        }
     }
     using Ticks = std::chrono::duration<int64_t, std::ratio<1, 10000000>>;
     const uint64_t now =
@@ -4680,6 +4735,21 @@ J image_cleanup_components(const std::vector<S> &a) {
         filetime.bytes.push_back(uint8_t(now >> (8 * i)));
     out["changed_software"] = edit_offline_hive(a[1], "SOFTWARE", [&](HiveEdit &software) {
         software.set(sxs, "LastSuccessfullScavenge", filetime);
+        if (reset_base) {
+            auto next = software.read(cbs, "NextExecutionSequence");
+            require(next && next->type == 4 && next->bytes.size() == 4,
+                    "image has no Component Based Servicing NextExecutionSequence");
+            const uint32_t sequence = uint32_t(next->bytes[0]) | uint32_t(next->bytes[1]) << 8 |
+                                      uint32_t(next->bytes[2]) << 16 | uint32_t(next->bytes[3]) << 24;
+            require(sequence < 0xffffffffU, "NextExecutionSequence overflow");
+            char utc[32];
+            std::strftime(utc, sizeof utc, "%Y/%m/%d/%H:%M:%S", &tm);
+            software.set(cbs, "LastModified_UTC", reg_string(utc));
+            software.set(cbs, "LastResetBase_UTC", reg_string(utc));
+            software.set(cbs, "NextExecutionSequence", reg_dword(sequence + 1));
+            out["execution_sequence"] = sequence;
+            out["last_reset_base"] = utc;
+        }
         return true;
     });
     out["last_cleanup"] = stamp;
