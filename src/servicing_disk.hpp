@@ -78,6 +78,9 @@ class ServicingDisk {
     void remove_driver_binary(const std::string &name);
     // Windows\System32\OEMDefaultAssociations.xml (default app associations).
     void remove_default_associations();
+    // A purged store entry: 0 servicing\Packages file, 1 WinSxS payload folder,
+    // 2 WinSxS\Manifests\<name>.manifest, 3 WinSxS\Catalogs\<name>.cat.
+    void remove_store_entry(int kind, const std::string &name);
     // Program Files\WindowsApps\<name> of a deprovisioned AppX package.
     void remove_appx_directory(const std::string &name);
     bool has_directory(const std::string &dir) const;

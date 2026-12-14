@@ -6580,6 +6580,12 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                 out.inherited_xml[tag] = alias_hash(f, out.assembly);
                 continue;
             }
+            // An empty <application/> marker installs nothing itself: the app's
+            // shortcut is a file and its InboxApp value a registry key of the
+            // same manifest (ProblemStepsRecorder 26100.7920 amd64).
+            if (tag == "application" && is(f, asm3, "application") && only_attrs(f, {}) &&
+                !xmlChildElementCount(f) && unique(root, asm3, "application") == f)
+                continue;
             // The CLR image version of a .NET Framework 4 assembly (NetFx4 satellites:
             // imageVersion v4.0.30319): read by the loader, nothing installs it.
             const bool clr_image_version = is(f, asm2, "runtime") && only_attrs(f, {"imageVersion"}) &&
@@ -7604,6 +7610,10 @@ CbsPayload resolve_payload(const PackageMetadata &meta, std::span<const uint8_t>
         // and Edge-WebView-FOD 28000.1199's localizedStrings in KB5068860).
         if (is(u, asm3, "parent") || is(u, asm3, "customInformation") || is(u, asm3, "localizedStrings") ||
             (selection && is(u, asm3, "declareCapability")))
+            continue;
+        // <packageExtended packageSize="11973"/>: size metadata only (an FOD
+        // language package's, StepsRecorder wow64 zh-CN 26100.1).
+        if (is(u, asm3, "packageExtended") && only_attrs(u, {"packageSize"}) && !xmlChildElementCount(u))
             continue;
         need(is(u, asm3, "update"), "package requires non-file CBS processing: " + owner + " <" +
                                         reinterpret_cast<const char *>(u->name) + ">");

@@ -5900,6 +5900,85 @@ static S uninstall_blocker(const CbsComponent &c) {
 // their live components are uninstalled (projections, Winners, installed
 // marks, migration list), the packages go back to staged, and the declaring
 // package deselects the feature. The store keeps the expanded files.
+// Uninstall the live components of installed packages (disable-feature, and
+// remove-capability before its purge): their installed marks go, and every
+// component no other installed deployment still owns loses its projected
+// files, winner, registry keys and declarations.
+static J uninstall_live_payloads(ServicingDisk &disk, RegistryTransaction &registry,
+                                 std::span<const uint8_t> dictionary,
+                                 const std::vector<std::pair<S, CbsPayload>> &payloads, std::vector<S> &migration) {
+    // CSI counts a component's owners: the deployments holding it (c!
+    // marks). Once these packages' installed marks are gone, a component
+    // another installed deployment still owns stays as it is
+    // (EnterpriseClientSync-Host-Adm 26100.1, also under an 8036
+    // deployment: DISM keeps its Winners and PolicyDefinitions files).
+    size_t marks = 0;
+    for (const auto &[child, payload] : payloads)
+        marks += registry.retire_installed_marks(payload, child);
+    std::set<S> going;
+    for (const auto &[child, payload] : payloads)
+        for (const auto &c : payload.components)
+            if (payload.live_components.contains(c.identity) && !registry.installed_owner(c.identity))
+                going.insert(c.identity);
+    size_t registry_keys = 0, declarations = 0, kept = 0;
+    std::set<S> retired;
+    J removed(Json::arrayValue);
+    for (const auto &[child, payload] : payloads) {
+        J p;
+        p["package"] = child;
+        size_t files = 0, components = 0;
+        for (const auto &c : payload.components) {
+            if (!payload.live_components.contains(c.identity))
+                continue;
+            if (!going.contains(c.identity)) {
+                ++kept;
+                continue;
+            }
+            if (!retired.insert(c.identity).second)
+                continue;
+            auto why = uninstall_blocker(c);
+            require(why.empty(), "cannot uninstall " + c.identity + " yet: " + why);
+            ++components;
+            for (const auto &[name, file] : c.files) {
+                std::set<S> seen;
+                std::vector<S> targets;
+                if (!file.destination.empty())
+                    targets.push_back(disk.destination(file.destination, c.assembly.arch) + "/" + file.name);
+                for (const auto &link : file.links)
+                    targets.push_back(disk.destination(link, c.assembly.arch));
+                for (const auto &target : targets) {
+                    if (!seen.insert(lowercase(target)).second)
+                        continue;
+                    auto slash = target.rfind('/');
+                    require(slash != S::npos && slash > 0 && slash + 1 < target.size(),
+                            "invalid component projection");
+                    disk.remove_projection(c.identity, file.name, target.substr(0, slash),
+                                           target.substr(slash + 1));
+                    ++files;
+                }
+            }
+            registry.retire_winner(c.assembly);
+            // The native parser does not model every key; the manifest is read back.
+            registry_keys += registry.uninstall_registry(c, dictionary, going);
+            declarations += registry.uninstall_declarations(c, dictionary);
+            if (c.migration_manifest)
+                migration.push_back(c.identity + ".manifest");
+        }
+        for (const auto &d : payload.deployment_roots)
+            if (d.live && retired.insert(d.assembly.store_name()).second)
+                registry.retire_winner(d.assembly);
+        p["components"] = Json::UInt64(components);
+        p["files"] = Json::UInt64(files);
+        removed.append(std::move(p));
+    }
+    J result;
+    result["content"] = std::move(removed);
+    result["registry_keys_removed"] = Json::UInt64(registry_keys);
+    result["installed_marks"] = Json::UInt64(marks);
+    result["kept_components"] = Json::UInt64(kept);
+    result["registrations_removed"] = Json::UInt64(declarations);
+    return result;
+}
 J image_disable_feature(const std::vector<S> &a) {
     require(a.size() == 3 && !a[2].empty() && a[2].size() <= 256,
             "usage: wintool image disable-feature DISK FEATURE");
@@ -5924,83 +6003,13 @@ J image_disable_feature(const std::vector<S> &a) {
         const auto dictionary = installed_manifest_dictionary(disk);
         RegistryTransaction registry(disk);
         std::vector<S> migration;
-        J removed(Json::arrayValue);
         std::vector<std::pair<S, CbsPayload>> payloads;
         for (const auto &[owner, child] : content)
             payloads.emplace_back(child, resolve_payload(meta, dictionary, child, false));
-        // CSI counts a component's owners: the deployments holding it (c!
-        // marks). Once these packages' installed marks are gone, a component
-        // another installed deployment still owns stays as it is
-        // (EnterpriseClientSync-Host-Adm 26100.1, also under an 8036
-        // deployment: DISM keeps its Winners and PolicyDefinitions files).
-        size_t marks = 0;
-        for (const auto &[child, payload] : payloads)
-            marks += registry.retire_installed_marks(payload, child);
-        std::set<S> going;
-        for (const auto &[child, payload] : payloads)
-            for (const auto &c : payload.components)
-                if (payload.live_components.contains(c.identity) && !registry.installed_owner(c.identity))
-                    going.insert(c.identity);
-        size_t registry_keys = 0, declarations = 0, kept = 0;
-        std::set<S> retired;
-        for (const auto &[child, payload] : payloads) {
-            J p;
-            p["package"] = child;
-            size_t files = 0, components = 0;
-            for (const auto &c : payload.components) {
-                if (!payload.live_components.contains(c.identity))
-                    continue;
-                if (!going.contains(c.identity)) {
-                    ++kept;
-                    continue;
-                }
-                if (!retired.insert(c.identity).second)
-                    continue;
-                auto why = uninstall_blocker(c);
-                require(why.empty(),
-                        "cannot uninstall " + c.identity + " yet: " + why);
-                ++components;
-                for (const auto &[name, file] : c.files) {
-                    std::set<S> seen;
-                    std::vector<S> targets;
-                    if (!file.destination.empty())
-                        targets.push_back(disk.destination(file.destination, c.assembly.arch) + "/" + file.name);
-                    for (const auto &link : file.links)
-                        targets.push_back(disk.destination(link, c.assembly.arch));
-                    for (const auto &target : targets) {
-                        if (!seen.insert(lowercase(target)).second)
-                            continue;
-                        auto slash = target.rfind('/');
-                        require(slash != S::npos && slash > 0 && slash + 1 < target.size(),
-                                "invalid component projection");
-                        disk.remove_projection(c.identity, file.name, target.substr(0, slash),
-                                               target.substr(slash + 1));
-                        ++files;
-                    }
-                }
-                registry.retire_winner(c.assembly);
-                if (!c.registry.empty())
-                    registry_keys += registry.uninstall_registry(c, dictionary, going);
-                declarations += registry.uninstall_declarations(c, dictionary);
-                if (c.migration_manifest)
-                    migration.push_back(c.identity + ".manifest");
-            }
-            for (const auto &d : payload.deployment_roots)
-                if (d.live && retired.insert(d.assembly.store_name()).second)
-                    registry.retire_winner(d.assembly);
-            p["components"] = Json::UInt64(components);
-            p["files"] = Json::UInt64(files);
-            removed.append(std::move(p));
-        }
+        J result = uninstall_live_payloads(disk, registry, dictionary, payloads, migration);
         registry.deselect_feature(f.package, f.name, content);
-        J result;
         result["feature"] = f.name;
         result["package"] = f.package;
-        result["content"] = std::move(removed);
-        result["registry_keys_removed"] = Json::UInt64(registry_keys);
-        result["installed_marks"] = Json::UInt64(marks);
-        result["kept_components"] = Json::UInt64(kept);
-        result["registrations_removed"] = Json::UInt64(declarations);
         result["registry"] = registry.commit();
         disk.flush_hives();
         result["migration_manifests"] = Json::UInt64(disk.remove_migration_manifests(migration));
@@ -6280,10 +6289,15 @@ static bool capability_matches(const S &wanted, const S &identity) {
 struct CapabilityPurge {
     S capability;
     std::set<S> packages;              // CBS package names as registered
+    std::set<S> indexed;               // those the CapabilityIndex lists (not their owners)
     std::set<S> deployments;           // CanonicalData\Deployments names
     std::set<S> components;            // DerivedData\Components names
     std::set<S> catalogs;              // CanonicalData\Catalogs thumbprints
     std::map<S, std::set<S>> families; // VersionedIndex family key -> v! versions
+    // Package (lowercase) -> its updates' deployment state as the CBS marks
+    // record it: 112 with an i! (installed) mark, 64 staged only.
+    std::map<S, std::map<S, uint32_t>> selections;
+    std::set<S> family_names; // the purged components' family names (SideBySide Winners)
 };
 static CapabilityPurge capability_purge(ServicingDisk &image, const S &wanted) {
     const S cbs = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\";
@@ -6310,6 +6324,7 @@ static CapabilityPurge capability_purge(ServicingDisk &image, const S &wanted) {
         if (!software.has_key(cbs + "Packages\\" + package))
             continue;
         p.packages.insert(package);
+        p.indexed.insert(package);
         if (capability_matches(wanted, id)) {
             auto state = software.read(cbs + "Packages\\" + package, "CurrentState");
             installed = installed || (state && state->type == 4 && state->bytes.size() == 4 &&
@@ -6365,8 +6380,14 @@ static CapabilityPurge capability_purge(ServicingDisk &image, const S &wanted) {
             auto value = components.read(deployments + "\\" + d, v);
             // i! (installed) and p! marks carry the s! (staged) mark's data.
             auto mark = value ? CbsSourceMark::parse("s" + v.substr(1), *value) : std::nullopt;
-            if (mark && going.contains(lowercase(mark->package)))
+            if (mark && going.contains(lowercase(mark->package))) {
                 ++ours;
+                auto &state = p.selections[lowercase(mark->package)][mark->update];
+                if (v[0] == 'i')
+                    state = 112;
+                else if (!state)
+                    state = 64;
+            }
         }
         if (marks && marks == ours) {
             p.deployments.insert(d);
@@ -6425,6 +6446,7 @@ static CapabilityPurge capability_purge(ServicingDisk &image, const S &wanted) {
         }
         require(lowercase(id.store_name()) == lowercase(c), "component identity does not name its key: " + c);
         versions[lowercase(id.family_name())].insert("v!" + id.version);
+        p.family_names.insert(lowercase(id.family_name()));
     }
     const S index = "DerivedData\\VersionedIndex";
     for (const auto &stack : components.children(index)) {
@@ -6445,7 +6467,7 @@ static CapabilityPurge capability_purge(ServicingDisk &image, const S &wanted) {
 }
 J image_remove_capability(const std::vector<S> &a) {
     require((a.size() == 3 || (a.size() == 4 && a[3] == "--plan")) && !a[2].empty() && a[2].size() <= 256,
-            "usage: wintool image remove-capability DISK CAPABILITY --plan");
+            "usage: wintool image remove-capability DISK CAPABILITY [--plan]");
     Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
     require(disk.n >= 0, "cannot open " + a[1]);
     ServicingDisk image(disk.n);
@@ -6464,7 +6486,180 @@ J image_remove_capability(const std::vector<S> &a) {
     for (const auto &[k, vs] : p.families)
         for (const auto &v : vs)
             out["families"][k].append(v);
-    require(a.size() == 4, "removal is not implemented yet; use --plan");
+    if (a.size() == 4)
+        return out;
+    const S cbs = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing";
+    // 1. The installed packages' live components are uninstalled as Disable-
+    //    Feature uninstalls a feature's content (tried on a read-only view first).
+    auto uninstall = [&](ServicingDisk &d) {
+        std::vector<S> installed;
+        {
+            HiveEdit software(d.hive("SOFTWARE"));
+            // The owners (wrappers) only name these packages; their content is the packages'.
+            for (const auto &name : p.indexed)
+                if (software.read(cbs + "\\Packages\\" + name, "CurrentState") == reg_dword(0x70))
+                    installed.push_back(name);
+        }
+        HiveCache hive_cache;
+        d.use_hive_cache(&hive_cache);
+        struct DetachHives {
+            ServicingDisk &d;
+            ~DetachHives() { d.use_hive_cache(nullptr); }
+        } detach_hives{d};
+        StagedContents meta(d);
+        const auto dictionary = installed_manifest_dictionary(d);
+        RegistryTransaction registry(d);
+        std::vector<S> migration;
+        std::vector<std::pair<S, CbsPayload>> payloads;
+        for (const auto &name : installed) {
+            auto sel = p.selections.find(lowercase(name));
+            require(sel != p.selections.end(), "installed package has no CBS deployment marks: " + name);
+            payloads.emplace_back(name, resolve_payload(meta, dictionary, name, false, &sel->second));
+        }
+        J r = uninstall_live_payloads(d, registry, dictionary, payloads, migration);
+        r["registry"] = registry.commit();
+        d.flush_hives();
+        r["migration_manifests"] = Json::UInt64(d.remove_migration_manifests(migration));
+        return r;
+    };
+    {
+        Fd ro(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+        require(ro.n >= 0, "cannot open " + a[1]);
+        ServicingDisk trial(ro.n);
+        (void)uninstall(trial);
+    }
+    {
+        Fd rw(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
+        require(rw.n >= 0, "cannot open " + a[1] + " for writing");
+        auto raw = open_writable_disk(rw.n);
+        const auto layout = read_layout(*raw);
+        ServicingDisk image(layout);
+        out["uninstall"] = uninstall(image);
+        raw->sync();
+        // 2. The packages' metadata and the purged store entries.
+        auto present = [&](const S &dir, const S &file) {
+            for (const auto &f : image.list_files(dir))
+                if (lowercase(f) == lowercase(file))
+                    return true;
+            return false;
+        };
+        size_t files = 0;
+        for (const auto &name : p.packages)
+            for (const char *ext : {".mum", ".cat"})
+                if (present("/Windows/servicing/Packages", name + ext)) {
+                    image.remove_store_entry(0, name + ext);
+                    ++files;
+                }
+        size_t folders = 0, manifests = 0, catalog_files = 0;
+        for (const auto &c : p.components) {
+            if (image.has_directory("/Windows/WinSxS/" + c)) {
+                image.remove_store_entry(1, c);
+                ++folders;
+            }
+            if (present("/Windows/WinSxS/Manifests", c + ".manifest")) {
+                image.remove_store_entry(2, c);
+                ++manifests;
+            }
+        }
+        for (const auto &t : p.catalogs)
+            if (present("/Windows/WinSxS/Catalogs", t + ".cat")) {
+                image.remove_store_entry(3, t);
+                ++catalog_files;
+            }
+        raw->sync();
+        out["package_files_removed"] = Json::UInt64(files);
+        out["payload_folders_removed"] = Json::UInt64(folders);
+        out["manifests_removed"] = Json::UInt64(manifests);
+        out["catalog_files_removed"] = Json::UInt64(catalog_files);
+    }
+    // 3. COMPONENTS: the purged deployments, components, catalogs and family
+    //    versions (a family without versions goes), then the servicing stamp
+    //    DISM writes (as /Cleanup-Image does).
+    using Ticks = std::chrono::duration<int64_t, std::ratio<1, 10000000>>;
+    const uint64_t now =
+        uint64_t(std::chrono::duration_cast<Ticks>(std::chrono::system_clock::now().time_since_epoch()).count()) +
+        116444736000000000ULL;
+    const time_t seconds = time_t((now - 116444736000000000ULL) / 10000000ULL);
+    struct tm tm {};
+    gmtime_r(&seconds, &tm);
+    char stamp[48];
+    std::snprintf(stamp, sizeof stamp, "%d/%d/%d:%d:%d:%d.%u", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+                  tm.tm_hour, tm.tm_min, tm.tm_sec, unsigned(now / 10000 % 1000));
+    char utc[32];
+    std::strftime(utc, sizeof utc, "%Y/%m/%d/%H:%M:%S", &tm);
+    HiveValue filetime{11, {}};
+    for (unsigned i = 0; i < 8; ++i)
+        filetime.bytes.push_back(uint8_t(now >> (8 * i)));
+    out["changed_components"] = edit_offline_hive(a[1], "COMPONENTS", [&](HiveEdit &h) {
+        for (const auto &d : p.deployments)
+            h.delete_tree("CanonicalData\\Deployments\\" + d);
+        for (const auto &c : p.components)
+            h.delete_tree("DerivedData\\Components\\" + c);
+        for (const auto &t : p.catalogs)
+            h.delete_tree("CanonicalData\\Catalogs\\" + t);
+        for (const auto &[family, vs] : p.families) {
+            for (const auto &v : vs)
+                h.delete_tree(family + "\\" + v);
+            bool versions = false;
+            for (const auto &child : h.children(family))
+                versions = versions || child.starts_with("v!");
+            if (!versions)
+                h.delete_tree(family);
+        }
+        auto active = h.read("ServicingStackVersions", "LastWCPVersionToAccessStore");
+        require(active && active->type == 1 && active->bytes.size() >= 2 && active->bytes.size() % 2 == 0,
+                "image has no valid WCP store version");
+        S version;
+        for (size_t i = 0; i + 1 < active->bytes.size() && (active->bytes[i] || active->bytes[i + 1]); i += 2)
+            version += char(active->bytes[i]);
+        require(h.read("ServicingStackVersions", version).has_value(),
+                "active servicing stack has no ServicingStackVersions entry");
+        // DISM also rewrote CCPInterface\Progress (to 0x15, 0x15); its meaning is
+        // unknown, so it is left as it is.
+        h.set("ServicingStackVersions", version, reg_string(S(stamp) + " " + version));
+        return true;
+    });
+    // 4. SOFTWARE: the packages' CBS keys and index entries, the removed FOD
+    //    marker, the CBS sequence and the store's scavenge stamps.
+    out["changed_software"] = edit_offline_hive(a[1], "SOFTWARE", [&](HiveEdit &h) {
+        std::set<S> going;
+        for (const auto &name : p.packages) {
+            going.insert(lowercase(name));
+            h.delete_tree(cbs + "\\Packages\\" + name);
+        }
+        for (const char *index : {"\\PackageIndex", "\\CapabilityIndex"})
+            if (h.has_key(cbs + index))
+                for (const auto &k : h.children(cbs + index))
+                    for (const auto &v : h.values(cbs + index + "\\" + k))
+                        if (going.contains(lowercase(v)))
+                            h.retire_value(cbs + index + "\\" + k, v);
+        h.set(cbs + "\\Features on Demand\\Removed FOD Markers", p.capability, reg_dword(1));
+        h.set(cbs + "\\Notifications", "LastModified_UTC", reg_string(utc));
+        // The uninstall emptied the purged families' Winners keys; DISM deletes them.
+        const S winners = "Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners";
+        for (const auto &family : h.children(winners)) {
+            if (!p.family_names.contains(lowercase(family)))
+                continue;
+            const S fk = winners + "\\" + family;
+            for (const auto &branch : h.children(fk))
+                h.delete_empty_key(fk + "\\" + branch);
+            h.delete_empty_key(fk);
+        }
+        auto next = h.read(cbs, "NextExecutionSequence");
+        require(next && next->type == 4 && next->bytes.size() == 4,
+                "image has no Component Based Servicing NextExecutionSequence");
+        const uint32_t sequence = uint32_t(next->bytes[0]) | uint32_t(next->bytes[1]) << 8 |
+                                  uint32_t(next->bytes[2]) << 16 | uint32_t(next->bytes[3]) << 24;
+        require(sequence < 0xffffffffU, "NextExecutionSequence overflow");
+        h.set(cbs, "LastModified_UTC", reg_string(utc));
+        h.set(cbs, "NextExecutionSequence", reg_dword(sequence + 1));
+        const S sxs = "Microsoft\\Windows\\CurrentVersion\\SideBySide";
+        h.set(sxs, "LastScavengeCookie", filetime);
+        h.set(sxs, "PublisherPolicyChangeTime", filetime);
+        h.set(sxs, "LastScavengeFlags", reg_dword(7));
+        h.set(sxs, "MaintenanceFlags", reg_dword(0));
+        return true;
+    });
     return out;
 }
 // DISM /Add-Capability /CapabilityName:NAME /Source:SOURCE /LimitAccess. SOURCE

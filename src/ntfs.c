@@ -513,6 +513,44 @@ int wt_remove_driver_binary(const char *name) {
         errno = saved;
     return rc;
 }
+// A purged component store entry (image remove-capability):
+// 0 servicing\Packages\<name> (a .mum or .cat), 1 the WinSxS\<name> payload
+// folder, 2 WinSxS\Manifests\<name>.manifest, 3 WinSxS\Catalogs\<name>.cat.
+// Names are plain ASCII store names; nothing outside those folders is touched.
+int wt_remove_store_entry(int kind, const char *name) {
+    size_t n = name ? strlen(name) : 0;
+    int ok = !wt_readonly() && n && n <= 200 && kind >= 0 && kind <= 3 && name[0] != '.' &&
+             strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-~") == n;
+    if (ok && kind == 0)
+        ok = n > 4 && (!strcasecmp(name + n - 4, ".mum") || !strcasecmp(name + n - 4, ".cat"));
+    if (ok && kind == 3)
+        ok = n == 64 && strspn(name, "0123456789abcdef") == 64;
+    if (!ok) {
+        errno = EINVAL;
+        return -1;
+    }
+    ntfs_volume *v = wt_mount_windows();
+    if (!v)
+        return -1;
+    char path[320], leaf[220];
+    int rc;
+    if (kind == 1) {
+        snprintf(path, sizeof path, "/Windows/WinSxS/%s", name);
+        rc = remove_repo_tree(v, path, 0);
+    } else {
+        const char *dir = kind == 0 ? "/Windows/servicing/Packages"
+                          : kind == 2 ? "/Windows/WinSxS/Manifests"
+                                      : "/Windows/WinSxS/Catalogs";
+        snprintf(leaf, sizeof leaf, "%s%s", name, kind == 2 ? ".manifest" : kind == 3 ? ".cat" : "");
+        rc = delete_repo_entry(v, dir, leaf);
+    }
+    int saved = errno;
+    if (ntfs_umount(v, FALSE))
+        rc = -1;
+    else
+        errno = saved;
+    return rc;
+}
 // \Windows\System32\OEMDefaultAssociations.xml, the default application
 // associations DISM imports (a new file each time) and removes.
 int wt_remove_default_associations(void) {

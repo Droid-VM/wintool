@@ -7372,17 +7372,29 @@ size_t RegistryTransaction::uninstall_registry(const CbsComponent &c, std::span<
             alias = classes + key.substr(cr.size());
         else if (key.starts_with(classes))
             alias = cr + key.substr(classes.size());
-        if (shared(key) || (!alias.empty() && shared(alias)))
-            continue;
+        const bool common = shared(key) || (!alias.empty() && shared(alias));
         if (key.starts_with("hkey_local_machine\\system\\currentcontrolset"))
             impl->select_control();
         auto t = machine_key_view(key, impl->control, c.assembly.arch);
         auto &e = impl->state(t.hive).edit;
-        if (!e.has_key(t.key) || !e.children(t.key).empty())
+        if (!e.has_key(t.key))
             continue;
         auto present = e.values(t.key);
-        if (!std::all_of(present.begin(), present.end(), [&](const S &n) { return names.contains(folded(n)); }))
+        // A key other components also declare, or that holds their values,
+        // stays; only the named values this component declared go
+        // (ShellCompatibility\InboxApp "<hash>_Steps_Recorder_lnk_amd64.lnk":
+        // DISM /Remove-Capability App.StepsRecorder, x64 26200.8037).
+        if (common || !e.children(t.key).empty() ||
+            !std::all_of(present.begin(), present.end(), [&](const S &n) { return names.contains(folded(n)); })) {
+            bool any = false;
+            for (const auto &n : present)
+                if (!n.empty() && names.contains(folded(n))) {
+                    e.retire_value(t.key, n, true);
+                    any = true;
+                }
+            removed += any;
             continue;
+        }
         for (const auto &n : present)
             e.retire_value(t.key, n);
         if (present.empty())

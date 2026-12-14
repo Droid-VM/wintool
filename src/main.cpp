@@ -1326,6 +1326,11 @@ void ServicingDisk::remove_driver_binary(const std::string &name) {
     if (wt_remove_driver_binary(name.c_str()))
         throw std::system_error(errno, std::generic_category(), "remove Windows\\System32\\drivers\\" + name);
 }
+void ServicingDisk::remove_store_entry(int kind, const std::string &name) {
+    TargetScope scope(impl->layout, false);
+    if (wt_remove_store_entry(kind, name.c_str()))
+        throw std::system_error(errno, std::generic_category(), "remove component store entry " + name);
+}
 void ServicingDisk::remove_default_associations() {
     {
         TargetScope scope(impl->layout, false);
@@ -2899,6 +2904,9 @@ static int usage(bool requested = false) {
            "  image add-capability DISK NAME SOURCE /Add-Capability /Source:SOURCE /LimitAccess: the\n"
            "                                        cabinet under SOURCE declaring NAME (OpenSSH.Server,\n"
            "                                        or OpenSSH.Server~~~~0.0.1.0), dependencies first\n"
+           "  image remove-capability DISK NAME [--plan]\n"
+           "                                        /Remove-Capability: uninstall and purge its packages\n"
+           "                                        and store entries (--plan: list them only)\n"
            "  image enable-feature DISK FEATURE     /Enable-Feature of a feature whose content the\n"
            "                                        image stages (TelnetClient)\n"
            "  image disable-feature DISK FEATURE    /Disable-Feature of a feature whose content is\n"
