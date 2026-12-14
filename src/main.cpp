@@ -2850,6 +2850,7 @@ static int usage(bool requested = false) {
            "  image feature-info DISK FEATURE       /Get-FeatureInfo\n"
            "  image info DISK                       /Get-CurrentEdition (edition, version, UBR)\n"
            "  image drivers DISK [--all]            /Get-Drivers\n"
+           "  image driver-info DISK DRIVER         /Get-DriverInfo (oemN.inf, an inbox INF name or a host path)\n"
            "  image appx DISK                       /Get-ProvisionedAppxPackages\n"
            "  image remove-appx DISK PACKAGE...     /Remove-ProvisionedAppxPackage\n"
            "  image intl DISK                       /Get-Intl\n"

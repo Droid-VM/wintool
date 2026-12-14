@@ -9,6 +9,7 @@
 #include "file_security.hpp"
 #include "disk.hpp"
 #include "driver_store.hpp"
+#include "driver_inf.hpp"
 #include "servicing_disk.hpp"
 #include "wmi_baseline.hpp"
 #include "task_registration.hpp"
@@ -5115,6 +5116,349 @@ J image_export_driver(const std::vector<S> &a) {
     out["count"] = out["exported"].size();
     return out;
 }
+// DISM /Get-DriverInfo /Driver:DRIVER for an offline image (read-only). DRIVER
+// is a published name (oemN.inf, from the driver store), an inbox INF name
+// (\Windows\INF\NAME), or a host path to an INF (anything with a '/').
+// Checked line by line against DISM 10.0.28000 on x64 Pro 26200.8037 for 18
+// inbox INFs and a third-party arm64 INF (13090 hardware IDs):
+// - one entry per model line of every [Manufacturer] entry's decorated models
+//   section, grouped by the decoration's architecture (NTamd64 -> amd64);
+//   Manufacturer and Description are the expanded strings (blanks inside
+//   quotes kept); a line without a hardware ID has a null one; the fields
+//   after it are the compatible IDs;
+// - Exclude IDs: the ExcludeId directives of the model's DDInstall section
+//   (<install>.NT<arch>, .NT, or the bare name);
+// - Service Name: the AddService with SPSVCINST_ASSOCSERVICE (0x2) in
+//   <DDInstall>.Services, following Needs= into the INF's own sections and
+//   those of Include= INFs (beside the INF, then \Windows\INF);
+// - Boot Critical: the INF is registered in the SYSTEM hive's DriverDatabase
+//   (DISM: Yes for the 15 inbox INFs there, No for hdaudio, monitor,
+//   netvwifimp; for a published oemN.inf or a host INF this is unverified).
+// - Class Description: the image's ControlSet001\Control\Class\{GUID}
+//   ClassDesc, resolved (see below); absent when DISM prints none.
+// An undecorated models section is taken as x86 (no reference).
+J image_driver_info(const std::vector<S> &a) {
+    require(a.size() == 3 && !a[2].empty() && a[2].size() <= 4096, "usage: wintool image driver-info DISK DRIVER");
+    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + a[1]);
+    ServicingDisk image(disk.n);
+    HiveEdit system(image.hive("SYSTEM"));
+    const S db = "DriverDatabase";
+    // Image directories listed once: folded name -> name as stored.
+    std::map<S, std::map<S, S>> listings;
+    auto image_file = [&](const S &dir, const S &name) -> std::optional<S> {
+        auto [it, fresh] = listings.try_emplace(dir);
+        if (fresh)
+            for (const auto &e : image.list_files(dir))
+                it->second.emplace(lowercase(e), e);
+        auto f = it->second.find(lowercase(name));
+        if (f == it->second.end())
+            return std::nullopt;
+        return dir + "/" + f->second;
+    };
+    const bool host = a[2].find('/') != S::npos;
+    S published = a[2], store_path, store_dir;
+    std::vector<uint8_t> bytes;
+    bool boot_critical = false;
+    if (host) {
+        std::ifstream f(a[2], std::ios::binary);
+        require(bool(f), "cannot read " + a[2]);
+        bytes.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        require(!bytes.empty() && bytes.size() <= (64U << 20), a[2] + " is empty or larger than 64 MiB");
+        store_path = a[2];
+    } else {
+        require(a[2].find('\\') == S::npos && a[2] != "." && a[2] != "..", "invalid driver name: " + a[2]);
+        S package;
+        for (const char *hive_name : {"SYSTEM", "DRIVERS"}) {
+            HiveEdit hive(image.hive(hive_name));
+            if (!hive.has_key(db + "\\DriverInfFiles"))
+                continue;
+            for (const auto &inf : hive.children(db + "\\DriverInfFiles")) {
+                if (lowercase(inf) != lowercase(a[2]))
+                    continue;
+                published = inf;
+                if (S(hive_name) == "SYSTEM")
+                    boot_critical = true;
+                if (lowercase(inf).starts_with("oem") && package.empty())
+                    if (auto v = hive.read(db + "\\DriverInfFiles\\" + inf, "Active");
+                        v && (v->type == 1 || v->type == 2))
+                        package = reg_text(*v);
+            }
+        }
+        std::optional<S> path;
+        if (!package.empty()) {
+            require(package.find_first_of("/\\") == S::npos && package != "." && package != "..",
+                    "invalid driver store package name: " + package);
+            const auto cut = lowercase(package).find(".inf_");
+            require(cut != S::npos, "unexpected driver store package name: " + package);
+            store_dir = "/Windows/System32/DriverStore/FileRepository/" + package;
+            path = image_file(store_dir, package.substr(0, cut + 4));
+            require(path.has_value(), "driver store package " + package + " has no " + package.substr(0, cut + 4));
+        } else {
+            require(!lowercase(a[2]).starts_with("oem"), "no driver package published as " + a[2]);
+            path = image_file("/Windows/INF", a[2]);
+            require(path.has_value(), "no INF named " + a[2] + " in \\Windows\\INF");
+        }
+        bytes = image.read(*path, 64U << 20);
+        store_path = *path;
+        std::replace(store_path.begin(), store_path.end(), '/', '\\');
+    }
+    // INFs by where they were read (the INF itself first).
+    std::vector<std::unique_ptr<Inf>> infs;
+    std::map<S, Inf *> loaded;
+    infs.push_back(std::make_unique<Inf>(bytes));
+    Inf &inf = *infs.front();
+    auto include = [&](const S &name) -> Inf * {
+        if (name.empty() || name.find_first_of("/\\") != S::npos)
+            return nullptr;
+        std::vector<uint8_t> data;
+        S where;
+        if (host) {
+            const fs::path dir = fs::path(a[2]).parent_path();
+            std::error_code ec;
+            for (const auto &e : fs::directory_iterator(dir.empty() ? fs::path(".") : dir, ec))
+                if (e.is_regular_file() && lowercase(e.path().filename().string()) == lowercase(name)) {
+                    where = "h:" + e.path().string();
+                    break;
+                }
+        } else if (!store_dir.empty())
+            if (auto p = image_file(store_dir, name))
+                where = "i:" + *p;
+        if (where.empty())
+            if (auto p = image_file("/Windows/INF", name))
+                where = "i:" + *p;
+        if (where.empty())
+            return nullptr;
+        if (auto it = loaded.find(where); it != loaded.end())
+            return it->second;
+        if (where[0] == 'h') {
+            std::ifstream f(where.substr(2), std::ios::binary);
+            data.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        } else
+            data = image.read(where.substr(2), 64U << 20);
+        Inf *p = nullptr;
+        if (!data.empty() && data.size() <= (64U << 20)) {
+            infs.push_back(std::make_unique<Inf>(data));
+            p = infs.back().get();
+        }
+        loaded.emplace(where, p);
+        return p;
+    };
+    // %KEY% from the INF's [Strings]; an undefined key stays as written.
+    auto expand = [](const Inf &in, const S &text) {
+        S out;
+        for (size_t i = 0; i < text.size(); i++) {
+            const auto close = text[i] == '%' ? text.find('%', i + 1) : S::npos;
+            if (close == S::npos) {
+                out += text[i];
+                continue;
+            }
+            const S key = text.substr(i + 1, close - i - 1);
+            out += key.empty() ? S("%") : in.has_string(key) ? in.string(key) : "%" + key + "%";
+            i = close;
+        }
+        return out;
+    };
+    auto directive = [](const InfLine &l, const char *name) { return l.has_key && lowercase(l.key) == name; };
+    // The associated service of a DDInstall section's .Services, through
+    // Needs= and Include=.
+    auto service_of = [&](const S &install) {
+        std::vector<Inf *> pool{&inf};
+        std::set<std::pair<const Inf *, S>> seen;
+        auto add_includes = [&](const std::vector<InfLine> &lines) {
+            for (const auto &l : lines)
+                if (directive(l, "include"))
+                    for (const auto &n : l.fields)
+                        if (auto *p = include(n); p && std::find(pool.begin(), pool.end(), p) == pool.end())
+                            pool.push_back(p);
+        };
+        if (auto *s = inf.section(install))
+            add_includes(*s);
+        std::function<S(const S &, unsigned)> walk = [&](const S &name, unsigned depth) -> S {
+            if (depth > 16)
+                return {};
+            for (size_t k = 0; k < pool.size(); k++) {
+                Inf *p = pool[k];
+                const auto *lines = p->section(name);
+                if (!lines || !seen.insert({p, lowercase(name)}).second)
+                    continue;
+                add_includes(*lines);
+                for (const auto &l : *lines) {
+                    if (directive(l, "addservice") && l.fields.size() > 1) {
+                        const S flags = expand(*p, l.fields[1]);
+                        char *end = nullptr;
+                        const unsigned long v = flags.empty() ? 0 : strtoul(flags.c_str(), &end, 0);
+                        if (!flags.empty() && end && *end == 0 && (v & 2))
+                            return l.fields[0];
+                    } else if (directive(l, "needs"))
+                        for (const auto &n : l.fields)
+                            if (!n.empty())
+                                if (auto r = walk(n, depth + 1); !r.empty())
+                                    return r;
+                }
+            }
+            return {};
+        };
+        return walk(install + ".Services", 0);
+    };
+    static const std::map<S, S> arches{
+        {"ntamd64", "amd64"}, {"ntarm64", "arm64"}, {"ntx86", "x86"}, {"ntia64", "ia64"}, {"ntarm", "arm"}};
+    std::vector<S> order;
+    std::map<S, J> groups;
+    std::map<S, S> services; // install section (folded) -> service
+    uint64_t count = 0;
+    if (const auto *manufacturers = inf.section("Manufacturer"))
+        for (const auto &m : *manufacturers) {
+            if (m.fields.empty() || m.fields[0].empty())
+                continue;
+            const S manufacturer = expand(inf, m.has_key ? m.key : m.fields[0]);
+            const S base = m.fields[0];
+            std::vector<std::pair<S, S>> targets; // architecture, models section
+            if (m.fields.size() == 1)
+                targets.emplace_back("x86", base);
+            for (size_t i = 1; i < m.fields.size(); i++) {
+                const S &d = m.fields[i];
+                auto it = arches.find(lowercase(d.substr(0, d.find('.'))));
+                if (it != arches.end())
+                    targets.emplace_back(it->second, base + "." + d);
+            }
+            for (const auto &[arch, models] : targets) {
+                const auto *lines = inf.section(models);
+                if (!lines)
+                    continue;
+                for (const auto &l : *lines) {
+                    if (!l.has_key || l.fields.empty() || l.fields[0].empty())
+                        continue;
+                    S install;
+                    for (const auto &n : {l.fields[0] + ".NT" + arch, l.fields[0] + ".NT", l.fields[0]})
+                        if (inf.has_section(n)) {
+                            install = n;
+                            break;
+                        }
+                    J d;
+                    d["manufacturer"] = manufacturer;
+                    d["description"] = expand(inf, l.key);
+                    d["architecture"] = arch;
+                    d["hardware_id"] = l.fields.size() > 1 && !l.fields[1].empty() ? J(l.fields[1]) : J();
+                    d["compatible_ids"] = J(Json::arrayValue);
+                    for (size_t i = 2; i < l.fields.size(); i++)
+                        if (!l.fields[i].empty())
+                            d["compatible_ids"].append(l.fields[i]);
+                    d["exclude_ids"] = J(Json::arrayValue);
+                    S service;
+                    if (!install.empty()) {
+                        for (const auto &x : *inf.section(install))
+                            if (directive(x, "excludeid"))
+                                for (const auto &id : x.fields)
+                                    if (!id.empty())
+                                        d["exclude_ids"].append(id);
+                        auto [it, fresh] = services.try_emplace(lowercase(install));
+                        if (fresh)
+                            it->second = service_of(install);
+                        service = it->second;
+                    }
+                    d["service_name"] = service;
+                    if (!groups.count(arch)) {
+                        order.push_back(arch);
+                        groups[arch] = J(Json::arrayValue);
+                    }
+                    groups[arch].append(std::move(d));
+                    ++count;
+                }
+            }
+        }
+    J out;
+    out["published_name"] = published;
+    out["driver_store_path"] = store_path;
+    out["class_name"] = inf.value("Version", "Class");
+    const auto version = driver_inf_version(bytes);
+    S guid = version.class_guid;
+    for (auto &c : guid)
+        c = char(std::toupper(static_cast<unsigned char>(c)));
+    out["class_guid"] = guid;
+    char date[16];
+    snprintf(date, sizeof date, "%04u-%02u-%02u", unsigned(version.date_year), unsigned(version.date_month),
+             unsigned(version.date_day));
+    out["date"] = date;
+    out["version"] = std::to_string(version.version[0]) + "." + std::to_string(version.version[1]) + "." +
+                     std::to_string(version.version[2]) + "." + std::to_string(version.version[3]);
+    out["boot_critical"] = boot_critical;
+    // Class Description: the image's ClassDesc. "@file.inf,%key%;text" gives the
+    // text after ';'; "@path,-id" the string id of the module's MUI in the
+    // image's default UI language (DISM showed both kinds that way).
+    auto dword_of = [](const std::optional<HiveValue> &v) -> std::optional<uint32_t> {
+        if (!v || v->type != 4 || v->bytes.size() != 4)
+            return std::nullopt;
+        return uint32_t(v->bytes[0]) | uint32_t(v->bytes[1]) << 8 | uint32_t(v->bytes[2]) << 16 |
+               uint32_t(v->bytes[3]) << 24;
+    };
+    S ui_language;
+    uint32_t ui_lcid = 0;
+    {
+        const S langs = "ControlSet001\\Control\\MUI\\UILanguages";
+        uint32_t wanted = 0;
+        if (auto v = system.read("ControlSet001\\Control\\Nls\\Language", "Default");
+            v && (v->type == 1 || v->type == 2))
+            wanted = uint32_t(strtoul(reg_text(*v).c_str(), nullptr, 16));
+        if (system.has_key(langs))
+            for (const auto &l : system.children(langs))
+                if (auto lcid = dword_of(system.read(langs + "\\" + l, "LCID"));
+                    lcid && (ui_language.empty() || *lcid == wanted)) {
+                    ui_language = l;
+                    ui_lcid = *lcid;
+                }
+    }
+    auto class_text = [&](const S &raw) -> std::optional<S> {
+        if (raw.empty() || raw[0] != '@')
+            return raw;
+        if (auto semi = raw.find(';'); semi != S::npos)
+            return raw.substr(semi + 1);
+        const auto comma = raw.rfind(',');
+        if (comma == S::npos || comma + 2 >= raw.size() || raw[comma + 1] != '-' || ui_language.empty())
+            return std::nullopt;
+        char *end = nullptr;
+        const unsigned long id = strtoul(raw.c_str() + comma + 2, &end, 10);
+        if (!end || *end || id > 0xffff)
+            return std::nullopt;
+        S path = raw.substr(1, comma - 1);
+        if (lowercase(path).starts_with("%systemroot%"))
+            path = "\\Windows" + path.substr(12);
+        std::replace(path.begin(), path.end(), '\\', '/');
+        const auto slash = path.rfind('/');
+        if (slash == S::npos || !path.starts_with("/Windows/") || path.find("/../") != S::npos)
+            return std::nullopt;
+        try {
+            auto mui = image_file(path.substr(0, slash) + "/" + ui_language, path.substr(slash + 1) + ".mui");
+            if (!mui)
+                return std::nullopt;
+            const auto table = pe_string_table(image.read(*mui, 64U << 20), ui_lcid);
+            if (auto it = table.find(uint32_t(id)); it != table.end())
+                return it->second;
+        } catch (const std::exception &) {
+        }
+        return std::nullopt;
+    };
+    const S classes = "ControlSet001\\Control\\Class";
+    if (system.has_key(classes))
+        for (const auto &k : system.children(classes))
+            if (lowercase(k) == lowercase(guid)) {
+                if (auto v = system.read(classes + "\\" + k, "ClassDesc"); v && (v->type == 1 || v->type == 2)) {
+                    out["image_class_desc"] = reg_text(*v);
+                    if (auto text = class_text(reg_text(*v)))
+                        out["class_description"] = *text;
+                }
+                break;
+            }
+    out["architectures"] = J(Json::arrayValue);
+    for (const auto &arch : order) {
+        J g;
+        g["architecture"] = arch;
+        g["drivers"] = std::move(groups[arch]);
+        out["architectures"].append(std::move(g));
+    }
+    out["count"] = Json::UInt64(count);
+    return out;
+}
 // Setup's implicit answer file, %WINDIR%\Panther\unattend.xml: the image's first
 // boot reads it for the specialize and oobeSystem passes (local accounts, OOBE,
 // computer name, first-logon commands). DISM /Apply-Unattend instead applies only
@@ -7285,6 +7629,7 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"analyze-components", image_analyze_components},
         {"set-input-locale", image_set_input_locale},
         {"drivers", image_drivers},
+        {"driver-info", image_driver_info},
         {"appx", image_appx},
         {"remove-appx", image_remove_appx},
         {"target-editions", image_target_editions},

@@ -615,6 +615,13 @@ std::map<uint32_t, S> pe_string_table(View file, uint32_t lcid) {
                 if (!units)
                     continue;
                 std::vector<uint8_t> raw(value.begin(), value.end());
+                // An entry may carry its own NUL (zh-CN netcfgx.dll.mui 1502,
+                // "网络适配器\0"); the text ends there, as LoadString's does.
+                for (size_t i = 0; i + 1 < raw.size(); i += 2)
+                    if (!raw[i] && !raw[i + 1]) {
+                        raw.resize(i);
+                        break;
+                    }
                 raw.resize(raw.size() + 2);
                 need(out.emplace((block - 1) * 16 + slot, reg_text({1, std::move(raw)})).second);
             }
