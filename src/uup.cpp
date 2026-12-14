@@ -24,6 +24,7 @@
 #include "inf.hpp"
 #include "registry_action.hpp"
 #include "catdb.hpp"
+#include "csi_mark.hpp"
 #include <malloc.h>
 #include <dirent.h>
 #include <curl/curl.h>
@@ -6269,6 +6270,203 @@ static bool capability_matches(const S &wanted, const S &identity) {
         return id.substr(0, id.find('~')) == w;
     return w == id;
 }
+// What DISM /Remove-Capability purges (x64 Pro 26200.8037, App.StepsRecorder):
+// every package the CapabilityIndex lists for the capability (all languages,
+// architectures and versions, installed or staged), the owners that only own
+// such packages (their -Wrapper packages; the rollup owning a wrapper stays),
+// then every deployment whose CBS marks all name purged packages, every
+// component and catalog only those deployments hold, and their versioned
+// family entries.
+struct CapabilityPurge {
+    S capability;
+    std::set<S> packages;              // CBS package names as registered
+    std::set<S> deployments;           // CanonicalData\Deployments names
+    std::set<S> components;            // DerivedData\Components names
+    std::set<S> catalogs;              // CanonicalData\Catalogs thumbprints
+    std::map<S, std::set<S>> families; // VersionedIndex family key -> v! versions
+};
+static CapabilityPurge capability_purge(ServicingDisk &image, const S &wanted) {
+    const S cbs = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\";
+    HiveEdit software(image.hive("SOFTWARE"));
+    CapabilityPurge p;
+    const S base = wanted.substr(0, wanted.find('~'));
+    S key;
+    if (software.has_key(cbs + "CapabilityIndex"))
+        for (const auto &c : software.children(cbs + "CapabilityIndex"))
+            if (lowercase(c) == lowercase(base))
+                key = cbs + "CapabilityIndex\\" + c;
+    require(!key.empty(), "capability not found: " + wanted);
+    // The version DISM names (Name~~~~0.0.1.0) selects the language variants too.
+    const auto tail = wanted.rfind('~');
+    const S version = wanted.find('~') == S::npos ? S() : lowercase(wanted.substr(tail + 1));
+    bool installed = false;
+    for (const auto &package : software.values(key)) {
+        auto identity = software.read(key, package);
+        if (!identity || identity->type != 1)
+            continue;
+        const S id = reg_text(*identity);
+        if (!version.empty() && lowercase(id.substr(id.rfind('~') + 1)) != version)
+            continue;
+        if (!software.has_key(cbs + "Packages\\" + package))
+            continue;
+        p.packages.insert(package);
+        if (capability_matches(wanted, id)) {
+            auto state = software.read(cbs + "Packages\\" + package, "CurrentState");
+            installed = installed || (state && state->type == 4 && state->bytes.size() == 4 &&
+                                      state->bytes[0] == 0x70 && !state->bytes[1] && !state->bytes[2] &&
+                                      !state->bytes[3]);
+            if (p.capability.empty())
+                p.capability = id;
+        }
+    }
+    require(installed, "capability is not installed: " + wanted);
+    // Owners that own nothing but purged packages go with them.
+    std::map<S, std::set<S>> owned; // owner (lowercase) -> packages it owns (lowercase)
+    std::map<S, S> spelled;
+    for (const auto &package : software.children(cbs + "Packages")) {
+        spelled[lowercase(package)] = package;
+        if (software.has_key(cbs + "Packages\\" + package + "\\Owners"))
+            for (const auto &owner : software.values(cbs + "Packages\\" + package + "\\Owners"))
+                owned[lowercase(owner)].insert(lowercase(package));
+    }
+    std::set<S> going;
+    for (const auto &n : p.packages)
+        going.insert(lowercase(n));
+    for (bool grew = true; grew;) {
+        grew = false;
+        for (const auto &n : std::set<S>(going)) {
+            const S k = cbs + "Packages\\" + spelled.at(n) + "\\Owners";
+            if (!software.has_key(k))
+                continue;
+            for (const auto &owner : software.values(k)) {
+                const S o = lowercase(owner);
+                if (going.contains(o) || !spelled.contains(o) || o == n)
+                    continue;
+                bool only = true;
+                for (const auto &child : owned[o])
+                    only = only && going.contains(child);
+                if (only && going.insert(o).second) {
+                    p.packages.insert(spelled.at(o));
+                    grew = true;
+                }
+            }
+        }
+    }
+    HiveEdit components(image.hive("COMPONENTS"));
+    const S deployments = "CanonicalData\\Deployments", comps = "DerivedData\\Components",
+            catalogs = "CanonicalData\\Catalogs";
+    std::set<S> gone_deployments; // lowercase
+    for (const auto &d : components.children(deployments)) {
+        size_t marks = 0, ours = 0;
+        for (const auto &v : components.values(deployments + "\\" + d)) {
+            if (v.size() < 6 || v[1] != '!' || v.compare(2, 4, "CBS_"))
+                continue;
+            ++marks;
+            auto value = components.read(deployments + "\\" + d, v);
+            // i! (installed) and p! marks carry the s! (staged) mark's data.
+            auto mark = value ? CbsSourceMark::parse("s" + v.substr(1), *value) : std::nullopt;
+            if (mark && going.contains(lowercase(mark->package)))
+                ++ours;
+        }
+        if (marks && marks == ours) {
+            p.deployments.insert(d);
+            gone_deployments.insert(lowercase(d));
+        }
+    }
+    auto held_only_by_purged = [&](const S &k) {
+        size_t holders = 0;
+        for (const auto &v : components.values(k)) {
+            if (!v.starts_with("c!"))
+                continue;
+            ++holders;
+            if (!gone_deployments.contains(lowercase(v.substr(2))))
+                return false;
+        }
+        return holders > 0;
+    };
+    for (const auto &c : components.children(comps))
+        if (held_only_by_purged(comps + "\\" + c))
+            p.components.insert(c);
+    if (components.has_key(catalogs))
+        for (const auto &t : components.children(catalogs))
+            if (held_only_by_purged(catalogs + "\\" + t))
+                p.catalogs.insert(t);
+    // VersionedIndex\<stack>\ComponentFamilies\<family>\v!<version>, the
+    // family named by the component's identity (its "identity" app id).
+    std::map<S, std::set<S>> versions; // family (lowercase) -> versions
+    for (const auto &c : p.components) {
+        auto v = components.read(comps + "\\" + c, "identity");
+        require(v && v->type == 3, "component without identity: " + c);
+        const S text(v->bytes.begin(), v->bytes.end());
+        CsiIdentity id;
+        size_t at = text.find(", ");
+        id.name = text.substr(0, at);
+        while (at != S::npos) {
+            const size_t from = at + 2;
+            at = text.find(", ", from);
+            const S field = text.substr(from, at == S::npos ? S::npos : at - from);
+            const auto eq = field.find('=');
+            require(eq != S::npos, "unsupported component identity: " + text);
+            const S k = field.substr(0, eq), val = field.substr(eq + 1);
+            if (k == "Culture")
+                id.language = val;
+            else if (k == "Type")
+                id.type = val;
+            else if (k == "Version")
+                id.version = val;
+            else if (k == "PublicKeyToken")
+                id.token = val;
+            else if (k == "ProcessorArchitecture")
+                id.arch = val;
+            else if (k == "versionScope")
+                id.scope = val;
+            else
+                throw std::runtime_error("unsupported component identity attribute: " + text);
+        }
+        require(lowercase(id.store_name()) == lowercase(c), "component identity does not name its key: " + c);
+        versions[lowercase(id.family_name())].insert("v!" + id.version);
+    }
+    const S index = "DerivedData\\VersionedIndex";
+    for (const auto &stack : components.children(index)) {
+        const S families = index + "\\" + stack + "\\ComponentFamilies";
+        if (!components.has_key(families))
+            continue;
+        for (const auto &family : components.children(families)) {
+            auto it = versions.find(lowercase(family));
+            if (it == versions.end())
+                continue;
+            const S fk = families + "\\" + family;
+            for (const auto &v : components.children(fk))
+                if (it->second.contains(v))
+                    p.families[fk].insert(v);
+        }
+    }
+    return p;
+}
+J image_remove_capability(const std::vector<S> &a) {
+    require((a.size() == 3 || (a.size() == 4 && a[3] == "--plan")) && !a[2].empty() && a[2].size() <= 256,
+            "usage: wintool image remove-capability DISK CAPABILITY --plan");
+    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + a[1]);
+    ServicingDisk image(disk.n);
+    auto p = capability_purge(image, a[2]);
+    J out;
+    out["capability"] = p.capability;
+    for (const auto &[field, set] : {std::pair<const char *, const std::set<S> *>{"packages", &p.packages},
+                                     {"deployments", &p.deployments},
+                                     {"components", &p.components},
+                                     {"catalogs", &p.catalogs}}) {
+        out[field] = J(Json::arrayValue);
+        for (const auto &s : *set)
+            out[field].append(s);
+    }
+    out["families"] = J(Json::objectValue);
+    for (const auto &[k, vs] : p.families)
+        for (const auto &v : vs)
+            out["families"][k].append(v);
+    require(a.size() == 4, "removal is not implemented yet; use --plan");
+    return out;
+}
 // DISM /Add-Capability /CapabilityName:NAME /Source:SOURCE /LimitAccess. SOURCE
 // is a directory of Feature on Demand cabinets (a UUP download, an FOD ISO's
 // root) or one cabinet. The package whose MUM declares NAME is installed as
@@ -7738,6 +7936,7 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"add-package", image_add_package},
         {"capabilities", image_capabilities},
         {"add-capability", image_add_capability},
+        {"remove-capability", image_remove_capability},
         {"enable-feature", image_enable_feature},
         {"disable-feature", image_disable_feature},
         {"set-registry", image_set_registry},
