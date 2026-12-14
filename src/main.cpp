@@ -1326,6 +1326,20 @@ void ServicingDisk::remove_driver_binary(const std::string &name) {
     if (wt_remove_driver_binary(name.c_str()))
         throw std::system_error(errno, std::generic_category(), "remove Windows\\System32\\drivers\\" + name);
 }
+void ServicingDisk::remove_default_associations() {
+    {
+        TargetScope scope(impl->layout, false);
+        if (wt_remove_default_associations())
+            throw std::system_error(errno, std::generic_category(),
+                                    "remove Windows\\System32\\OEMDefaultAssociations.xml");
+    }
+    for (auto f : list_files("/Windows/System32")) {
+        for (auto &ch : f)
+            ch = (char)std::tolower((unsigned char)ch);
+        if (f == "oemdefaultassociations.xml")
+            throw std::runtime_error("OEMDefaultAssociations.xml still present after removal");
+    }
+}
 void ServicingDisk::remove_driver_repository(const std::string &repository) {
     const auto dir = "/Windows/System32/DriverStore/FileRepository/" + repository;
     if (!has_directory(dir))
@@ -2851,6 +2865,11 @@ static int usage(bool requested = false) {
            "  image info DISK                       /Get-CurrentEdition (edition, version, UBR)\n"
            "  image drivers DISK [--all]            /Get-Drivers\n"
            "  image driver-info DISK DRIVER         /Get-DriverInfo (oemN.inf, an inbox INF name or a host path)\n"
+           "  image default-app-associations DISK   /Get-DefaultAppAssociations (OEMDefaultAssociations.xml)\n"
+           "  image import-default-app-associations DISK FILE\n"
+           "                                        /Import-DefaultAppAssociations (copied as is)\n"
+           "  image remove-default-app-associations DISK\n"
+           "                                        /Remove-DefaultAppAssociations\n"
            "  image appx DISK                       /Get-ProvisionedAppxPackages\n"
            "  image remove-appx DISK PACKAGE...     /Remove-ProvisionedAppxPackage\n"
            "  image intl DISK                       /Get-Intl\n"

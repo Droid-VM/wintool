@@ -40,6 +40,7 @@ int wt_replace_migration_list(const void *before, size_t old_size, const void *a
 int wt_remove_driver_repository(const char *repository);
 int wt_remove_oem_inf(const char *name);
 int wt_remove_driver_binary(const char *name);
+int wt_remove_default_associations(void);
 int wt_remove_appx_dir(const char *name);
 int wt_replace_start_menu(const char *relative, const void *before, size_t old_size, const void *after,
                           size_t new_size);

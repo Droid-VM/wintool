@@ -513,6 +513,23 @@ int wt_remove_driver_binary(const char *name) {
         errno = saved;
     return rc;
 }
+// \Windows\System32\OEMDefaultAssociations.xml, the default application
+// associations DISM imports (a new file each time) and removes.
+int wt_remove_default_associations(void) {
+    if (wt_readonly()) {
+        errno = EINVAL;
+        return -1;
+    }
+    ntfs_volume *v = wt_mount_windows();
+    if (!v)
+        return -1;
+    int rc = delete_repo_entry(v, "/Windows/System32", "OEMDefaultAssociations.xml"), saved = errno;
+    if (ntfs_umount(v, FALSE))
+        rc = -1;
+    else
+        errno = saved;
+    return rc;
+}
 int wt_remove_driver_repository(const char *repo) {
     size_t n = repo ? strlen(repo) : 0;
     const char *inf = repo ? strstr(repo, ".inf_") : NULL, *tail = repo ? strrchr(repo, '_') : NULL;

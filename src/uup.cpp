@@ -7075,6 +7075,92 @@ J image_apply_unattend(const std::vector<S> &a) {
     out["changed"] = apply_setting_writes(a[1], writes);
     return out;
 }
+// \Windows\System32\OEMDefaultAssociations.xml, the image's default app
+// associations (DISM /Get-, /Import-, /Remove-DefaultAppAssociations; DISM's
+// /Export- needs a signed-in user and fails offline).
+static const S default_associations_dir = "/Windows/System32";
+static std::optional<std::vector<uint8_t>> read_default_associations(ServicingDisk &image) {
+    for (const auto &f : image.list_files(default_associations_dir))
+        if (lowercase(f) == "oemdefaultassociations.xml")
+            return image.read(default_associations_dir + "/" + f, 16U << 20);
+    return std::nullopt;
+}
+J image_default_associations(const std::vector<S> &a) {
+    require(a.size() == 2, "usage: wintool image default-app-associations DISK");
+    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + a[1]);
+    ServicingDisk image(disk.n);
+    const auto xml = read_default_associations(image);
+    require(bool(xml), "the image has no OEM default associations file (\\Windows\\System32\\OEMDefaultAssociations.xml)");
+    J out;
+    out["path"] = "\\Windows\\System32\\OEMDefaultAssociations.xml";
+    out["bytes"] = Json::UInt64(xml->size());
+    out["content"] = S(xml->begin(), xml->end());
+    out["associations"] = J(Json::arrayValue);
+    // DISM prints the file as it is; the parsed list is only a convenience.
+    std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)> doc(
+        xmlReadMemory(reinterpret_cast<const char *>(xml->data()), int(xml->size()), "OEMDefaultAssociations.xml",
+                      nullptr, XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING),
+        xmlFreeDoc);
+    out["well_formed"] = bool(doc);
+    if (doc)
+        for (auto n = xmlDocGetRootElement(doc.get()) ? xmlDocGetRootElement(doc.get())->children : nullptr; n;
+             n = n->next) {
+            if (n->type != XML_ELEMENT_NODE || !xmlStrEqual(n->name, BAD_CAST "Association"))
+                continue;
+            J e;
+            for (const char *k : {"Identifier", "ProgId", "ApplicationName"}) {
+                xmlChar *p = xmlGetProp(n, BAD_CAST k);
+                e[k] = p ? reinterpret_cast<const char *>(p) : "";
+                xmlFree(p);
+            }
+            out["associations"].append(e);
+        }
+    return out;
+}
+// As DISM: the file is copied as it is (not parsed) and always written anew,
+// inheriting the System32 ACL, owned by Administrators.
+J image_import_default_associations(const std::vector<S> &a) {
+    require(a.size() == 3, "usage: wintool image import-default-app-associations DISK FILE");
+    std::ifstream in(a[2], std::ios::binary);
+    require(bool(in), "cannot read " + a[2]);
+    const std::vector<uint8_t> xml((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    require(xml.size() <= (16U << 20), a[2] + " is larger than 16 MiB");
+    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    auto raw = open_writable_disk(disk.n);
+    const auto layout = read_layout(*raw);
+    ServicingDisk image(layout);
+    const auto before = read_default_associations(image);
+    J out;
+    out["path"] = "\\Windows\\System32\\OEMDefaultAssociations.xml";
+    out["bytes"] = Json::UInt64(xml.size());
+    out["replaced_bytes"] = before ? J(Json::UInt64(before->size())) : J();
+    if (before)
+        image.remove_default_associations();
+    image.store_file(default_associations_dir, "OEMDefaultAssociations.xml", xml,
+                     inherited_security_descriptor(image.directory_security(default_associations_dir), false));
+    raw->sync();
+    out["changed"] = !before || *before != xml;
+    return out;
+}
+J image_remove_default_associations(const std::vector<S> &a) {
+    require(a.size() == 2, "usage: wintool image remove-default-app-associations DISK");
+    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    auto raw = open_writable_disk(disk.n);
+    const auto layout = read_layout(*raw);
+    ServicingDisk image(layout);
+    const auto before = read_default_associations(image);
+    // DISM fails (error 2) when there is no file to remove.
+    require(bool(before), "the image has no OEM default associations file to remove");
+    image.remove_default_associations();
+    raw->sync();
+    J out;
+    out["removed_bytes"] = Json::UInt64(before->size());
+    out["changed"] = true;
+    return out;
+}
 // The local name of an element (licenses and pkeyconfig use prefixed namespaces).
 static bool xml_named(xmlNode *n, const char *name) {
     return n && n->type == XML_ELEMENT_NODE && xmlStrEqual(n->name, BAD_CAST name);
@@ -7630,6 +7716,9 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"set-input-locale", image_set_input_locale},
         {"drivers", image_drivers},
         {"driver-info", image_driver_info},
+        {"default-app-associations", image_default_associations},
+        {"import-default-app-associations", image_import_default_associations},
+        {"remove-default-app-associations", image_remove_default_associations},
         {"appx", image_appx},
         {"remove-appx", image_remove_appx},
         {"target-editions", image_target_editions},
