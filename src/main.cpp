@@ -1269,6 +1269,25 @@ std::vector<std::string> ServicingDisk::list_files(const std::string &dir) const
         throw std::runtime_error("cannot list offline directory " + dir);
     return names;
 }
+std::vector<ServicingDisk::TreeFile> ServicingDisk::walk_files(const std::string &dir) const {
+    if (!dir.starts_with("/Windows/") || dir.find_first_of(":\\") != dir.npos)
+        throw std::runtime_error("invalid offline Windows directory");
+    for (const auto &part : fs::path(dir))
+        if (part == "." || part == "..")
+            throw std::runtime_error("invalid offline Windows path");
+    TargetScope scope(impl->layout, true);
+    std::vector<TreeFile> files;
+    auto collect = [](const char *rel, uint64_t id, unsigned links, uint64_t size, void *p) {
+        auto &out = *static_cast<std::vector<TreeFile> *>(p);
+        if (out.size() >= (1U << 22))
+            return -1;
+        out.push_back({rel, id, links, size});
+        return 0;
+    };
+    if (wt_walk_files(dir.c_str(), collect, &files))
+        throw std::system_error(errno, std::generic_category(), "cannot walk offline directory " + dir);
+    return files;
+}
 bool ServicingDisk::has_directory(const std::string &dir) const {
     TargetScope scope(impl->layout, true);
     return !wt_check_csi_dir(dir.c_str(), false, false);
@@ -2844,6 +2863,7 @@ static int usage(bool requested = false) {
            "                                        /Set-ReservedStorageState\n"
            "  image set-timezone DISK ZONE          /Set-TimeZone (\"Pacific Standard Time\")\n"
            "  image cleanup-components DISK         /StartComponentCleanup (unchanged store only)\n"
+           "  image analyze-components DISK         /AnalyzeComponentStore\n"
            "  image add-driver DISK INF|DIR [--recurse]\n"
            "                                        /Add-Driver /ForceUnsigned\n"
            "  image remove-driver DISK oemN.inf...  /Remove-Driver\n"

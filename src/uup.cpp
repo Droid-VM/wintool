@@ -4685,6 +4685,186 @@ J image_cleanup_components(const std::vector<S> &a) {
     out["last_cleanup"] = stamp;
     return out;
 }
+// DISM /Cleanup-Image /AnalyzeComponentStore on an offline image (read-only).
+// Checked against DISM 10.0.28000 on x64 Pro 26200.8037 (its CBS log gives the
+// bytes: Explorer 11660897075, Shared 8005775812, Non-volatile 3478511419):
+// - Explorer size: every name under \Windows\WinSxS, hardlinks counted per name
+//   (exact).
+// - Each file once: Shared with Windows when it has a name outside WinSxS (more
+//   links than names inside), otherwise Backups and Disabled Features. DISM put
+//   one shared 98304-byte file there too because enumerating its hardlinks was
+//   denied on the host (SenseTask.exe); 1003 more bytes differ.
+// - Cache and Temporary Data: WinSxS\Temp and \ManifestCache (0 in the
+//   reference, so unverified).
+// - Date of Last Cleanup: SideBySide\LastSuccessfullScavenge (UTC here; DISM
+//   prints host local time).
+// - Reclaimable packages: visible packages CBS calls "deeply superseded": a
+//   higher version of name~key~arch~lang is installed, the package is not
+//   permanent (an Owners value 0x..80 or permanence="permanent") nor an
+//   OnDemand Pack, Language Pack or Product, and every other owner is deeply
+//   superseded as well (2 in the reference: RollupFix and FodMetadataServicing
+//   26100.1742). Cleanup is recommended when there is one (unverified beyond
+//   that image).
+J image_analyze_components(const std::vector<S> &a) {
+    require(a.size() == 2, "usage: wintool image analyze-components DISK");
+    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    ServicingDisk image(disk.n);
+    J out;
+    {
+        auto files = image.walk_files("/Windows/WinSxS");
+        std::map<uint64_t, unsigned> names;
+        uint64_t explorer = 0;
+        for (const auto &f : files) {
+            explorer += f.size;
+            ++names[f.id];
+        }
+        uint64_t shared = 0, own = 0, volatile_bytes = 0;
+        std::set<uint64_t> seen;
+        for (const auto &f : files) {
+            if (!seen.insert(f.id).second)
+                continue;
+            const S top = lowercase(f.path.substr(0, f.path.find('/', 1)));
+            if (top == "/temp" || top == "/manifestcache")
+                volatile_bytes += f.size;
+            else if (f.links > names[f.id])
+                shared += f.size;
+            else
+                own += f.size;
+        }
+        out["files"] = Json::UInt64(files.size());
+        out["explorer_size"] = Json::UInt64(explorer);
+        out["actual_size"] = Json::UInt64(shared + own + volatile_bytes);
+        out["shared_with_windows"] = Json::UInt64(shared);
+        out["backups_and_disabled_features"] = Json::UInt64(own);
+        out["cache_and_temporary_data"] = Json::UInt64(volatile_bytes);
+    }
+    HiveEdit software(image.hive("SOFTWARE"));
+    if (auto v = software.read("Microsoft\\Windows\\CurrentVersion\\SideBySide", "LastSuccessfullScavenge");
+        v && v->type == 11 && v->bytes.size() == 8) {
+        uint64_t ft = 0;
+        for (unsigned i = 0; i < 8; ++i)
+            ft |= uint64_t(v->bytes[i]) << (8 * i);
+        out["last_cleanup_filetime"] = Json::UInt64(ft);
+        if (ft >= 116444736000000000ULL) {
+            const time_t seconds = time_t((ft - 116444736000000000ULL) / 10000000ULL);
+            struct tm tm {};
+            gmtime_r(&seconds, &tm);
+            char stamp[32];
+            std::strftime(stamp, sizeof stamp, "%Y-%m-%d %H:%M:%S", &tm);
+            out["last_cleanup_utc"] = stamp;
+        }
+    }
+    const S root = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\Packages";
+    auto dword = [&](const S &key, const S &name) -> std::optional<uint32_t> {
+        auto v = software.read(key, name);
+        if (!v || v->type != 4 || v->bytes.size() != 4)
+            return std::nullopt;
+        return uint32_t(v->bytes[0]) | uint32_t(v->bytes[1]) << 8 | uint32_t(v->bytes[2]) << 16 |
+               uint32_t(v->bytes[3]) << 24;
+    };
+    struct Package {
+        S name;
+        uint32_t state = 0, visibility = 0;
+        std::vector<S> owners; // lowercase, other than itself
+        bool permanent_owner = false;
+        std::array<unsigned, 4> version{};
+        S family;
+    };
+    std::map<S, Package> packages; // by lowercase identity
+    std::map<S, std::vector<std::pair<std::array<unsigned, 4>, S>>> families;
+    for (const auto &name : software.children(root)) {
+        const S key = root + "\\" + name;
+        Package p;
+        p.name = name;
+        p.state = dword(key, "CurrentState").value_or(0);
+        p.visibility = dword(key, "Visibility").value_or(0);
+        if (software.has_key(key + "\\Owners"))
+            for (const auto &owner : software.values(key + "\\Owners")) {
+                if (auto v = dword(key + "\\Owners", owner); v && (*v & 0xff) == 0x80)
+                    p.permanent_owner = true;
+                if (lowercase(owner) != lowercase(name))
+                    p.owners.push_back(lowercase(owner));
+            }
+        const auto cut = name.rfind('~');
+        if (cut == S::npos ||
+            sscanf(name.c_str() + cut + 1, "%u.%u.%u.%u", &p.version[0], &p.version[1], &p.version[2],
+                   &p.version[3]) != 4)
+            continue;
+        p.family = lowercase(name.substr(0, cut));
+        families[p.family].emplace_back(p.version, lowercase(name));
+        packages.emplace(lowercase(name), std::move(p));
+    }
+    // releaseType and permanence from the package's .mum; nullopt when unreadable.
+    std::map<S, std::optional<std::pair<S, bool>>> mums;
+    auto mum = [&](const Package &p) -> const std::optional<std::pair<S, bool>> & {
+        auto [it, fresh] = mums.try_emplace(lowercase(p.name));
+        if (!fresh)
+            return it->second;
+        std::vector<uint8_t> bytes;
+        try {
+            bytes = image.read("/Windows/servicing/Packages/" + p.name + ".mum", 16U << 20);
+        } catch (const std::runtime_error &) {
+            return it->second;
+        }
+        std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)> doc(
+            xmlReadMemory(reinterpret_cast<const char *>(bytes.data()), int(bytes.size()), nullptr, nullptr,
+                          XML_PARSE_NONET | XML_PARSE_NOBLANKS),
+            xmlFreeDoc);
+        if (!doc)
+            return it->second;
+        auto prop = [](xmlNode *n, const char *name) {
+            S s;
+            if (auto v = xmlGetProp(n, BAD_CAST name)) {
+                s = reinterpret_cast<const char *>(v);
+                xmlFree(v);
+            }
+            return s;
+        };
+        auto assembly = xmlDocGetRootElement(doc.get());
+        S release;
+        bool permanent = prop(assembly, "permanence") == "permanent";
+        for (auto n = xmlFirstElementChild(assembly); n; n = xmlNextElementSibling(n))
+            if (xmlStrEqual(n->name, BAD_CAST "package")) {
+                release = prop(n, "releaseType");
+                permanent |= prop(n, "permanence") == "permanent";
+                break;
+            }
+        it->second = std::pair{release, permanent};
+        return it->second;
+    };
+    std::map<S, bool> deep;
+    std::function<bool(const S &, unsigned)> deeply_superseded = [&](const S &id, unsigned depth) -> bool {
+        if (auto it = deep.find(id); it != deep.end())
+            return it->second;
+        auto found = packages.find(id);
+        if (found == packages.end() || depth > 32)
+            return false;
+        deep[id] = false; // an ownership cycle is not superseded
+        const Package &p = found->second;
+        bool higher = false;
+        for (const auto &[version, other] : families[p.family])
+            if (version > p.version) {
+                const uint32_t state = packages.at(other).state;
+                higher |= state == 0x70 || state == 0x80;
+            }
+        if (!higher || p.permanent_owner)
+            return false;
+        const auto &m = mum(p);
+        if (!m || m->second || m->first == "OnDemand Pack" || m->first == "Language Pack" || m->first == "Product")
+            return false;
+        for (const auto &owner : p.owners)
+            if (!deeply_superseded(owner, depth + 1))
+                return false;
+        return deep[id] = true;
+    };
+    out["reclaimable"] = J(Json::arrayValue);
+    for (const auto &[id, p] : packages)
+        if (p.visibility == 1 && deeply_superseded(id, 0))
+            out["reclaimable"].append(p.name);
+    out["reclaimable_packages"] = out["reclaimable"].size();
+    out["cleanup_recommended"] = out["reclaimable"].size() > 0;
+    return out;
+}
 // DISM /Set-ReservedStorageState /State:Enabled|Disabled on an offline image:
 // ReserveManager's ShippedWithReserves (a REG_DWORD) in the image's SOFTWARE
 // hive. The hive is replaced in place and read back; the sizing policy and
@@ -7032,6 +7212,7 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"set-sys-locale", image_set_sys_locale},
         {"set-ui-lang", image_set_ui_lang},
         {"cleanup-components", image_cleanup_components},
+        {"analyze-components", image_analyze_components},
         {"set-input-locale", image_set_input_locale},
         {"drivers", image_drivers},
         {"appx", image_appx},

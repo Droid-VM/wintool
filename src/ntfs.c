@@ -927,6 +927,120 @@ static int long_name_links(ntfs_inode *ni) {
     ntfs_attr_put_search_ctx(ctx);
     return n;
 }
+struct walk_entry {
+    char *name;
+    MFT_REF ref;
+    unsigned type;
+};
+struct walk_list {
+    struct walk_entry *e;
+    size_t n, cap;
+    int failed;
+};
+static int collect_walk_entry(void *opaque, const ntfschar *name, const int len, const int name_type,
+                              const s64 pos, const MFT_REF ref, const unsigned type) {
+    (void)pos;
+    struct walk_list *l = opaque;
+    if (name_type == FILE_NAME_DOS)
+        return 0;
+    if ((len == 1 && le16_to_cpu(name[0]) == '.') ||
+        (len == 2 && le16_to_cpu(name[0]) == '.' && le16_to_cpu(name[1]) == '.'))
+        return 0;
+    char *u = NULL;
+    if (len <= 0 || len > 255 || ntfs_ucstombs(name, len, &u, 0) < 0 || strchr(u, '/')) {
+        free(u);
+        l->failed = 1;
+        return -1;
+    }
+    if (l->n == l->cap) {
+        size_t cap = l->cap ? l->cap * 2 : 64;
+        struct walk_entry *p = realloc(l->e, cap * sizeof *p);
+        if (!p) {
+            free(u);
+            l->failed = 1;
+            return -1;
+        }
+        l->e = p;
+        l->cap = cap;
+    }
+    l->e[l->n++] = (struct walk_entry){u, ref, type};
+    return 0;
+}
+static int walk_tree(ntfs_volume *v, u64 dir, const char *rel, int depth,
+                     int (*visit)(const char *, uint64_t, unsigned, uint64_t, void *), void *ctx) {
+    if (depth > 64) {
+        errno = ELOOP;
+        return -1;
+    }
+    ntfs_inode *d = ntfs_inode_open(v, dir);
+    if (!d)
+        return -1;
+    struct walk_list l = {0};
+    s64 pos = 0;
+    int rc = ntfs_readdir(d, &pos, &l, collect_walk_entry);
+    if (ntfs_inode_close(d))
+        rc = -1;
+    if (!rc && l.failed) {
+        errno = EINVAL;
+        rc = -1;
+    }
+    for (size_t i = 0; !rc && i < l.n; ++i) {
+        size_t need = strlen(rel) + strlen(l.e[i].name) + 2;
+        char *child = malloc(need);
+        if (!child) {
+            rc = -1;
+            break;
+        }
+        snprintf(child, need, "%s/%s", rel, l.e[i].name);
+        if (l.e[i].type == NTFS_DT_DIR) {
+            rc = walk_tree(v, MREF(l.e[i].ref), child, depth + 1, visit, ctx);
+        } else if (l.e[i].type == NTFS_DT_REG) {
+            ntfs_inode *ni = ntfs_inode_open(v, MREF(l.e[i].ref));
+            ntfs_attr *a = ni ? ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0) : NULL;
+            int links = ni ? long_name_links(ni) : -1;
+            if (!ni || !a || links < 1 || a->data_size < 0) {
+                if (ni && a)
+                    errno = EINVAL;
+                rc = -1;
+            } else {
+                rc = visit(child, (uint64_t)MREF(l.e[i].ref), (unsigned)links, (uint64_t)a->data_size, ctx);
+            }
+            if (a)
+                ntfs_attr_close(a);
+            if (ni && ntfs_inode_close(ni))
+                rc = -1;
+        } else {
+            errno = EINVAL;
+            rc = -1;
+        }
+        free(child);
+    }
+    for (size_t i = 0; i < l.n; ++i)
+        free(l.e[i].name);
+    free(l.e);
+    return rc;
+}
+int wt_walk_files(const char *path,
+                  int (*visit)(const char *rel, uint64_t id, unsigned links, uint64_t size, void *ctx),
+                  void *ctx) {
+    ntfs_volume *v = wt_mount_windows();
+    if (!v)
+        return -1;
+    ntfs_inode *d = ntfs_pathname_to_inode(v, NULL, path);
+    int rc = -1;
+    if (d) {
+        u64 mft = d->mft_no;
+        rc = ntfs_inode_close(d) ? -1 : walk_tree(v, mft, "", 0, visit, ctx);
+    }
+    int saved = rc ? errno : 0;
+    if (ntfs_umount(v, FALSE) && !rc) {
+        rc = -1;
+        saved = errno;
+    }
+    if (rc)
+        errno = saved ? saved : EIO;
+    return rc;
+}
 int wt_expand_store_file(const char *store_dir, const char *file, const void *packed, size_t packed_size,
                          const void *data, size_t size, const void *security, size_t security_size) {
     if (wt_readonly() || !file || !*file || strchr(file, '/') || strchr(file, '\\') || !strcmp(file, ".") ||

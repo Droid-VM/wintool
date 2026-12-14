@@ -81,6 +81,15 @@ class ServicingDisk {
     bool has_directory(const std::string &dir) const;
     // Regular file names in a \Windows directory (read-only).
     std::vector<std::string> list_files(const std::string &dir) const;
+    // Every regular file under a \Windows directory tree (read-only): path below
+    // it, NTFS file id, link count without DOS aliases and unnamed data size.
+    struct TreeFile {
+        std::string path;
+        uint64_t id = 0;
+        unsigned links = 0;
+        uint64_t size = 0;
+    };
+    std::vector<TreeFile> walk_files(const std::string &dir) const;
     bool empty_system_mui_cache() const;
     bool has_pending_servicing_xml() const;
     // Returns false only for an absent member during preflight. Existing
