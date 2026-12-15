@@ -7252,7 +7252,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                 out.native_contracts.insert("taskScheduler");
                 out.inherited_xml["taskScheduler"] =
                     *installer_groups_hash(root, "taskScheduler", out.assembly); // may be several groups
-            } else if (out.assembly.arch != "arm64")
+            } else if (out.assembly.arch != "arm64" && out.assembly.arch != "amd64") // amd64: an x64 image's own
                 out.other_actions.insert("retained task needs a native owner");
             continue;
         }

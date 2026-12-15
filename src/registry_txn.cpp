@@ -2445,7 +2445,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                     // native one: base and 1742 hold its hash d1a235..., never the WOW
                     // declaration's. Once the peer proved or rewrote it in this chain, an
                     // unchanged WOW declaration is not checked against it.
-                    if (c.assembly.arch != "arm64" && impl->disk.task_owned_elsewhere(t))
+                    if (c.assembly.arch != "arm64" && c.assembly.arch != "amd64" && impl->disk.task_owned_elsewhere(t))
                         continue;
                     // A COM handler in a System32 subdirectory (SetupCleanupTask: oobe\)
                     // comes back with it; split it into the module and its folder.
