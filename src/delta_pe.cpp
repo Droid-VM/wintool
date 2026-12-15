@@ -140,9 +140,10 @@ namespace {
 // One AMD64 instruction at code[0..n): its length, and the offset of a RIP-relative
 // disp32 (0 when it has none). Returns 0 for an encoding this decoder does not
 // know, so a linear sweep can resynchronize. Covers legacy prefixes, REX,
-// one-, two- and three-byte opcodes, VEX and EVEX.
+// one-, two- and three-byte opcodes and VEX, as ApplyDeltaB's own table has them.
 struct X64Insn {
     size_t length = 0, rip_disp = 0;
+    bool rel32 = false; // CALL, JMP or Jcc rel32, prefixed or not
 };
 X64Insn x64_decode(const uint8_t *code, size_t n) {
     size_t p = 0;
@@ -171,34 +172,24 @@ X64Insn x64_decode(const uint8_t *code, size_t n) {
     // map: 0 one-byte, 1 0F, 2 0F38, 3 0F3A
     int map = 0;
     bool vex = false;
-    if (op == 0xc4 || op == 0xc5 || op == 0x62) {
-        // In 64-bit mode these are always VEX (c4/c5) or EVEX (62) prefixes.
+    // 62 (EVEX), 82 and C5 (two-byte VEX) are not in ApplyDeltaB's table; the
+    // sweep resyncs on the next byte. activationvdev.dll 9818 has encrypted code
+    // where 62 33 c3 3a 0d ... resyncs to cmp cl,[rip+disp32], 82 e8 ... and
+    // c5 59 e8 ... to a CALL, all mapped, while c5 b5 09 97 65 6f 44 e3 21 3d
+    // resyncs to mov ch,9 ... jrcxz; cmp eax,imm32 and its 3d is not a RIP
+    // operand. hostnetsvc.dll 10248: the E9 of c5 e9 61 d2 is a mapped JMP rel32.
+    // All checked against ApplyDeltaB.
+    if (op == 0x62 || op == 0x82 || op == 0xc5)
+        return {};
+    if (op == 0xc4) {
+        // In 64-bit mode this is always a three-byte VEX prefix.
         vex = true;
-        if (op == 0xc5) {
-            if (byte(p) < 0)
-                return {};
-            p += 1;
-            // Two-byte VEX implies the 0F map, but ApplyDeltaB looks its opcode
-            // up in the one-byte table: hostnetsvc.dll 10248 has c5 f9 6e d3
-            // (vmovd), taken as 6e (outsb, no ModRM), then d3 c5, so the E9 of
-            // the following c5 e9 61 d2 becomes a JMP rel32 that the delta
-            // undoes; dwmcore.dll 10248's c5 48 8b cb decodes as mov r,r/m and
-            // its following CALL is still mapped.
-            map = 0;
-        } else if (op == 0xc4) {
-            int b1 = byte(p);
-            if (b1 < 0 || byte(p + 1) < 0)
-                return {};
-            map = b1 & 0x1f;
-            p += 2;
-        } else {
-            int b1 = byte(p);
-            if (b1 < 0 || byte(p + 2) < 0)
-                return {};
-            map = b1 & 0x7;
-            p += 3;
-        }
-        if (op != 0xc5 && (map < 1 || map > 3))
+        int b1 = byte(p);
+        if (b1 < 0 || byte(p + 1) < 0)
+            return {};
+        map = b1 & 0x1f;
+        p += 2;
+        if (map < 1 || map > 3)
             return {};
         op = byte(p++);
         if (op < 0)
@@ -244,7 +235,7 @@ X64Insn x64_decode(const uint8_t *code, size_t n) {
             ;
         else if (op >= 0x70 && op <= 0x7f)
             imm = 1;
-        else if (op == 0x80 || op == 0x82 || op == 0x83)
+        else if (op == 0x80 || op == 0x83)
             modrm = true, imm = 1;
         else if (op == 0x81)
             modrm = true, imm = imm_z;
@@ -356,7 +347,10 @@ X64Insn x64_decode(const uint8_t *code, size_t n) {
     p += imm;
     if (p > n || p > 15)
         return {};
-    return {p, rip};
+    // Prefixes do not matter: with REX, 2E, F0, F2 or 66 (66 e9 still takes a
+    // rel32 here) it is mapped like a bare E8/E9/0F 8x (activationvdev.dll 9818).
+    bool rel32 = (map == 0 && (op == 0xe8 || op == 0xe9)) || (map == 1 && op >= 0x80 && op <= 0x8f);
+    return {p, rip, rel32};
 }
 struct PE {
     Bytes b, hint;
@@ -629,8 +623,7 @@ struct PE {
                 // byte can be a ModRM (cmovle ebp,eax; mov r13d,eax)
                 // (provpackageapi.dll 9278, a mixed AMD64 C++/CLI image; checked
                 // against ApplyDeltaB on Windows).
-                if ((insn.length == 5 && (b[p] == 0xe9 || b[p] == 0xe8)) ||
-                    (insn.length == 6 && b[p] == 0x0f && (b[p + 1] & 0xf0) == 0x80)) {
+                if (insn.rel32) {
                     uint32_t next = lo + uint32_t(p - at + insn.length);
                     int32_t old = std::bit_cast<int32_t>(uint32_t(get(p + insn.length - 4, 4)));
                     uint32_t target = next + uint32_t(old);
