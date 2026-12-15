@@ -1042,10 +1042,13 @@ static std::pair<std::string, std::string> store_member(const std::string &compo
     if (sep == member.npos)
         return {"", member};
     auto dir = member.substr(0, sep), leaf = member.substr(sep + 1);
+    // Printable ASCII an NTFS name may hold, spaces inside included (Edge-WebView
+    // 10248: "Trust Protection Lists\manifest.json").
     auto plain = [](const std::string &s) {
-        return !s.empty() && s.size() <= 255 && !s.ends_with('.') && s != "." && s != ".." &&
-               s.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") ==
-                   s.npos;
+        return !s.empty() && s.size() <= 255 && !s.ends_with('.') && !s.ends_with(' ') && !s.starts_with(' ') &&
+               s != "." && s != ".." && std::ranges::all_of(s, [](char c) {
+                   return c >= 0x20 && c < 0x7f && !std::strchr("<>:\"/\\|?*", c);
+               });
     };
     // A system app keeps its package tree in the store (UserExperience-Core:
     // "Core\AdaptiveCards.ObjectModel.Uwp.dll", "Core\Assets\x.png").

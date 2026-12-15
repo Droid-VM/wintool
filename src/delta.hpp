@@ -6,7 +6,8 @@
 #include <vector>
 
 namespace psfx {
-constexpr size_t max_file = 128U << 20;
+// Edge-WebView 10248's msedge.dll is 355 MB.
+constexpr size_t max_file = 512U << 20;
 // Accept a CRC-prefixed PSFX f/ or n/ file. A baseless n/ entry must not
 // declare a source hash. All outputs must pass the target SHA-256.
 std::vector<uint8_t> apply_delta(std::span<const uint8_t> source, std::span<const uint8_t> delta,
