@@ -59,6 +59,8 @@ int wt_csi_file_attributes(const char *path, uint32_t *flags, int set);
 int wt_file_descriptor(const char *path, void *buf, size_t limit);
 int wt_check_recovery_stream(const char *path, size_t size);
 int wt_same_ntfs_inode(const char *a, const char *b);
+int wt_link_identical_files(const char *const *paths, size_t count, uint64_t *relinked, uint64_t *freed_bytes,
+                            size_t *failed_at);
 int wt_unlink_projection(const char *store, const char *dir, const char *name, int copy);
 // Replace a single-link store file whose stream is exactly `packed` (CBS's
 // compressed form of a staged component's file) with its expanded bytes and,

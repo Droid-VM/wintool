@@ -85,6 +85,9 @@ class ServicingDisk {
     void remove_appx_directory(const std::string &name);
     // Program Files\WindowsApps\<package>\microsoft.system.package.metadata\Custom.data.
     void remove_appx_custom_data(const std::string &package);
+    // Hardlink every later file of `paths` (in that order) whose bytes equal an
+    // earlier one's to that earlier file; returns {names relinked, bytes freed}.
+    std::pair<uint64_t, uint64_t> link_identical_files(const std::vector<std::string> &paths);
     bool has_directory(const std::string &dir) const;
     // Regular file names in a \Windows directory (read-only).
     std::vector<std::string> list_files(const std::string &dir) const;

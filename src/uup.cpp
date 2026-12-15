@@ -3591,6 +3591,103 @@ J image_set_appx_data_file(const std::vector<S> &a) {
     out["changed"] = !old || replaced;
     return out;
 }
+// DISM /Optimize-ProvisionedAppxPackages for an offline image, as checked on
+// x64 26200.8037 (.38 rb\opt): DISM hashes the payload files that each staged
+// package's AppxBlockMap.xml lists (not the footprint files, nor
+// microsoft.system.package.metadata) for every package under
+// AppxAllUserStore\Staged except bundles, then hardlinks identical files to
+// the first one. "First" follows the package names and, inside a package, a
+// depth-first walk in name order (NTFS order, case-insensitive): not the block
+// map's order, nor the older file. Frameworks (not staged) are not touched,
+// and the registry is left unchanged.
+J image_optimize_appx(const std::vector<S> &a) {
+    require(a.size() == 2, "usage: wintool image optimize-appx DISK");
+    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    auto raw = open_writable_disk(disk.n);
+    const auto layout = read_layout(*raw);
+    ServicingDisk image(layout);
+    HiveEdit software(image.hive("SOFTWARE"));
+    const S staged = "Microsoft\\Windows\\CurrentVersion\\Appx\\AppxAllUserStore\\Staged";
+    auto upper = [](S s) {
+        for (auto &c : s)
+            if (c >= 'a' && c <= 'z')
+                c = char(c - 'a' + 'A');
+        return s;
+    };
+    // Only provisioned apps: their frameworks (VCLibs, UI.Xaml, NET.Native,
+    // WindowsAppRuntime) are staged too but DISM does not hash them.
+    std::set<S> provisioned;
+    const S applications = "Microsoft\\Windows\\CurrentVersion\\Appx\\AppxAllUserStore\\Applications";
+    if (software.has_key(applications))
+        for (const auto &full : software.children(applications)) {
+            const auto first = full.find('_'), last = full.rfind('_');
+            if (first != S::npos && last != first)
+                provisioned.insert(lowercase(full.substr(0, first) + full.substr(last)));
+        }
+    std::vector<S> packages;
+    if (software.has_key(staged))
+        for (const auto &f : software.children(staged))
+            for (const auto &p : provisioned.count(lowercase(f)) ? software.children(staged + "\\" + f)
+                                                                 : std::vector<S>{}) {
+                const auto underscores = std::count(p.begin(), p.end(), '_');
+                require(underscores == 4 && p.find_first_of("\\/") == S::npos, "invalid staged package name: " + p);
+                if (p.find("_~_") == S::npos) // a bundle's own folder holds no payload
+                    packages.push_back(p);
+            }
+    std::sort(packages.begin(), packages.end(), [&](const S &x, const S &y) { return upper(x) < upper(y); });
+    std::vector<S> paths;
+    size_t total = 0;
+    for (const auto &p : packages) {
+        const S root = "/Program Files/WindowsApps/" + p;
+        const auto map = image.read(root + "/AppxBlockMap.xml", 256U << 20);
+        std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)> doc(
+            xmlReadMemory(reinterpret_cast<const char *>(map.data()), int(map.size()), nullptr, nullptr,
+                          XML_PARSE_NONET | XML_PARSE_NOBLANKS | XML_PARSE_HUGE),
+            xmlFreeDoc);
+        require(doc != nullptr, "unreadable block map of " + p);
+        std::vector<std::vector<S>> files;
+        for (auto n = xmlFirstElementChild(xmlDocGetRootElement(doc.get())); n; n = xmlNextElementSibling(n)) {
+            if (!xmlStrEqual(n->name, BAD_CAST "File"))
+                continue;
+            auto v = xmlGetProp(n, BAD_CAST "Name");
+            require(v != nullptr, "block map file without a name in " + p);
+            S name = reinterpret_cast<const char *>(v);
+            xmlFree(v);
+            std::vector<S> parts;
+            for (size_t at = 0;;) {
+                auto j = name.find('\\', at);
+                parts.push_back(name.substr(at, j == S::npos ? S::npos : j - at));
+                if (j == S::npos)
+                    break;
+                at = j + 1;
+            }
+            for (const auto &c : parts)
+                require(!c.empty() && c != "." && c != ".." && c.find('/') == S::npos,
+                        "invalid block map path in " + p + ": " + name);
+            files.push_back(std::move(parts));
+        }
+        std::sort(files.begin(), files.end(), [&](const auto &x, const auto &y) {
+            return std::lexicographical_compare(x.begin(), x.end(), y.begin(), y.end(),
+                                                [&](const S &l, const S &r) { return upper(l) < upper(r); });
+        });
+        total += files.size();
+        for (const auto &parts : files) {
+            S path = root;
+            for (const auto &c : parts)
+                path += "/" + c;
+            paths.push_back(std::move(path));
+        }
+    }
+    const auto [relinked, freed] = image.link_identical_files(paths);
+    raw->sync();
+    J out;
+    out["packages"] = Json::UInt64(packages.size());
+    out["files"] = Json::UInt64(total);
+    out["relinked"] = Json::UInt64(relinked);
+    out["freed_bytes"] = Json::UInt64(freed);
+    return out;
+}
 // DISM /Remove-ProvisionedAppxPackage for an offline image. As DISM does
 // (checked on an x64 26200.8037 image): AppxAllUserStore\Applications\<full
 // name> and Staged\<family> go, Deprovisioned\<family> is added so that a
@@ -8672,6 +8769,7 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"appx", image_appx},
         {"remove-appx", image_remove_appx},
         {"set-appx-data-file", image_set_appx_data_file},
+        {"optimize-appx", image_optimize_appx},
         {"target-editions", image_target_editions},
         {"reserved-storage", image_reserved_storage},
         {"set-reserved-storage", image_set_reserved_storage},

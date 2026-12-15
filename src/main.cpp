@@ -1340,6 +1340,19 @@ void ServicingDisk::remove_appx_custom_data(const std::string &package) {
     if (wt_remove_appx_custom_data(package.c_str()))
         throw std::system_error(errno, std::generic_category(), "remove the custom data of " + package);
 }
+std::pair<uint64_t, uint64_t> ServicingDisk::link_identical_files(const std::vector<std::string> &paths) {
+    TargetScope scope(impl->layout, false);
+    std::vector<const char *> p;
+    p.reserve(paths.size());
+    for (const auto &s : paths)
+        p.push_back(s.c_str());
+    uint64_t relinked = 0, freed = 0;
+    size_t failed = paths.size();
+    if (wt_link_identical_files(p.data(), p.size(), &relinked, &freed, &failed))
+        throw std::system_error(errno, std::generic_category(),
+                                "hardlink identical files" + (failed < paths.size() ? ": " + paths[failed] : std::string()));
+    return {relinked, freed};
+}
 void ServicingDisk::remove_default_associations() {
     {
         TargetScope scope(impl->layout, false);
@@ -2892,6 +2905,7 @@ static int usage(bool requested = false) {
            "  image remove-appx DISK PACKAGE...     /Remove-ProvisionedAppxPackage\n"
            "  image set-appx-data-file DISK PACKAGE FILE\n"
            "                                       /Set-ProvisionedAppxDataFile (the family's main package)\n"
+           "  image optimize-appx DISK              /Optimize-ProvisionedAppxPackages (hardlink identical files)\n"
            "  image nonremovable-apps DISK          /Get-NonRemovableAppPolicy\n"
            "  image set-nonremovable-app DISK FAMILY 0|1\n"
            "                                       /Set-NonRemovableAppPolicy\n"

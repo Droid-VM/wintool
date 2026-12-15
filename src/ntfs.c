@@ -1557,6 +1557,206 @@ done:
         errno = saved ? saved : EIO;
     return rc;
 }
+// DISM /Optimize-ProvisionedAppxPackages: among the given files (in DISM's
+// order) every later name whose bytes equal an earlier file's becomes another
+// hardlink of that earlier file; the first file of each content wins.
+struct same_file {
+    u64 mft;
+    s64 size;
+    size_t order;
+};
+struct same_cache {
+    u64 mft, hash;
+    void *data;
+    int rep;
+};
+static int same_file_order(const void *x, const void *y) {
+    const struct same_file *a = x, *b = y;
+    if (a->size != b->size)
+        return a->size < b->size ? -1 : 1;
+    return a->order < b->order ? -1 : a->order > b->order;
+}
+static int read_whole_inode(ntfs_volume *v, u64 mft, s64 size, void **out) {
+    ntfs_inode *ni = ntfs_inode_open(v, mft);
+    ntfs_attr *a = ni ? ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0) : NULL;
+    void *b = a && a->data_size == size ? malloc(size ? (size_t)size : 1) : NULL;
+    int rc = b && ntfs_attr_pread(a, 0, size, b) == size ? 0 : -1;
+    int saved = rc ? (errno ? errno : EIO) : 0;
+    if (a)
+        ntfs_attr_close(a);
+    if (ni && ntfs_inode_close(ni) && !rc) {
+        rc = -1;
+        saved = errno;
+    }
+    if (rc) {
+        free(b);
+        errno = saved;
+        return -1;
+    }
+    *out = b;
+    return 0;
+}
+// Replace the name `leaf` of the file in `path` (its parent directory) by a
+// hardlink of inode `keep`, keeping the name exactly as it is spelled on disk.
+static int relink_name(ntfs_volume *v, const char *path, u64 keep, int *freed) {
+    const char *slash = strrchr(path, '/');
+    if (!slash || slash == path || !slash[1]) {
+        errno = EINVAL;
+        return -1;
+    }
+    char *dir = strndup(path, (size_t)(slash - path));
+    ntfschar *want = NULL, name[256];
+    int want_len = dir ? ntfs_mbstoucs(slash + 1, &want) : -1, len = 0, rc = -1;
+    // Open the file before its directory: resolving the path opens the
+    // directory as a second ntfs_inode, and closing that one after ours would
+    // leave its stale index in the inode cache for the ntfs_link below.
+    ntfs_inode *ni = dir && want_len > 0 ? ntfs_pathname_to_inode(v, NULL, path) : NULL;
+    ntfs_inode *d = ni ? ntfs_pathname_to_inode(v, NULL, dir) : NULL;
+    if (ni && d) {
+        ntfs_attr_search_ctx *ctx = ntfs_attr_get_search_ctx(ni, NULL);
+        while (ctx && !ntfs_attr_lookup(AT_FILE_NAME, NULL, 0, CASE_SENSITIVE, 0, NULL, 0, ctx)) {
+            const FILE_NAME_ATTR *fn =
+                (const FILE_NAME_ATTR *)((const u8 *)ctx->attr + le16_to_cpu(ctx->attr->value_offset));
+            if (fn->file_name_type == FILE_NAME_DOS || MREF_LE(fn->parent_directory) != d->mft_no)
+                continue;
+            memcpy(name, (const u8 *)fn + offsetof(FILE_NAME_ATTR, file_name),
+                   (size_t)fn->file_name_length * sizeof(ntfschar));
+            if (ntfs_names_are_equal(name, fn->file_name_length, want, (u32)want_len, IGNORE_CASE, v->upcase,
+                                     v->upcase_len)) {
+                len = fn->file_name_length;
+                break;
+            }
+        }
+        if (ctx)
+            ntfs_attr_put_search_ctx(ctx);
+    }
+    if (!ni || !len || ni->mft_no == keep || (ni->mrec->flags & MFT_RECORD_IS_DIRECTORY) ||
+        (ni->flags & FILE_ATTR_REPARSE_POINT)) {
+        int saved = ni ? EINVAL : (errno ? errno : ENOENT);
+        if (ni)
+            ntfs_inode_close(ni);
+        if (d)
+            ntfs_inode_close(d);
+        free(dir);
+        free(want);
+        errno = saved;
+        return -1;
+    }
+    u64 dir_mft = d->mft_no;
+    *freed = long_name_links(ni) == 1;
+    if (!ntfs_delete(v, NULL, ni, d, name, (u8)len)) { // closes both inodes
+        ntfs_inode *nd = ntfs_inode_open(v, dir_mft), *k = nd ? ntfs_inode_open(v, keep) : NULL;
+        rc = k ? ntfs_link(k, nd, name, (u8)len) : -1;
+        int saved = rc ? errno : 0;
+        // Flush the directory index before closing the file updates the
+        // FILE_NAME copies in all of its parents (as wt_project_file does).
+        if (nd && ntfs_inode_close(nd) && !rc) {
+            rc = -1;
+            saved = errno;
+        }
+        if (k && ntfs_inode_close(k) && !rc) {
+            rc = -1;
+            saved = errno;
+        }
+        if (rc)
+            errno = saved ? saved : EIO;
+    }
+    free(dir);
+    free(want);
+    return rc;
+}
+int wt_link_identical_files(const char *const *paths, size_t count, uint64_t *relinked, uint64_t *freed_bytes,
+                            size_t *failed_at) {
+    if (wt_readonly() || (count && !paths) || !relinked || !freed_bytes || !failed_at) {
+        errno = EINVAL;
+        return -1;
+    }
+    *relinked = *freed_bytes = 0;
+    *failed_at = count;
+    ntfs_volume *v = wt_mount_windows();
+    if (!v)
+        return -1;
+    struct same_file *f = calloc(count ? count : 1, sizeof *f);
+    struct same_cache *c = calloc(count ? count : 1, sizeof *c);
+    int rc = f && c ? 0 : -1, saved = rc ? ENOMEM : 0;
+    for (size_t i = 0; !rc && i < count; ++i) {
+        ntfs_inode *ni = ntfs_pathname_to_inode(v, NULL, paths[i]);
+        ntfs_attr *a = ni && !(ni->mrec->flags & MFT_RECORD_IS_DIRECTORY) && !(ni->flags & FILE_ATTR_REPARSE_POINT)
+                           ? ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0)
+                           : NULL;
+        if (a && a->data_size >= 0)
+            f[i] = (struct same_file){ni->mft_no, a->data_size, i};
+        else {
+            rc = -1;
+            saved = ni ? EINVAL : (errno ? errno : ENOENT);
+            *failed_at = i;
+        }
+        if (a)
+            ntfs_attr_close(a);
+        if (ni)
+            ntfs_inode_close(ni);
+    }
+    if (!rc)
+        qsort(f, count, sizeof *f, same_file_order);
+    for (size_t at = 0; !rc && at < count;) {
+        size_t end = at + 1;
+        while (end < count && f[end].size == f[at].size)
+            ++end;
+        size_t cached = 0;
+        // DISM leaves empty files alone (17 single-link ones after its run).
+        for (size_t i = at; !rc && end - at > 1 && f[at].size > 0 && i < end; ++i) {
+            struct same_cache *e = NULL;
+            for (size_t k = 0; k < cached && !e; ++k)
+                if (c[k].mft == f[i].mft)
+                    e = &c[k];
+            if (!e) {
+                e = &c[cached];
+                *e = (struct same_cache){f[i].mft, 0xcbf29ce484222325ULL, NULL, 0};
+                if (read_whole_inode(v, f[i].mft, f[i].size, &e->data)) {
+                    rc = -1;
+                    saved = errno;
+                    *failed_at = f[i].order;
+                    break;
+                }
+                ++cached;
+                for (s64 b = 0; b < f[i].size; ++b)
+                    e->hash = (e->hash ^ ((const u8 *)e->data)[b]) * 0x100000001b3ULL;
+            }
+            if (e->rep)
+                continue;
+            struct same_cache *keep = NULL;
+            for (size_t k = 0; k < cached && !keep; ++k)
+                if (c[k].rep && c[k].hash == e->hash && !memcmp(c[k].data, e->data, (size_t)f[i].size))
+                    keep = &c[k];
+            if (!keep) {
+                e->rep = 1;
+                continue;
+            }
+            int freed = 0;
+            if (relink_name(v, paths[f[i].order], keep->mft, &freed)) {
+                rc = -1;
+                saved = errno;
+                *failed_at = f[i].order;
+                break;
+            }
+            ++*relinked;
+            if (freed)
+                *freed_bytes += (uint64_t)f[i].size;
+        }
+        for (size_t k = 0; k < cached; ++k)
+            free(c[k].data);
+        at = end;
+    }
+    free(f);
+    free(c);
+    if (ntfs_umount(v, FALSE) && !rc) {
+        rc = -1;
+        saved = errno;
+    }
+    if (rc)
+        errno = saved ? saved : EIO;
+    return rc;
+}
 int wt_same_ntfs_inode(const char *a, const char *b) {
     ntfs_volume *v = wt_mount_windows();
     int rc = -1;
