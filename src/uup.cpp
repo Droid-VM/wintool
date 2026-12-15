@@ -6488,6 +6488,11 @@ J image_remove_capability(const std::vector<S> &a) {
             out["families"][k].append(v);
     if (a.size() == 4)
         return out;
+    // DISM queues NGen uninstall and reinstall work (.NETFramework\NGenQueue)
+    // when .NET assemblies go (PowerShell ISE); that is not modelled.
+    for (const auto &c : p.components)
+        require(!lowercase(c).starts_with("msil_"),
+                "the capability has .NET assemblies (" + c + "); DISM's NGen queue update is not modelled");
     const S cbs = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing";
     // 1. The installed packages' live components are uninstalled as Disable-
     //    Feature uninstalls a feature's content (tried on a read-only view first).
@@ -6660,6 +6665,43 @@ J image_remove_capability(const std::vector<S> &a) {
         h.set(sxs, "MaintenanceFlags", reg_dword(0));
         return true;
     });
+    return out;
+}
+// DISM /Remove-Package of a capability's package removes the capability: for
+// Microsoft-Windows-PowerShell-ISE-FOD-Package~...~amd64~~10.0.26100.8036 DISM
+// purged all 13 ISE packages (wow64 and zh-CN too) and set the Removed FOD
+// Marker, as /Remove-Capability does (x64 Pro 26200.8037). Other packages
+// (and language variants named directly) have no reference and are refused.
+J image_remove_package(const std::vector<S> &a) {
+    require((a.size() == 3 || (a.size() == 4 && a[3] == "--plan")) && !a[2].empty() && a[2].size() <= 256,
+            "usage: wintool image remove-package DISK PACKAGE [--plan]");
+    S capability;
+    {
+        Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+        require(disk.n >= 0, "cannot open " + a[1]);
+        ServicingDisk image(disk.n);
+        HiveEdit software(image.hive("SOFTWARE"));
+        const S cbs = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\";
+        bool known = false;
+        for (const auto &p : software.children(cbs + "Packages"))
+            known = known || lowercase(p) == lowercase(a[2]);
+        require(known, "package not found: " + a[2]);
+        if (software.has_key(cbs + "CapabilityIndex"))
+            for (const auto &c : software.children(cbs + "CapabilityIndex"))
+                for (const auto &v : software.values(cbs + "CapabilityIndex\\" + c))
+                    if (lowercase(v) == lowercase(a[2]))
+                        if (auto id = software.read(cbs + "CapabilityIndex\\" + c, v); id && id->type == 1)
+                            capability = reg_text(*id);
+    }
+    require(!capability.empty(), "only a capability's package can be removed (no reference for " + a[2] + ")");
+    // Name~~~Language~Version: a language variant's removal has no reference.
+    require(capability.find("~~~~") != S::npos,
+            a[2] + " provides the language variant " + capability + " (no reference)");
+    std::vector<S> args{"remove-capability", a[1], capability};
+    if (a.size() == 4)
+        args.push_back("--plan");
+    J out = image_remove_capability(args);
+    out["package"] = a[2];
     return out;
 }
 // DISM /Add-Capability /CapabilityName:NAME /Source:SOURCE /LimitAccess. SOURCE
@@ -8132,6 +8174,7 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"capabilities", image_capabilities},
         {"add-capability", image_add_capability},
         {"remove-capability", image_remove_capability},
+        {"remove-package", image_remove_package},
         {"enable-feature", image_enable_feature},
         {"disable-feature", image_disable_feature},
         {"set-registry", image_set_registry},
