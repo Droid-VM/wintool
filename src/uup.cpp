@@ -5420,6 +5420,65 @@ J image_scan_health(const std::vector<S> &a) {
         out["corrupt_timestamp"] = hexstamp;
     return out;
 }
+// DISM /Cleanup-Image /SPSuperseded [/HideSP] on an offline image. Windows 10
+// and later have no service pack backup: DISM 10.0.28000 on 26200.8037 (.38
+// rb\sp) prints "Service Pack Cleanup cannot proceed: No Service Pack backup
+// files were found.", succeeds, and only restamps ServicingStackVersions.
+J image_sp_superseded(const std::vector<S> &a) {
+    require(a.size() == 2 || (a.size() == 3 && a[2] == "--hide-sp"),
+            "usage: wintool image sp-superseded DISK [--hide-sp]");
+    J out;
+    out["message"] = "Service Pack Cleanup cannot proceed: No Service Pack backup files were found.";
+    out["hide_sp"] = a.size() == 3;
+    const uint64_t now = filetime_now();
+    out["changed_components"] = edit_offline_hive(a[1], "COMPONENTS", [&](HiveEdit &components) {
+        stamp_servicing_stack(components, now);
+        return true;
+    });
+    return out;
+}
+// DISM /Cleanup-Image /RevertPendingActions on an offline image schedules the
+// revert for the next boot. DISM 10.0.28000 on 26200.8037 (.38 rb\sp, SOFTWARE
+// diff): CBS ExecuteState 3 -> 0x14, SessionsPending Exclusive dword 4, every
+// existing SessionsPending\<session> gets RebootCounter dword 1, SideBySide\
+// Configuration DontRunPoqexecInSmss is deleted, and ServicingStackVersions is
+// restamped; nothing else. A second run with ExecuteState already 0x14 fails
+// with 0x800f082f and changes nothing.
+J image_revert_pending(const std::vector<S> &a) {
+    require(a.size() == 2, "usage: wintool image revert-pending DISK");
+    const S cbs = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing";
+    const S pending = cbs + "\\SessionsPending";
+    J out;
+    out["sessions"] = J(Json::arrayValue);
+    {
+        Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+        require(disk.n >= 0, "cannot open " + a[1]);
+        ServicingDisk image(disk.n);
+        HiveEdit software(image.hive("SOFTWARE"));
+        const auto state = software.read(cbs, "ExecuteState");
+        require(!(state && state->type == 4 && state->bytes == reg_dword(0x14).bytes),
+                "error 0x800f082f: a revert of pending actions is already scheduled");
+    }
+    out["changed_software"] = edit_offline_hive(a[1], "SOFTWARE", [&](HiveEdit &software) {
+        software.set(cbs, "ExecuteState", reg_dword(0x14));
+        software.ensure(pending);
+        software.set(pending, "Exclusive", reg_dword(4));
+        for (const auto &id : software.children(pending)) {
+            software.set(pending + "\\" + id, "RebootCounter", reg_dword(1));
+            out["sessions"].append(id);
+        }
+        software.retire_value("Microsoft\\Windows\\CurrentVersion\\SideBySide\\Configuration",
+                              "DontRunPoqexecInSmss", true);
+        return true;
+    });
+    const uint64_t now = filetime_now();
+    out["changed_components"] = edit_offline_hive(a[1], "COMPONENTS", [&](HiveEdit &components) {
+        stamp_servicing_stack(components, now);
+        return true;
+    });
+    out["message"] = "The operation completed. Revert of pending actions will be attempted after the reboot.";
+    return out;
+}
 J image_analyze_components(const std::vector<S> &a) {
     require(a.size() == 2, "usage: wintool image analyze-components DISK");
     Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
@@ -9022,6 +9081,8 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"analyze-components", image_analyze_components},
         {"check-health", image_check_health},
         {"scan-health", image_scan_health},
+        {"sp-superseded", image_sp_superseded},
+        {"revert-pending", image_revert_pending},
         {"set-input-locale", image_set_input_locale},
         {"drivers", image_drivers},
         {"driver-info", image_driver_info},

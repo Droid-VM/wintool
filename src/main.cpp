@@ -2957,6 +2957,8 @@ static int usage(bool requested = false) {
            "  image analyze-components DISK         /AnalyzeComponentStore\n"
            "  image check-health DISK               /Cleanup-Image /CheckHealth (ScanHealth's marker)\n"
            "  image scan-health DISK [--no-write]   /Cleanup-Image /ScanHealth (WinSxS payload hashes)\n"
+           "  image sp-superseded DISK [--hide-sp]  /Cleanup-Image /SPSuperseded (no SP backup exists)\n"
+           "  image revert-pending DISK             /Cleanup-Image /RevertPendingActions (at next boot)\n"
            "  image add-driver DISK INF|DIR [--recurse]\n"
            "                                        /Add-Driver /ForceUnsigned\n"
            "  image remove-driver DISK oemN.inf...  /Remove-Driver\n"
