@@ -6543,8 +6543,19 @@ void RegistryTransaction::stage_content(const CbsComponent &c, const std::map<S,
         auto old = edit.read(key, name);
         // Never overwrite a conflicting immutable version, or remove its
         // existing catalog/deployment owners.
-        if (old && *old != v)
-            throw std::runtime_error("conflicting immutable CSI component record (" + name + ")");
+        if (old && *old != v) {
+            auto hex = [](const HiveValue &x) {
+                S s = std::to_string(x.type) + ":";
+                for (size_t i = 0; i < x.bytes.size() && i < 16; ++i) {
+                    char b[3];
+                    snprintf(b, sizeof b, "%02x", x.bytes[i]);
+                    s += b;
+                }
+                return s;
+            };
+            throw std::runtime_error("conflicting immutable CSI component record (" + name + " " + hex(*old) +
+                                     " -> " + hex(v) + ")");
+        }
         edit.set(key, name, v);
     };
     bool fresh = !edit.read(key, "identity");
@@ -6595,6 +6606,10 @@ void RegistryTransaction::stage_content(const CbsComponent &c, const std::map<S,
                    impl->kept_files.contains(c.identity + "/" + relative)) {
             // Registered again by another package (a language pack's en-US
             // vfpext.resources 0x21, ese.resources 0x41): DISM keeps the record.
+        } else if (!impl->expand_store && !fresh && prior && prior->type == 4 && (number(prior) & 1)) {
+            // A record of the same manifest already holds the file: DISM only
+            // adds the new deployment's c! owner (wordbreaker-chinesesimplified
+            // 5074 under KB5143899's languagefeatures 10248: f!noise.chs stays 1).
         } else
             exact(ref, reg_dword(flags));
         ++impl->file_refs;
