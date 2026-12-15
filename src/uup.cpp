@@ -4444,6 +4444,74 @@ J image_set_layered_driver(const std::vector<S> &a) {
     out["changed"] = changed;
     return out;
 }
+// DISM /Get- and /Set-NonRemovableAppPolicy: package family names as dword 0
+// values of SOFTWARE\Policies\Microsoft\Windows\Appx\
+// EnterpriseUninstallBlockList (DISM 10.0.28000 on 26200.8037; /NonRemovable:0
+// deletes the value and keeps the key; a family the image does not have is
+// accepted).
+namespace {
+const S kUninstallBlockList = "Policies\\Microsoft\\Windows\\Appx\\EnterpriseUninstallBlockList";
+}
+J image_nonremovable_apps(const std::vector<S> &a) {
+    require(a.size() == 2, "usage: wintool image nonremovable-apps DISK");
+    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + a[1]);
+    ServicingDisk image(disk.n);
+    HiveEdit software(image.hive("SOFTWARE"));
+    J out;
+    out["package_families"] = J(Json::arrayValue);
+    if (software.has_key(kUninstallBlockList))
+        for (const auto &name : software.values(kUninstallBlockList))
+            out["package_families"].append(name);
+    return out;
+}
+J image_set_nonremovable_app(const std::vector<S> &a) {
+    require(a.size() == 4 && (a[3] == "0" || a[3] == "1"),
+            "usage: wintool image set-nonremovable-app DISK PACKAGE_FAMILY 0|1");
+    const S &family = a[2];
+    // Name_PublisherId: letters, digits, '.', '-' and one '_' before the id.
+    const auto us = family.rfind('_');
+    require(!family.empty() && family.size() <= 255 && us != S::npos && us > 0 && us + 1 < family.size() &&
+                family.find('_') == us &&
+                family.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-_") ==
+                    S::npos,
+            "invalid package family name: " + family);
+    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    auto raw = open_writable_disk(disk.n);
+    const auto layout = read_layout(*raw);
+    ServicingDisk image(layout);
+    const auto before = image.hive("SOFTWARE");
+    HiveEdit software(before);
+    S present;
+    if (software.has_key(kUninstallBlockList))
+        for (const auto &name : software.values(kUninstallBlockList))
+            if (lowercase(name) == lowercase(family))
+                present = name;
+    bool changed = false;
+    if (a[3] == "1" && (present.empty() || !(*software.read(kUninstallBlockList, present) == reg_dword(0)))) {
+        const bool created = !software.has_key(kUninstallBlockList);
+        software.set(kUninstallBlockList, present.empty() ? family : present, reg_dword(0));
+        // DISM's new key holds only the ACEs Appx's protected DACL passes on,
+        // owned by BA (its group is the host's None group; SY here).
+        if (created)
+            software.set_security(kUninstallBlockList,
+                                  inherited_security_descriptor(
+                                      software.security(kUninstallBlockList.substr(0, kUninstallBlockList.rfind('\\'))),
+                                      true));
+        changed = true;
+    } else if (a[3] == "0" && !present.empty())
+        changed = software.retire_value(kUninstallBlockList, present, true);
+    if (changed) {
+        image.replace_hive("SOFTWARE", before, software.finish());
+        raw->sync();
+    }
+    J out;
+    out["package_family"] = present.empty() ? family : present;
+    out["nonremovable"] = a[3] == "1";
+    out["changed"] = changed;
+    return out;
+}
 // DISM /Set-AllIntl: /Set-InputLocale (the locale's keyboards),
 // /Set-SysLocale, /Set-UserLocale and /Set-UILang with one language, in the
 // order DISM reports them.
@@ -8547,6 +8615,8 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"set-sys-ui-lang", image_set_sys_ui_lang},
         {"set-layered-driver", image_set_layered_driver},
         {"set-all-intl", image_set_all_intl},
+        {"nonremovable-apps", image_nonremovable_apps},
+        {"set-nonremovable-app", image_set_nonremovable_app},
         {"add-capability", image_add_capability},
         {"remove-capability", image_remove_capability},
         {"remove-package", image_remove_package},
