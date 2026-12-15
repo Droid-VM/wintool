@@ -3482,10 +3482,26 @@ bool RegistryTransaction::unchanged_declarations(const CbsComponent &c, std::spa
     }
     if (before.empty())
         return no("no installed predecessor");
-    if (before == c.assembly.version)
-        return no("same version installed");
     auto old = c.assembly;
     old.version = before;
+    if (before == c.assembly.version) {
+        // The same component is the installed winner already (appid-event 7309,
+        // carried again by KB5143899's wintrust package): its registered
+        // manifest must declare exactly the same, and its actions stay.
+        const auto &inv = impl->state("COMPONENTS").edit;
+        verify_registered_components(inv, [&](const S &p) { return impl->disk.read(p, 256U << 20); },
+                                     {old.store_name()}, dictionary);
+        auto xml = impl->disk.read("/Windows/WinSxS/Manifests/" + old.store_name() + ".manifest", 32U << 20);
+        if (xml.size() >= 4 && !memcmp(xml.data(), "DCM\1", 4))
+            xml = decode_manifest(dictionary, xml);
+        auto incoming = c.stored_manifest;
+        if (incoming.size() >= 4 && !memcmp(incoming.data(), "DCM\1", 4))
+            incoming = decode_manifest(dictionary, incoming);
+        if (declarations_hash(xml, old) != declarations_hash(incoming, c.assembly))
+            return no("same version installed with other declarations");
+        impl->retained_actions.insert(c.identity);
+        return true;
+    }
     const auto wanted = parse_version(c.assembly.version, 4), previous = parse_version(old.version, 4);
     if (!std::equal(previous.begin(), previous.begin() + 3, wanted.begin()) || previous > wanted)
         return no("predecessor " + old.version + " is from another build");

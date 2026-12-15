@@ -306,12 +306,16 @@ X64Insn x64_decode(const uint8_t *code, size_t n) {
             (op >= 0xc8 && op <= 0xcf))
             modrm = vex; // VEX encodings of these take ModRM (vzeroupper 77 does not)
         else if (op >= 0x80 && op <= 0x8f)
-            imm = 4;
+            vex ? (void)(modrm = true) : (void)(imm = 4); // VEX has no Jcc rel32
         else if ((op >= 0x70 && op <= 0x73) || op == 0xa4 || op == 0xac || op == 0xba || op == 0xc2 ||
                  (op >= 0xc4 && op <= 0xc6))
             modrm = true, imm = 1;
         else if (op == 0x0a || op == 0x0c || op == 0x0f || op == 0x04 || op == 0x36 || op == 0x39 || op == 0x3b ||
-                 op == 0x3c || op == 0x3d || op == 0x3e || op == 0x3f || op == 0xff)
+                 op == 0x3c || op == 0x3d || op == 0x3e || op == 0x3f || op == 0xff ||
+                 (op == 0x1f && !vex))
+            // 0F 1F (multi-byte NOP) is not in ApplyDeltaB's table: provprovider.dll
+            // 10248 has 0f 1f 40 00 48 8b 01 48 ff c0 48 89 69 08 48 d1 e8, and the
+            // byte-by-byte resync lands on the E8 of shr rax,1 and maps it as a CALL.
             return {};
         else
             modrm = true;
@@ -624,8 +628,8 @@ struct PE {
                     uint32_t next = lo + uint32_t(p - at + insn.length);
                     int32_t old = std::bit_cast<int32_t>(uint32_t(get(p + insn.length - 4, 4)));
                     uint32_t target = next + uint32_t(old);
-                    if (target < image_size)
-                        put(p + insn.length - 4, 4, uint32_t(m.map(target) - m.map(next)));
+                    // Wherever it points, past the image too (provprovider.dll 10248).
+                    put(p + insn.length - 4, 4, uint32_t(m.map(target) - m.map(next)));
                 }
                 // A RIP-relative operand follows the map wherever it points, past the
                 // image too: unionfsapi.dll 26100.10068 has a switch table at the end
