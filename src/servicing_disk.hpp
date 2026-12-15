@@ -1,6 +1,7 @@
 #pragma once
 #include "wmi_repository.hpp"
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <map>
 #include <span>
@@ -88,9 +89,14 @@ class ServicingDisk {
     // Hardlink every later file of `paths` (in that order) whose bytes equal an
     // earlier one's to that earlier file; returns {names relinked, bytes freed}.
     std::pair<uint64_t, uint64_t> link_identical_files(const std::vector<std::string> &paths);
+    // Read \Windows files in one pass (read-only): visit(index, bytes, errno)
+    // for each path in order; errno is ENOENT for a missing file.
+    void read_files(const std::vector<std::string> &paths, size_t limit,
+                    const std::function<void(size_t, std::span<const uint8_t>, int)> &visit) const;
     bool has_directory(const std::string &dir) const;
-    // Regular file names in a \Windows directory (read-only).
-    std::vector<std::string> list_files(const std::string &dir) const;
+    // Regular file names (or with `directories`, subdirectory names) in a
+    // \Windows directory (read-only).
+    std::vector<std::string> list_files(const std::string &dir, bool directories = false) const;
     // Every regular file under a \Windows directory tree (read-only): path below
     // it, NTFS file id, link count without DOS aliases and unnamed data size.
     struct TreeFile {

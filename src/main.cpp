@@ -1250,7 +1250,7 @@ bool ServicingDisk::empty_system_mui_cache() const {
     return !wt_visit_boot_dir("/Windows/rescache",only_merged,&count) && count==1 &&
            !wt_visit_boot_dir("/Windows/rescache/_merged",reject,nullptr);
 }
-std::vector<std::string> ServicingDisk::list_files(const std::string &dir) const {
+std::vector<std::string> ServicingDisk::list_files(const std::string &dir, bool directories) const {
     if (!dir.starts_with("/Windows/") || dir.find_first_of(":\\") != dir.npos)
         throw std::runtime_error("invalid offline Windows directory");
     for (const auto &part : fs::path(dir))
@@ -1260,12 +1260,12 @@ std::vector<std::string> ServicingDisk::list_files(const std::string &dir) const
     std::vector<std::string> names;
     auto collect = [](const char *name, void *p) {
         auto &out = *static_cast<std::vector<std::string> *>(p);
-        if (out.size() >= 65536)
+        if (out.size() >= (1U << 20))
             return -1;
         out.emplace_back(name);
         return 0;
     };
-    if (wt_visit_entries(dir.c_str(), 0, collect, &names))
+    if (wt_visit_entries(dir.c_str(), directories ? 1 : 0, collect, &names))
         throw std::runtime_error("cannot list offline directory " + dir);
     return names;
 }
@@ -1352,6 +1352,36 @@ std::pair<uint64_t, uint64_t> ServicingDisk::link_identical_files(const std::vec
         throw std::system_error(errno, std::generic_category(),
                                 "hardlink identical files" + (failed < paths.size() ? ": " + paths[failed] : std::string()));
     return {relinked, freed};
+}
+void ServicingDisk::read_files(const std::vector<std::string> &paths, size_t limit,
+                               const std::function<void(size_t, std::span<const uint8_t>, int)> &visit) const {
+    for (const auto &path : paths)
+        if (!path.starts_with("/Windows/") || path.find_first_of(":\\") != path.npos)
+            throw std::runtime_error("invalid offline Windows path: " + path);
+    TargetScope scope(impl->layout, true);
+    std::vector<const char *> p;
+    p.reserve(paths.size());
+    for (const auto &s : paths)
+        p.push_back(s.c_str());
+    struct Ctx {
+        const std::function<void(size_t, std::span<const uint8_t>, int)> &visit;
+        std::exception_ptr error;
+    } ctx{visit, nullptr};
+    auto trampoline = [](size_t i, const void *data, size_t size, int err, void *c) -> int {
+        auto &x = *static_cast<Ctx *>(c);
+        try {
+            x.visit(i, {static_cast<const uint8_t *>(data), size}, err);
+            return 0;
+        } catch (...) {
+            x.error = std::current_exception();
+            return -1;
+        }
+    };
+    int rc = wt_read_files(p.data(), p.size(), limit, trampoline, &ctx);
+    if (ctx.error)
+        std::rethrow_exception(ctx.error);
+    if (rc)
+        throw std::system_error(errno, std::generic_category(), "read offline files");
 }
 void ServicingDisk::remove_default_associations() {
     {
@@ -2926,6 +2956,7 @@ static int usage(bool requested = false) {
            "                                        /StartComponentCleanup [/ResetBase] (unchanged store only)\n"
            "  image analyze-components DISK         /AnalyzeComponentStore\n"
            "  image check-health DISK               /Cleanup-Image /CheckHealth (ScanHealth's marker)\n"
+           "  image scan-health DISK [--no-write]   /Cleanup-Image /ScanHealth (WinSxS payload hashes)\n"
            "  image add-driver DISK INF|DIR [--recurse]\n"
            "                                        /Add-Driver /ForceUnsigned\n"
            "  image remove-driver DISK oemN.inf...  /Remove-Driver\n"

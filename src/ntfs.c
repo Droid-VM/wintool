@@ -1757,6 +1757,70 @@ int wt_link_identical_files(const char *const *paths, size_t count, uint64_t *re
         errno = saved ? saved : EIO;
     return rc;
 }
+// Read many files in one mount: visit(i, data, size, err) for each path in
+// order, err 0 with the unnamed data stream or an errno (ENOENT for a missing
+// name, EFBIG over `limit`). A nonzero return from visit stops the walk.
+int wt_read_files(const char *const *paths, size_t count, size_t limit,
+                  int (*visit)(size_t i, const void *data, size_t size, int err, void *ctx), void *ctx) {
+    if ((count && !paths) || !visit) {
+        errno = EINVAL;
+        return -1;
+    }
+    ntfs_volume *v = wt_mount_windows();
+    if (!v)
+        return -1;
+    int rc = 0, saved = 0;
+    void *buf = NULL;
+    size_t cap = 0;
+    for (size_t i = 0; !rc && i < count; ++i) {
+        errno = 0;
+        ntfs_inode *ni = ntfs_pathname_to_inode(v, NULL, paths[i]);
+        ntfs_attr *a = ni && !(ni->mrec->flags & MFT_RECORD_IS_DIRECTORY) && !(ni->flags & FILE_ATTR_REPARSE_POINT)
+                           ? ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0)
+                           : NULL;
+        int err = 0;
+        size_t size = 0;
+        if (!a)
+            err = ni ? EINVAL : (errno ? errno : ENOENT);
+        else if (a->data_size < 0 || (uint64_t)a->data_size > limit)
+            err = EFBIG;
+        else {
+            size = (size_t)a->data_size;
+            if (size > cap) {
+                void *p = realloc(buf, size);
+                if (!p)
+                    err = ENOMEM;
+                else {
+                    buf = p;
+                    cap = size;
+                }
+            }
+            if (!err && size && ntfs_attr_pread(a, 0, (s64)size, buf) != (s64)size)
+                err = errno ? errno : EIO;
+        }
+        if (a)
+            ntfs_attr_close(a);
+        if (ni)
+            ntfs_inode_close(ni);
+        if (err == ENOMEM) {
+            rc = -1;
+            saved = err;
+            break;
+        }
+        if (visit(i, err ? NULL : buf, err ? 0 : size, err, ctx)) {
+            rc = -1;
+            saved = errno ? errno : ECANCELED;
+        }
+    }
+    free(buf);
+    if (ntfs_umount(v, FALSE) && !rc) {
+        rc = -1;
+        saved = errno;
+    }
+    if (rc)
+        errno = saved ? saved : EIO;
+    return rc;
+}
 int wt_same_ntfs_inode(const char *a, const char *b) {
     ntfs_volume *v = wt_mount_windows();
     int rc = -1;

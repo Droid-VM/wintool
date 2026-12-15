@@ -3117,6 +3117,7 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
     return write_uup_disk(image.handle(), index, o.output, o.size_mib, o.sector_size, std::move(report));
 }
 } // namespace
+std::vector<uint8_t> installed_manifest_dictionary(ServicingDisk &disk);
 namespace {
 // DISM /Get-Packages for an offline image: the visible CBS packages of the
 // image's SOFTWARE hive with their state and install time (read-only).
@@ -4861,6 +4862,45 @@ template <class F> bool edit_offline_hive(const S &path, const S &name, F edit) 
     raw->sync();
     return true;
 }
+uint64_t filetime_now() {
+    using Ticks = std::chrono::duration<int64_t, std::ratio<1, 10000000>>;
+    return uint64_t(std::chrono::duration_cast<Ticks>(std::chrono::system_clock::now().time_since_epoch()).count()) +
+           116444736000000000ULL;
+}
+struct tm filetime_utc(uint64_t now) {
+    const time_t seconds = time_t((now - 116444736000000000ULL) / 10000000ULL);
+    struct tm tm {};
+    gmtime_r(&seconds, &tm);
+    return tm;
+}
+// DISM's UTC stamp. No field is zero-padded: DISM wrote
+// "2026/12/10:18:0:46.331" and "17:27:57.7".
+S dism_stamp(uint64_t now) {
+    const auto tm = filetime_utc(now);
+    char stamp[48];
+    std::snprintf(stamp, sizeof stamp, "%d/%d/%d:%d:%d:%d.%u", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+                  tm.tm_hour, tm.tm_min, tm.tm_sec, unsigned(now / 10000 % 1000));
+    return stamp;
+}
+// Every DISM session over an image restamps the active servicing stack's
+// COMPONENTS ServicingStackVersions entry as "<dism_stamp> <version>".
+S stamp_servicing_stack(HiveEdit &components, uint64_t now) {
+    const S stamp = dism_stamp(now);
+    auto active = components.read("ServicingStackVersions", "LastWCPVersionToAccessStore");
+    require(active && active->type == 1 && active->bytes.size() >= 2 && active->bytes.size() % 2 == 0,
+            "image has no valid WCP store version");
+    S version;
+    for (size_t i = 0; i + 1 < active->bytes.size() && (active->bytes[i] || active->bytes[i + 1]); i += 2) {
+        require(!active->bytes[i + 1] && active->bytes[i] >= 0x20 && active->bytes[i] < 0x7f,
+                "invalid WCP store version");
+        version += char(active->bytes[i]);
+    }
+    require(!version.empty() && version.size() < 128, "invalid WCP store version");
+    auto entry = components.read("ServicingStackVersions", version);
+    require(entry && entry->type == 1, "active servicing stack has no ServicingStackVersions entry");
+    components.set("ServicingStackVersions", version, reg_string(stamp + " " + version));
+    return version;
+}
 // DISM /Set-TimeZone on an offline image: the active control set's
 // TimeZoneInformation from the zone's REG_TZI_FORMAT (biases, then the
 // standard and daylight SYSTEMTIMEs, stored as TIME_FIELDS) and its MUI
@@ -5086,33 +5126,11 @@ J image_cleanup_components(const std::vector<S> &a) {
             out["superseded_staged"] = candidates;
         }
     }
-    using Ticks = std::chrono::duration<int64_t, std::ratio<1, 10000000>>;
-    const uint64_t now =
-        uint64_t(std::chrono::duration_cast<Ticks>(std::chrono::system_clock::now().time_since_epoch()).count()) +
-        116444736000000000ULL;
-    const time_t seconds = time_t((now - 116444736000000000ULL) / 10000000ULL);
-    struct tm tm {};
-    gmtime_r(&seconds, &tm);
-    char stamp[48];
-    // No field is zero-padded: DISM wrote "2026/12/10:18:0:46.331" and "17:27:57.7".
-    std::snprintf(stamp, sizeof stamp, "%d/%d/%d:%d:%d:%d.%u", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
-                  tm.tm_hour, tm.tm_min, tm.tm_sec, unsigned(now / 10000 % 1000));
+    const uint64_t now = filetime_now();
+    const auto tm = filetime_utc(now);
     out["changed_components"] = edit_offline_hive(a[1], "COMPONENTS", [&](HiveEdit &components) {
-        auto active = components.read("ServicingStackVersions", "LastWCPVersionToAccessStore");
-        require(active && active->type == 1 && active->bytes.size() >= 2 && active->bytes.size() % 2 == 0,
-                "image has no valid WCP store version");
-        S version;
-        for (size_t i = 0; i + 1 < active->bytes.size() && (active->bytes[i] || active->bytes[i + 1]); i += 2) {
-            require(!active->bytes[i + 1] && active->bytes[i] >= 0x20 && active->bytes[i] < 0x7f,
-                    "invalid WCP store version");
-            version += char(active->bytes[i]);
-        }
-        require(!version.empty() && version.size() < 128, "invalid WCP store version");
-        auto entry = components.read("ServicingStackVersions", version);
-        require(entry && entry->type == 1, "active servicing stack has no ServicingStackVersions entry");
+        out["servicing_stack"] = stamp_servicing_stack(components, now);
         components.retire_value("CCPInterface", "Progress", true);
-        components.set("ServicingStackVersions", version, reg_string(S(stamp) + " " + version));
-        out["servicing_stack"] = version;
         return true;
     });
     HiveValue filetime{11, {}};
@@ -5137,7 +5155,7 @@ J image_cleanup_components(const std::vector<S> &a) {
         }
         return true;
     });
-    out["last_cleanup"] = stamp;
+    out["last_cleanup"] = dism_stamp(now);
     return out;
 }
 // DISM /Cleanup-Image /AnalyzeComponentStore on an offline image (read-only).
@@ -5182,6 +5200,224 @@ J image_check_health(const std::vector<S> &a) {
         repairable ? "The component store is repairable." : "No component store corruption detected.";
     if (repairable)
         out["corrupt_timestamp"] = reg_text(*v);
+    return out;
+}
+// DISM /Cleanup-Image /ScanHealth for an offline image: CSI checks every
+// component of COMPONENTS DerivedData\Components against its manifest in
+// WinSxS\Manifests ("Hashes for file member [l:12]'bitsctrs.ini' do not
+// match."). Here: each manifest must be present and readable, and each <file>
+// with a SHA-256 hash must be in WinSxS\<component> (a staged component's
+// DCS-compressed copy is expanded) with those bytes. Checked on 26200.8037
+// (.38 rb\chk) for one corrupted payload file, where DISM wrote:
+//   SOFTWARE ...\SideBySide StoreCorruptTimestamp and CorruptionsDetected:
+//     REG_SZ, the scan's FILETIME as 16 lowercase hex digits;
+//   ...\SideBySide\CorruptionFlags CorruptPayloadFile (the same string),
+//     Flags dword 8, LastCorruption dword 4;
+//   ...\Component Based Servicing Corrupt dword 0, LastCorruptionDetected
+//     REG_QWORD FILETIME;
+// and a later clean scan deleted only StoreCorruptTimestamp. CorruptionFlags
+// is written only for payload corruption (the only kind observed).
+J image_scan_health(const std::vector<S> &a) {
+    require(a.size() == 2 || (a.size() == 3 && a[2] == "--no-write"),
+            "usage: wintool image scan-health DISK [--no-write]");
+    const bool write = a.size() == 2;
+    struct Member {
+        S component, name, digest; // digest: lowercase hex SHA-256
+    };
+    J out;
+    out["corrupt"] = J(Json::arrayValue);
+    size_t manifest_missing = 0, manifest_corrupt = 0, payload_missing = 0, payload_corrupt = 0, files = 0;
+    auto report = [&](const S &kind, const S &component, const S &name) {
+        if (out["corrupt"].size() < 1000) {
+            J c;
+            c["kind"] = kind;
+            c["component"] = component;
+            if (!name.empty())
+                c["file"] = name;
+            out["corrupt"].append(std::move(c));
+        }
+    };
+    {
+        Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+        require(disk.n >= 0, "cannot open " + a[1]);
+        ServicingDisk image(disk.n);
+        std::vector<S> components;
+        {
+            HiveEdit hive(image.hive("COMPONENTS"));
+            components = hive.children("DerivedData\\Components");
+        }
+        std::map<S, S> manifests; // lowercase store name -> file name as spelled
+        for (const auto &n : image.list_files("/Windows/WinSxS/Manifests"))
+            if (lowercase(n).ends_with(".manifest"))
+                manifests.emplace(lowercase(n.substr(0, n.size() - 9)), n);
+        std::vector<S> present, paths;
+        for (const auto &c : components) {
+            require(!c.empty() && c.size() <= 255 && c.find_first_of("/\\:") == S::npos,
+                    "invalid component name: " + c);
+            auto it = manifests.find(lowercase(c));
+            if (it == manifests.end()) {
+                ++manifest_missing;
+                report("manifest_missing", c, {});
+                continue;
+            }
+            present.push_back(c);
+            paths.push_back("/Windows/WinSxS/Manifests/" + it->second);
+        }
+        out["components"] = Json::UInt64(components.size());
+        const auto dictionary = installed_manifest_dictionary(image);
+        auto local = [](xmlNodePtr n, const char *name) { return xmlStrEqual(n->name, BAD_CAST name); };
+        std::vector<Member> members;
+        image.read_files(paths, 32U << 20, [&](size_t i, std::span<const uint8_t> bytes, int err) {
+            const S &c = present[i];
+            if (err) {
+                ++manifest_missing;
+                report("manifest_missing", c, {});
+                return;
+            }
+            std::vector<uint8_t> xml(bytes.begin(), bytes.end());
+            try {
+                if (xml.size() >= 4 && !memcmp(xml.data(), "DCM\1", 4))
+                    xml = decode_manifest(dictionary, xml);
+            } catch (const std::exception &) {
+                xml.clear();
+            }
+            std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)> doc(
+                xml.empty() ? nullptr
+                            : xmlReadMemory(reinterpret_cast<const char *>(xml.data()), int(xml.size()), nullptr,
+                                            nullptr,
+                                            XML_PARSE_NONET | XML_PARSE_NOBLANKS | XML_PARSE_HUGE |
+                                                XML_PARSE_NOWARNING | XML_PARSE_NOERROR),
+                xmlFreeDoc);
+            auto root = doc ? xmlDocGetRootElement(doc.get()) : nullptr;
+            if (!root || !local(root, "assembly")) {
+                ++manifest_corrupt;
+                report("manifest_corrupt", c, {});
+                return;
+            }
+            for (auto f = xmlFirstElementChild(root); f; f = xmlNextElementSibling(f)) {
+                if (!local(f, "file"))
+                    continue;
+                auto v = xmlGetProp(f, BAD_CAST "name");
+                S name = v ? reinterpret_cast<const char *>(v) : "";
+                xmlFree(v);
+                S method, value;
+                for (auto h = xmlFirstElementChild(f); h; h = xmlNextElementSibling(h)) {
+                    if (!local(h, "hash"))
+                        continue;
+                    for (auto d = xmlFirstElementChild(h); d; d = xmlNextElementSibling(d))
+                        if (local(d, "DigestMethod")) {
+                            auto m = xmlGetProp(d, BAD_CAST "Algorithm");
+                            method = m ? reinterpret_cast<const char *>(m) : "";
+                            xmlFree(m);
+                        } else if (local(d, "DigestValue")) {
+                            auto t = xmlNodeGetContent(d);
+                            value = t ? reinterpret_cast<const char *>(t) : "";
+                            xmlFree(t);
+                        }
+                }
+                if (!method.ends_with("#sha256"))
+                    continue; // not hashed (or not by SHA-256): nothing to compare
+                std::replace(name.begin(), name.end(), '\\', '/');
+                bool valid = !name.empty() && name.size() <= 1024;
+                for (size_t at = 0; valid;) {
+                    auto j = name.find('/', at);
+                    auto part = name.substr(at, j == S::npos ? S::npos : j - at);
+                    valid = !part.empty() && part != "." && part != ".." && part.find(':') == S::npos;
+                    if (j == S::npos)
+                        break;
+                    at = j + 1;
+                }
+                auto digest = sha256_b64(value);
+                if (!valid || digest.empty()) {
+                    ++manifest_corrupt;
+                    report("manifest_corrupt", c, name);
+                    continue;
+                }
+                members.push_back({c, std::move(name), std::move(digest)});
+            }
+        });
+        // A component without any WinSxS folder had its payload removed (a
+        // superseded version scavenged: curl 10.0.26100.1301 on the 26100.8037
+        // reference, 12793 files that DISM does not report). Only a file
+        // missing from a folder that exists counts as corruption.
+        std::set<S> folders;
+        for (const auto &d : image.list_files("/Windows/WinSxS", true))
+            folders.insert(lowercase(d));
+        paths.clear();
+        std::set<S> removed;
+        for (const auto &m : members)
+            paths.push_back("/Windows/WinSxS/" + m.component + "/" + m.name);
+        files = members.size();
+        image.read_files(paths, size_t(4) << 30, [&](size_t i, std::span<const uint8_t> bytes, int err) {
+            const auto &m = members[i];
+            if (err == ENOENT) {
+                if (!folders.contains(lowercase(m.component))) {
+                    removed.insert(lowercase(m.component));
+                    return;
+                }
+                ++payload_missing;
+                report("payload_missing", m.component, m.name);
+                return;
+            }
+            require(!err, "cannot read WinSxS\\" + m.component + "\\" + m.name + ": " + std::strerror(err));
+            bool good = bytes_sha256(bytes) == m.digest;
+            if (!good && psfx::is_dcs(bytes)) {
+                try {
+                    good = bytes_sha256(psfx::unpack_dcs(bytes)) == m.digest;
+                } catch (const std::exception &) {
+                }
+            }
+            if (!good) {
+                ++payload_corrupt;
+                report("payload_corrupt", m.component, m.name);
+            }
+        });
+        out["payload_removed_components"] = Json::UInt64(removed.size());
+    }
+    out["files"] = Json::UInt64(files);
+    out["manifest_missing"] = Json::UInt64(manifest_missing);
+    out["manifest_corrupt"] = Json::UInt64(manifest_corrupt);
+    out["payload_missing"] = Json::UInt64(payload_missing);
+    out["payload_corrupt"] = Json::UInt64(payload_corrupt);
+    const bool corrupt = manifest_missing + manifest_corrupt + payload_missing + payload_corrupt > 0;
+    out["state"] = corrupt ? "repairable" : "healthy";
+    out["message"] = corrupt ? "The component store is repairable." : "No component store corruption detected.";
+    if (!write)
+        return out;
+    const uint64_t now = filetime_now();
+    char hexstamp[17];
+    std::snprintf(hexstamp, sizeof hexstamp, "%016llx", (unsigned long long)now);
+    out["changed_components"] = edit_offline_hive(a[1], "COMPONENTS", [&](HiveEdit &components) {
+        stamp_servicing_stack(components, now);
+        return true;
+    });
+    out["changed_software"] = edit_offline_hive(a[1], "SOFTWARE", [&](HiveEdit &software) {
+        const S sxs = "Microsoft\\Windows\\CurrentVersion\\SideBySide";
+        const S cbs = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing";
+        if (!corrupt)
+            return software.retire_value(sxs, "StoreCorruptTimestamp", true);
+        software.set(sxs, "StoreCorruptTimestamp", reg_string(hexstamp));
+        software.set(sxs, "CorruptionsDetected", reg_string(hexstamp));
+        if (payload_missing + payload_corrupt) {
+            const S flags = sxs + "\\CorruptionFlags";
+            software.ensure(flags);
+            uint32_t old = 0;
+            if (auto v = software.read(flags, "Flags"); v && v->type == 4 && v->bytes.size() == 4)
+                old = uint32_t(v->bytes[0]) | uint32_t(v->bytes[1]) << 8 | uint32_t(v->bytes[2]) << 16 |
+                      uint32_t(v->bytes[3]) << 24;
+            software.set(flags, "CorruptPayloadFile", reg_string(hexstamp));
+            software.set(flags, "Flags", reg_dword(old | 8));
+            software.set(flags, "LastCorruption", reg_dword(4));
+        }
+        HiveValue filetime{11, {}};
+        for (unsigned i = 0; i < 8; ++i)
+            filetime.bytes.push_back(uint8_t(now >> (8 * i)));
+        software.set(cbs, "Corrupt", reg_dword(0));
+        software.set(cbs, "LastCorruptionDetected", filetime);
+        return true;
+    });
+    if (corrupt)
+        out["corrupt_timestamp"] = hexstamp;
     return out;
 }
 J image_analyze_components(const std::vector<S> &a) {
@@ -8785,6 +9021,7 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"cleanup-components", image_cleanup_components},
         {"analyze-components", image_analyze_components},
         {"check-health", image_check_health},
+        {"scan-health", image_scan_health},
         {"set-input-locale", image_set_input_locale},
         {"drivers", image_drivers},
         {"driver-info", image_driver_info},
