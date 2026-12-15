@@ -86,6 +86,17 @@ class ServicingDisk {
     void remove_appx_directory(const std::string &name);
     // Program Files\WindowsApps\<package>\microsoft.system.package.metadata\Custom.data.
     void remove_appx_custom_data(const std::string &package);
+    // Security descriptor of a file or folder below Program Files\WindowsApps or
+    // ProgramData\Microsoft\Windows\ClipSVC\Install\Apps (read-only).
+    std::vector<uint8_t> appx_security(const std::string &path) const;
+    // Bytes of such a file or of ProgramData\Microsoft\Windows\AppxProvisioning.xml (read-only).
+    // With `exists`, a missing file returns empty and clears it.
+    std::vector<uint8_t> appx_file(const std::string &path, size_t limit, bool *exists = nullptr) const;
+    // A new folder below Program Files\WindowsApps with an explicit descriptor.
+    void appx_directory(const std::string &dir, std::span<const uint8_t> security);
+    // Rewrite AppxProvisioning.xml or a ClipSVC license (checked against `before`).
+    void replace_appx_state(const std::string &path, std::span<const uint8_t> before,
+                            std::span<const uint8_t> after);
     // Hardlink every later file of `paths` (in that order) whose bytes equal an
     // earlier one's to that earlier file; returns {names relinked, bytes freed}.
     std::pair<uint64_t, uint64_t> link_identical_files(const std::vector<std::string> &paths);

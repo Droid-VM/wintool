@@ -36,6 +36,8 @@ int wt_replace_catroot2_file(const char *rel, const void *before, size_t old_siz
 int wt_remove_catroot2_log(const char *name);
 int wt_replace_sysprep(const char *stage,const void *before, size_t old_size, const void *after, size_t new_size);
 int wt_replace_unattend(const void *before, size_t old_size, const void *after, size_t new_size);
+int wt_replace_appx_state(const char *path, const void *before, size_t old_size, const void *after,
+                          size_t new_size);
 int wt_replace_migration_list(const void *before, size_t old_size, const void *after, size_t new_size);
 int wt_remove_driver_repository(const char *repository);
 int wt_remove_oem_inf(const char *name);

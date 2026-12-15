@@ -25,6 +25,8 @@
 #include "registry_action.hpp"
 #include "catdb.hpp"
 #include "csi_mark.hpp"
+#include "zip.hpp"
+#include "appx_package.hpp"
 #include <malloc.h>
 #include <dirent.h>
 #include <curl/curl.h>
@@ -3829,7 +3831,431 @@ S control_set(const HiveEdit &system) {
     std::snprintf(cs, sizeof cs, "ControlSet%03u", n);
     return cs;
 }
+// The attribute of the first element named `local` (any namespace) below `n`
+// in document order, or nullptr when there is none.
+xmlNodePtr appx_element(xmlNodePtr n, const char *local) {
+    for (auto c = n ? xmlFirstElementChild(n) : nullptr; c; c = xmlNextElementSibling(c)) {
+        if (xmlStrEqual(c->name, BAD_CAST local))
+            return c;
+        if (auto d = appx_element(c, local))
+            return d;
+    }
+    return nullptr;
+}
+S appx_prop(xmlNodePtr n, const char *name) {
+    auto v = n ? xmlGetProp(n, BAD_CAST name) : nullptr;
+    S s = v ? reinterpret_cast<const char *>(v) : "";
+    xmlFree(v);
+    return s;
+}
+using XmlDoc = std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)>;
+XmlDoc appx_xml(std::span<const uint8_t> bytes, const S &what) {
+    XmlDoc doc(xmlReadMemory(reinterpret_cast<const char *>(bytes.data()), int(bytes.size()), nullptr, nullptr,
+                             XML_PARSE_NONET | XML_PARSE_NOBLANKS | XML_PARSE_NOWARNING | XML_PARSE_NOERROR),
+               xmlFreeDoc);
+    require(doc && xmlDocGetRootElement(doc.get()), "unreadable " + what);
+    return doc;
+}
+std::array<uint64_t, 4> appx_version(const S &v) {
+    std::array<uint64_t, 4> out{};
+    size_t at = 0;
+    for (int i = 0; i < 4; ++i) {
+        const auto end = v.find('.', at);
+        const S part = v.substr(at, end == S::npos ? S::npos : end - at);
+        require(!part.empty() && part.size() <= 5 && part.find_first_not_of("0123456789") == S::npos &&
+                    std::stoul(part) <= 65535 && (i == 3) == (end == S::npos),
+                "invalid package version: " + v);
+        out[i] = std::stoul(part);
+        at = end + 1;
+    }
+    return out;
+}
+// A file or folder name wintool writes below WindowsApps (printable ASCII).
+bool appx_leaf(const S &s) {
+    return !s.empty() && s.size() <= 255 && s != "." && s != ".." && s.find_first_of("\\/:*?\"<>|") == S::npos &&
+           std::all_of(s.begin(), s.end(), [](unsigned char c) { return c >= 32 && c < 127; });
+}
+// The fields of Name_Version_Architecture_ResourceId_PublisherId.
+std::vector<S> appx_fields(const S &full) {
+    std::vector<S> fields;
+    for (size_t at = 0;;) {
+        auto j = full.find('_', at);
+        fields.push_back(full.substr(at, j == S::npos ? S::npos : j - at));
+        if (j == S::npos)
+            break;
+        at = j + 1;
+    }
+    return fields;
+}
 } // namespace
+// DISM /Add-ProvisionedAppxPackage /PackagePath:<bundle> /LicensePath:<xml>
+// for an offline image, as DISM 10.0.28000 does on x64 26200.8037 (.38 rb\ax2,
+// Windows Terminal 1.25.3131 from its PreinstallKit):
+//  - the bundle's application package for the image architecture is expanded
+//    to Program Files\WindowsApps\<Name_Version_Arch__PublisherId> (every part
+//    but [Content_Types].xml), and the bundle's own footprint (AppxBlockMap.xml,
+//    AppxSignature.p7x, AppxMetadata\AppxBundleManifest.xml) to
+//    WindowsApps\<Name_BundleVersion_neutral_~_PublisherId>;
+//  - both folders get the package family's explicit ACEs (Users with the
+//    WIN://SYSAPPID callback condition, Users read, the family capability SID),
+//    made here from the descriptors of a package already in the image;
+//  - AppxAllUserStore: Deprovisioned\<family> goes; Applications\<bundle> (Path
+//    of the bundle manifest, RequiresAllUserStoreRefresh=1) and Staged\<family>\
+//    <main> and \<bundle> (their manifest paths), each with one subkey per
+//    dependency naming its manifest;
+//  - a dependency resolves to the highest matching framework the image already
+//    has (DISM chose the image's UI.Xaml 8.2511 over the kit's 8.2501);
+//  - ProgramData\Microsoft\Windows\AppxProvisioning.xml lists the bundle and
+//    the main package at the end of <Provisioned>, and the license is copied
+//    verbatim to ClipSVC\Install\Apps\<lowercase family>.xml.
+// Payload parts are checked against the package's AppxBlockMap.xml and the
+// bundle manifest against the bundle's; the AppxSignature.p7x itself is copied
+// unverified. Resource packages and dependencies the image lacks are refused.
+J image_add_appx(const std::vector<S> &a) {
+    require((a.size() == 5 && (a[3] == "--license")) || (a.size() == 4 && a[3] == "--skip-license"),
+            "usage: wintool image add-appx DISK BUNDLE (--license FILE | --skip-license)");
+    auto slurp = [](const S &path, size_t limit) {
+        std::ifstream in(path, std::ios::binary);
+        require(bool(in), "cannot read " + path);
+        std::vector<uint8_t> data((std::istreambuf_iterator<char>(in)), {});
+        require(data.size() <= limit, "file too large: " + path);
+        return data;
+    };
+    const auto bundle_bytes = slurp(a[2], 4ULL << 30);
+    const auto license = a.size() == 5 ? slurp(a[4], 1U << 20) : std::vector<uint8_t>{};
+    if (a.size() == 5)
+        (void)appx_xml(license, "license " + a[4]);
+    ZipArchive bundle(bundle_bytes);
+    auto part = [&](const ZipArchive &zip, const S &name, const S &what) {
+        auto e = zip.find(name);
+        require(e != nullptr, what + " has no " + name);
+        return zip.read(*e);
+    };
+    const auto bundle_manifest = part(bundle, "AppxMetadata/AppxBundleManifest.xml", "bundle");
+    const auto bundle_map = appx_block_map(part(bundle, "AppxBlockMap.xml", "bundle"));
+    auto doc = appx_xml(bundle_manifest, "AppxBundleManifest.xml");
+    const auto broot = xmlDocGetRootElement(doc.get());
+    require(xmlStrEqual(broot->name, BAD_CAST "Bundle"), "not an AppX bundle manifest");
+    const auto bid = appx_element(broot, "Identity");
+    const S name = appx_prop(bid, "Name"), publisher = appx_prop(bid, "Publisher"),
+            bundle_version = appx_prop(bid, "Version");
+    require(!name.empty() && !publisher.empty() && appx_leaf(name) && name.find('_') == S::npos,
+            "invalid bundle identity");
+    (void)appx_version(bundle_version);
+    const S pid = appx_publisher_id(publisher), family = name + "_" + pid;
+    const S bundle_full = name + "_" + bundle_version + "_neutral_~_" + pid;
+
+    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    auto raw = open_writable_disk(disk.n);
+    const auto layout = read_layout(*raw);
+    ServicingDisk image(layout);
+    S arch;
+    {
+        HiveEdit system(image.hive("SYSTEM"));
+        auto v = system.read(control_set(system) + "\\Control\\Session Manager\\Environment", "PROCESSOR_ARCHITECTURE");
+        require(v && (v->type == 1 || v->type == 2), "image has no PROCESSOR_ARCHITECTURE");
+        const S p = lowercase(reg_text(*v));
+        arch = p == "amd64" ? "x64" : p == "arm64" ? "arm64" : p == "x86" ? "x86" : "";
+        require(!arch.empty(), "unsupported image architecture " + p);
+    }
+
+    // The application package for the image architecture.
+    const auto packages_node = appx_element(broot, "Packages");
+    require(packages_node != nullptr, "bundle manifest lists no packages");
+    std::vector<S> native, neutral, package_files;
+    for (auto p = xmlFirstElementChild(packages_node); p; p = xmlNextElementSibling(p)) {
+        if (!xmlStrEqual(p->name, BAD_CAST "Package"))
+            continue;
+        const S type = appx_prop(p, "Type"), file = appx_prop(p, "FileName");
+        require(type == "application", "bundle resource packages are not supported (" + file + ")");
+        package_files.push_back(file);
+        const S pa = lowercase(appx_prop(p, "Architecture"));
+        if (pa == arch)
+            native.push_back(file);
+        else if (pa == "neutral")
+            neutral.push_back(file);
+    }
+    const auto &chosen = native.empty() ? neutral : native;
+    require(chosen.size() == 1, "bundle has " + std::to_string(chosen.size()) + " packages for " + arch);
+    const S inner_name = chosen[0];
+    const ZipEntry *inner_entry = bundle.find(inner_name);
+    require(inner_entry != nullptr, "bundle lacks its package " + inner_name);
+    std::vector<uint8_t> inner_copy;
+    std::span<const uint8_t> inner_bytes;
+    if (inner_entry->method == 0)
+        inner_bytes = bundle.stored(*inner_entry);
+    else {
+        inner_copy = bundle.read(*inner_entry);
+        inner_bytes = inner_copy;
+    }
+    {
+        // The Terminal kit's bundle map lists only AppxBundleManifest.xml; a
+        // package it does list must match. Its parts are checked against the
+        // package's own block map below.
+        auto m = bundle_map.find(inner_name);
+        require(m == bundle_map.end() || appx_blocks_match(m->second, inner_bytes),
+                inner_name + " does not match the bundle block map");
+        auto bm = bundle_map.find("AppxMetadata\\AppxBundleManifest.xml");
+        require(bm == bundle_map.end() || appx_blocks_match(bm->second, bundle_manifest),
+                "AppxBundleManifest.xml does not match the bundle block map");
+    }
+    ZipArchive inner(inner_bytes);
+    const auto manifest = part(inner, "AppxManifest.xml", inner_name);
+    auto mdoc = appx_xml(manifest, inner_name + " AppxManifest.xml");
+    const auto mroot = xmlDocGetRootElement(mdoc.get());
+    const auto mid = appx_element(mroot, "Identity");
+    require(appx_prop(mid, "Name") == name && appx_prop(mid, "Publisher") == publisher &&
+                appx_prop(mid, "ResourceId").empty(),
+            inner_name + " is not the bundle's application package");
+    const S version = appx_prop(mid, "Version");
+    (void)appx_version(version);
+    const S main_arch = lowercase(appx_prop(mid, "ProcessorArchitecture").empty() ? "neutral"
+                                                                                  : appx_prop(mid, "ProcessorArchitecture"));
+    const S main_full = name + "_" + version + "_" + main_arch + "__" + pid;
+
+    // Payload parts, checked against the package block map.
+    const auto map = appx_block_map(part(inner, "AppxBlockMap.xml", inner_name));
+    std::map<S, std::vector<uint8_t>> files; // path below the package folder ('/')
+    std::set<S> dirs, seen;
+    const std::set<S> footprint{"AppxBlockMap.xml", "AppxSignature.p7x", "AppxMetadata/CodeIntegrity.cat"};
+    size_t mapped = 0;
+    for (const auto &e : inner.entries()) {
+        if (e.name == "[Content_Types].xml" || e.name.ends_with("/"))
+            continue;
+        const S path = opc_part_path(e.name);
+        S key = path;
+        std::replace(key.begin(), key.end(), '/', '\\');
+        std::vector<S> parts;
+        for (size_t at = 0;;) {
+            auto j = path.find('/', at);
+            parts.push_back(path.substr(at, j == S::npos ? S::npos : j - at));
+            if (j == S::npos)
+                break;
+            at = j + 1;
+        }
+        S prefix;
+        require(seen.insert(lowercase(path)).second, "duplicate part " + path);
+        for (size_t i = 0; i < parts.size(); ++i) {
+            require(appx_leaf(parts[i]), "unsupported part name in " + inner_name + ": " + path);
+            if (i + 1 < parts.size())
+                dirs.insert(prefix += (prefix.empty() ? "" : "/") + parts[i]);
+        }
+        auto data = inner.read(e);
+        if (auto m = map.find(key); m != map.end()) {
+            require(appx_blocks_match(m->second, data), path + " does not match the block map");
+            ++mapped;
+        } else
+            require(footprint.count(path), path + " is not in the block map of " + inner_name);
+        files.emplace(path, std::move(data));
+    }
+    require(mapped == map.size(), "block map of " + inner_name + " names parts the package lacks");
+    std::map<S, std::vector<uint8_t>> bundle_files;
+    {
+        const std::set<S> packages(package_files.begin(), package_files.end());
+        for (const auto &e : bundle.entries())
+            if (e.name != "[Content_Types].xml" && !e.name.ends_with("/") && !packages.count(opc_part_path(e.name))) {
+                const S path = opc_part_path(e.name);
+                require(path == "AppxBlockMap.xml" || path == "AppxSignature.p7x" ||
+                            path == "AppxMetadata/AppxBundleManifest.xml",
+                        "unexpected bundle part " + path);
+                bundle_files[path] = bundle.read(e);
+            }
+        require(bundle_files.size() == 3, "bundle lacks its footprint files");
+    }
+
+    // Registration state.
+    const auto before = image.hive("SOFTWARE");
+    HiveEdit software(before);
+    const S store = "Microsoft\\Windows\\CurrentVersion\\Appx\\AppxAllUserStore";
+    const S apps = "%SYSTEMDRIVE%\\Program Files\\WindowsApps\\";
+    for (const S sub : {"Applications", "Staged"})
+        if (software.has_key(store + "\\" + sub))
+            for (const auto &k : software.children(store + "\\" + sub)) {
+                const auto f = appx_fields(k);
+                require(!(lowercase(k) == lowercase(family) ||
+                          (f.size() == 5 && lowercase(f[0] + "_" + f[4]) == lowercase(family))),
+                        "package family " + family + " is already provisioned (" + k + ")");
+            }
+    // Dependencies: the highest matching framework the image already has.
+    std::map<S, std::pair<std::array<uint64_t, 4>, S>> known; // lowercase full name -> version, full name
+    for (const S sub : {"Applications", "Staged"}) {
+        if (!software.has_key(store + "\\" + sub))
+            continue;
+        for (const auto &k : software.children(store + "\\" + sub)) {
+            std::vector<S> holders{store + "\\" + sub + "\\" + k};
+            if (sub == S("Staged"))
+                holders = {};
+            if (sub == S("Staged"))
+                for (const auto &p : software.children(store + "\\Staged\\" + k))
+                    holders.push_back(store + "\\Staged\\" + k + "\\" + p);
+            for (const auto &h : holders)
+                for (const auto &d : software.children(h)) {
+                    const auto f = appx_fields(d);
+                    if (f.size() == 5)
+                        known[lowercase(d)] = {appx_version(f[1]), d};
+                }
+        }
+    }
+    std::vector<S> dependencies;
+    if (auto deps = appx_element(mroot, "Dependencies"))
+        for (auto d = xmlFirstElementChild(deps); d; d = xmlNextElementSibling(d)) {
+            if (!xmlStrEqual(d->name, BAD_CAST "PackageDependency"))
+                continue;
+            const S dn = appx_prop(d, "Name"), dp = appx_publisher_id(appx_prop(d, "Publisher"));
+            const auto min = appx_version(appx_prop(d, "MinVersion"));
+            const std::pair<std::array<uint64_t, 4>, S> *best = nullptr;
+            for (const auto &[low, v] : known) {
+                const auto f = appx_fields(v.second);
+                if (lowercase(f[0]) == lowercase(dn) && f[4] == dp &&
+                    (lowercase(f[2]) == main_arch || lowercase(f[2]) == "neutral") && f[3].empty() && v.first >= min &&
+                    (!best || v.first > best->first) &&
+                    image.has_directory("/Program Files/WindowsApps/" + v.second))
+                    best = &v;
+            }
+            require(best != nullptr, "dependency " + dn + " " + appx_prop(d, "MinVersion") +
+                                         " is not in the image (staging dependency packages is not supported)");
+            dependencies.push_back(best->second);
+        }
+    for (const auto &dir : {main_full, bundle_full})
+        require(!image.has_directory("/Program Files/WindowsApps/" + dir), "WindowsApps\\" + dir + " already exists");
+
+    // Descriptors from a package of another family that has both folders.
+    struct Sds {
+        std::vector<uint8_t> root, subdir, file, broot, bdir, bfile;
+    };
+    std::optional<Sds> sds;
+    S template_family, template_error;
+    if (software.has_key(store + "\\Staged"))
+        for (const auto &f : software.children(store + "\\Staged")) {
+            S tmain, tbundle;
+            for (const auto &p : software.children(store + "\\Staged\\" + f)) {
+                const auto x = appx_fields(p);
+                if (x.size() != 5)
+                    continue;
+                if (x[3] == "~")
+                    tbundle = p;
+                else if (x[3].empty())
+                    tmain = p;
+            }
+            if (tmain.empty() || tbundle.empty())
+                continue;
+            try {
+                const S r = "/Program Files/WindowsApps/" + tmain, b = "/Program Files/WindowsApps/" + tbundle;
+                const auto tmap = appx_block_map(image.appx_file(r + "/AppxBlockMap.xml", 64U << 20));
+                S sub;
+                for (const auto &[n, _] : tmap)
+                    if (auto s = n.find('\\'); s != S::npos) {
+                        sub = n.substr(0, s);
+                        break;
+                    }
+                if (sub.empty())
+                    continue;
+                Sds t;
+                t.root = appx_family_security(image.appx_security(r), f, family);
+                t.subdir = appx_family_security(image.appx_security(r + "/" + sub), f, family);
+                t.file = appx_family_security(image.appx_security(r + "/AppxManifest.xml"), f, family);
+                t.broot = appx_family_security(image.appx_security(b), f, family);
+                t.bdir = appx_family_security(image.appx_security(b + "/AppxMetadata"), f, family);
+                t.bfile = appx_family_security(image.appx_security(b + "/AppxMetadata/AppxBundleManifest.xml"), f,
+                                               family);
+                sds = std::move(t);
+                template_family = f;
+                break;
+            } catch (const std::exception &e) {
+                template_error = f + ": " + e.what();
+            }
+        }
+    require(sds.has_value(), "no staged package in the image to take WindowsApps descriptors from" +
+                                 (template_error.empty() ? S() : " (last: " + template_error + ")"));
+
+    // AppxProvisioning.xml and the license, prepared before anything is written.
+    const S provisioning = "/ProgramData/Microsoft/Windows/AppxProvisioning.xml";
+    const auto prov_before = image.appx_file(provisioning, 16U << 20);
+    std::vector<uint8_t> prov_after;
+    {
+        const S text(prov_before.begin(), prov_before.end()), close = "</Provisioned>";
+        const auto at = text.rfind(close);
+        require(at != S::npos, "AppxProvisioning.xml has no <Provisioned> list");
+        const S added = "<Package FullName=\"" + bundle_full + "\" PackageType=\"bundle\"/><Package FullName=\"" +
+                        main_full + "\" ProvisionSourceIsBundle=\"true\"/>";
+        const S out = text.substr(0, at) + added + text.substr(at);
+        prov_after.assign(out.begin(), out.end());
+    }
+    const S license_dir = "/ProgramData/Microsoft/Windows/ClipSVC/Install/Apps",
+            license_path = license_dir + "/" + lowercase(family) + ".xml";
+    bool license_exists = false;
+    std::vector<uint8_t> license_before;
+    if (!license.empty())
+        license_before = image.appx_file(license_path, 1U << 20, &license_exists);
+
+    // Folders and files.
+    const S root = "/Program Files/WindowsApps/" + main_full, broot_dir = "/Program Files/WindowsApps/" + bundle_full;
+    image.appx_directory(root, sds->root);
+    for (const auto &d : dirs)
+        image.appx_directory(root + "/" + d, sds->subdir);
+    uint64_t bytes = 0;
+    for (const auto &[path, data] : files) {
+        const auto slash = path.rfind('/');
+        image.store_file(slash == S::npos ? root : root + "/" + path.substr(0, slash),
+                         slash == S::npos ? path : path.substr(slash + 1), data, sds->file);
+        bytes += data.size();
+    }
+    image.appx_directory(broot_dir, sds->broot);
+    image.appx_directory(broot_dir + "/AppxMetadata", sds->bdir);
+    for (const auto &[path, data] : bundle_files) {
+        const auto slash = path.rfind('/');
+        image.store_file(slash == S::npos ? broot_dir : broot_dir + "/" + path.substr(0, slash),
+                         slash == S::npos ? path : path.substr(slash + 1), data,
+                         slash == S::npos ? sds->file : sds->bfile);
+        bytes += data.size();
+    }
+
+    // Registry.
+    auto sz = [](const S &text) { return HiveValue{1, reg_utf16(text)}; };
+    const S bundle_path = apps + bundle_full + "\\AppxMetadata\\AppxBundleManifest.xml",
+            main_path = apps + main_full + "\\AppxManifest.xml";
+    auto with_dependencies = [&](const S &key, const S &path) {
+        software.ensure(key);
+        software.set(key, "Path", sz(path));
+        for (const auto &d : dependencies) {
+            software.ensure(key + "\\" + d);
+            software.set(key + "\\" + d, "Path", sz(apps + d + "\\AppxManifest.xml"));
+        }
+    };
+    if (software.has_key(store + "\\Deprovisioned"))
+        for (const auto &k : software.children(store + "\\Deprovisioned"))
+            if (lowercase(k) == lowercase(family))
+                software.delete_tree(store + "\\Deprovisioned\\" + k);
+    with_dependencies(store + "\\Applications\\" + bundle_full, bundle_path);
+    software.set(store + "\\Applications\\" + bundle_full, "RequiresAllUserStoreRefresh", HiveValue{4, {1, 0, 0, 0}});
+    with_dependencies(store + "\\Staged\\" + family + "\\" + main_full, main_path);
+    with_dependencies(store + "\\Staged\\" + family + "\\" + bundle_full, bundle_path);
+
+    image.replace_appx_state(provisioning, prov_before, prov_after);
+    if (!license.empty()) {
+        if (license_exists) {
+            if (license_before != license)
+                image.replace_appx_state(license_path, license_before, license);
+        } else
+            image.store_file(license_dir, lowercase(family) + ".xml", license,
+                             inherited_security_descriptor(image.appx_security(license_dir), false));
+    }
+    image.replace_hive("SOFTWARE", before, software.finish());
+    raw->sync();
+    J out;
+    out["bundle"] = bundle_full;
+    out["package"] = main_full;
+    out["files"] = Json::UInt64(files.size() + bundle_files.size());
+    out["directories"] = Json::UInt64(dirs.size() + 3);
+    out["bytes"] = Json::UInt64(bytes);
+    out["dependencies"] = J(Json::arrayValue);
+    for (const auto &d : dependencies)
+        out["dependencies"].append(d);
+    out["template_family"] = template_family;
+    out["license"] = license.empty() ? "skipped" : license_exists ? "replaced" : "added";
+    return out;
+}
 // DISM /Set-UserLocale: the locale's formats in Control Panel\International and
 // its location in ...\Geo, for HKU\.DEFAULT (the DEFAULT hive) and the default
 // user profile that new accounts copy (Users\Default\NTUSER.DAT), as DISM
@@ -9091,6 +9517,7 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"remove-default-app-associations", image_remove_default_associations},
         {"appx", image_appx},
         {"remove-appx", image_remove_appx},
+        {"add-appx", image_add_appx},
         {"set-appx-data-file", image_set_appx_data_file},
         {"optimize-appx", image_optimize_appx},
         {"target-editions", image_target_editions},

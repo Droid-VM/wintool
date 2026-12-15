@@ -2133,6 +2133,21 @@ int wt_replace_sysprep(const char *stage,const void *before, size_t old_size, co
     return wt_replace_checked_file(path,before,old_size,after,new_size);
 }
 // Setup's implicit answer file for the first boot, %WINDIR%\Panther\unattend.xml.
+// AppX provisioning state DISM rewrites: ProgramData\Microsoft\Windows\
+// AppxProvisioning.xml and a package family's license in ClipSVC\Install\Apps.
+int wt_replace_appx_state(const char *path, const void *before, size_t old_size, const void *after,
+                          size_t new_size) {
+    static const char apps[] = "/ProgramData/Microsoft/Windows/ClipSVC/Install/Apps/";
+    const int license = path && !strncmp(path, apps, sizeof apps - 1) && !strchr(path + sizeof apps - 1, '/') &&
+                        strlen(path) > sizeof apps + 3 && !strcmp(path + strlen(path) - 4, ".xml");
+    if (wt_readonly() || !path || !before || !after || !old_size || !new_size || old_size > 16U << 20 ||
+        new_size > 16U << 20 ||
+        (strcmp(path, "/ProgramData/Microsoft/Windows/AppxProvisioning.xml") && !license)) {
+        errno = EINVAL;
+        return -1;
+    }
+    return wt_replace_checked_file(path, before, old_size, after, new_size);
+}
 int wt_replace_unattend(const void *before, size_t old_size, const void *after, size_t new_size) {
     if (wt_readonly() || !before || !after || !old_size || !new_size || old_size > 4U << 20 ||
         new_size > 4U << 20) {

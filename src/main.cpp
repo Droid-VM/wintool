@@ -1383,6 +1383,70 @@ void ServicingDisk::read_files(const std::vector<std::string> &paths, size_t lim
     if (rc)
         throw std::system_error(errno, std::generic_category(), "read offline files");
 }
+static bool appx_path(const std::string &path, bool license_dir) {
+    static const std::string apps = "/Program Files/WindowsApps/",
+                             licenses = "/ProgramData/Microsoft/Windows/ClipSVC/Install/Apps";
+    if (!(path.starts_with(apps) && path.size() > apps.size()) &&
+        !(license_dir && (path == licenses || path.starts_with(licenses + "/") ||
+                          path == "/ProgramData/Microsoft/Windows/AppxProvisioning.xml")))
+        return false;
+    if (path.find_first_of(":\\") != path.npos || path.ends_with("/"))
+        return false;
+    for (const auto &part : fs::path(path))
+        if (part == "." || part == "..")
+            return false;
+    return true;
+}
+std::vector<uint8_t> ServicingDisk::appx_security(const std::string &path) const {
+    if (!appx_path(path, true))
+        throw std::runtime_error("invalid AppX path: " + path);
+    TargetScope scope(impl->layout, true);
+    std::vector<uint8_t> sd(65536);
+    int n = wt_file_descriptor(path.c_str(), sd.data(), sd.size());
+    if (n <= 0)
+        throw std::runtime_error("cannot read the security of " + path);
+    sd.resize(n);
+    return sd;
+}
+std::vector<uint8_t> ServicingDisk::appx_file(const std::string &path, size_t limit, bool *exists) const {
+    if (!appx_path(path, true) || limit > (1U << 30))
+        throw std::runtime_error("invalid AppX path: " + path);
+    TargetScope scope(impl->layout, true);
+    void *ptr = nullptr;
+    size_t n = 0;
+    errno = 0;
+    if (wt_get_ntfs_file(path.c_str(), &ptr, &n, limit) || !ptr) {
+        if (exists && errno == ENOENT) {
+            *exists = false;
+            return {};
+        }
+        throw std::system_error(errno, std::generic_category(), "read " + path);
+    }
+    std::unique_ptr<void, decltype(&free)> mem(ptr, free);
+    if (exists)
+        *exists = true;
+    return {(uint8_t *)ptr, (uint8_t *)ptr + n};
+}
+void ServicingDisk::appx_directory(const std::string &dir, std::span<const uint8_t> security) {
+    if (!appx_path(dir, false) || security.empty())
+        throw std::runtime_error("invalid AppX folder: " + dir);
+    if (has_directory(dir))
+        throw std::runtime_error("AppX folder already exists: " + dir);
+    TargetScope scope(impl->layout, false);
+    if (wt_make_csi_dir(dir.c_str(), security.data(), security.size(), false, 0))
+        throw std::system_error(errno, std::generic_category(), "create " + dir);
+}
+void ServicingDisk::replace_appx_state(const std::string &path, std::span<const uint8_t> before,
+                                       std::span<const uint8_t> after) {
+    if (!appx_path(path, true))
+        throw std::runtime_error("invalid AppX state file: " + path);
+    TargetScope scope(impl->layout, false);
+    if (wt_replace_appx_state(path.c_str(), before.data(), before.size(), after.data(), after.size()))
+        throw std::system_error(errno, std::generic_category(), "rewrite " + path);
+    readonly = true;
+    if (!std::ranges::equal(file_from_windows(path.c_str(), 16U << 20), after))
+        throw std::runtime_error("readback mismatch: " + path);
+}
 void ServicingDisk::remove_default_associations() {
     {
         TargetScope scope(impl->layout, false);
@@ -2933,6 +2997,8 @@ static int usage(bool requested = false) {
            "                                        /Remove-DefaultAppAssociations\n"
            "  image appx DISK                       /Get-ProvisionedAppxPackages\n"
            "  image remove-appx DISK PACKAGE...     /Remove-ProvisionedAppxPackage\n"
+           "  image add-appx DISK BUNDLE (--license FILE|--skip-license)\n"
+           "                                        /Add-ProvisionedAppxPackage (one .msixbundle)\n"
            "  image set-appx-data-file DISK PACKAGE FILE\n"
            "                                       /Set-ProvisionedAppxDataFile (the family's main package)\n"
            "  image optimize-appx DISK              /Optimize-ProvisionedAppxPackages (hardlink identical files)\n"

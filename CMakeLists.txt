@@ -6,6 +6,7 @@ find_package(Threads REQUIRED)
 find_package(CURL 7.85 REQUIRED)
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 find_package(LibXml2 REQUIRED)
+find_package(ZLIB REQUIRED)
 find_package(Git REQUIRED)
 find_program(MAKE_EXE NAMES gmake make REQUIRED)
 
@@ -59,11 +60,11 @@ add_library(wt_cab STATIC src/cabinet.cpp "${M}/system.c" "${M}/cabd.c" "${M}/ms
 target_include_directories(wt_cab PRIVATE "${M}")
 target_compile_definitions(wt_cab PRIVATE SIZEOF_OFF_T=8 _FILE_OFFSET_BITS=64 HAVE_FSEEKO=1)
 add_executable(wintool src/main.cpp src/media.cpp src/bcd.cpp src/jobs.cpp
-  src/uup.cpp src/uup_api.cpp src/uup_image.cpp src/psf.cpp src/servicing_stack.cpp src/stack_install.cpp src/pe_version.cpp src/sysprep.cpp src/manifest.cpp src/package_cabinet.cpp src/component.cpp src/csi_paths.cpp src/csi_identity.cpp src/csi_mark.cpp src/file_security.cpp src/hive_edit.cpp src/hive_log.cpp src/perf_counter.cpp src/perf_ini.cpp src/task_registration.cpp src/winsock.cpp src/network_protocol.cpp src/firewall_registration.cpp src/mof_schema.cpp src/mof_tpm.cpp src/wmi_repository.cpp src/wmi_store.cpp src/mof_compiler.cpp src/wmi_baseline.cpp src/inf_media.cpp src/driver_inf.cpp src/inf.cpp src/driver_store.cpp src/registry_action.cpp src/registry_txn.cpp src/catalog.cpp src/catdb.cpp src/delta.cpp src/delta_lz.cpp src/delta_pe.cpp src/delta_cli.cpp src/reversal.cpp src/cbs.cpp src/cbs_graph.cpp src/mumx.cpp)
+  src/uup.cpp src/uup_api.cpp src/uup_image.cpp src/psf.cpp src/servicing_stack.cpp src/stack_install.cpp src/pe_version.cpp src/sysprep.cpp src/manifest.cpp src/package_cabinet.cpp src/component.cpp src/csi_paths.cpp src/csi_identity.cpp src/csi_mark.cpp src/file_security.cpp src/hive_edit.cpp src/hive_log.cpp src/perf_counter.cpp src/perf_ini.cpp src/task_registration.cpp src/winsock.cpp src/network_protocol.cpp src/firewall_registration.cpp src/mof_schema.cpp src/mof_tpm.cpp src/wmi_repository.cpp src/wmi_store.cpp src/mof_compiler.cpp src/wmi_baseline.cpp src/inf_media.cpp src/driver_inf.cpp src/inf.cpp src/driver_store.cpp src/registry_action.cpp src/registry_txn.cpp src/catalog.cpp src/catdb.cpp src/delta.cpp src/delta_lz.cpp src/delta_pe.cpp src/delta_cli.cpp src/reversal.cpp src/cbs.cpp src/cbs_graph.cpp src/mumx.cpp src/zip.cpp src/appx_package.cpp)
 foreach(target wt_udf wt_fat wt_ntfs wintool)
   add_dependencies(${target} prepare_libs)
 endforeach()
 target_include_directories(wintool PRIVATE "${libs}/wimlib/include" "${libs}/hivex/include")
 target_link_libraries(wintool PRIVATE wt_cab wt_disk wt_udf "${W}/.libs/libwim.a" wt_ntfs
-  "${N}/libntfs-3g/.libs/libntfs-3g.a" wt_fat "${H}/lib/.libs/libhivex.a" wt_json Threads::Threads CURL::libcurl OpenSSL::Crypto LibXml2::LibXml2)
+  "${N}/libntfs-3g/.libs/libntfs-3g.a" wt_fat "${H}/lib/.libs/libhivex.a" wt_json Threads::Threads CURL::libcurl OpenSSL::Crypto LibXml2::LibXml2 ZLIB::ZLIB)
 install(TARGETS wintool RUNTIME DESTINATION bin)
