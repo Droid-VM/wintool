@@ -1299,7 +1299,11 @@ std::vector<uint8_t> ServicingDisk::directory_security(const std::string &dir) c
                           dir.starts_with("/inetpub/") || // and the 2025 empty inetpub folder
                           dir == "/Recovery" || dir.starts_with("/Recovery/"); // WinRE (package06 9457)
     const bool recycle = dir == "/$Recycle.Bin"; // Explorer's boot-drive Recycle Bin root
-    if ((!dir.starts_with("/Windows/") && dir != "/Windows" && !perflogs && !recycle &&
+    // An AppX package folder and its provisioning metadata folder.
+    const auto slashes = std::count(dir.begin(), dir.end(), '/');
+    const bool appx = dir.starts_with("/Program Files/WindowsApps/") &&
+                      (slashes == 3 || (slashes == 4 && dir.ends_with("/microsoft.system.package.metadata")));
+    if ((!dir.starts_with("/Windows/") && dir != "/Windows" && !perflogs && !recycle && !appx &&
          (!impl->paths || !impl->paths->permits(dir))) ||
         dir.find_first_of(recycle ? ":\\" : ":$\\") != dir.npos)
         throw std::runtime_error("invalid CSI directory security path: " + dir);
@@ -1330,6 +1334,11 @@ void ServicingDisk::remove_store_entry(int kind, const std::string &name) {
     TargetScope scope(impl->layout, false);
     if (wt_remove_store_entry(kind, name.c_str()))
         throw std::system_error(errno, std::generic_category(), "remove component store entry " + name);
+}
+void ServicingDisk::remove_appx_custom_data(const std::string &package) {
+    TargetScope scope(impl->layout, false);
+    if (wt_remove_appx_custom_data(package.c_str()))
+        throw std::system_error(errno, std::generic_category(), "remove the custom data of " + package);
 }
 void ServicingDisk::remove_default_associations() {
     {
@@ -1369,7 +1378,11 @@ void ServicingDisk::directory(const std::string &dir, std::span<const uint8_t> s
                           dir.starts_with("/inetpub/") || // and the 2025 empty inetpub folder
                           dir == "/Recovery" || dir.starts_with("/Recovery/"); // WinRE (package06 9457)
     const bool recycle = dir == "/$Recycle.Bin"; // Explorer's boot-drive Recycle Bin root
-    if ((!dir.starts_with("/Windows/") && !perflogs && !recycle &&
+    // An AppX package's provisioning metadata folder (Set-ProvisionedAppxDataFile).
+    const bool appx_metadata = dir.starts_with("/Program Files/WindowsApps/") &&
+                               dir.ends_with("/microsoft.system.package.metadata") &&
+                               std::count(dir.begin(), dir.end(), '/') == 4;
+    if ((!dir.starts_with("/Windows/") && !perflogs && !recycle && !appx_metadata &&
          (!impl->paths || !impl->paths->permits(dir))) ||
         dir.find_first_of(recycle ? ":\\" : ":$\\") != dir.npos)
         throw std::runtime_error("invalid CSI directory path: " + dir);
@@ -2877,6 +2890,8 @@ static int usage(bool requested = false) {
            "                                        /Remove-DefaultAppAssociations\n"
            "  image appx DISK                       /Get-ProvisionedAppxPackages\n"
            "  image remove-appx DISK PACKAGE...     /Remove-ProvisionedAppxPackage\n"
+           "  image set-appx-data-file DISK PACKAGE FILE\n"
+           "                                       /Set-ProvisionedAppxDataFile (the family's main package)\n"
            "  image nonremovable-apps DISK          /Get-NonRemovableAppPolicy\n"
            "  image set-nonremovable-app DISK FAMILY 0|1\n"
            "                                       /Set-NonRemovableAppPolicy\n"

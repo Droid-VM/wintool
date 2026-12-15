@@ -83,6 +83,8 @@ class ServicingDisk {
     void remove_store_entry(int kind, const std::string &name);
     // Program Files\WindowsApps\<name> of a deprovisioned AppX package.
     void remove_appx_directory(const std::string &name);
+    // Program Files\WindowsApps\<package>\microsoft.system.package.metadata\Custom.data.
+    void remove_appx_custom_data(const std::string &package);
     bool has_directory(const std::string &dir) const;
     // Regular file names in a \Windows directory (read-only).
     std::vector<std::string> list_files(const std::string &dir) const;

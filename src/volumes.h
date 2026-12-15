@@ -43,6 +43,7 @@ int wt_remove_driver_binary(const char *name);
 int wt_remove_default_associations(void);
 int wt_remove_store_entry(int kind, const char *name);
 int wt_remove_appx_dir(const char *name);
+int wt_remove_appx_custom_data(const char *package);
 int wt_replace_start_menu(const char *relative, const void *before, size_t old_size, const void *after,
                           size_t new_size);
 int wt_replace_hive(const char *name, const void *before, size_t old_size, const void *after,

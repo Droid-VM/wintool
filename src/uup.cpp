@@ -3515,6 +3515,82 @@ J image_appx(const std::vector<S> &a) {
     }
     return out;
 }
+// DISM /Set-ProvisionedAppxDataFile for an offline image. DISM 10.0.28000 on
+// 26200.8037 (.38 rb\apx) matches the package by family alone (Name and
+// publisher id: a bundle, a resource pack or a wrong version all name it; an
+// unknown family is error 87) and copies the file to its staged main package
+// (the one without a resource id) as Program Files\WindowsApps\<main>\
+// microsoft.system.package.metadata\Custom.data: a hidden system folder and a
+// file with only inherited ACEs, owned by BA. The registry is not touched; a
+// later call replaces the file, an empty file included.
+J image_set_appx_data_file(const std::vector<S> &a) {
+    require(a.size() == 4, "usage: wintool image set-appx-data-file DISK PACKAGE FILE");
+    std::vector<uint8_t> data;
+    {
+        std::ifstream in(a[3], std::ios::binary);
+        require(bool(in), "cannot read " + a[3]);
+        data.assign(std::istreambuf_iterator<char>(in), {});
+        require(data.size() <= (64U << 20), "custom data larger than 64 MiB: " + a[3]);
+    }
+    const S &full = a[2];
+    std::vector<S> fields;
+    for (size_t at = 0;;) {
+        auto j = full.find('_', at);
+        fields.push_back(full.substr(at, j == S::npos ? S::npos : j - at));
+        if (j == S::npos)
+            break;
+        at = j + 1;
+    }
+    require(fields.size() == 5 && !fields[0].empty() && !fields[4].empty() && full.find_first_of("\\/") == S::npos,
+            "invalid package full name: " + full);
+    const S family = lowercase(fields[0] + "_" + fields[4]);
+    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    auto raw = open_writable_disk(disk.n);
+    const auto layout = read_layout(*raw);
+    ServicingDisk image(layout);
+    HiveEdit software(image.hive("SOFTWARE"));
+    const S staged = "Microsoft\\Windows\\CurrentVersion\\Appx\\AppxAllUserStore\\Staged";
+    S main;
+    if (software.has_key(staged))
+        for (const auto &f : software.children(staged))
+            if (lowercase(f) == family)
+                for (const auto &p : software.children(staged + "\\" + f)) {
+                    // Name_Version_Architecture_ResourceId_PublisherId
+                    const auto first = p.find('_'), last = p.rfind('_');
+                    const auto underscores = std::count(p.begin(), p.end(), '_');
+                    if (underscores == 4 && p[last - 1] == '_' && first != last) {
+                        require(main.empty(), "package family " + f + " has several main packages");
+                        main = p;
+                    }
+                }
+    require(!main.empty(), "no staged package of family " + fields[0] + "_" + fields[4]);
+    const S root = "/Program Files/WindowsApps/" + main, dir = root + "/microsoft.system.package.metadata";
+    const S file = "Custom.data";
+    bool replaced = false;
+    std::optional<std::vector<uint8_t>> old;
+    if (image.has_directory(dir)) {
+        try {
+            old = image.read(dir + "/" + file, 64U << 20);
+        } catch (const std::exception &) {
+        }
+    } else
+        image.directory(dir, inherited_security_descriptor(image.directory_security(root), true), true, false,
+                        0x6 /* hidden, system */);
+    if (old && *old != data) {
+        image.remove_appx_custom_data(main);
+        replaced = true;
+    }
+    if (!old || replaced)
+        image.store_file(dir, file, data, inherited_security_descriptor(image.directory_security(dir), false));
+    raw->sync();
+    J out;
+    out["package"] = main;
+    out["path"] = "Program Files\\WindowsApps\\" + main + "\\microsoft.system.package.metadata\\" + file;
+    out["bytes"] = Json::UInt64(data.size());
+    out["changed"] = !old || replaced;
+    return out;
+}
 // DISM /Remove-ProvisionedAppxPackage for an offline image. As DISM does
 // (checked on an x64 26200.8037 image): AppxAllUserStore\Applications\<full
 // name> and Staged\<family> go, Deprovisioned\<family> is added so that a
@@ -8595,6 +8671,7 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"remove-default-app-associations", image_remove_default_associations},
         {"appx", image_appx},
         {"remove-appx", image_remove_appx},
+        {"set-appx-data-file", image_set_appx_data_file},
         {"target-editions", image_target_editions},
         {"reserved-storage", image_reserved_storage},
         {"set-reserved-storage", image_set_reserved_storage},

@@ -568,6 +568,28 @@ int wt_remove_default_associations(void) {
         errno = saved;
     return rc;
 }
+// Program Files\WindowsApps\<package>\microsoft.system.package.metadata\
+// Custom.data, an AppX package's provisioning custom data, before it is
+// replaced.
+int wt_remove_appx_custom_data(const char *package) {
+    size_t n = package ? strlen(package) : 0;
+    if (wt_readonly() || !n || n > 200 || package[0] == '.' || strstr(package, "..") ||
+        strspn(package, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-~") != n) {
+        errno = EINVAL;
+        return -1;
+    }
+    char path[300];
+    snprintf(path, sizeof path, "/Program Files/WindowsApps/%s/microsoft.system.package.metadata", package);
+    ntfs_volume *v = wt_mount_windows();
+    if (!v)
+        return -1;
+    int rc = delete_repo_entry(v, path, "Custom.data"), saved = errno;
+    if (ntfs_umount(v, FALSE))
+        rc = -1;
+    else
+        errno = saved;
+    return rc;
+}
 int wt_remove_driver_repository(const char *repo) {
     size_t n = repo ? strlen(repo) : 0;
     const char *inf = repo ? strstr(repo, ".inf_") : NULL, *tail = repo ? strrchr(repo, '_') : NULL;
@@ -1373,6 +1395,9 @@ int wt_make_csi_dir(const char *path, const void *security, size_t size, int unc
         if (uncompressed)
             flags &= ~FILE_ATTR_COMPRESSED;
         flags |= cpu_to_le32(attributes);
+        // DISM's microsoft.system.package.metadata folder is Hidden|System only.
+        if (!strncmp(path, "/Program Files/WindowsApps/", 27))
+            flags &= ~FILE_ATTR_ARCHIVE;
         if (flags != dir->flags) {
             u32 attrib = le32_to_cpu(flags);
             rc = ntfs_set_ntfs_attrib(dir, (const char *)&attrib, sizeof attrib, 0);
@@ -1866,8 +1891,11 @@ int wt_replace_migration_list(const void *before, size_t old_size, const void *a
 // never truncate or repair an existing manifest or package catalog in place.
 int wt_store_metadata(const char *dir, const char *name, const void *data, size_t size,
                       int component_delta, const void *security, size_t security_size) {
+    // An empty file only as an AppX package's custom data (DISM
+    // /Set-ProvisionedAppxDataFile copies an empty file as it is).
+    const int appx_metadata = !strncmp(dir ? dir : "", "/Program Files/WindowsApps/", 27);
     if (wt_readonly() || !dir || !name || !*name || strchr(name, '/') || strchr(name, '\\') ||
-        (!data && size) || (!size && !component_delta) || security_size > 65536 ||
+        (!data && size) || (!size && !component_delta && !appx_metadata) || security_size > 65536 ||
         (security_size && !security) ||
         size > (component_delta                              ? ((128U << 20) + 65536)
                 : strcmp(dir, "/Windows/servicing/MumX") ? (64U << 20)

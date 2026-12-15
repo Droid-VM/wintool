@@ -428,7 +428,10 @@ static B inherited_for_directory(std::span<const uint8_t> parent, bool registry 
             pos += size;
             if (!(flags & 0x03))
                 continue;
-            need(type <= 2, "unsupported inheritable ACE type");
+            // 9: an allowed callback (conditional) ACE, its SID followed by the
+            // condition, which `id` carries along (a WindowsApps package folder's
+            // "(XA;OICI;0x1200a9;;;BU;(WIN://SYSAPPID Contains ...))").
+            need(type <= 2 || (type == 9 && !(mask & 0xF0000000)), "unsupported inheritable ACE type");
             const bool creator = id == creator_owner || id == creator_group;
             if (flags & 0x02) {
                 if (flags & 0x04) {
@@ -503,7 +506,7 @@ static B inherited_for_file(std::span<const uint8_t> parent, const B &owner, con
             pos += size;
             if (!(flags & 0x01))
                 continue;
-            need(type <= 2, "unsupported inheritable ACE type");
+            need(type <= 2 || (type == 9 && !(mask & 0xF0000000)), "unsupported inheritable ACE type");
             // CREATOR OWNER/GROUP name the new file's owner and group.
             const B &who = id == creator_owner ? owner : id == creator_group ? group : id;
             append(acl, type, 1);
