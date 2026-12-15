@@ -6667,7 +6667,10 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         if (!is(f, asm3, "file")) {
             if (is(f, asm3, "SecureBoot") && only_attrs(f, {"UpdateType"}) && !xmlChildElementCount(f) &&
                 !attr(f, "UpdateType").empty() && unique(root, asm3, "SecureBoot") == f &&
-                (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86")) {
+                (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86" ||
+                 // x64 too: isolatedusermode-policy 10248 under KB5143899; DISM's
+                 // SYSTEM has AvailableUpdates 0x402 before and after.
+                 out.assembly.arch == "amd64")) {
                 out.secure_boot = true;
                 continue;
             }
