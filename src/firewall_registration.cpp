@@ -330,8 +330,11 @@ void update_disabled_firewall_rules(HiveEdit &sys, const S &control, const Firew
     for (const auto &[id, encoded] : updated.rules) {
         if (prior.rules.contains(id))
             continue;
-        if (encoded.find("|Active=FALSE|") == S::npos || ++added > 64)
-            throw std::runtime_error("new firewall rule would be enabled: " + id);
+        // An enabled one too: Edge-WebView 10248 (KB5143899) adds
+        // EdgeWebView2-MDNS-In-UDP with Active=TRUE, and DISM's x64 SYSTEM hive
+        // has it so in the policy and the defaults.
+        if (++added > 64)
+            throw std::runtime_error("excessive new firewall rules: " + id);
         const auto &name = updated.names.at(id);
         for (const auto &key : {policy, defaults}) {
             if (!sys.has_key(key) || sys.read(key, name))
