@@ -140,7 +140,7 @@ namespace {
 // One AMD64 instruction at code[0..n): its length, and the offset of a RIP-relative
 // disp32 (0 when it has none). Returns 0 for an encoding this decoder does not
 // know, so a linear sweep can resynchronize. Covers legacy prefixes, REX,
-// one-, two- and three-byte opcodes and VEX, as ApplyDeltaB's own table has them.
+// one-, two- and three-byte opcodes, as ApplyDeltaB's own table has them (no VEX/EVEX).
 struct X64Insn {
     size_t length = 0, rip_disp = 0;
     bool rel32 = false; // CALL, JMP or Jcc rel32, prefixed or not
@@ -171,30 +171,18 @@ X64Insn x64_decode(const uint8_t *code, size_t n) {
         return {};
     // map: 0 one-byte, 1 0F, 2 0F38, 3 0F3A
     int map = 0;
-    bool vex = false;
-    // 62 (EVEX), 82 and C5 (two-byte VEX) are not in ApplyDeltaB's table; the
-    // sweep resyncs on the next byte. activationvdev.dll 9818 has encrypted code
+    // 62 (EVEX), 82, C4 and C5 (VEX) are not in ApplyDeltaB's table; the sweep
+    // resyncs on the next byte. activationvdev.dll 9818 has encrypted code
     // where 62 33 c3 3a 0d ... resyncs to cmp cl,[rip+disp32], 82 e8 ... and
     // c5 59 e8 ... to a CALL, all mapped, while c5 b5 09 97 65 6f 44 e3 21 3d
     // resyncs to mov ch,9 ... jrcxz; cmp eax,imm32 and its 3d is not a RIP
     // operand. hostnetsvc.dll 10248: the E9 of c5 e9 61 d2 is a mapped JMP rel32.
-    // All checked against ApplyDeltaB.
-    if (op == 0x62 || op == 0x82 || op == 0xc5)
+    // hypervsysprepprovider.dll 9278: c4 e2 f1 a9 1d (vfmadd213sd xmm,[rip+d])
+    // is loop; test eax,imm32 with its disp32 left alone, and c4 e2 c9 ab e9
+    // ends in a mapped JMP rel32. All checked against ApplyDeltaB.
+    if (op == 0x62 || op == 0x82 || op == 0xc4 || op == 0xc5)
         return {};
-    if (op == 0xc4) {
-        // In 64-bit mode this is always a three-byte VEX prefix.
-        vex = true;
-        int b1 = byte(p);
-        if (b1 < 0 || byte(p + 1) < 0)
-            return {};
-        map = b1 & 0x1f;
-        p += 2;
-        if (map < 1 || map > 3)
-            return {};
-        op = byte(p++);
-        if (op < 0)
-            return {};
-    } else if (op == 0x0f) {
+    if (op == 0x0f) {
         op = byte(p++);
         if (op == 0x38) {
             map = 2;
@@ -301,23 +289,20 @@ X64Insn x64_decode(const uint8_t *code, size_t n) {
             op == 0x30 || op == 0x31 || op == 0x32 || op == 0x33 || op == 0x34 || op == 0x35 || op == 0x37 ||
             op == 0x77 || op == 0xa0 || op == 0xa1 || op == 0xa2 || op == 0xa8 || op == 0xa9 || op == 0xaa ||
             (op >= 0xc8 && op <= 0xcf))
-            modrm = vex; // VEX encodings of these take ModRM (vzeroupper 77 does not)
+            ;
         else if (op >= 0x80 && op <= 0x8f)
             imm = 4;
         else if ((op >= 0x70 && op <= 0x73) || op == 0xa4 || op == 0xac || op == 0xba || op == 0xc2 ||
                  (op >= 0xc4 && op <= 0xc6))
             modrm = true, imm = 1;
         else if (op == 0x0a || op == 0x0c || op == 0x0f || op == 0x04 || op == 0x36 || op == 0x39 || op == 0x3b ||
-                 op == 0x3c || op == 0x3d || op == 0x3e || op == 0x3f || op == 0xff ||
-                 (op == 0x1f && !vex))
+                 op == 0x3c || op == 0x3d || op == 0x3e || op == 0x3f || op == 0xff || op == 0x1f)
             // 0F 1F (multi-byte NOP) is not in ApplyDeltaB's table: provprovider.dll
             // 10248 has 0f 1f 40 00 48 8b 01 48 ff c0 48 89 69 08 48 d1 e8, and the
             // byte-by-byte resync lands on the E8 of shr rax,1 and maps it as a CALL.
             return {};
         else
             modrm = true;
-        if (vex && op == 0x77)
-            modrm = false;
     } else if (map == 2) {
         modrm = true;
     } else {
