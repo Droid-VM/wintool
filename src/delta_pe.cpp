@@ -178,7 +178,13 @@ X64Insn x64_decode(const uint8_t *code, size_t n) {
             if (byte(p) < 0)
                 return {};
             p += 1;
-            map = 1;
+            // Two-byte VEX implies the 0F map, but ApplyDeltaB looks its opcode
+            // up in the one-byte table: hostnetsvc.dll 10248 has c5 f9 6e d3
+            // (vmovd), taken as 6e (outsb, no ModRM), then d3 c5, so the E9 of
+            // the following c5 e9 61 d2 becomes a JMP rel32 that the delta
+            // undoes; dwmcore.dll 10248's c5 48 8b cb decodes as mov r,r/m and
+            // its following CALL is still mapped.
+            map = 0;
         } else if (op == 0xc4) {
             int b1 = byte(p);
             if (b1 < 0 || byte(p + 1) < 0)
@@ -192,7 +198,7 @@ X64Insn x64_decode(const uint8_t *code, size_t n) {
             map = b1 & 0x7;
             p += 3;
         }
-        if (map < 1 || map > 3)
+        if (op != 0xc5 && (map < 1 || map > 3))
             return {};
         op = byte(p++);
         if (op < 0)
@@ -306,7 +312,7 @@ X64Insn x64_decode(const uint8_t *code, size_t n) {
             (op >= 0xc8 && op <= 0xcf))
             modrm = vex; // VEX encodings of these take ModRM (vzeroupper 77 does not)
         else if (op >= 0x80 && op <= 0x8f)
-            vex ? (void)(modrm = true) : (void)(imm = 4); // VEX has no Jcc rel32
+            imm = 4;
         else if ((op >= 0x70 && op <= 0x73) || op == 0xa4 || op == 0xac || op == 0xba || op == 0xc2 ||
                  (op >= 0xc4 && op <= 0xc6))
             modrm = true, imm = 1;
