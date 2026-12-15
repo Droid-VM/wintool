@@ -5160,6 +5160,30 @@ J image_cleanup_components(const std::vector<S> &a) {
 //   superseded as well (2 in the reference: RollupFix and FodMetadataServicing
 //   26100.1742). Cleanup is recommended when there is one (unverified beyond
 //   that image).
+// DISM /Cleanup-Image /CheckHealth for an offline image: it only reports the
+// corruption marker an earlier /ScanHealth left. Checked on 26200.8037 (.38
+// rb\chk): ScanHealth that finds a bad payload file writes SideBySide
+// StoreCorruptTimestamp (REG_SZ, a FILETIME in hex), and a later clean scan
+// deletes it again; CheckHealth says "repairable" whenever that value is a
+// string (any text, even empty) and ignores it as a DWORD. The other traces
+// (CBS Corrupt/LastCorruptionDetected, SideBySide CorruptionsDetected and
+// CorruptionFlags) stay after a clean scan and do not matter.
+J image_check_health(const std::vector<S> &a) {
+    require(a.size() == 2, "usage: wintool image check-health DISK");
+    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + a[1]);
+    ServicingDisk image(disk.n);
+    HiveEdit software(image.hive("SOFTWARE"));
+    const auto v = software.read("Microsoft\\Windows\\CurrentVersion\\SideBySide", "StoreCorruptTimestamp");
+    const bool repairable = v && v->type == 1;
+    J out;
+    out["state"] = repairable ? "repairable" : "healthy";
+    out["message"] =
+        repairable ? "The component store is repairable." : "No component store corruption detected.";
+    if (repairable)
+        out["corrupt_timestamp"] = reg_text(*v);
+    return out;
+}
 J image_analyze_components(const std::vector<S> &a) {
     require(a.size() == 2, "usage: wintool image analyze-components DISK");
     Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
@@ -8760,6 +8784,7 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"set-ui-lang", image_set_ui_lang},
         {"cleanup-components", image_cleanup_components},
         {"analyze-components", image_analyze_components},
+        {"check-health", image_check_health},
         {"set-input-locale", image_set_input_locale},
         {"drivers", image_drivers},
         {"driver-info", image_driver_info},

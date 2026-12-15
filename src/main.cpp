@@ -2925,6 +2925,7 @@ static int usage(bool requested = false) {
            "  image cleanup-components DISK [--reset-base]\n"
            "                                        /StartComponentCleanup [/ResetBase] (unchanged store only)\n"
            "  image analyze-components DISK         /AnalyzeComponentStore\n"
+           "  image check-health DISK               /Cleanup-Image /CheckHealth (ScanHealth's marker)\n"
            "  image add-driver DISK INF|DIR [--recurse]\n"
            "                                        /Add-Driver /ForceUnsigned\n"
            "  image remove-driver DISK oemN.inf...  /Remove-Driver\n"
