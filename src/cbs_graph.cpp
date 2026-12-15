@@ -3190,7 +3190,10 @@ StackPlan select_stack_packages(PackageMetadata &stack, const CbsPackages &insta
         v[0] == 10 && v[1] == 0 && rv[0] == v[2] && rv[1] == v[3] &&
             root.identity.family.starts_with("package_for_servicingstack_" + std::to_string(v[3]) + "~"),
         "servicing stack root does not match selected CompDB");
-    need(nested_parents(root.pkg, inv, {}) == Match::installed,
+    // The edition parents name revision 1 with only buildCompare="EQ": an installed
+    // edition at a later revision applies, as for any package install (the 26100.10248
+    // SSU on a 26200.8037 image).
+    need(nested_parents(root.pkg, inv, {}, true) == Match::installed,
          "servicing stack has no applicable edition");
     StackPlan plan{root.identity.str(), expected, {}, {}};
     std::set<S> seen, leaves;
@@ -3218,7 +3221,7 @@ StackPlan select_stack_packages(PackageMetadata &stack, const CbsPackages &insta
     for (auto &[name, _] : edges(root)) {
         need(seen.insert(name).second, "duplicate SSU wrapper");
         auto wrapper = read_mum(name, name);
-        auto match = nested_parents(wrapper.pkg, inv, {});
+        auto match = nested_parents(wrapper.pkg, inv, {}, true);
         if (match == Match::absent || match == Match::staged)
             continue;
         need(match == Match::installed, "unresolved SSU wrapper applicability");

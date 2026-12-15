@@ -546,14 +546,18 @@ struct PE {
         }
         uint32_t image_size = get(opt + 56, 4);
         // Each function's UNWIND_INFO: an exception or termination handler RVA, or a
-        // chained RUNTIME_FUNCTION, follows the map too (azureattestnormal_x64 9278;
-        // checked against ApplyDeltaB). Shared unwind data is mapped once.
+        // chained RUNTIME_FUNCTION's begin and end, follows the map too
+        // (azureattestnormal_x64 9278; checked against ApplyDeltaB). The chained
+        // entry's own UNWIND_INFO RVA stays as it is (wcp.dll 26100.10248 SSU).
+        // MSDelta walks the exception directory entry by entry: unwind data shared
+        // by several functions is mapped once per entry (perfcounterinstaller.dll
+        // 26100.10248, a handler shared by two functions, mapped twice). Both
+        // checked against ApplyDeltaB on Windows.
         if (uint32_t va = get(dirs + 24, 4), size = get(dirs + 28, 4); va && size && size % 12 == 0) {
             auto at = offset(va, size);
-            std::set<uint32_t> seen;
             for (size_t i = 0; i < size; i += 12) {
                 uint32_t f = get(at + i, 4), u = get(at + i + 8, 4);
-                if (!f || !amd64_at(f) || (u & 1) || !seen.insert(u).second)
+                if (!f || !amd64_at(f) || (u & 1))
                     continue;
                 auto [ui, avail] = extent(u);
                 if (avail < 4)
@@ -561,7 +565,7 @@ struct PE {
                 unsigned flags = b[ui] >> 3, codes = b[ui + 2];
                 size_t tail = 4 + 2 * ((codes + 1) & ~1U);
                 if ((flags & 4) && avail >= tail + 12) {
-                    for (size_t k = 0; k < 12; k += 4)
+                    for (size_t k = 0; k < 8; k += 4)
                         if (auto v = get(ui + tail + k, 4))
                             put(ui + tail + k, 4, m.map(v));
                 } else if ((flags & 3) && avail >= tail + 4)
