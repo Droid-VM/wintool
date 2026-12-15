@@ -432,6 +432,11 @@ bool same_efi_transport_action(std::span<const uint8_t> manifest, const CsiIdent
 std::set<std::string> efi_transport_files(std::span<const uint8_t> manifest, const CsiIdentity &expected);
 std::array<uint8_t, 32> declarations_hash(std::span<const uint8_t> manifest, const CsiIdentity &owner,
                                           bool without_localization = false, bool without_registry = false);
+// Channel name -> WINEVT value -> DWORD for publishing settings a newer
+// manifest adds or changes when nothing else declared differs.
+std::optional<std::map<std::string, std::map<std::string, uint32_t>>>
+changed_channel_settings(std::span<const uint8_t> old_manifest, const CsiIdentity &old_owner,
+                         std::span<const uint8_t> new_manifest, const CsiIdentity &new_owner);
 std::set<std::string> added_wcm_strings(std::span<const uint8_t> raw, const CsiIdentity &expected,
                                         const WcmContract &prior);
 CbsComponent read_component(const PackageMetadata &meta, std::span<const uint8_t> dictionary,

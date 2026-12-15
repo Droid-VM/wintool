@@ -2233,6 +2233,109 @@ std::array<uint8_t, 32> declarations_hash(std::span<const uint8_t> manifest, con
     }
     return alias_hash(root, owner);
 }
+// Remotefs-Rdbss 9974 gives its Analytic channel <publishing><bufferSize>65536
+// </bufferSize><latency>30</latency></publishing> over 7920, which has none;
+// the publisher is otherwise the same, and DISM adds BufferSize 0x10000 and
+// Latency 0x1e under WINEVT\Channels\<name> and changes nothing else there.
+// When two manifests differ only in such DWORD publishing settings (and in
+// what the transaction applies anyway: file hashes, localization, registry
+// keys), this returns each channel's new or changed values. A setting the
+// old manifest has and the new one drops, or any other publishing child, is
+// not modelled: no answer.
+std::optional<std::map<std::string, std::map<std::string, uint32_t>>>
+changed_channel_settings(std::span<const uint8_t> old_manifest, const CsiIdentity &old_owner,
+                         std::span<const uint8_t> new_manifest, const CsiIdentity &new_owner) {
+    constexpr auto evt = "http://schemas.microsoft.com/win/2004/08/events";
+    using Settings = std::map<S, std::map<S, uint32_t>>;
+    auto strip = [&](std::span<const uint8_t> manifest, const CsiIdentity &owner,
+                     Settings &out) -> std::optional<std::array<uint8_t, 32>> {
+        auto doc = document(manifest, true);
+        auto root = xmlDocGetRootElement(doc.get());
+        need(root && reference_identity(unique(root, asm3, "assemblyIdentity")).store_name() == owner.store_name(),
+             "manifest belongs to another component");
+        std::vector<xmlNode *> drop;
+        for (auto inst = xmlFirstElementChild(root); inst; inst = xmlNextElementSibling(inst)) {
+            if (is(inst, asm2, "hash") || is(inst, asm3, "localization") || is(inst, asm3, "registryKeys")) {
+                drop.push_back(inst);
+                continue;
+            }
+            if (!is(inst, asm3, "instrumentation"))
+                continue;
+            for (auto events = xmlFirstElementChild(inst); events; events = xmlNextElementSibling(events))
+                for (auto p = is(events, evt, "events") ? xmlFirstElementChild(events) : nullptr; p;
+                     p = xmlNextElementSibling(p))
+                    for (auto group = is(p, evt, "provider") ? xmlFirstElementChild(p) : nullptr; group;
+                         group = xmlNextElementSibling(group))
+                        for (auto ch = is(group, evt, "channels") ? xmlFirstElementChild(group) : nullptr; ch;
+                             ch = xmlNextElementSibling(ch))
+                            for (auto part = is(ch, evt, "channel") ? xmlFirstElementChild(ch) : nullptr; part;
+                                 part = xmlNextElementSibling(part)) {
+                                if (!is(part, evt, "publishing"))
+                                    continue;
+                                const S name = attr(ch, "name");
+                                if (name.empty() || name.size() > 255 || !only_attrs(part, {}) ||
+                                    out.contains(name))
+                                    return std::nullopt;
+                                auto &values = out[name];
+                                for (auto opt = xmlFirstElementChild(part); opt; opt = xmlNextElementSibling(opt)) {
+                                    const S key = is(opt, evt, "bufferSize")   ? "BufferSize"
+                                                  : is(opt, evt, "latency")    ? "Latency"
+                                                  : is(opt, evt, "maxBuffers") ? "MaxBuffers"
+                                                                               : "";
+                                    auto value = take(xmlNodeGetContent(opt));
+                                    uint32_t v = 0;
+                                    auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), v);
+                                    if (key.empty() || !only_attrs(opt, {}) || xmlChildElementCount(opt) ||
+                                        value.empty() || ec != std::errc{} || end != value.data() + value.size() ||
+                                        !values.emplace(key, v).second)
+                                        return std::nullopt;
+                                }
+                                drop.push_back(part);
+                            }
+        }
+        std::vector<xmlNode *> hashes;
+        auto visit = [&](auto &self, xmlNode *n, unsigned depth) -> void {
+            need(depth < 64, "excessive declaration depth");
+            for (auto c = xmlFirstElementChild(n); c; c = xmlNextElementSibling(c))
+                if (is(c, asm2, "hash"))
+                    hashes.push_back(c);
+                else
+                    self(self, c, depth + 1);
+        };
+        for (auto n : drop) {
+            xmlUnlinkNode(n);
+            xmlFreeNode(n);
+        }
+        visit(visit, root, 0);
+        for (auto h : hashes) {
+            xmlUnlinkNode(h);
+            xmlFreeNode(h);
+        }
+        return alias_hash(root, owner);
+    };
+    Settings before, after;
+    auto a = strip(old_manifest, old_owner, before), b = strip(new_manifest, new_owner, after);
+    if (!a || !b || *a != *b)
+        return std::nullopt;
+    Settings changed;
+    for (const auto &[channel, values] : before) {
+        auto it = after.find(channel);
+        if (it == after.end())
+            return std::nullopt;
+        for (const auto &[key, _] : values)
+            if (!it->second.contains(key))
+                return std::nullopt;
+    }
+    for (const auto &[channel, values] : after)
+        for (const auto &[key, v] : values) {
+            auto old = before.find(channel);
+            if (old == before.end() || !old->second.contains(key) || old->second.at(key) != v)
+                changed[channel][key] = v;
+        }
+    if (changed.empty())
+        return std::nullopt;
+    return changed;
+}
 namespace {
 constexpr auto cmf_ns = "urn:schemas-microsoft-com:rescache.v1";
 std::optional<MuiCachePolicy> mui_cache_policy(xmlNode *root, const CsiIdentity &id) {

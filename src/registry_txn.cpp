@@ -3525,8 +3525,22 @@ bool RegistryTransaction::unchanged_declarations(const CbsComponent &c, std::spa
     // unchanged ETW publisher).
     if (declarations_hash(xml, old) != declarations_hash(incoming, c.assembly) &&
         declarations_hash(xml, old, true) != declarations_hash(incoming, c.assembly, true) &&
-        declarations_hash(xml, old, true, true) != declarations_hash(incoming, c.assembly, true, true))
-        return no("declarations differ from " + old.version);
+        declarations_hash(xml, old, true, true) != declarations_hash(incoming, c.assembly, true, true)) {
+        // Only an event channel's publishing settings changed (Remotefs-Rdbss
+        // 9974): the publisher stays registered and its channel key takes the
+        // new DWORDs, as DISM writes them.
+        auto settings = changed_channel_settings(xml, old, incoming, c.assembly);
+        if (!settings)
+            return no("declarations differ from " + old.version);
+        auto &edit = impl->state("SOFTWARE").edit;
+        for (const auto &[channel, values] : *settings) {
+            const S key = "Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels\\" + channel;
+            if (!edit.has_key(key) || !edit.read(key, "OwningPublisher"))
+                return no("event channel " + channel + " is not registered");
+            for (const auto &[name, value] : values)
+                edit.set(key, name, reg_dword(value));
+        }
+    }
     impl->retained_actions.insert(c.identity);
     return true;
 }
@@ -6849,7 +6863,7 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
             need(catalog_subjects(original).contains(member),
                  "original deployment catalog omits its manifest");
             bool witnessed = false;
-            S witness_package, rejected;
+            S witness_package, rejected, fallback_witness;
             unsigned checked = 0;
             for (auto &source : edit.values(key)) {
                 if (!source.starts_with("s!CBS_"))
@@ -6871,7 +6885,25 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
                         rejected += " [" + mark->package + ": not named]";
                         continue;
                     }
-                    (void)verify_cbs_package_metadata(mark->package, mum, original);
+                    try {
+                        (void)verify_cbs_package_metadata(mark->package, mum, original);
+                    } catch (const std::runtime_error &e) {
+                        // The primary catalog may belong to a package no longer
+                        // in the store: hyperv-storage-vsp's 26100.1 deployment
+                        // keeps 65ad6f67... while its sources are the staged
+                        // 1150 and 7920 packages, whose MUMs are only in their
+                        // own catalogs. The deployment manifest is in the primary
+                        // catalog (checked above); a source signed by its own
+                        // catalog witnesses it, and DISM adds KB5143899's 10248
+                        // package beside them, leaving the thumbprint as it is.
+                        auto cat =
+                            impl->disk.read("/Windows/servicing/Packages/" + mark->package + ".cat", 64U << 20);
+                        (void)verify_cbs_package_metadata(mark->package, mum, cat);
+                        if (fallback_witness.empty())
+                            fallback_witness = mark->package;
+                        rejected += " [" + mark->package + ": " + e.what() + "]";
+                        continue;
+                    }
                     witnessed = true;
                     witness_package = mark->package;
                     break;
@@ -6879,6 +6911,10 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
                     rejected += " [" + mark->package + ": " + e.what() + "]";
                     continue;
                 }
+            }
+            if (!witnessed && !fallback_witness.empty()) {
+                witnessed = true;
+                witness_package = fallback_witness;
             }
             if (!witnessed)
                 throw std::runtime_error("no catalog-backed prior source for external deployment " +
@@ -6931,6 +6967,7 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
                     return folded(package.substr(0, package.rfind('~')));
                 };
                 S primary_family, skipped;
+                std::set<S> unpaired_families;
                 for (const auto &name : edit.values(parent)) {
                     if (!name.starts_with("s!CBS_"))
                         continue;
@@ -6945,6 +6982,7 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
                         installed[0] = 'i';
                         if (edit.read(parent, installed) != value) {
                             skipped += " [" + mark->package + ": unpaired]";
+                            unpaired_families.insert(family(mark->package));
                             continue;
                         }
                     }
@@ -6965,6 +7003,14 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
                          "ambiguous shared driver primary family");
                     primary_family = std::move(role);
                 }
+                // A predecessor whose only source is a staged package of one
+                // family (hyperv-vid-deployment 1301, s! of HyperV-VID-Package
+                // 1591 without i!) still names that family: KB5143899's
+                // HyperV-VID-Package 10248 brings deployment 5074 again, and
+                // DISM makes its catalog primary (d4dfb62b... in place of the
+                // 7920 package's b2cb9fd2...).
+                if (primary_family.empty() && unpaired_families.size() == 1)
+                    primary_family = *unpaired_families.begin();
                 // The previous primary may no longer own the deployment: its
                 // package was renamed in this update (Package0312 became
                 // Package0412 for vdrvroot). The reference then takes the
