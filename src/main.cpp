@@ -2901,6 +2901,8 @@ static int usage(bool requested = false) {
            "                                        e.g. a UUP Feature on Demand (OpenSSH-Server-Package~...cab)\n"
            "                                        or language pack (...Client-LanguagePack-Package~...esd)\n"
            "  image capabilities DISK               /Get-Capabilities (the image's CapabilityIndex)\n"
+           "  image capability-info DISK CAPABILITY [--language LANG]\n"
+           "                                       /Get-CapabilityInfo (state, FOD metadata strings, sizes)\n"
            "  image add-capability DISK NAME SOURCE /Add-Capability /Source:SOURCE /LimitAccess: the\n"
            "                                        cabinet under SOURCE declaring NAME (OpenSSH.Server,\n"
            "                                        or OpenSSH.Server~~~~0.0.1.0), dependencies first\n"

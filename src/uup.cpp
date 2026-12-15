@@ -6271,6 +6271,235 @@ J image_capabilities(const std::vector<S> &a) {
         out["capabilities"].append(std::move(m));
     return out;
 }
+// A byte count as DISM prints Download/Install Size: decimal units (1000),
+// truncated to two decimals ("11.97 KB" for 11973, "172.52 MB" for
+// 172522028, "58.10 KB" for 58109).
+static S dism_size(uint64_t n) {
+    if (n < 1000)
+        return std::to_string(n) + " bytes";
+    static const char *units[] = {"KB", "MB", "GB", "TB"};
+    uint64_t div = 1000;
+    size_t u = 0;
+    while (u + 1 < std::size(units) && n / div >= 1000)
+        div *= 1000, u++;
+    uint64_t hundredths = n / (div / 100);
+    char buf[64];
+    snprintf(buf, sizeof buf, "%llu.%02llu %s", (unsigned long long)(hundredths / 100),
+             (unsigned long long)(hundredths % 100), units[u]);
+    return buf;
+}
+// DISM /Get-CapabilityInfo for an offline image (x64 Pro 26200.8037, DISM
+// 10.0.28000): Download Size is 0 offline; Install Size is the sum of the
+// <packageExtended packageSize=""/> the capability's packages declare, its
+// language variants' included (VBSCRIPT~~~~ is 22.83 KB from its wow64 zh-CN
+// package; Microsoft.Windows.Sense.Client~~~~ adds its neutral and zh-CN
+// sizes). Display Name and Description are the LocalizedString of the
+// capability's Feature in servicing\FodMetadata\metadata\
+// DesktopTargetCompDB_FOD_Metadata_Neutral.xml (FeatureID Name~lang~1.0 for
+// Name~~~Lang~0.0.1.0, "VBSCRIPT~" for VBSCRIPT~~~~), here in the image's
+// default UI language unless --language names one (whether DISM uses the
+// image's or its own UI language is not known: both were zh-CN).
+J image_capability_info(const std::vector<S> &args) {
+    auto a = args;
+    S language;
+    if (a.size() == 5 && a[3] == "--language") {
+        language = a[4];
+        a.resize(3);
+    }
+    require(a.size() == 3 && !a[2].empty() && a[2].size() <= 256 && a[2].find_first_of("/\\") == S::npos,
+            "usage: wintool image capability-info DISK CAPABILITY [--language LANG]");
+    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + a[1]);
+    ServicingDisk image(disk.n);
+    HiveEdit software(image.hive("SOFTWARE"));
+    const S cbs = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\";
+    // Name~~~Language~Version split; a bare Name matches every identity.
+    auto split = [](const S &id) {
+        std::vector<S> f;
+        size_t s = 0;
+        for (;;) {
+            auto e = id.find('~', s);
+            f.push_back(id.substr(s, e == S::npos ? S::npos : e - s));
+            if (e == S::npos)
+                break;
+            s = e + 1;
+        }
+        return f;
+    };
+    const auto want = split(a[2]);
+    const bool bare = want.size() == 1;
+    require(bare || want.size() == 5, "capability identity is Name or Name~~~Language~Version: " + a[2]);
+    struct Pkg {
+        S name, capability, arch, lang;
+        std::vector<uint32_t> version;
+        uint32_t state = 0;
+    };
+    std::vector<Pkg> pkgs;
+    S identity;
+    if (software.has_key(cbs + "CapabilityIndex"))
+        for (const auto &c : software.children(cbs + "CapabilityIndex")) {
+            if (lowercase(c) != lowercase(want[0]))
+                continue;
+            const S key = cbs + "CapabilityIndex\\" + c;
+            for (const auto &package : software.values(key)) {
+                auto v = software.read(key, package);
+                if (!v || v->type != 1)
+                    continue;
+                auto id = reg_text(*v);
+                auto f = split(id);
+                if (f.size() != 5)
+                    continue;
+                if (!bare && (lowercase(f[4]) != lowercase(want[4]) ||
+                              (!want[3].empty() && lowercase(f[3]) != lowercase(want[3]))))
+                    continue;
+                // The identity DISM reports: the language asked for (neutral
+                // for a bare Name).
+                if (lowercase(f[3]) == lowercase(bare ? S() : want[3]))
+                    identity = id;
+                Pkg p;
+                p.name = package;
+                p.capability = id;
+                auto pf = split(package);
+                if (pf.size() == 5) {
+                    p.arch = lowercase(pf[2]);
+                    p.lang = pf[3];
+                    for (size_t s = 0; s <= pf[4].size();) {
+                        auto e = pf[4].find('.', s);
+                        p.version.push_back(uint32_t(strtoul(pf[4].substr(s, e - s).c_str(), nullptr, 10)));
+                        if (e == S::npos)
+                            break;
+                        s = e + 1;
+                    }
+                }
+                if (auto st = software.read(cbs + "Packages\\" + package, "CurrentState");
+                    st && st->type == 4 && st->bytes.size() == 4)
+                    memcpy(&p.state, st->bytes.data(), 4);
+                pkgs.push_back(std::move(p));
+            }
+        }
+    require(!pkgs.empty() && !identity.empty(), "capability not found: " + a[2]);
+    J out;
+    out["capability"] = identity;
+    out["name"] = split(identity)[0];
+    // Installed when a package providing the reported identity is.
+    S state = "Not Present";
+    for (const auto &p : pkgs)
+        if (lowercase(p.capability) == lowercase(identity)) {
+            if (p.state == 0x70)
+                state = "Installed";
+            else if (p.state == 0x40 && state != "Installed")
+                state = "Staged";
+        }
+    out["state"] = state;
+    uint64_t install = 0;
+    J packages(Json::arrayValue);
+    for (const auto &p : pkgs) {
+        J pj;
+        pj["package"] = p.name;
+        pj["capability"] = p.capability;
+        pj["state_code"] = Json::UInt(p.state);
+        try {
+            auto mum = image.read("/Windows/servicing/Packages/" + p.name + ".mum", 16U << 20);
+            std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)> doc(
+                xmlReadMemory(reinterpret_cast<const char *>(mum.data()), int(mum.size()), nullptr, nullptr,
+                              XML_PARSE_NONET | XML_PARSE_NOBLANKS),
+                xmlFreeDoc);
+            if (doc)
+                for (auto n = xmlFirstElementChild(xmlDocGetRootElement(doc.get())); n; n = xmlNextElementSibling(n))
+                    if (xmlStrEqual(n->name, BAD_CAST "package"))
+                        for (auto e = xmlFirstElementChild(n); e; e = xmlNextElementSibling(e))
+                            if (xmlStrEqual(e->name, BAD_CAST "packageExtended"))
+                                if (auto v = xmlGetProp(e, BAD_CAST "packageSize")) {
+                                    uint64_t size = strtoull(reinterpret_cast<const char *>(v), nullptr, 10);
+                                    xmlFree(v);
+                                    pj["package_size"] = Json::UInt64(size);
+                                    install += size;
+                                }
+        } catch (const std::exception &) {
+            pj["mum"] = "missing";
+        }
+        packages.append(std::move(pj));
+    }
+    // The image's default UI language: Nls\Language Default (an LCID) named by
+    // the MUI\UILanguages key whose LCID it is.
+    if (language.empty()) {
+        HiveEdit system(image.hive("SYSTEM"));
+        auto current = system.read("Select", "Current");
+        if (current && current->type == 4 && current->bytes.size() == 4) {
+            char cs[32];
+            snprintf(cs, sizeof cs, "ControlSet%03u\\Control", unsigned(current->bytes[0] | current->bytes[1] << 8));
+            uint32_t lcid = 0;
+            if (auto v = system.read(S(cs) + "\\Nls\\Language", "Default"); v && (v->type == 1 || v->type == 2))
+                lcid = uint32_t(strtoul(reg_text(*v).c_str(), nullptr, 16));
+            auto langs = system.children(S(cs) + "\\MUI\\UILanguages");
+            for (const auto &l : langs)
+                if (auto v = system.read(S(cs) + "\\MUI\\UILanguages\\" + l, "LCID");
+                    v && v->type == 4 && v->bytes.size() == 4 && lcid &&
+                    (uint32_t(v->bytes[0]) | uint32_t(v->bytes[1]) << 8) == lcid)
+                    language = l;
+            if (language.empty() && langs.size() == 1)
+                language = langs.front();
+        }
+        if (language.empty())
+            language = "en-US";
+    }
+    out["language"] = language;
+    try {
+        auto meta = image.read("/Windows/servicing/FodMetadata/metadata/DesktopTargetCompDB_FOD_Metadata_Neutral.xml",
+                               64U << 20);
+        std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)> doc(
+            xmlReadMemory(reinterpret_cast<const char *>(meta.data()), int(meta.size()), nullptr, nullptr,
+                          XML_PARSE_NONET | XML_PARSE_NOBLANKS | XML_PARSE_HUGE),
+            xmlFreeDoc);
+        auto id = split(identity);
+        S version = id[4];
+        if (version.starts_with("0.0."))
+            version = version.substr(4);
+        auto prop = [](xmlNode *n, const char *name) {
+            S s;
+            if (auto v = xmlGetProp(n, BAD_CAST name)) {
+                s = reinterpret_cast<const char *>(v);
+                xmlFree(v);
+            }
+            return s;
+        };
+        auto child = [](xmlNode *n, const char *name) {
+            for (auto c = n ? xmlFirstElementChild(n) : nullptr; c; c = xmlNextElementSibling(c))
+                if (xmlStrEqual(c->name, BAD_CAST name))
+                    return c;
+            return (xmlNode *)nullptr;
+        };
+        if (doc)
+            for (auto f = xmlFirstElementChild(child(xmlDocGetRootElement(doc.get()), "Features")); f;
+                 f = xmlNextElementSibling(f)) {
+                auto fid = split(prop(f, "FeatureID"));
+                fid.resize(3);
+                if (lowercase(fid[0]) != lowercase(id[0]) || lowercase(fid[1]) != lowercase(id[3]) ||
+                    fid[2] != version)
+                    continue;
+                out["feature"] = prop(f, "FeatureID");
+                xmlNode *chosen = nullptr;
+                for (const S &want_lang : {language, S("en-US")})
+                    for (auto l = xmlFirstElementChild(child(f, "LocalizedStrings")); l && !chosen;
+                         l = xmlNextElementSibling(l))
+                        if (lowercase(prop(l, "Language")) == lowercase(want_lang))
+                            chosen = l;
+                if (chosen) {
+                    out["display_name"] = prop(chosen, "DisplayName");
+                    out["description"] = prop(chosen, "Description");
+                }
+                break;
+            }
+    } catch (const std::exception &) {
+        // No FOD metadata: DISM's strings are unknown.
+    }
+    out["download_size"] = 0;
+    out["download_size_text"] = dism_size(0);
+    out["install_size"] = Json::UInt64(install);
+    out["install_size_text"] = dism_size(install);
+    out["packages"] = std::move(packages);
+    return out;
+}
 // A capability as DISM names it, Name~~~Language~Version, or its Name alone:
 // whether a declared identity (capability_identity's spelling) is that one.
 static bool capability_matches(const S &wanted, const S &identity) {
@@ -8172,6 +8401,7 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"reset-specialize", image_reset_specialize},
         {"add-package", image_add_package},
         {"capabilities", image_capabilities},
+        {"capability-info", image_capability_info},
         {"add-capability", image_add_capability},
         {"remove-capability", image_remove_capability},
         {"remove-package", image_remove_package},
