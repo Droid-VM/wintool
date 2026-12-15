@@ -7566,6 +7566,10 @@ J image_add_package(const std::vector<S> &a) {
         auto raw = open_writable_disk(disk.n);
         const auto layout = read_layout(*raw);
         ServicingDisk image(layout);
+        // A task the update leaves unchanged (containers-client-manager-cleanup
+        // 8115: CmCleanup) keeps the registration the image had before.
+        TaskBaseline tasks([software = image.hive("SOFTWARE")] { return software; });
+        image.use_task_baseline(tasks);
         auto out = install_psfx_msu(cab.n, image);
         raw->sync();
         return out;

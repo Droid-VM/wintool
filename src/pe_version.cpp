@@ -224,7 +224,8 @@ void verify_event_ids(View file, uint32_t lcid, const std::set<uint32_t> &ids) {
 static void verify_native_arm64_image(View file, bool dll) {
     need(word(file, 0) == 0x5a4d);
     const size_t nt = dword(file, 60);
-    need(dword(file, nt) == 0x4550 && word(file, nt + 4) == 0xaa64 && word(file, nt + 6) &&
+    const bool amd64 = word(file, nt + 4) == 0x8664; // an x64 image's own programs
+    need(dword(file, nt) == 0x4550 && (word(file, nt + 4) == 0xaa64 || amd64) && word(file, nt + 6) &&
          word(file, nt + 6) <= 96 && (word(file, nt + 22) & 0x2002) == (dll ? 0x2002 : 0x0002));
     auto opt = slice(file, nt + 24, word(file, nt + 20));
     auto count = dword(opt, 108);
@@ -239,7 +240,7 @@ static void verify_native_arm64_image(View file, bool dll) {
     else if (!dll) {
         const auto entry = dword(opt, 16);
         const auto sections = slice(file, nt + 24 + opt.size(), 40 * word(file, nt + 6));
-        need(entry && !(entry % 4) && (word(opt, 68) == 2 || word(opt, 68) == 3));
+        need(entry && (amd64 || !(entry % 4)) && (word(opt, 68) == 2 || word(opt, 68) == 3));
         unsigned matches = 0;
         for (size_t i = 0; i < sections.size(); i += 40) {
             auto addr = dword(sections, i + 12), size = dword(sections, i + 16);
@@ -261,7 +262,9 @@ void verify_native_arm64_executable(View file) {
 void verify_setup_exports(View file, const std::set<S> &wanted, bool wow_x86) {
     need(!wanted.empty() && wanted.size() <= 128 && word(file, 0) == 0x5a4d);
     size_t nt = dword(file, 60);
-    need(dword(file, nt) == 0x4550 && word(file, nt + 4) == (wow_x86 ? 0x14cU : 0xaa64U));
+    // A native module is ARM64 or AMD64 (cmcleanup.dll, CmCleanup's handler on x64).
+    need(dword(file, nt) == 0x4550 &&
+         (wow_x86 ? word(file, nt + 4) == 0x14cU : (word(file, nt + 4) == 0xaa64U || word(file, nt + 4) == 0x8664U)));
     auto count = word(file, nt + 6), opt_size = word(file, nt + 20);
     need(count && count <= 96);
     auto opt = slice(file, nt + 24, opt_size);

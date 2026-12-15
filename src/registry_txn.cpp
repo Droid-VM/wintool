@@ -2481,9 +2481,11 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                         need(folded(owned->second.destination) == folded(module_dir),
                              "misplaced retained task server");
                         auto image = impl->disk.read(guest_dir + "/" + module, 128U << 20);
+                        // AMD64 too: containers-client-manager-cleanup 8115 keeps
+                        // CmCleanup, whose cmcleanup.dll is 7309's until the commit.
                         need(impl->disk.member_projects_to(stem, module, guest_dir) &&
                                  manifest_projects_file(xml, stem, module, folded(owned->second.destination),
-                                                        image),
+                                                        image, c.assembly.arch),
                              "retained task program differs from its signed predecessor");
                         check_module(image);
                         if (!t.com_class.empty())

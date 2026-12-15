@@ -4404,7 +4404,7 @@ bool manifest_projects_file(std::span<const uint8_t> raw, const S &store, const 
     auto doc = document(raw, true);
     auto root = xmlDocGetRootElement(doc.get());
     auto id = reference_identity(unique(root, asm3, "assemblyIdentity"));
-    if ((arch!="arm64" && arch!="arm64.x86" && arch!="x86" && arch!="msil") || id.arch!=arch || id.token != "31bf3856ad364e35" || id.store_name() != store)
+    if ((arch!="arm64" && arch!="arm64.x86" && arch!="x86" && arch!="msil" && arch!="amd64" && arch!="wow64") || id.arch!=arch || id.token != "31bf3856ad364e35" || id.store_name() != store)
         return false;
     xmlNode *member = nullptr;
     for (auto n = xmlFirstElementChild(root); n; n = xmlNextElementSibling(n))
