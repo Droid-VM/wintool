@@ -164,10 +164,16 @@ S staged_family_version(const HiveEdit &inventory, const S &family,
     for (const auto &key : inventory.children(family)) {
         if (!key.starts_with("v!"))
             continue;
+        // A version key without flags is no staged member: x64 26200.8037 has
+        // microsoft.hostcompute.powershell.cmdlets v!10.0.26100.1 bare, and
+        // DISM leaves it so when it adds 8972 (0x46).
+        auto flags = inventory.read(family + "\\" + key, "");
+        if (!flags)
+            continue;
         auto v = parse_version(key.substr(2), 4);
         if (std::equal(v.begin(), v.begin() + 3, wanted.begin()) &&
             (before ? v < wanted : v <= wanted) && (result.empty() || v > best) &&
-            (number(inventory.read(family + "\\" + key, "")) & 0xc0) == 0x40) {
+            (number(flags) & 0xc0) == 0x40) {
             best = v;
             result = key.substr(2);
         }
@@ -1596,7 +1602,13 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
     // zh-CN 3624) projects no registry either; its install edges carry it.
     const bool nothing_to_inherit = [&] {
         const auto &inventory = impl->state("COMPONENTS").edit;
-        if (inventory.has_key(active_component_families(inventory) + "\\" + c.assembly.family_name()))
+        // A family whose version keys all lack flags has no registered member
+        // either (x64 26200.8037: microsoft.hostcompute.powershell.cmdlets
+        // v!10.0.26100.1 is bare; 8972 brings a directory to create).
+        if (const S family = active_component_families(inventory) + "\\" + c.assembly.family_name();
+            inventory.has_key(family) && std::ranges::any_of(inventory.children(family), [&](const S &k) {
+                return !k.starts_with("v!") || inventory.read(family + "\\" + k, "").has_value();
+            }))
             return false;
         // Whether nothing but the given kinds would have to be inherited.
         auto only = [&](bool language_pack, bool aliases, bool directories = false, bool firewall = false) {
@@ -1792,8 +1804,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         const auto &inventory = impl->state("COMPONENTS").edit;
         const auto index = active_component_families(inventory);
         const S family = index + "\\" + c.assembly.family_name();
-        if (!inventory.has_key(family)) {
-            // Name what would have to be inherited, to tell the new-family cases apart.
+        // Name what would have to be inherited, to tell the new-family cases apart.
+        auto inherited_what = [&] {
             S what;
             auto add = [&](bool on, const char *name) {
                 if (on)
@@ -1816,8 +1828,10 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             add(!c.profile_actions.empty() || !c.retained_profile_keys.empty(), "profiles");
             add(!c.firewall.rules.empty() || !c.firewall.authenticated_execute_url.empty(), "firewall");
             add(deferred, "deferred");
-            throw std::runtime_error("inherited declaration has no registered family (" + what + ")");
-        }
+            return what;
+        };
+        if (!inventory.has_key(family))
+            throw std::runtime_error("inherited declaration has no registered family (" + inherited_what() + ")");
         const auto wanted = parse_version(c.assembly.version, 4);
         auto old = c.assembly;
         old.version.clear();
@@ -1828,7 +1842,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             // Staged components need not have a SOFTWARE winner. Select the
             // highest already-staged revision of this build from COMPONENTS.
             old.version = staged_family_version(inventory, family, wanted);
-        need(!old.version.empty(), "inherited declaration needs an existing member");
+        if (old.version.empty())
+            throw std::runtime_error("inherited declaration needs an existing member (" + inherited_what() + ")");
         auto previous = parse_version(old.version, 4);
         need(std::equal(previous.begin(), previous.begin() + 3, wanted.begin()) && previous <= wanted &&
                  (number(inventory.read(family + "\\v!" + old.version, "")) & 0xc0) == 0x40,
