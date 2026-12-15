@@ -5194,6 +5194,103 @@ J image_intl(const std::vector<S> &a) {
             out["keyboard_layouts"].append(s);
     return out;
 }
+// DISM /Gen-LangIni /Distribution:<dir> for an offline image (DISM 10.0.28000
+// on zh-CN 26200.8037, .38 rb\li): writes <dir>\sources\lang.ini and leaves
+// the image unchanged. ASCII with CRLF, a leading empty line, then
+//   [Available UI Languages]  <lang> = 3 for the default UI language
+//   [Fallback Languages]      <lang> = <its DefaultFallback, lowercase>
+// The languages are SYSTEM Control\MUI\UILanguages; the default is the one
+// whose LCID is Nls\Language InstallLanguage. Checked with one installed
+// language only: a further language is written "= 2" and a language without
+// DefaultFallback gets no fallback line (as Windows media spell them).
+namespace {
+struct LangIni {
+    std::vector<std::pair<S, int>> available;
+    std::vector<std::pair<S, S>> fallback;
+    S text() const {
+        S out = "\r\n[Available UI Languages]\r\n";
+        for (const auto &[l, v] : available)
+            out += l + " = " + std::to_string(v) + "\r\n";
+        out += "\r\n[Fallback Languages]\r\n";
+        for (const auto &[l, f] : fallback)
+            out += l + " = " + f + "\r\n";
+        return out;
+    }
+};
+LangIni image_lang_ini(ServicingDisk &image) {
+    HiveEdit system(image.hive("SYSTEM"));
+    const S control = control_set(system) + "\\Control";
+    auto install = system.read(control + "\\Nls\\Language", "InstallLanguage");
+    require(install && (install->type == 1 || install->type == 2), "image has no InstallLanguage");
+    const auto lcid = std::stoul(reg_text(*install), nullptr, 16);
+    LangIni ini;
+    bool found = false;
+    for (const auto &lang : system.children(control + "\\MUI\\UILanguages")) {
+        const S key = control + "\\MUI\\UILanguages\\" + lang;
+        require(appx_leaf(lang) && lang.find_first_of(" =[]") == S::npos, "invalid UI language name " + lang);
+        auto id = system.read(key, "LCID");
+        const bool is_default = id && id->type == 4 && id->bytes.size() == 4 &&
+                                (id->bytes[0] | id->bytes[1] << 8 | id->bytes[2] << 16) == lcid;
+        found |= is_default;
+        ini.available.emplace_back(lang, is_default ? 3 : 2);
+        if (auto f = system.read(key, "DefaultFallback"); f && (f->type == 1 || f->type == 2) && !reg_text(*f).empty())
+            ini.fallback.emplace_back(lang, lowercase(reg_text(*f)));
+    }
+    require(found, "no installed UI language has the InstallLanguage LCID");
+    return ini;
+}
+void write_lang_ini(const S &distribution, const S &text) {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::path(distribution) / "sources";
+    require(fs::is_directory(distribution), "not a directory: " + distribution);
+    fs::create_directories(dir);
+    const auto tmp = dir / "lang.ini.tmp", path = dir / "lang.ini";
+    {
+        std::ofstream o(tmp, std::ios::binary | std::ios::trunc);
+        o.write(text.data(), std::streamsize(text.size()));
+        require(bool(o), "cannot write " + tmp.string());
+    }
+    fs::rename(tmp, path);
+}
+} // namespace
+J image_gen_langini(const std::vector<S> &a) {
+    require(a.size() == 3, "usage: wintool image gen-langini DISK DISTRIBUTION");
+    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + a[1]);
+    ServicingDisk image(disk.n);
+    const auto ini = image_lang_ini(image);
+    write_lang_ini(a[2], ini.text());
+    J out;
+    out["path"] = (std::filesystem::path(a[2]) / "sources" / "lang.ini").string();
+    for (const auto &[l, v] : ini.available)
+        out["available"][l] = v;
+    for (const auto &[l, f] : ini.fallback)
+        out["fallback"][l] = f;
+    return out;
+}
+// DISM /Set-SetupUILang:<lang> /Distribution:<dir>: the default (= 3) entry of
+// <dir>\sources\lang.ini becomes <lang>, which must be one of the image's
+// installed UI languages; the file is regenerated from the image (DISM
+// rewrote it unchanged for the only installed language, .38 rb\li).
+J image_set_setup_ui_lang(const std::vector<S> &a) {
+    require(a.size() == 4, "usage: wintool image set-setup-ui-lang DISK LANGUAGE DISTRIBUTION");
+    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + a[1]);
+    ServicingDisk image(disk.n);
+    auto ini = image_lang_ini(image);
+    bool found = false;
+    for (auto &[l, v] : ini.available) {
+        const bool chosen = lowercase(l) == lowercase(a[2]);
+        found |= chosen;
+        v = chosen ? 3 : 2;
+    }
+    require(found, "UI language " + a[2] + " is not installed in the image");
+    write_lang_ini(a[3], ini.text());
+    J out;
+    out["default"] = a[2];
+    out["path"] = (std::filesystem::path(a[3]) / "sources" / "lang.ini").string();
+    return out;
+}
 // DISM /Get-TargetEditions: the edition packages staged in the image
 // (\Windows\servicing\Editions\<ID>Edition.xml) other than the current one.
 J image_target_editions(const std::vector<S> &a) {
@@ -9518,6 +9615,8 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"appx", image_appx},
         {"remove-appx", image_remove_appx},
         {"add-appx", image_add_appx},
+        {"gen-langini", image_gen_langini},
+        {"set-setup-ui-lang", image_set_setup_ui_lang},
         {"set-appx-data-file", image_set_appx_data_file},
         {"optimize-appx", image_optimize_appx},
         {"target-editions", image_target_editions},
