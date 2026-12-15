@@ -395,6 +395,19 @@ void HiveEdit::ensure(const std::string &path) {
     if (!find(h, path)) {
         find(h, path, true);
         ++impl->changes;
+        // A key a step deleted and a later step writes again stands (image
+        // set-input-locale with the image's own TIPs: their CTF\TIP\{clsid}
+        // keys are deleted, then registered anew).
+        auto lower = [](std::string s) {
+            for (auto &c : s)
+                c = (char)std::tolower((unsigned char)c);
+            return s;
+        };
+        const auto p = lower(path);
+        std::erase_if(impl->removed, [&](const std::string &r) {
+            const auto l = lower(r);
+            return p == l || (p.size() > l.size() && p.starts_with(l) && p[l.size()] == '\\');
+        });
     }
     impl->keys.insert(path);
 }

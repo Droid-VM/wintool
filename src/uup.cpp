@@ -4184,6 +4184,21 @@ J image_set_sys_locale(const std::vector<S> &a) {
     const auto soft_before = image.hive("SOFTWARE"), sys_before = image.hive("SYSTEM");
     HiveEdit software(soft_before), system(sys_before);
     const S cs = control_set(system);
+    // The image's own system locale again: DISM 10.0.28000 changes nothing
+    // (/Set-AllIntl:zh-CN on zh-CN 26200.8037 keeps SOFTWARE, whose
+    // FontLink\SystemLink SimSun-ExtG is [FontLink.Default]'s, not
+    // [FontLink.CHS]'s that [CP.936] would write).
+    {
+        char loc[12];
+        std::snprintf(loc, sizeof loc, "%08lx", lcid);
+        auto v = system.read(cs + "\\Control\\Nls\\Locale", "");
+        if (v && (v->type == 1 || v->type == 2) && lowercase(reg_text(*v)) == loc) {
+            J out;
+            out["locale"] = row.at("name");
+            out["unchanged"] = true;
+            return out;
+        }
+    }
     // The hardware profile (offline there is no Current link: 0000).
     S profile;
     for (const char *p : {"Current", "0001", "0000"})
@@ -4303,7 +4318,12 @@ J image_set_ui_lang(const std::vector<S> &a) {
     char lang[8];
     std::snprintf(lang, sizeof lang, "%04lx", lcid & 0xffff);
     const bool language_changed = set_text(system, cs + "\\Control\\Nls\\Language", "InstallLanguage", lang);
-    const S zones = "Microsoft\\Windows NT\\CurrentVersion\\Time Zones";
+    // A /Set-SysUILang choice goes: DISM 10.0.28000 deletes MUI\Settings
+    // PreferredUILanguages (zh-CN over zh-CN, 26200.8037).
+    const S mui_settings = cs + "\\Control\\MUI\\Settings";
+    const bool preferred_removed = system.read(mui_settings, "PreferredUILanguages") &&
+                                   system.retire_value(mui_settings, "PreferredUILanguages", true);
+    const S zones ="Microsoft\\Windows NT\\CurrentVersion\\Time Zones";
     size_t zone_names = 0, zone_names_missing = 0;
     for (const auto &zone : software.children(zones)) {
         const S key = zones + "\\" + zone;
@@ -4339,10 +4359,114 @@ J image_set_ui_lang(const std::vector<S> &a) {
     out["ui_language"] = installed;
     out["install_language_id"] = lang;
     out["install_language_changed"] = language_changed;
+    out["preferred_ui_languages_removed"] = preferred_removed;
     out["sections"] = sections;
     out["registry_lines"] = Json::UInt64(soft.applied);
     out["time_zone_names"] = Json::UInt64(zone_names);
     out["time_zone_names_missing"] = Json::UInt64(zone_names_missing);
+    return out;
+}
+// DISM /Set-SysUILang: MUI\Settings PreferredUILanguages = the language
+// (REG_MULTI_SZ with a single terminator, as DISM 10.0.28000 writes it on
+// 26200.8037), which must be installed (MUI\UILanguages; DISM: error 87, "UI
+// language is not installed"). /Set-UILang deletes the value again.
+J image_set_sys_ui_lang(const std::vector<S> &a) {
+    require(a.size() == 3, "usage: wintool image set-sys-ui-lang DISK LANGUAGE");
+    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    auto raw = open_writable_disk(disk.n);
+    const auto layout = read_layout(*raw);
+    ServicingDisk image(layout);
+    const auto before = image.hive("SYSTEM");
+    HiveEdit system(before);
+    const S cs = control_set(system);
+    S installed;
+    for (const auto &lang : system.children(cs + "\\Control\\MUI\\UILanguages"))
+        if (lowercase(lang) == lowercase(a[2]))
+            installed = lang;
+    require(!installed.empty(), "UI language is not installed in the image: " + a[2]);
+    const S key = cs + "\\Control\\MUI\\Settings";
+    HiveValue v{7, reg_utf16(installed)};
+    bool changed = false;
+    if (auto old = system.read(key, "PreferredUILanguages"); !old || !(*old == v)) {
+        system.set(key, "PreferredUILanguages", v);
+        changed = true;
+        image.replace_hive("SYSTEM", before, system.finish());
+        raw->sync();
+    }
+    J out;
+    out["system_ui_language"] = installed;
+    out["changed"] = changed;
+    return out;
+}
+namespace {
+// DISM /Set-LayeredDriver's i8042prt\Parameters values for layers 1-6 (DISM
+// 10.0.28000 on 26200.8037): the layer's driver for its language, the other
+// language's default driver, and the keyboard identifier, type and subtype.
+struct LayeredDriver {
+    const char *jpn, *kor, *identifier;
+    uint32_t type, subtype;
+};
+constexpr LayeredDriver kLayeredDrivers[] = {
+    {"kbd101.dll", "kbd101a.dll", "PCAT_101KEY", 7, 0},  {"kbd101.dll", "kbd101a.dll", "PCAT_101AKEY", 8, 3},
+    {"kbd101.dll", "kbd101b.dll", "PCAT_101BKEY", 8, 4}, {"kbd101.dll", "kbd101c.dll", "PCAT_101CKEY", 8, 5},
+    {"kbd101.dll", "kbd103.dll", "PCAT_103KEY", 8, 6},   {"kbd106.dll", "kbd101a.dll", "PCAT_106KEY", 7, 2},
+};
+} // namespace
+J image_set_layered_driver(const std::vector<S> &a) {
+    require(a.size() == 3 && a[2].size() == 1 && a[2][0] >= '1' && a[2][0] <= '6',
+            "usage: wintool image set-layered-driver DISK 1-6");
+    const auto &d = kLayeredDrivers[a[2][0] - '1'];
+    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    auto raw = open_writable_disk(disk.n);
+    const auto layout = read_layout(*raw);
+    ServicingDisk image(layout);
+    const auto before = image.hive("SYSTEM");
+    HiveEdit system(before);
+    const S key = control_set(system) + "\\Services\\i8042prt\\Parameters";
+    require(system.has_key(key), "image has no i8042prt service parameters");
+    bool changed = set_text(system, key, "LayerDriver JPN", d.jpn);
+    changed |= set_text(system, key, "LayerDriver KOR", d.kor);
+    changed |= set_text(system, key, "OverrideKeyboardIdentifier", d.identifier);
+    for (auto [name, n] : {std::pair{"OverrideKeyboardType", d.type}, std::pair{"OverrideKeyboardSubtype", d.subtype}})
+        if (auto old = system.read(key, name); !old || !(*old == reg_dword(n))) {
+            system.set(key, name, reg_dword(n));
+            changed = true;
+        }
+    if (changed) {
+        image.replace_hive("SYSTEM", before, system.finish());
+        raw->sync();
+    }
+    J out;
+    out["layer"] = a[2][0] - '0';
+    out["keyboard_identifier"] = d.identifier;
+    out["changed"] = changed;
+    return out;
+}
+// DISM /Set-AllIntl: /Set-InputLocale (the locale's keyboards),
+// /Set-SysLocale, /Set-UserLocale and /Set-UILang with one language, in the
+// order DISM reports them.
+J image_set_all_intl(const std::vector<S> &a) {
+    require(a.size() == 3, "usage: wintool image set-all-intl DISK LANGUAGE");
+    // DISM checks the UI language first and changes nothing without it
+    // (en-US on a zh-CN image: error 87, hives unchanged).
+    {
+        Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+        require(disk.n >= 0, "cannot open " + a[1]);
+        ServicingDisk image(disk.n);
+        HiveEdit system(image.hive("SYSTEM"));
+        const auto name = locale_row(a[2]).at("name");
+        bool installed = false;
+        for (const auto &lang : system.children(control_set(system) + "\\Control\\MUI\\UILanguages"))
+            installed |= lowercase(lang) == lowercase(name);
+        require(installed, "UI language is not installed in the image: " + name);
+    }
+    J out;
+    out["input_locale"] = image_set_input_locale({"set-input-locale", a[1], a[2]});
+    out["system_locale"] = image_set_sys_locale({"set-sys-locale", a[1], a[2]});
+    out["user_locale"] = image_set_user_locale({"set-user-locale", a[1], a[2]});
+    out["ui_language"] = image_set_ui_lang({"set-ui-lang", a[1], a[2]});
     return out;
 }
 // DISM /Get-Intl for an offline image: default UI language and its fallback,
@@ -4376,6 +4500,24 @@ J image_intl(const std::vector<S> &a) {
     for (const auto &lang : system.children(control + "\\MUI\\UILanguages"))
         out["installed_ui_languages"].append(lang);
     out["time_zone"] = text(system, control + "\\TimeZoneInformation", "TimeZoneKeyName");
+    if (auto s = text(system, S(cs) + "\\Services\\i8042prt\\Parameters", "OverrideKeyboardIdentifier"); !s.empty())
+        out["keyboard_layered_driver"] = s;
+    // /Set-SysUILang writes this list with a single terminator.
+    if (auto v = system.read(control + "\\MUI\\Settings", "PreferredUILanguages"); v && v->type == 7) {
+        out["system_ui_languages"] = J(Json::arrayValue);
+        std::vector<uint8_t> item;
+        for (size_t i = 0; i + 1 < v->bytes.size(); i += 2) {
+            if (v->bytes[i] || v->bytes[i + 1]) {
+                item.insert(item.end(), {v->bytes[i], v->bytes[i + 1]});
+                continue;
+            }
+            if (!item.empty()) {
+                item.insert(item.end(), {0, 0});
+                out["system_ui_languages"].append(reg_text({1, item}));
+                item.clear();
+            }
+        }
+    }
     HiveEdit user(image.read("/Windows/System32/config/DEFAULT", 64U << 20));
     out["user_locale"] = text(user, "Control Panel\\International", "LocaleName");
     out["keyboard_layouts"] = J(Json::arrayValue);
@@ -8402,6 +8544,9 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"add-package", image_add_package},
         {"capabilities", image_capabilities},
         {"capability-info", image_capability_info},
+        {"set-sys-ui-lang", image_set_sys_ui_lang},
+        {"set-layered-driver", image_set_layered_driver},
+        {"set-all-intl", image_set_all_intl},
         {"add-capability", image_add_capability},
         {"remove-capability", image_remove_capability},
         {"remove-package", image_remove_package},
