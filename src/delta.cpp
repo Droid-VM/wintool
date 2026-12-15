@@ -29,10 +29,12 @@ uint64_t le(View v) {
     return result;
 }
 void verify(View b, View digest, const char *message) {
+    // SHA-1 (CALG_SHA1 0x8004) only in a bare PA30 (MumX fix-up deltas).
+    const bool sha1 = digest.size() == 20;
     std::array<uint8_t, 32> h;
     unsigned len = 0;
-    need(EVP_Digest(b.data(), b.size(), h.data(), &len, EVP_sha256(), nullptr) == 1 && len == h.size() &&
-             std::ranges::equal(h, digest),
+    need(EVP_Digest(b.data(), b.size(), h.data(), &len, sha1 ? EVP_sha1() : EVP_sha256(), nullptr) == 1 &&
+             len == digest.size() && std::ranges::equal(std::span(h).first(len), digest),
          message);
 }
 Bytes unpack_lzms(View p) {
@@ -103,7 +105,11 @@ Bytes decode(View source, View delta, bool baseless, bool envelope,
     // transformed image. Never apply a raw diff to an untransformed PE.
     constexpr uint64_t bsdiff_flag = 0x02000000, e8_flag = 1;
     auto raw_flags = flags & ~(bsdiff_flag | e8_flag);
-    const bool raw = type == 1 && raw_flags == (pa31 ? 0x18060000ULL : 0x08060000ULL);
+    // A bare PA30 with no flags at all (the fix-up delta of a MumX .mum:
+    // IsolatedUserMode-merged 10253) may also omit its target hash; its
+    // caller checks the result against its own SHA-256.
+    const bool bare = !pa31 && envelope && type == 1 && flags == 0;
+    const bool raw = bare || (type == 1 && raw_flags == (pa31 ? 0x18060000ULL : 0x08060000ULL));
     const bool resource_pe =
         pa31 && !baseless &&
         ((type == 16 && raw_flags == 0x186621fe) || (type == 32 && raw_flags == 0x1866263e) ||
@@ -114,9 +120,19 @@ Bytes decode(View source, View delta, bool baseless, bool envelope,
                  (unsigned long long)type, (unsigned long long)flags);
         throw std::runtime_error(std::string("unsupported delta codec or preprocessing profile") + detail);
     }
-    need(size <= max_file && header.number() == 0x800c, "unsupported delta size or hash algorithm");
+    const auto algorithm = header.number();
+    if (size > max_file || !(algorithm == 0x800c || (bare && (algorithm == 0 || algorithm == 0x8004))))
+        throw std::runtime_error("unsupported delta size or hash algorithm (size " + std::to_string(size) +
+                                 ", algorithm 0x" + [&] {
+                                     char t[24];
+                                     snprintf(t, sizeof t, "%llx", (unsigned long long)algorithm);
+                                     return std::string(t);
+                                 }() + ")");
     auto target_hash = header.buffer();
-    need(target_hash.size() == 32, "missing target SHA-256");
+    need(algorithm == 0x8004 ? target_hash.size() == 20
+         : algorithm == 0    ? target_hash.empty()
+                             : target_hash.size() == 32,
+         "missing target hash");
     Bytes resolved;
     if (pa31) {
         need(header.number() == 0x88 && header.number() == 1 && header.number() <= 1,
@@ -217,7 +233,8 @@ Bytes decode(View source, View delta, bool baseless, bool envelope,
             throw;
         }
     }
-    verify(result, target_hash, "PA31 target SHA-256 mismatch");
+    if (!target_hash.empty())
+        verify(result, target_hash, "PA31 target SHA-256 mismatch");
     if (reversal)
         *reversal = make_reverse(result, basis, types, type, flags);
     return result;
@@ -231,6 +248,10 @@ View checked_patch(View delta) {
 } // namespace
 std::vector<uint8_t> apply_delta(View source, View delta, bool baseless) {
     return decode(source, checked_patch(delta), baseless, false);
+}
+std::vector<uint8_t> apply_raw_delta(View source, View delta) {
+    need(delta.size() <= max_file, "delta exceeds resource limit");
+    return decode(source, delta, false, true); // PA30 as well
 }
 std::vector<uint8_t> apply_from_store(View delta, const BasisResolver &resolve, Bytes *reversal) {
     return decode({}, checked_patch(delta), false, false, &resolve, reversal);

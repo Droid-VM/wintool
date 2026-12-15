@@ -1051,6 +1051,48 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 need(same_staged_declarations(manifest, old, c), "changed MSIL directory declaration");
                 continue;
             }
+            // A file-less component that only declares the publishers of another
+            // component's module (Hyper-V-Hypervisor-Events: hvloader.dll),
+            // updated with the same declaration (8737 over the installed 26100.1
+            // under Undocked-Hypervisor-Drivers 10248): its publishers are
+            // registered already and nothing new applies.
+            if (kind == "instrumentation" && !c.staged_publishers.empty()) {
+                S before;
+                if (auto w = impl->previous_winners.find(c.identity); w != impl->previous_winners.end())
+                    before = w->second;
+                else {
+                    const auto wanted = parse_version(c.assembly.version, 4);
+                    const S group = "Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners\\" +
+                                    c.assembly.family_name() + "\\" + std::to_string(wanted[0]) + "." +
+                                    std::to_string(wanted[1]);
+                    if (auto selected = impl->state("SOFTWARE").edit.read(group, ""))
+                        before = ascii_sz(selected);
+                }
+                need(!before.empty() && before != c.assembly.version,
+                     "external event publishers without an installed predecessor");
+                CsiIdentity old = c.assembly;
+                old.version = before;
+                const auto stem = old.store_name();
+                verify_registered_components(impl->state("COMPONENTS").edit,
+                                             [&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
+                                             dictionary);
+                auto manifest = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
+                if (manifest.size() >= 4 && !memcmp(manifest.data(), "DCM\1", 4))
+                    manifest = decode_manifest(dictionary, manifest);
+                need(same_staged_declarations(manifest, old, c), "changed external event publishers");
+                auto &sw = impl->state("SOFTWARE").edit;
+                for (const auto &guid : c.staged_publishers) {
+                    bool found = false;
+                    for (const auto &k : sw.children("Microsoft\\Windows\\CurrentVersion\\WINEVT\\Publishers"))
+                        if (folded(k) == guid) {
+                            found = true;
+                            break;
+                        }
+                    if (!found)
+                        throw std::runtime_error("external event publisher " + guid + " is not registered");
+                }
+                continue;
+            }
             if ((kind == "registryKeys" && c.inherited_xml.contains(kind)) ||
                 (kind == "mof" && !c.retained_mofs.empty()) ||
                 (kind == "networkComponents" && c.inherited_xml.contains(kind) &&

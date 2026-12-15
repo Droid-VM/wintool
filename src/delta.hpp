@@ -11,6 +11,8 @@ constexpr size_t max_file = 128U << 20;
 // declare a source hash. All outputs must pass the target SHA-256.
 std::vector<uint8_t> apply_delta(std::span<const uint8_t> source, std::span<const uint8_t> delta,
                                  bool baseless);
+// A bare PA30/PA31 stream (no CRC prefix) against a known source.
+std::vector<uint8_t> apply_raw_delta(std::span<const uint8_t> source, std::span<const uint8_t> delta);
 using BasisResolver = std::function<std::vector<uint8_t>(std::span<const uint8_t>)>;
 std::vector<uint8_t> apply_from_store(std::span<const uint8_t> delta, const BasisResolver &resolve,
                                       std::vector<uint8_t> *reversal = nullptr);

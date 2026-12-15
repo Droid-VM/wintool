@@ -1,4 +1,5 @@
 #include "mumx.hpp"
+#include "delta.hpp"
 #include <openssl/evp.h>
 #include <cstring>
 #include <map>
@@ -150,7 +151,7 @@ struct Node {
     std::vector<std::pair<std::string, std::string>> attrs;
     std::vector<Node> kids;
     u64 flags = 0, decl = 0, size = 0;
-    Bytes hash;
+    Bytes hash, patch;
 };
 struct Asn {
     u64 flags = 0, buffer = 0, size = 0, size2 = 0;
@@ -195,8 +196,15 @@ struct MumxCollection::Impl {
             c += h;
             (void)leb(t, c);
             n.size = leb(t, c);
-            if (n.flags & 0x40)
-                c += leb(t, c);
+            if (n.flags & 0x40) {
+                // A bare PA30 delta (SHA-1 target hash) from the canonical
+                // rendering to the real file: KB5143899's IsolatedUserMode-
+                // merged 10253 .mum, the only one in its MumX, has LF line ends.
+                u64 h2 = leb(t, c);
+                need(c <= t.size() && h2 <= t.size() - c, "element patch");
+                n.patch.assign(t.begin() + c, t.begin() + c + h2);
+                c += h2;
+            }
         }
         n.tag = str(leb(t, c));
         u64 ac = leb(t, c);
@@ -343,7 +351,16 @@ struct MumxCollection::Impl {
             o.resize(o.size() - 2);
         if (n.flags & 8)
             o += "\r\n";
-        return Bytes(o.begin(), o.end());
+        Bytes out(o.begin(), o.end());
+        if (!n.patch.empty()) {
+            // The recorded size is the canonical rendering's (885 there); the
+            // patched file is the real one (874 bytes with LF line ends), and
+            // the recorded SHA-256 is the real file's.
+            need(out.size() == size, "MumX rendering size");
+            out = psfx::apply_raw_delta(out, n.patch);
+            size = out.size();
+        }
+        return out;
     }
 };
 
