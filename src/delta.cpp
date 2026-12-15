@@ -71,8 +71,7 @@ Bytes bspatch(View source, View cmds, size_t size) {
         need(add <= size - dest && copy <= size - dest - add, "bsdiff command exceeds target");
         auto diff = take(cmds, add);
         for (uint8_t d : diff) {
-            uint8_t base = origin >= 0 && uint64_t(origin) < source.size() ? source[origin] : 0;
-            out[dest++] = uint8_t(d + base);
+            uint8_t base = origin >= 0 && uint64_t(origin) < source.size() ? source[origin] : 0;            out[dest++] = uint8_t(d + base);
             need(origin != INT64_MAX, "bsdiff source overflow");
             ++origin;
         }
@@ -268,6 +267,33 @@ std::vector<uint8_t> unpack_dcs(View p) {
              "corrupt DCS block");
     }
     need(p.empty() && out.size() == total, "DCS store file size mismatch");
+    return out;
+}
+std::vector<uint8_t> pack_dcs(View file) {
+    constexpr size_t block = 1U << 20;
+    need(!file.empty() && file.size() <= max_file, "invalid DCS input size");
+    wimlib_compressor *raw = nullptr;
+    need(!wimlib_create_compressor(WIMLIB_COMPRESSION_TYPE_LZMS, block, 0, &raw), "create LZMS encoder");
+    std::unique_ptr<wimlib_compressor, decltype(&wimlib_free_compressor)> enc(raw, wimlib_free_compressor);
+    Bytes out;
+    auto put = [&](uint64_t v) {
+        for (int i = 0; i < 4; ++i)
+            out.push_back(uint8_t(v >> (8 * i)));
+    };
+    put(0x01534344);
+    put((file.size() + block - 1) / block);
+    put(file.size());
+    Bytes tmp(block);
+    for (size_t p = 0; p < file.size(); p += block) {
+        auto n = std::min(block, file.size() - p);
+        auto c = wimlib_compress(file.data() + p, n, tmp.data(), tmp.size(), enc.get());
+        // Every DCS block seen holds LZMS; a block that does not compress has no reference.
+        need(c > 0, "DCS block does not compress (unverified layout)");
+        put(c + 4);
+        put(n);
+        out.insert(out.end(), tmp.begin(), tmp.begin() + c);
+    }
+    need(std::ranges::equal(unpack_dcs(out), file), "DCS round trip mismatch");
     return out;
 }
 std::vector<uint8_t> unpack_cix(View delta) {

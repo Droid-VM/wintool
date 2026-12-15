@@ -453,8 +453,9 @@ bool same_parent_node(xmlNode *old, xmlNode *next, const Version &from, const Ve
                 return false;
             auto l = version(left), r = version(right);
             // The new binding names a release up to its own: SecureStartup zh-CN
-            // 8973 binds its neutral package at 8972.
-            if (l[0] != r[0] || l[1] != r[1] || l[2] != r[2] || l[2] != from[2] || l[3] != from[3] ||
+            // 8973 binds its neutral package at 8972. So may the old one: the
+            // VersionInfo EKB wrappers 8037 bind Foundation at 8036 (and 10253 at 10248).
+            if (l[0] != r[0] || l[1] != r[1] || l[2] != r[2] || l[2] != from[2] || l[3] > from[3] ||
                 r[3] <= from[3] || r[3] > to[3])
                 return false;
         }
@@ -502,7 +503,10 @@ class OwnerUpgrades {
                 if (old >= target || !found.empty())
                     return {};
                 found = name;
-            } else if (state != 0 && state != 80)
+            } else if (state != 0 && state != 80 && !(state == 64 && old < target))
+                // An older staged version beside the installed one does not change
+                // the predecessor (VersionInfo-Dynamic-EKB-Wrapper 1742 staged, 8037
+                // installed, upgraded to 10253; checked against DISM).
                 return {};
         }
         return found;
@@ -958,14 +962,20 @@ class FixedEditionFeatures {
                          std::set<std::pair<S, S>> &visiting) {
         if (depth > 12)
             return false;
-        auto parent_of = [&](const Mum &m) -> std::optional<Identity> {
+        // Each parent element names one package; a feature package may name several
+        // (PAW-Feature: the Hyper-V and SecureStartup edition packages and Foundation).
+        auto parents_of = [&](const Mum &m) -> std::optional<std::vector<Identity>> {
             auto p = children(m.pkg, "parent");
-            if (p.size() != 1 || xmlChildElementCount(p[0]) != 1)
+            if (p.empty() || p.size() > 16)
                 return {};
-            auto a = children(p[0], "assemblyIdentity");
-            if (a.size() != 1)
-                return {};
-            return id(a[0]);
+            std::vector<Identity> out;
+            for (auto e : p) {
+                auto a = children(e, "assemblyIdentity");
+                if (xmlChildElementCount(e) != 1 || a.size() != 1)
+                    return {};
+                out.push_back(id(a[0]));
+            }
+            return out;
         };
         for (auto guard : children(policy, "detectUpdate"))
             for (auto ref = xmlFirstElementChild(guard); ref; ref = xmlNextElementSibling(ref)) {
@@ -973,42 +983,73 @@ class FixedEditionFeatures {
                 if (same_registered_selector(now, old, feature, is(ref, "parent"), depth, visiting))
                     continue;
                 std::vector<std::pair<const Mum *, const Mum *>> definitions;
+                bool several = false, unsupplied = false;
                 if (!is(ref, "parent"))
                     definitions.emplace_back(&old, &now);
                 else {
-                    auto lhs = parent_of(old), rhs = parent_of(now);
-                    if (!lhs || !rhs || lhs->family != rhs->family)
+                    auto lhs_all = parents_of(old), rhs_all = parents_of(now);
+                    if (!lhs_all || !rhs_all || lhs_all->size() != rhs_all->size())
                         return false;
+                    several = lhs_all->size() > 1;
                     index_archive();
-                    auto supplied = available_families.find(rhs->family);
-                    bool installed = false;
-                    for (const auto &[k, v] : packages)
-                        if (lower(k) == lhs->str() && installed_state(v))
-                            installed = true;
-                    if (!installed)
-                        return false;
-                    if (supplied == available_families.end())
-                        continue;
-                    for (const auto &candidate : supplied->second) {
-                        auto &entry = target[candidate];
-                        if (!entry) {
-                            need(target.size() <= 256, "excessive feature parents");
-                            auto raw = archive.read(candidate + ".mum", 32U << 20);
-                            charge(raw.size());
-                            entry = std::make_unique<Mum>(std::move(raw));
-                            need(entry->identity.str() == candidate,
-                                 "conditional parent identity mismatch");
-                        }
-                        auto before = predecessor(*entry);
-                        if (!before || before->identity.str() != lhs->str())
+                    for (size_t i = 0; i < lhs_all->size(); ++i) {
+                        const auto &lhs = (*lhs_all)[i], &rhs = (*rhs_all)[i];
+                        if (lhs.family != rhs.family)
                             return false;
-                        definitions.emplace_back(before, entry.get());
+                        // The parent as installed: the named version, or (several
+                        // parents) a later revision the image carries instead
+                        // (PAW-Feature 7623 names Hyper-V-ClientEdition 7623, 8037 is
+                        // installed). A parent not installed decides nothing.
+                        S installed;
+                        const auto want = version(lhs.ver);
+                        for (const auto &[k, v] : packages) {
+                            auto at = k.rfind('~');
+                            if (!installed_state(v) || at == k.npos || lower(k.substr(0, at)) != lhs.family)
+                                continue;
+                            auto have = version(k.substr(at + 1));
+                            if (lower(k) == lhs.str() ||
+                                (several && have[0] == want[0] && have[1] == want[1] && have[2] == want[2] &&
+                                 have > want))
+                                installed = lower(k);
+                        }
+                        if (installed.empty()) {
+                            if (!several)
+                                return false;
+                            continue;
+                        }
+                        auto supplied = available_families.find(rhs.family);
+                        if (supplied == available_families.end()) {
+                            unsupplied = true;
+                            continue;
+                        }
+                        for (const auto &candidate : supplied->second) {
+                            auto &entry = target[candidate];
+                            if (!entry) {
+                                need(target.size() <= 256, "excessive feature parents");
+                                auto raw = archive.read(candidate + ".mum", 32U << 20);
+                                charge(raw.size());
+                                entry = std::make_unique<Mum>(std::move(raw));
+                                need(entry->identity.str() == candidate,
+                                     "conditional parent identity mismatch");
+                            }
+                            auto before = predecessor(*entry);
+                            if (!before || before->identity.str() != installed)
+                                return false;
+                            definitions.emplace_back(before, entry.get());
+                        }
                     }
+                    if (several && definitions.empty() && !unsupplied)
+                        return false;
                 }
+                bool declared = false;
                 for (auto [then, next] : definitions) {
                     auto a = named_update(*next, feature), b = named_update(*then, feature);
+                    // Of several parents only those declaring the feature count.
+                    if (several && !a && !b)
+                        continue;
                     if (!a || !b)
                         return false;
+                    declared = true;
                     auto key = std::make_pair(next->identity.str(), lower(feature));
                     if (!visiting.insert(key).second)
                         return false;
@@ -1032,8 +1073,13 @@ class FixedEditionFeatures {
                         // update. Prove the unchanged hidden edge and actual
                         // installed owner; presence of the package alone is
                         // insufficient.
+                        // Unchanged display metadata may sit beside the edge (SecureStartup's
+                        // BitLocker update carries a ServerComponent customInformation).
                         auto x = children(a, "package"), y = children(b, "package");
-                        if (xmlChildElementCount(a) != 1 || xmlChildElementCount(b) != 1 ||
+                        auto ca = children(a, "customInformation"), cb = children(b, "customInformation");
+                        if (ca.size() != cb.size() || ca.size() > 1 ||
+                            (!ca.empty() && !same_declaration(ca[0], cb[0])) ||
+                            xmlChildElementCount(a) != 1 + ca.size() || xmlChildElementCount(b) != 1 + cb.size() ||
                             x.size() != 1 || y.size() != 1)
                             return false;
                         for (auto op : {x[0], y[0]})
@@ -1062,6 +1108,10 @@ class FixedEditionFeatures {
                             return false;
                     }
                 }
+                // A feature no installed parent declares, before or after (PAW's
+                // BitLocker guard: SecureStartup carries no such update), detects
+                // nothing either way.
+                (void)declared;
             }
         return true;
     }
@@ -1076,11 +1126,9 @@ class FixedEditionFeatures {
         if (selectors.size() > 1 || predicates.size() > 1 || (selectors.empty() && predicates.empty()))
             return {};
         auto old = predecessor(m);
-        if (!old)
+        if (!old || !named_update(*old, feature))
             return {};
         auto before = named_update(*old, feature);
-        if (!before)
-            return {};
         auto same_policy = [&](const char *tag, const std::vector<xmlNode *> &now) {
             auto was = children(before, tag);
             return was.size() == now.size() &&
@@ -1480,7 +1528,12 @@ std::pair<S, S> capability_identity(xmlNode *node) {
     return {name, name + "~~~" + lang + "~" + v};
 }
 void capability_declaration(xmlNode *n, CbsPackageAction *action, Ids &provided) {
-    need(attributes(n, {}) && children(n, "capability").size() == 1,
+    // osVersionMustMatch="true" (the 26100.10248 LA57, StorageManagement and other
+    // FoD packages) changes nothing offline: DISM installs them with the LCU like any
+    // other capability package (checked on .38 against SOFTWARE before and after).
+    const bool os_match = xmlHasProp(n, BAD_CAST "osVersionMustMatch");
+    need(attributes(n, {"osVersionMustMatch"}) && (!os_match || attr(n, "osVersionMustMatch") == "true") &&
+             children(n, "capability").size() == 1,
          "unsupported capability declaration");
     for (auto d = xmlFirstElementChild(n); d; d = xmlNextElementSibling(d)) {
         need(attributes(d, {}), "unhandled capability declaration attribute");

@@ -1941,14 +1941,20 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                 if (backup && already_stored.contains(c.identity)) {
                     // Its copy is already in WinSxS\Backup.
                 } else if (backup) {
-                    // Only a whole payload has been seen to get a copy; a delta's
-                    // recovery data under Backup is not modelled.
-                    require(kind == 0 || kind == 4, "unsupported BootRecovery backup of a delta payload: " + name);
+                    // The copy holds the whole file. From a package cabinet it is
+                    // stored as is (ja-JP language pack: wevtsvc.dll.mui, 11264
+                    // bytes). From a PSFX payload, whatever its kind, it is stored as
+                    // is under 4096 bytes and DCS-compressed from 4096 bytes on
+                    // (KB5143899 on 26200.8037 Pro: 48 files of 91-3909 bytes plain,
+                    // 1198 of 4096 bytes and more DCS with 1 MiB blocks, reverse-delta
+                    // payloads such as dwmcore.dll and full ones alike).
                     const S leaf = lowercase(file.name);
                     require(leaf.find_first_of("/\\") == S::npos, "unsupported nested BootRecovery backup: " + name);
                     char tag[9];
                     std::snprintf(tag, sizeof tag, "%08x", unsigned(csi_string_hash(leaf) & 0xffffffffU));
-                    trial.store_file(backup_dir, c.identity + "_" + leaf + "_" + tag, data, backup_sd);
+                    trial.store_file(backup_dir, c.identity + "_" + leaf + "_" + tag,
+                                     source.cabinet || data.size() < 4096 ? data : psfx::pack_dcs(data),
+                                     backup_sd);
                     backups.push_back(c.identity + "_" + leaf + "_" + tag);
                 } else
                     trial.check_recovery_stream(c.identity, file.name, data.size());
@@ -2697,7 +2703,11 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
     // Never write UBR as a shortcut. The versioned payload, component
     // actions and package state must agree before the next checkpoint starts.
     installed.clear();
-    receipt["installed"] = checkpoint_state(disk, arch, edition, language, target, &installed);
+    // image_to: the version the image reports afterwards when it differs from
+    // the rollup's (a 26200 enablement image serviced by a 26100 rollup).
+    receipt["installed"] = checkpoint_state(disk, arch, edition, language,
+                                            step.isMember("image_to") ? step["image_to"].asString() : target,
+                                            &installed);
     required[root] = 112;
     for (auto &w : wrappers)
         required[w] = wrapper_state.at(w);
@@ -7404,10 +7414,162 @@ static J install_language_pack(std::unique_ptr<PackageCabinet> contents, const S
 // projection, CSI registry, services, firewall rules, catalogs). It is first
 // installed on private changed sectors over the read-only disk, and written
 // only if that completed.
+namespace {
+// A PSFX cumulative update MSU (<KB>.wim + .psf, a servicing stack cabinet,
+// onepackage.AggregatedMetadata.cab) applied to an existing image: the step
+// install_checkpoint takes comes from the MSU's own LCU and SSU CompDBs
+// (rollup version edge, stack version, payload hashes), and the payloads are
+// checked against those hashes first. The image may be anywhere on the
+// rollup's edge (OSVersion <= image < TargetOSVersion, same build, or the
+// 26200 enablement build of a 26100 rollup), unlike a UUP build that starts
+// at the edge's exact OSVersion.
+bool psfx_msu(int fd) {
+    try {
+        return locate_msu(fd).psf.length != 0;
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+J install_psfx_msu(int fd, ServicingDisk &disk) {
+    auto aggregate_range = msu_member(fd, "onepackage.AggregatedMetadata.cab");
+    require(aggregate_range.length <= (8U << 20), "oversized aggregated metadata");
+    Cabinet aggregate(fd, aggregate_range.offset, aggregate_range.length);
+    auto compdb = [&](const S &prefix) -> std::pair<Doc, S> {
+        S found;
+        for (size_t i = 0; i < aggregate.count(); ++i) {
+            const S n = aggregate.name(i);
+            if (lowercase(n).starts_with(lowercase(prefix)) && lowercase(n).ends_with(".xml.cab")) {
+                require(found.empty(), "ambiguous " + prefix + " in the MSU metadata");
+                found = n;
+            }
+        }
+        require(!found.empty(), "MSU metadata has no " + prefix);
+        auto nested = aggregate.member(found, 4U << 20);
+        Cabinet inner(nested);
+        require(inner.count() == 1, "unexpected " + found);
+        auto xml = inner.member(inner.name(0), 1U << 20);
+        return {parse(S(xml.begin(), xml.end())), found.substr(prefix.size(), found.size() - prefix.size() - 8)};
+    };
+    auto [lcu_doc, kb] = compdb("LCUCompDB_");
+    auto [ssu_doc, ssu_kb] = compdb("SSUCompDB_");
+    auto lroot = xmlDocGetRootElement(lcu_doc.get()), sroot = xmlDocGetRootElement(ssu_doc.get());
+    auto feature = child(child(lroot, "Features"), "Feature");
+    require(named(lroot, "CompDB") && attr(lroot, "Type") == "BuildUpdate" && feature &&
+                attr(feature, "Type") == "CumulativeUpdate" && attr(feature, "FeatureID") == "CumulativeUpdate_" + kb,
+            "invalid cumulative update metadata");
+    auto sfeature = child(child(sroot, "Features"), "Feature");
+    require(named(sroot, "CompDB") && sfeature && attr(sfeature, "Type") == "ServicingStackUpdate",
+            "invalid servicing stack metadata");
+    const S from = attr(lroot, "OSVersion"), to = attr(lroot, "TargetOSVersion");
+    const auto parts = locate_msu(fd);
+    // Payload hashes from the CompDBs.
+    std::map<S, std::pair<S, uint64_t>> payloads; // lowercase path -> sha256 hex, size
+    auto collect = [&](xmlNode *r) {
+        visit(child(r, "Packages"), "PayloadItem", [&](xmlNode *n) {
+            payloads[lowercase(attr(n, "Path"))] = {sha256_b64(attr(n, "PayloadHash")), number(attr(n, "PayloadSize"))};
+        });
+    };
+    collect(lroot);
+    collect(sroot);
+    auto check = [&](const S &suffix, UpdateRange range) -> S {
+        const S *hash = nullptr;
+        for (const auto &[path, v] : payloads)
+            if (path.ends_with(suffix)) {
+                require(!hash, "ambiguous MSU payload *" + suffix);
+                require(v.second == range.length, "MSU payload size differs from its CompDB: *" + suffix);
+                hash = &v.first;
+            }
+        require(hash && !hash->empty(), "CompDB names no payload *" + suffix);
+        Sha sha;
+        std::vector<uint8_t> buf(8U << 20);
+        for (uint64_t off = 0; off < range.length;) {
+            const size_t n = size_t(std::min<uint64_t>(buf.size(), range.length - off));
+            require(pread(fd, buf.data(), n, off_t(range.offset + off)) == ssize_t(n), "cannot read the MSU");
+            sha.add(buf.data(), n);
+            off += n;
+        }
+        require(sha.finish() == *hash, "MSU payload does not match its CompDB: *" + suffix);
+        return *hash;
+    };
+    check(".wim", parts.metadata);
+    check(".psf", parts.psf);
+    if (parts.mumx.length)
+        check(".mumx.esd", parts.mumx);
+    const S stack_sha = check(".cab", parts.stack);
+
+    // The image: identity, edition, default UI language.
+    auto identity = read_cbs_identity([&](const S &p) { return disk.read(p, 256U << 20); }, "");
+    const S arch = identity["architecture"].asString(), version = identity["version"].asString();
+    require(lowercase(attr(lroot, "BuildArch")) == arch || (arch == "amd64" && lowercase(attr(lroot, "BuildArch")) == "x64"),
+            "update architecture " + attr(lroot, "BuildArch") + " does not match the image (" + arch + ")");
+    auto split = [](const S &v) {
+        std::vector<uint64_t> out;
+        for (size_t at = 0;;) {
+            auto j = v.find('.', at);
+            out.push_back(number(v.substr(at, j == S::npos ? S::npos : j - at)));
+            if (j == S::npos)
+                break;
+            at = j + 1;
+        }
+        require(out.size() == 4, "invalid version " + v);
+        return out;
+    };
+    const auto vf = split(from), vt = split(to), vi = split(version);
+    const bool same_build = vi[2] == vt[2] || (vt[2] == 26100 && vi[2] == 26200);
+    require(same_build && vf[2] == vt[2] && vi[3] >= vf[3] && vi[3] < vt[3],
+            "image " + version + " is not on the update's edge " + from + " -> " + to);
+    S language;
+    {
+        HiveEdit system(disk.hive("SYSTEM"));
+        const S control = control_set(system) + "\\Control";
+        auto install = system.read(control + "\\Nls\\Language", "InstallLanguage");
+        require(install && (install->type == 1 || install->type == 2), "image has no InstallLanguage");
+        const auto lcid = std::stoul(reg_text(*install), nullptr, 16);
+        for (const auto &lang : system.children(control + "\\MUI\\UILanguages"))
+            if (auto id = system.read(control + "\\MUI\\UILanguages\\" + lang, "LCID");
+                id && id->type == 4 && id->bytes.size() == 4 && (id->bytes[0] | id->bytes[1] << 8) == lcid)
+                language = lang;
+        require(!language.empty(), "no installed UI language has the InstallLanguage LCID");
+    }
+    J step;
+    step["kb"] = kb;
+    step["from"] = version;
+    step["to"] = to;
+    step["image_to"] = "10.0." + std::to_string(vi[2]) + "." + std::to_string(vt[3]);
+    step["stack_version"] = attr(sroot, "TargetOSVersion");
+    J stack;
+    stack["sha256"] = stack_sha;
+    stack["bytes"] = Json::UInt64(parts.stack.length);
+    step["servicing_stack"].append(stack);
+    CbsPackages required;
+    J out;
+    out["kb"] = kb;
+    out["servicing_stack_kb"] = ssu_kb;
+    out["from"] = version;
+    out["edge"] = from + " -> " + to;
+    out["language"] = language;
+    out["receipt"] = install_checkpoint(fd, step, disk, arch, lowercase(identity["edition"].asString()), language,
+                                        [](const char *, uint64_t, uint64_t) {}, required);
+    return out;
+}
+} // namespace
 J image_add_package(const std::vector<S> &a) {
     require(a.size() == 3, "usage: wintool image add-package DISK PACKAGE");
     Fd cab(open(a[2].c_str(), O_RDONLY | O_CLOEXEC));
     require(cab.n >= 0, "cannot open " + a[2]);
+    if (psfx_msu(cab.n)) {
+        // No trial pass: a cumulative update's private changed sectors would
+        // hold gigabytes. The installer checks the CBS state at the end; run
+        // it on a copy when the image matters.
+        Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
+        require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+        auto raw = open_writable_disk(disk.n);
+        const auto layout = read_layout(*raw);
+        ServicingDisk image(layout);
+        auto out = install_psfx_msu(cab.n, image);
+        raw->sync();
+        return out;
+    }
     S root;
     auto install = [&](ServicingDisk &disk) {
         std::unique_ptr<PackageCabinet> contents = open_package_file(cab.n);
@@ -8720,9 +8882,26 @@ static CsiIdentity active_component(HiveEdit &software, const S &name, const S &
 J image_component_manifest(const std::vector<S> &a) {
     require(a.size() == 4 || (a.size() == 5 && !a[4].empty() &&
                               a[4].find_first_not_of("0123456789.") == S::npos),
-            "usage: wintool image component-manifest DISK NAME ARCH [VERSION]");
+            "usage: wintool image component-manifest DISK NAME ARCH [VERSION]\n"
+            "       wintool image component-manifest DISK --decode FILE");
     Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
     ServicingDisk image(disk.n);
+    // A manifest outside the image (an update's DCM\1 manifest), decoded with the
+    // image's installed manifest dictionary.
+    if (a.size() == 4 && a[2] == "--decode") {
+        Fd file(open(a[3].c_str(), O_RDONLY | O_CLOEXEC));
+        require(file.n >= 0, "cannot open " + a[3]);
+        struct stat st {};
+        require(fstat(file.n, &st) == 0 && S_ISREG(st.st_mode) && st.st_size <= (32 << 20),
+                "not a manifest file: " + a[3]);
+        std::vector<uint8_t> xml(size_t(st.st_size));
+        require(pread(file.n, xml.data(), xml.size(), 0) == ssize_t(xml.size()), "cannot read " + a[3]);
+        if (xml.size() >= 4 && !std::memcmp(xml.data(), "DCM\1", 4))
+            xml = decode_manifest(installed_manifest_dictionary(image), xml);
+        J out;
+        out["manifest"] = S(xml.begin(), xml.end());
+        return out;
+    }
     HiveEdit software(image.hive("SOFTWARE"));
     auto id = active_component(software, a[2], a[3], "nonSxS");
     // A driver package (dual_NAME.inf in the store).

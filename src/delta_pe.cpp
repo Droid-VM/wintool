@@ -546,9 +546,10 @@ struct PE {
         }
         uint32_t image_size = get(opt + 56, 4);
         // Each function's UNWIND_INFO: an exception or termination handler RVA, or a
-        // chained RUNTIME_FUNCTION's begin and end, follows the map too
-        // (azureattestnormal_x64 9278; checked against ApplyDeltaB). The chained
-        // entry's own UNWIND_INFO RVA stays as it is (wcp.dll 26100.10248 SSU).
+        // chained RUNTIME_FUNCTION's begin, follows the map too (azureattestnormal_x64
+        // 9278; checked against ApplyDeltaB). The chained entry's end and its own
+        // UNWIND_INFO RVA stay as they are (wcp.dll 26100.10248 SSU; dwmcore.dll
+        // 26100.10248, a bsdiff delta whose diff bytes show MSDelta's source value).
         // MSDelta walks the exception directory entry by entry: unwind data shared
         // by several functions is mapped once per entry (perfcounterinstaller.dll
         // 26100.10248, a handler shared by two functions, mapped twice). Both
@@ -565,9 +566,8 @@ struct PE {
                 unsigned flags = b[ui] >> 3, codes = b[ui + 2];
                 size_t tail = 4 + 2 * ((codes + 1) & ~1U);
                 if ((flags & 4) && avail >= tail + 12) {
-                    for (size_t k = 0; k < 8; k += 4)
-                        if (auto v = get(ui + tail + k, 4))
-                            put(ui + tail + k, 4, m.map(v));
+                    if (auto v = get(ui + tail, 4))
+                        put(ui + tail, 4, m.map(v));
                 } else if ((flags & 3) && avail >= tail + 4)
                     if (auto v = get(ui + tail, 4))
                         put(ui + tail, 4, m.map(v));
@@ -627,11 +627,15 @@ struct PE {
                     if (target < image_size)
                         put(p + insn.length - 4, 4, uint32_t(m.map(target) - m.map(next)));
                 }
+                // A RIP-relative operand follows the map wherever it points, past the
+                // image too: unionfsapi.dll 26100.10068 has a switch table at the end
+                // of a function whose bytes decode as sbb [rip+disp32] with targets
+                // beyond SizeOfImage, and ApplyDeltaB maps them.
                 if (insn.rip_disp) {
                     uint32_t next = lo + uint32_t(p - at + insn.length);
                     int32_t old = std::bit_cast<int32_t>(uint32_t(get(p + insn.rip_disp, 4)));
                     uint32_t target = next + uint32_t(old);
-                    if (target < image_size && (!skip_imports || std::none_of(iats.begin(), iats.end(), [&](const auto &r) {
+                    if ((!skip_imports || std::none_of(iats.begin(), iats.end(), [&](const auto &r) {
                             return target >= r.first && target < r.second;
                         })))
                         put(p + insn.rip_disp, 4, uint32_t(m.map(target) - m.map(next)));
@@ -639,8 +643,12 @@ struct PE {
                 p += insn.length;
             }
         }
+        // ARM64EC only (mscoree.dll 1150, dpnet.dll 1591): an E8 byte in AMD64 code
+        // outside the functions is taken for a CALL. A plain AMD64 image leaves code
+        // without unwind data alone: dwmcore.dll 26100.10248 has a jmp short (EB E8)
+        // between functions whose E8 ApplyDeltaB does not touch.
         for (auto &s : sections) {
-            if (!(s.flags & 0x20000000U))
+            if (!skip_imports || !(s.flags & 0x20000000U))
                 continue;
             auto len = std::min<uint64_t>(s.size, get(s.header + 8, 4));
             if (len <= 5)

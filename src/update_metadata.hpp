@@ -14,6 +14,8 @@ struct MsuParts {
     UpdateRange mumx; // <update>.mumx.esd of a MumX v2 update, or empty
 };
 MsuParts locate_msu(int fd);
+// A top-level member of an MSU WIM by name (case-insensitive), stored uncompressed.
+UpdateRange msu_member(int fd, const std::string &name);
 // Whether the MSU's .mumx.esd is a MumX v2 container (v1 duplicates the WIM).
 bool mumx_container_v2(int fd, UpdateRange esd);
 

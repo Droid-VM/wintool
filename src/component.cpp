@@ -2208,8 +2208,10 @@ std::array<uint8_t, 32> shape_hash(xmlNode *file, const CsiIdentity &owner) {
 // A manifest's whole declaration without its file hashes, same-version
 // references relative to its own identity: equal for an update that only
 // rebuilds its files (com-dtc-runtime 7920 against 26100.1).
+// without_registry also leaves out the registryKeys section, which the
+// transaction applies itself whatever else is retained.
 std::array<uint8_t, 32> declarations_hash(std::span<const uint8_t> manifest, const CsiIdentity &owner,
-                                          bool without_localization) {
+                                          bool without_localization, bool without_registry) {
     auto doc = document(manifest, true);
     auto root = xmlDocGetRootElement(doc.get());
     need(root && reference_identity(unique(root, asm3, "assemblyIdentity")).store_name() == owner.store_name(),
@@ -2218,7 +2220,8 @@ std::array<uint8_t, 32> declarations_hash(std::span<const uint8_t> manifest, con
     auto visit = [&](auto &self, xmlNode *n, unsigned depth) -> void {
         need(depth < 64, "excessive declaration depth");
         for (auto c = xmlFirstElementChild(n); c; c = xmlNextElementSibling(c))
-            if (is(c, asm2, "hash") || (without_localization && depth == 0 && is(c, asm3, "localization")))
+            if (is(c, asm2, "hash") || (without_localization && depth == 0 && is(c, asm3, "localization")) ||
+                (without_registry && depth == 0 && is(c, asm3, "registryKeys")))
                 hashes.push_back(c);
             else
                 self(self, c, depth + 1);
@@ -6465,8 +6468,13 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                                               attr(v, "operationHint"), mutable_default});
                 }
                 // HKCU\Software\Microsoft is not redirected for x86 code on ARM64:
-                // a WOW component declares the same user template keys.
-                if ((out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86") &&
+                // a WOW component declares the same user template keys. A native
+                // AMD64 one is checked against the template the same way
+                // (Microsoft-OneCore-SecurityModel-Capabilities 2454, re-registered
+                // by KB5143899: HKCU\Software\Microsoft\TabletTip\1.7 with an
+                // owner/group descriptor).
+                if ((out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86" ||
+                     out.assembly.arch == "amd64") &&
                     user_template_key(action.name) &&
                     only_attrs(k, {"keyName"}) && !action.disable_recurse &&
                     !action.require_existing_owner && !action.retain_offline_dacl &&

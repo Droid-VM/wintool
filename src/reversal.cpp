@@ -220,6 +220,89 @@ Bytes pack_literals(View bytes) {
     }
     return out;
 }
+// MS-XCA LZ77+Huffman for chunks wimlib refuses (> 64 KiB).  The stream is a
+// sequence of 64 KiB blocks, each led by a 256-byte table of 4-bit code
+// lengths; the bit reader restarts after every table and matches may reach
+// back into earlier blocks.  Microsoft writes one chunk for the whole file
+// (dwmcore.dll 26100.10248 reverse delta, 1189394 bytes).
+void xpress_huffman(View in, uint8_t *out, size_t n) {
+    size_t at = 0, o = 0;
+    auto word = [&] {
+        uint32_t w = at + 1 < in.size() ? uint32_t(in[at] | in[at + 1] << 8) : 0;
+        at += 2;
+        return w;
+    };
+    while (o < n) {
+        need(at + 256 <= in.size(), "truncated reverse XPRESS table");
+        std::array<uint8_t, 512> lens;
+        for (size_t i = 0; i < 256; ++i) {
+            lens[2 * i] = in[at + i] & 15;
+            lens[2 * i + 1] = in[at + i] >> 4;
+        }
+        at += 256;
+        std::vector<uint16_t> table(1u << 15, 0xffff);
+        uint32_t code = 0;
+        for (unsigned l = 1; l <= 15; ++l) {
+            for (unsigned s = 0; s < 512; ++s) {
+                if (lens[s] != l)
+                    continue;
+                auto first = size_t(code) << (15 - l), span = size_t(1) << (15 - l);
+                need(first + span <= table.size(), "invalid reverse XPRESS code lengths");
+                std::fill_n(table.begin() + first, span, uint16_t(s));
+                ++code;
+            }
+            code <<= 1;
+        }
+        uint32_t bits = word() << 16;
+        bits |= word();
+        int extra = 16;
+        auto consume = [&](unsigned k) {
+            if (!k)
+                return;
+            bits <<= k;
+            extra -= int(k);
+            if (extra < 0) {
+                bits |= word() << -extra;
+                extra += 16;
+            }
+        };
+        for (size_t end = o + 65536; o < end && o < n;) {
+            auto sym = table[bits >> 17];
+            need(sym != 0xffff, "invalid reverse XPRESS symbol");
+            consume(lens[sym]);
+            if (sym < 256) {
+                out[o++] = uint8_t(sym);
+                continue;
+            }
+            sym -= 256;
+            size_t len = sym & 15;
+            unsigned offbits = sym >> 4;
+            if (len == 15) {
+                need(at < in.size(), "truncated reverse XPRESS length");
+                len = in[at++];
+                if (len == 255) {
+                    need(at + 2 <= in.size(), "truncated reverse XPRESS length");
+                    len = in[at] | in[at + 1] << 8;
+                    at += 2;
+                    if (!len) {
+                        need(at + 4 <= in.size(), "truncated reverse XPRESS length");
+                        len = size_t(le(in.subspan(at, 4)));
+                        at += 4;
+                    }
+                    need(len >= 15, "invalid reverse XPRESS length");
+                    len -= 15;
+                }
+                len += 15;
+            }
+            len += 3;
+            size_t off = (offbits ? bits >> (32 - offbits) : 0) + (size_t(1) << offbits);
+            consume(offbits);
+            need(off <= o && len <= n - o, "invalid reverse XPRESS match");
+            for (size_t i = 0; i < len; ++i, ++o)
+                out[o] = out[o - off];
+        }
+    }
+}
 Bytes unpack_literals(View b) {
     need(b.size() >= 24 && le(b.first(4)) == 0xc0e5510a && le(b.subspan(4, 2)) == 24 && b[7] == 4 &&
              le(b.subspan(20, 4)) == 0 &&
@@ -227,7 +310,25 @@ Bytes unpack_literals(View b) {
          "invalid reverse XPRESS header");
     auto n = le(b.subspan(8, 8)), block = le(b.subspan(16, 4));
     b = b.subspan(24);
-    need(n <= max_file && block && block <= 65536, "unsupported reverse XPRESS block size");
+    need(n <= max_file && block, "invalid reverse XPRESS block size");
+    if (block > 65536) {
+        Bytes out(n);
+        for (size_t p = 0; p < n;) {
+            need(b.size() >= 4, "truncated reverse XPRESS chunk");
+            auto stored = le(b.first(4));
+            b = b.subspan(4);
+            auto count = std::min<uint64_t>(block, n - p);
+            need(stored && stored <= count && stored <= b.size(), "invalid reverse XPRESS chunk");
+            if (stored == count)
+                memcpy(out.data() + p, b.data(), count);
+            else
+                xpress_huffman(b.first(stored), out.data() + p, count);
+            p += count;
+            b = b.subspan(stored);
+        }
+        need(b.empty(), "trailing reverse XPRESS bytes");
+        return out;
+    }
     wimlib_decompressor *raw = nullptr;
     need(!wimlib_create_decompressor(WIMLIB_COMPRESSION_TYPE_XPRESS, block, &raw),
          "cannot create reverse XPRESS decoder");

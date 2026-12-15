@@ -830,15 +830,22 @@ static Bytes current_store_basis(const std::string &label, std::span<const uint8
         if (n > (512U << 20) - scanned)
             throw std::runtime_error("basis search exceeded byte limit");
         scanned += n;
+        // A staged component keeps its files DCS-compressed; the basis is the
+        // expanded file (hvsi-manager-shared 7920 SIPolicy.p7b for KB5143899).
+        std::span<const uint8_t> bytes(static_cast<const uint8_t *>(ptr), n);
+        Bytes expanded;
+        if (psfx::is_dcs(bytes)) {
+            expanded = psfx::unpack_dcs(bytes);
+            bytes = expanded;
+        }
         std::array<unsigned char, 32> d;
         unsigned len = 0;
-        if (!EVP_Digest(ptr, n, d.data(), &len, EVP_sha256(), nullptr) || len != d.size())
+        if (!EVP_Digest(bytes.data(), bytes.size(), d.data(), &len, EVP_sha256(), nullptr) || len != d.size())
             throw std::runtime_error("cannot hash WinSxS basis");
         known.digests[path] = d;
         if (!std::ranges::equal(hash, d))
             return false;
-        auto *begin = static_cast<uint8_t *>(ptr);
-        result.assign(begin, begin + n);
+        result.assign(bytes.begin(), bytes.end());
         return true;
     };
     Bytes result;
@@ -894,11 +901,22 @@ static Bytes current_store_basis(const std::string &label, std::span<const uint8
         scanned += n;
         std::span<const uint8_t> rev(static_cast<const uint8_t *>(ptr), n);
         if (psfx::reverse_matches(rev, hash)) {
+            // A staged component keeps the file DCS-compressed; the reverse delta
+            // applies to its expanded bytes (c..r-manager.resources 4202 zh-cn
+            // cmdiag.exe.mui, needed by KB5143899).
             auto installed = file_from_windows((dir + file).c_str(), psfx::max_file);
+            if (psfx::is_dcs(installed))
+                installed = psfx::unpack_dcs(installed);
             return psfx::restore_reverse(installed, rev);
         }
     }
-    throw std::runtime_error("matching basis SHA-256 not found in WinSxS: " + label);
+    std::string wanted;
+    for (auto b : hash) {
+        char x[3];
+        std::snprintf(x, sizeof x, "%02x", b);
+        wanted += x;
+    }
+    throw std::runtime_error("matching basis SHA-256 " + wanted + " not found in WinSxS: " + label);
 }
 Bytes find_store_basis(int fd, const std::string &label, std::span<const uint8_t> hash) {
     return on_readonly_disk(fd, [&] { return current_store_basis(label, hash); });
@@ -1139,8 +1157,32 @@ void ServicingDisk::delta_resource(const std::string &component, const std::stri
         throw std::runtime_error("invalid WinSxS delta path");
     auto dir = "/Windows/WinSxS/" + component + "/" + kind + subdir;
     TargetScope scope(impl->layout, false);
+    // A component the store already holds keeps its own reverse delta: DISM
+    // leaves amd64_microsoft-windows-http.resources 7705 zh-cn r\http.sys.mui
+    // (1313 bytes, from 26200.8037) untouched when KB5143899's Basic-Http-Minio
+    // 8117 language package projects that component again. Ours (1410 bytes) is
+    // another encoding; both must recover the same basis from the stored file.
+    if (kind == 'r') {
+        void *ptr = nullptr;
+        size_t n = 0;
+        if (!wt_get_ntfs_file((dir + "/" + file).c_str(), &ptr, &n, psfx::max_file + 65536)) {
+            std::unique_ptr<void, decltype(&free)> mem(ptr, free);
+            std::span<const uint8_t> existing(static_cast<const uint8_t *>(ptr), n);
+            if (std::ranges::equal(existing, data))
+                return;
+            auto installed =
+                file_from_windows(("/Windows/WinSxS/" + component + subdir + "/" + file).c_str(), psfx::max_file);
+            if (psfx::is_dcs(installed))
+                installed = psfx::unpack_dcs(installed);
+            if (psfx::restore_reverse(installed, existing) != psfx::restore_reverse(installed, data))
+                throw std::runtime_error("stored reverse delta recovers another basis: " + dir + "/" + file);
+            return;
+        }
+    }
     if (wt_store_metadata(dir.c_str(), file.c_str(), data.data(), data.size(), 1, nullptr, 0))
-        throw std::system_error(errno, std::generic_category(), "write verified WinSxS delta");
+        throw std::system_error(errno, std::generic_category(),
+                                "write verified WinSxS delta " + dir + "/" + file + " (" +
+                                    std::to_string(data.size()) + " bytes)");
     readonly = true;
     if (!std::ranges::equal(file_from_windows((dir + "/" + file).c_str(), psfx::max_file + 65536), data))
         throw std::runtime_error("WinSxS delta NTFS readback failed");

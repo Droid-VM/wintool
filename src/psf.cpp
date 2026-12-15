@@ -85,6 +85,39 @@ MsuParts locate_msu(int fd) {
         parts.mumx = {};
     return parts;
 }
+UpdateRange msu_member(int fd, const std::string &name) {
+    struct Find {
+        std::string want;
+        wimlib_resource_entry res{};
+        int found = 0;
+    } f{name, {}, 0};
+    for (auto &c : f.want)
+        c = char(std::tolower((unsigned char)c));
+    auto visit = +[](const wimlib_dir_entry *e, void *ctx) {
+        auto &p = *static_cast<Find *>(ctx);
+        std::string n = e->filename ? e->filename : "";
+        std::transform(n.begin(), n.end(), n.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+        if (n == p.want && !(e->attributes & WIMLIB_FILE_ATTRIBUTE_DIRECTORY)) {
+            p.res = e->streams[0].resource;
+            ++p.found;
+        }
+        return 0;
+    };
+    WIMStruct *w = nullptr;
+    auto path = "/proc/self/fd/" + std::to_string(fd);
+    if (wimlib_open_wim(path.c_str(), WIMLIB_OPEN_FLAG_ERROR_IF_SPLIT, &w))
+        throw std::runtime_error("MSU is not a readable standalone WIM");
+    std::unique_ptr<WIMStruct, decltype(&wimlib_free)> outer(w, wimlib_free);
+    if (wimlib_iterate_dir_tree(w, 1, "/", WIMLIB_ITERATE_DIR_TREE_FLAG_CHILDREN, visit, &f) || f.found != 1)
+        throw std::runtime_error("MSU lacks exactly one " + name);
+    struct stat st{};
+    const auto &r = f.res;
+    if (fstat(fd, &st) || r.is_missing || r.packed || r.is_compressed || r.part_number != 1 ||
+        r.uncompressed_size != r.compressed_size || r.offset > uint64_t(st.st_size) ||
+        r.uncompressed_size > uint64_t(st.st_size) - r.offset)
+        throw std::runtime_error("MSU member " + name + " is not stored inside the container");
+    return {r.offset, r.uncompressed_size};
+}
 ExpressPayload open_express_payload(int fd) {
     auto parts = locate_msu(fd);
     return {read_express_index(fd, parts.metadata.offset, parts.metadata.length), parts.psf.offset,

@@ -23,4 +23,9 @@ std::vector<uint8_t> unpack_cix(std::span<const uint8_t> basis, std::span<const 
 // as its length, its expanded size and raw LZMS.
 std::vector<uint8_t> unpack_dcs(std::span<const uint8_t> file);
 bool is_dcs(std::span<const uint8_t> file);
+// The same layout written with wimlib's LZMS in 1 MiB blocks (what CBS uses for
+// WinSxS\Backup copies). The format and expanded content match Windows; the
+// compressed bytes are wimlib's, not Microsoft's encoder's. Checked by
+// expanding the result again.
+std::vector<uint8_t> pack_dcs(std::span<const uint8_t> file);
 } // namespace psfx

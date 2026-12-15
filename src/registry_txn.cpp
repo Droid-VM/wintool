@@ -3503,8 +3503,13 @@ bool RegistryTransaction::unchanged_declarations(const CbsComponent &c, std::spa
     // them alone registers nothing new (wmi-core-instrumentation 7920 adds
     // PollingQuery_V0; the WMI publishers and the WmiprvSe counter provider
     // are unchanged in the DISM reference).
+    // Registry keys are applied by this transaction like any component's, so a
+    // change confined to them leaves the unmodelled actions as they were
+    // (DirectComposition 10248 adds a LimitedAccessFeatures key beside its
+    // unchanged ETW publisher).
     if (declarations_hash(xml, old) != declarations_hash(incoming, c.assembly) &&
-        declarations_hash(xml, old, true) != declarations_hash(incoming, c.assembly, true))
+        declarations_hash(xml, old, true) != declarations_hash(incoming, c.assembly, true) &&
+        declarations_hash(xml, old, true, true) != declarations_hash(incoming, c.assembly, true, true))
         return no("declarations differ from " + old.version);
     impl->retained_actions.insert(c.identity);
     return true;
