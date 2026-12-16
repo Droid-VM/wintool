@@ -1246,7 +1246,10 @@ void ServicingDisk::project_efi_transport(const std::string &component, const st
         TargetScope scope(impl->layout, false);
         auto rc = wt_fat_refresh_transport(file.c_str(), previous.data(), previous.size(), image.data(),
                                            image.size());
-        if (rc)
+        // FR_NO_PATH: the ESP has no EFI\Microsoft\Boot (x64 8037's applied
+        // image: an empty FAT partition, never given a boot environment), so
+        // there is no copy to refresh.
+        if (rc && rc != 5)
             throw std::runtime_error("cannot refresh verified EFI transport " + file + " (FatFs " +
                                      std::to_string(rc) + ")");
     }

@@ -532,7 +532,7 @@ bool os_loader_membership(xmlNode *entry, const CsiIdentity &component) {
            attr(id, "processorArchitecture") == component.arch;
 }
 bool security_provider_membership(xmlNode *m, CbsComponent &c) {
-    if (c.assembly.arch != "arm64" || !c.retained_security_provider.empty() ||
+    if (!native_arch(c.assembly.arch) || !c.retained_security_provider.empty() ||
         !is(m, asm3, "categoryMembership") || !only_attrs(m, {}) || xmlChildElementCount(m) != 2)
         return false;
     auto id = xmlFirstElementChild(m), inst = xmlNextElementSibling(id),
@@ -1288,7 +1288,7 @@ bool collection_migration(xmlNode *migration, const CsiIdentity &id, bool inheri
             !compatible ||
             (attr(source, "processorArchitecture") != "*" &&
              attr(source, "processorArchitecture") != id.arch &&
-             !(inherited && id.arch == "arm64.x86" && attr(source, "processorArchitecture") == "x86")))
+             !(inherited && wow_arch(id.arch) && attr(source, "processorArchitecture") == "x86")))
             return false;
         for (auto x = xmlFirstElementChild(item); x; x = xmlNextElementSibling(x))
             if (x != identity && x != source && !migxml(x) &&
@@ -1416,7 +1416,7 @@ void append_declaration(S &text, xmlNode *node, const CsiIdentity *relative = nu
                   !xmlChildElementCount(n) && service_name(attr(n, "name")) &&
                   attr(n, "buildType") == "release" &&
                   (attr(n, "processorArchitecture") == relative->arch ||
-                   (relative->arch == "arm64.x86" && attr(n, "processorArchitecture") == "x86")) &&
+                   (wow_arch(relative->arch) && attr(n, "processorArchitecture") == "x86")) &&
                   attr(n, "language") == relative->language &&
                   lower(attr(n, "versionScope")) == lower(relative->scope))) &&
                 attr(n, "publicKeyToken") == relative->token) {
@@ -1939,7 +1939,7 @@ void record_staged(xmlNode *n, CbsComponent &c) {
          "duplicate deferred CSI declaration");
 }
 bool staged_clr_file(xmlNode *f, CbsComponent &c) {
-    if (c.assembly.arch != "msil" && c.assembly.arch != "arm64")
+    if (c.assembly.arch != "msil" && !native_arch(c.assembly.arch))
         return false;
     auto file = lower(attr(f, "name"));
     if (!service_name(file) || (!file.ends_with(".dll") && !file.ends_with(".exe")))
@@ -1989,7 +1989,7 @@ bool staged_clr_file(xmlNode *f, CbsComponent &c) {
 // triggers. The registry transaction separately proves the service is absent.
 std::optional<S> staged_port_service(xmlNode *m, const CsiIdentity &owner) {
     if (!is(m, asm3, "categoryMembership") || !only_attrs(m, {}) || xmlChildElementCount(m) != 2 ||
-        owner.arch != "arm64" || owner.token != "31bf3856ad364e35")
+        !native_arch(owner.arch) || owner.token != "31bf3856ad364e35")
         return {};
     auto id = xmlFirstElementChild(m), inst = xmlNextElementSibling(id);
     if (!is(id, asm3, "id") || xmlChildElementCount(id) ||
@@ -2572,7 +2572,7 @@ MediaInfValues localized_media_values(std::span<const uint8_t> raw, const CsiIde
                                       const std::set<std::pair<S, S>> &requested) {
     auto doc = document(raw, true);
     auto root = xmlDocGetRootElement(doc.get());
-    need(expected.arch == "arm64" && expected.token == "31bf3856ad364e35" &&
+    need(native_arch(expected.arch) && expected.token == "31bf3856ad364e35" &&
              expected.language != "neutral" &&
              lower(expected.name) == "microsoft-windows-kernelstreaming.resources" &&
              reference_identity(unique(root, asm3, "assemblyIdentity")).store_name() ==
@@ -4366,7 +4366,7 @@ std::optional<FirewallRegistration> registered_firewall(std::span<const uint8_t>
         // Mirror the component parse: a reservation the firewall model does not
         // read (WMPNSS: two service-SID URLs) is an inherited declaration instead,
         // and only the native build registers one.
-        if (is(n, asm3, "HTTPAI") && expected.arch == "arm64") {
+        if (is(n, asm3, "HTTPAI") && native_arch(expected.arch)) {
             auto probe = prior;
             if (read_http_reservation(n, probe))
                 prior = std::move(probe);
@@ -4637,7 +4637,7 @@ std::set<S> efi_transport_action(xmlNode *root, const CsiIdentity &id) {
     auto bf = unique(root, asm3, "bfsvc", false);
     if (!bf || !only_attrs(bf, {"Flags", "Source"}) || xmlChildElementCount(bf) ||
         attr(bf, "Flags") != "272" || lower(attr(bf, "Source")) != "$(runtime.windows)\\boot" ||
-        id.arch != "arm64" || id.language != "neutral" || id.token != "31bf3856ad364e35" ||
+        !native_arch(id.arch) || id.language != "neutral" || id.token != "31bf3856ad364e35" ||
         (id.name != "Microsoft-Windows-Base Technologies-DebuggerTransport-Kdnet" &&
          id.name != "Microsoft-Windows-Base Technologies-DebuggerTransport-Network"))
         return {};
@@ -5072,7 +5072,7 @@ std::optional<WcmMetadata> wcm_compiled_metadata(std::span<const uint8_t> manife
 namespace {
 bool read_sysprep_registry(xmlNode *n, CbsComponent &c) {
     if (!is(n, asm3, "imaging") || !only_attrs(n, {}) || xmlChildElementCount(n) != 1 ||
-        (c.assembly.arch != "arm64" && c.assembly.arch != "arm64.x86" && c.assembly.arch != "x86") ||
+        (!native_arch(c.assembly.arch) && !wow_arch(c.assembly.arch) && c.assembly.arch != "x86") ||
         lower(c.assembly.scope) != "nonsxs" || c.assembly.token != "31bf3856ad364e35" ||
         c.sysprep_registry)
         return false;
@@ -5286,7 +5286,7 @@ bool read_sysprep_registry(xmlNode *n, CbsComponent &c) {
 }
 bool read_sysprep_hooks(xmlNode *node, CbsComponent &c) {
     if (!is(node, asm3, "imaging") || !only_attrs(node, {}) || xmlChildElementCount(node) != 1 ||
-        (c.assembly.arch != "arm64" && c.assembly.arch != "arm64.x86") ||
+        (!native_arch(c.assembly.arch) && !wow_arch(c.assembly.arch)) ||
         lower(c.assembly.scope) != "nonsxs" || !c.sysprep_hooks.empty())
         return false;
     auto info = xmlFirstElementChild(node);
@@ -5367,7 +5367,7 @@ bool read_sysprep_hooks(xmlNode *node, CbsComponent &c) {
                 leaf.erase(0, sys.size());
             bool setup = leaf.starts_with("setup\\");
             if (setup) {
-                if (c.assembly.arch != "arm64" || !lower(entry.module).starts_with(sys))
+                if (!native_arch(c.assembly.arch) || !lower(entry.module).starts_with(sys))
                     return false;
                 leaf.erase(0, 6);
             }
