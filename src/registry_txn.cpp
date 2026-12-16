@@ -3788,7 +3788,7 @@ void RegistryTransaction::refresh_timezone_names(std::span<const uint8_t> mui) {
 }
 void RegistryTransaction::verify_event_module(const S &component, const S &filename,
                                               std::span<const uint8_t> file) {
-    if (component.starts_with("arm64_"))
+    if (component.starts_with("arm64_") || component.starts_with("amd64_"))
         if (auto d = impl->deferred_external_modules.find(folded(filename)); d != impl->deferred_external_modules.end()) {
             const auto owner = d->second;
             impl->deferred_external_modules.erase(d);
@@ -3803,7 +3803,7 @@ void RegistryTransaction::verify_event_module(const S &component, const S &filen
         impl->pending_perf_texts.erase(perf);
     }
     // A provider of another component names this native module.
-    if (component.starts_with("arm64_"))
+    if (component.starts_with("arm64_") || component.starts_with("amd64_"))
         if (auto foreign = impl->pending_perf_texts.find({"*", folded(filename)});
             foreign != impl->pending_perf_texts.end()) {
             if (has_string_table(file))
@@ -3812,7 +3812,8 @@ void RegistryTransaction::verify_event_module(const S &component, const S &filen
         }
     auto setup = impl->setup_exports.find({component, folded(filename)});
     if (setup != impl->setup_exports.end()) {
-        verify_setup_exports(file, setup->second, component.starts_with("arm64.x86_"));
+        verify_setup_exports(file, setup->second,
+                             component.starts_with("arm64.x86_") || component.starts_with("wow64_"));
         impl->setup_exports.erase(setup);
     }
     auto it = impl->pending_templates.find({component, folded(filename)});
