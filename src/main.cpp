@@ -16,6 +16,7 @@
 #include "hive_log.hpp"
 #include "update_metadata.hpp"
 #include "mumx.hpp"
+#include "update_catalog.hpp"
 #include <sys/mman.h>
 #include <map>
 #include <set>
@@ -3219,6 +3220,17 @@ static int usage(bool requested = false) {
            "  uup apply-file MSU BASELESS_OR_COMPLETE_MEMBER NEW_FILE\n"
            "      Reconstructs one PSFX component file.\n"
            "\n"
+           "Microsoft Update Catalog (www.catalog.update.microsoft.com):\n"
+           "  catalog search QUERY [--page N]       updates and drivers matching QUERY (a KB number,\n"
+           "                                        a title, or a hardware ID such as\n"
+           "                                        PCI\\VEN_8086&DEV_15F3); 25 per page, at most 1000\n"
+           "  catalog files UPDATE_ID               an update's download files and digests\n"
+           "  catalog download UPDATE_ID DIR [--extract]\n"
+           "                                        download them into DIR (digest checked); --extract\n"
+           "                                        unpacks each .cab to DIR/NAME/, e.g. for\n"
+           "                                        image add-driver DISK DIR/NAME --recurse\n"
+           "  HTTPS through the usual proxy variables (https_proxy).\n"
+           "\n"
            "Boot configuration:\n"
            "  bcd enum TARGET [OBJECT]              bcdedit /enum all /v\n"
            "  bcd set TARGET OBJECT ELEMENT VALUE   /set (ELEMENT: bcdedit name or hex ID)\n"
@@ -3387,6 +3399,11 @@ int main(int argc, char **argv) {
             build(options(argc, argv, 2));
         } else if (cmd == "bcd")
             return bcd_command(argc - 1, argv + 1);
+        else if (cmd == "catalog") {
+            if (argc == 2)
+                return usage();
+            result(run_update_catalog({argv + 2, argv + argc}));
+        }
         else if (cmd == "serve" && argc == 3)
             return serve(argv[2]);
         else if (cmd == "rpc" && argc == 4)
