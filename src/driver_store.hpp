@@ -4,9 +4,10 @@
 #include <json/json.h>
 #include <string>
 
-// Offline DISM /Add-Driver of one INF package into an ARM64 image, as the
-// reference import (dism-add-driver-oracle) lays it out:
-// - the package files in DriverStore\FileRepository\<inf>_arm64_<hash>, and
+// Offline DISM /Add-Driver of one INF package into an ARM64, x64 or x86 image
+// (the image's PROCESSOR_ARCHITECTURE picks the NTARM64/NTAMD64/NTX86 models),
+// as the reference imports (dism-add-driver-oracle; x64: e2fn on 26200) lay it out:
+// - the package files in DriverStore\FileRepository\<inf>_<arch>_<hash>, and
 //   Windows\INF\oemN.inf;
 // - SYSTEM DriverDatabase: DriverPackages\<package>, DriverInfFiles\oemN.inf,
 //   DeviceIds\<enumerator>\<id>, and the root OemInfMap and UpdateDate.

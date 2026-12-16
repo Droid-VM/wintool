@@ -4,6 +4,7 @@
 #include "inf.hpp"
 #include <openssl/evp.h>
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <filesystem>
 #include <functional>
@@ -79,9 +80,25 @@ fs::path host_file(const fs::path &dir, const S &name) {
             return e.path();
     throw std::runtime_error("driver: package file missing: " + name);
 }
+// The image's architecture as INF decorations spell it: "ARM64" (NTARM64,
+// SourceDisksFiles.arm64), "AMD64" or "X86"; csi is the CSI/driver store name.
+struct Arch {
+    S csi;  // "arm64", "amd64", "x86"
+    S nt;   // "NTARM64", "NTAMD64", "NTX86"
+};
+Arch image_arch(HiveEdit &system, const S &control_set) {
+    auto v = system.read(control_set + "\\Control\\Session Manager\\Environment", "PROCESSOR_ARCHITECTURE");
+    need(v && (v->type == 1 || v->type == 2), "image has no PROCESSOR_ARCHITECTURE");
+    const S p = inf_fold(reg_text(*v));
+    need(p == "arm64" || p == "amd64" || p == "x86", "unsupported image architecture " + p);
+    S upper = p;
+    for (auto &c : upper)
+        c = char(std::toupper(static_cast<unsigned char>(c)));
+    return {p, "NT" + upper};
+}
 // "NTARM64.10.0...16299": architecture, then major.minor.producttype.suitemask.build.
 struct Decoration {
-    bool arm64 = false;
+    S arch; // folded: "ntarm64", "ntamd64", "ntx86", "nt"
     unsigned major = 0, minor = 0, build = 0;
     bool versioned = false;
 };
@@ -96,7 +113,7 @@ Decoration decoration(const S &d) {
             break;
         pos = dot + 1;
     }
-    out.arm64 = inf_fold(parts[0]) == "ntarm64";
+    out.arch = inf_fold(parts[0]);
     auto num = [](const S &s) { return s.empty() ? 0u : unsigned(std::stoul(s)); };
     if (parts.size() > 1 && !parts[1].empty()) {
         out.versioned = true;
@@ -106,22 +123,24 @@ Decoration decoration(const S &d) {
     }
     return out;
 }
-// The ARM64 model section of one [Manufacturer] entry, and its OS floor.
+// The model section of one [Manufacturer] entry for the image architecture,
+// and its OS floor.
 struct Models {
     S section;
     std::optional<uint32_t> floor;
 };
-std::optional<Models> arm64_models(const Inf &inf, const InfLine &entry) {
+std::optional<Models> arch_models(const Inf &inf, const InfLine &entry, const Arch &arch) {
     if (entry.fields.empty())
         return std::nullopt;
     const S base = entry.fields[0];
     if (entry.fields.size() == 1)
         return inf.has_section(base) ? std::optional<Models>(Models{base, std::nullopt}) : std::nullopt;
-    // The highest ARM64 decoration that a 10.0.26100 target satisfies.
+    // The highest decoration for the architecture that a 10.0.26100 target satisfies.
     std::optional<std::pair<Decoration, S>> best;
     for (size_t i = 1; i < entry.fields.size(); i++) {
         auto d = decoration(entry.fields[i]);
-        if (!d.arm64 || (d.versioned && (d.major > 10 || (d.major == 10 && (d.minor > 0 || d.build > 26100)))))
+        if (d.arch != inf_fold(arch.nt) ||
+            (d.versioned && (d.major > 10 || (d.major == 10 && (d.minor > 0 || d.build > 26100)))))
             continue;
         if (!best || std::tie(d.major, d.minor, d.build) > std::tie(best->first.major, best->first.minor,
                                                                         best->first.build))
@@ -135,9 +154,9 @@ std::optional<Models> arm64_models(const Inf &inf, const InfLine &entry) {
         m.floor = best->first.major << 24 | best->first.minor << 16 | best->first.build;
     return m;
 }
-// A DDInstall section as SetupAPI picks it for ARM64.
-S install_section(const Inf &inf, const S &base) {
-    for (const auto &name : {base + ".NTARM64", base + ".NT", base})
+// A DDInstall section as SetupAPI picks it for the architecture.
+S install_section(const Inf &inf, const S &base, const Arch &arch) {
+    for (const auto &name : {base + "." + arch.nt, base + ".NT", base})
         if (inf.has_section(name)) {
             // Return the spelling the INF uses for the section header.
             for (const auto &n : inf.section_names())
@@ -612,6 +631,11 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
     const Inf inf(inf_bytes);
     const auto version = driver_inf_version(inf_bytes);
     const S inf_name = inf_file.filename().string();
+    auto current = system.read("Select", "Current");
+    need(current && current->type == 4 && current->bytes.size() == 4, "image has no current control set");
+    char cs[24];
+    snprintf(cs, sizeof cs, "ControlSet%03u", unsigned(current->bytes[0] | current->bytes[1] << 8));
+    const Arch arch = image_arch(system, cs);
 
     // Models: every hardware ID, its install section and rank (1: the first
     // ID of a model line, 2: the compatible IDs after it).
@@ -626,7 +650,7 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
     bool any_models = false;
     if (auto *mf = inf.section("Manufacturer"))
         for (const auto &entry : *mf) {
-            auto models = arm64_models(inf, entry);
+            auto models = arch_models(inf, entry, arch);
             if (!models)
                 continue;
             any_models = true;
@@ -635,7 +659,7 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
             for (const auto &line : *inf.section(models->section)) {
                 if (line.fields.size() < 2)
                     continue;
-                auto config = install_section(inf, line.fields[0]);
+                auto config = install_section(inf, line.fields[0], arch);
                 model_lines.push_back({entry.key, line.key, config, {line.fields.begin() + 1, line.fields.end()}});
                 if (std::none_of(configurations.begin(), configurations.end(),
                                  [&](const S &c) { return inf_fold(c) == inf_fold(config); }))
@@ -649,10 +673,10 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
                 }
             }
         }
-    need(any_models, "no ARM64 models in " + inf_name);
+    need(any_models, "no " + arch.nt + " models in " + inf_name);
 
     // Package files: the INF, its catalog and SourceDisksFiles.
-    S catalog = inf.value("Version", "CatalogFile.NTARM64");
+    S catalog = inf.value("Version", "CatalogFile." + arch.nt);
     if (catalog.empty())
         catalog = inf.value("Version", "CatalogFile.NT"); // qcbtfmuart_hsp8750
     if (catalog.empty())
@@ -662,7 +686,7 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
     auto add_file = [&](const S &name) { files.emplace(inf_fold(name), host_file(dir, name)); };
     add_file(inf_name);
     add_file(catalog);
-    for (const char *sec : {"SourceDisksFiles", "SourceDisksFiles.arm64"})
+    for (const S &sec : {S("SourceDisksFiles"), "SourceDisksFiles." + arch.csi})
         if (auto *s = inf.section(sec))
             for (const auto &l : *s)
                 add_file(l.has_key ? l.key : l.fields.at(0));
@@ -679,7 +703,7 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
         identity.insert(identity.end(), h.begin(), h.end());
         data.emplace(path.filename().string(), std::move(b));
     }
-    const S package = inf_fold(inf_name) + "_arm64_" + hex(sha256(identity)).substr(0, 16);
+    const S package = inf_fold(inf_name) + "_" + arch.csi + "_" + hex(sha256(identity)).substr(0, 16);
 
     const S db = "DriverDatabase";
     need(system.has_key(db + "\\DriverPackages"), "image has no SYSTEM DriverDatabase");
@@ -780,7 +804,7 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
     system.set(key, "SignerScore", reg_dword(0x0d000004)); // not verified: as /ForceUnsigned
     system.set(key, "StatusFlags", reg_dword(global_reg ? 0x34 : 0x30));
     // A third-party package starts its Version with 00 ff (an inbox one with ff ff).
-    auto package_version = driver_package_version(version, driver_processor_architecture("arm64"));
+    auto package_version = driver_package_version(version, driver_processor_architecture(arch.csi));
     package_version.at(0) = 0;
     system.set(key, "Version", {3, package_version});
 
@@ -805,10 +829,6 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
 
     // Install expansion: each configuration, its services, and the
     // descriptors and strings the device picker reads.
-    auto current = system.read("Select", "Current");
-    need(current && current->type == 4 && current->bytes.size() == 4, "image has no current control set");
-    char cs[24];
-    snprintf(cs, sizeof cs, "ControlSet%03u", unsigned(current->bytes[0] | current->bytes[1] << 8));
     Install in{inf, system, software, package, published, cs, ""};
     for (const auto &config : configurations) {
         in.config_key = key + "\\Configurations\\" + config;
