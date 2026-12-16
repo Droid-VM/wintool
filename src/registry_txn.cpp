@@ -7102,6 +7102,14 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
                     edit.set(key, "CatalogThumbprint", reg_string(thumb));
                 else if (renamed)
                     ; // the witness's catalog stays primary
+                // Staged sources of several families and no installed one
+                // (dual_c_firmware.inf 26100.1: s! of DriverClasses-Core-Package
+                // 1 and Client-Desktop-Required-Package0010 1742, neither i!)
+                // name no primary: KB5143899's DriverClasses-Core 9818 brings
+                // the deployment again and DISM keeps its catalog (8e1cf369...).
+                else if (primary_family.empty() && unpaired_families.size() > 1 &&
+                         unpaired_families.contains(family(payload.package_identity)))
+                    ;
                 else if (primary_family.empty() || primary_family != family(witness_package))
                     throw std::runtime_error(
                         "shared driver primary family is not among the verified catalogs: " + old.deployment_name() +

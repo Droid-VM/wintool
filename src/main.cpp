@@ -1879,10 +1879,11 @@ bool ServicingDisk::member_projects_to(const std::string &component, const std::
             locale.find_first_not_of(
                 "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-") == locale.npos;
     }
-    const bool inf = destination == "/Windows/INF" && component.starts_with("arm64_") &&
-                     file.ends_with(".inf");
+    // An x64 image's own components are amd64_ (driverclasses-core 9818: its INFs).
+    const bool native = component.starts_with("arm64_") || component.starts_with("amd64_");
+    const bool inf = destination == "/Windows/INF" && native && file.ends_with(".inf");
     bool perf_inf = false;
-    if (component.starts_with("arm64_") && destination.starts_with("/Windows/INF/")) {
+    if (native && destination.starts_with("/Windows/INF/")) {
         auto sub = destination.substr(sizeof("/Windows/INF/") - 1);
         if (file.ends_with(".ini") && sub.ends_with("/0000")) {
             sub.resize(sub.size() - 5);
@@ -1890,7 +1891,8 @@ bool ServicingDisk::member_projects_to(const std::string &component, const std::
         } else if (file.ends_with(".h") || file.ends_with(".hxx")) // ESENT: esentprf.hxx
             perf_inf = simple(sub);
     }
-    const bool wow = (component.starts_with("arm64.x86_") || component.starts_with("x86_")) &&
+    const bool wow = (component.starts_with("arm64.x86_") || component.starts_with("x86_") ||
+                      component.starts_with("wow64_")) &&
                      (destination == "/Windows/SysWOW64" ||
                       (destination == "/Windows/SysWOW64/wbem" && file.ends_with(".mof")));
     // Windows Defender's task programs (MpCmdRun.exe) live in Program Files.
