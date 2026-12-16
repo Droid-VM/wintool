@@ -1193,7 +1193,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         need(c.assembly.arch == "arm64.x86" || c.assembly.arch == "x86" || c.assembly.arch == "wow64",
              "shared native declaration on unknown architecture");
         native_peer = c.assembly;
-        native_peer.arch = "arm64";
+        native_peer.arch = c.assembly.arch == "wow64" ? "amd64" : "arm64"; // wow64: an x64 image
         auto &sw = impl->state("SOFTWARE").edit;
         auto expected = parse_version(c.assembly.version, 4);
         auto branch = "Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners\\" +
@@ -1325,7 +1325,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 need(!task.subscription.empty() && impl->disk.member_projects_to(stem, leaf, "/Windows/System32"),
                      "event task has no native callback projection");
                 auto image = impl->disk.read("/Windows/System32/" + leaf, 128U << 20);
-                need(manifest_projects_file(native_manifest, stem, leaf, "$(runtime.system32)\\", image),
+                need(manifest_projects_file(native_manifest, stem, leaf, "$(runtime.system32)\\", image,
+                                            native_peer.arch),
                      "task callback differs from its native manifest");
                 verify_setup_exports(image, {task.callback_export});
             }
@@ -1347,9 +1348,10 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 if (member == c.files.end() && leaf.ends_with(".sys")) {
                     auto image = impl->disk.read("/Windows/System32/drivers/" + leaf, 128U << 20);
                     need(impl->disk.member_projects_to(stem, leaf, "/Windows/System32/drivers") &&
-                             (manifest_projects_file(native_manifest, stem, leaf, "$(runtime.drivers)\\", image) ||
+                             (manifest_projects_file(native_manifest, stem, leaf, "$(runtime.drivers)\\", image,
+                                                     native_peer.arch) ||
                               manifest_projects_file(native_manifest, stem, leaf, "$(runtime.system32)\\drivers\\",
-                                                     image)),
+                                                     image, native_peer.arch)),
                          "shared event driver differs from its native manifest");
                     continue;
                 }
@@ -1360,7 +1362,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                          impl->disk.member_projects_to(stem, leaf, "/Windows/System32"),
                      "shared event resource does not belong to the native winner");
                 auto image = impl->disk.read("/Windows/System32/" + leaf, 128U << 20);
-                need(manifest_projects_file(native_manifest, stem, leaf, "$(runtime.system32)\\", image),
+                need(manifest_projects_file(native_manifest, stem, leaf, "$(runtime.system32)\\", image,
+                                            native_peer.arch),
                      "shared event resource differs from its native manifest");
             }
         }
@@ -1371,7 +1374,9 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         const auto &inventory = impl->state("COMPONENTS").edit;
         need(!wow || (c.assembly.arch == "arm64.x86" && dest == "$(runtime.system32)\\"),
              "invalid WOW setup launcher destination");
-        const S arch = wow ? c.assembly.arch : "arm64";
+        // On an x64 image the native owner is amd64 (appid-event 7309: srpapi.dll).
+        const S native = c.assembly.arch == "amd64" || c.assembly.arch == "wow64" ? "amd64" : "arm64";
+        const S arch = wow ? c.assembly.arch : native;
         need(dest == "$(runtime.system32)\\" || dest == "$(runtime.system32)\\setup\\" ||
                  dest == "$(runtime.system32)\\oobe\\" || dest == "$(runtime.drivers)\\" ||
                  dest == "$(runtime.system32)\\drivers\\umdf\\",

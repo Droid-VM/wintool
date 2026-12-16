@@ -88,7 +88,9 @@ bool read_event_providers(xmlNode *events, CbsComponent &out) {
                 return false;
         return true;
     };
-    if ((out.assembly.arch != "arm64" && out.assembly.arch != "arm64.x86" && out.assembly.arch != "x86") ||
+    // amd64 and wow64 too: an x64 image's own (mfplay 10068, KB5143899).
+    if ((out.assembly.arch != "arm64" && out.assembly.arch != "arm64.x86" && out.assembly.arch != "x86" &&
+         out.assembly.arch != "amd64" && out.assembly.arch != "wow64") ||
         !is(events, evt, "events") || !schema_location_only(events))
         return false;
     auto safe = [](const S &s) {
