@@ -7112,6 +7112,9 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
                     if (impl->superseded_components)
                         edit.set(key, "CatalogThumbprint", reg_string(thumb));
                 } else {
+                // Settles the primary from the sources of OLD: empty when done,
+                // else why OLD names no primary family.
+                auto settle = [&](const std::remove_cvref_t<decltype(id)> &old) -> S {
                 auto parent = deployments + "\\" + old.deployment_name();
                 auto old_binding = "c!" + old.deployment_name();
                 auto old_component = components + "\\" + old.store_name();
@@ -7200,10 +7203,29 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
                          unpaired_families.contains(family(payload.package_identity)))
                     ;
                 else if (primary_family.empty() || primary_family != family(witness_package))
-                    throw std::runtime_error(
-                        "shared driver primary family is not among the verified catalogs: " + old.deployment_name() +
-                        " primary '" + primary_family + "' payload '" + family(payload.package_identity) +
-                        "' witness '" + family(witness_package) + "'" + skipped.substr(0, 700));
+                    return "shared driver primary family is not among the verified catalogs: " + old.deployment_name() +
+                           " primary '" + primary_family + "' payload '" + family(payload.package_identity) +
+                           "' witness '" + family(witness_package) + "'" + skipped.substr(0, 700);
+                return S{};
+                };
+                auto error = settle(old);
+                // The deployment itself may already be installed with a primary
+                // of its own while the previous version's staged sources name
+                // none: dual_halextintclpiodma.inf 4202 is installed by
+                // Client-Desktop-Required-Package011120 8037 and BootableSKU-
+                // Drivers-merged 7920 (whose catalog is primary); 1150 has only
+                // staged sources of Package001020 and BootableSKU. KB5143899's
+                // renamed Package001120 10248 brings 4202 again and DISM keeps
+                // BootableSKU's catalog (its 10248 one, 4b634316..., once that
+                // package comes).
+                if (!error.empty())
+                    try {
+                        if (settle(id).empty())
+                            error.clear();
+                    } catch (const std::runtime_error &) {
+                    }
+                if (!error.empty())
+                    throw std::runtime_error(error);
                 }
             }
         } else {
