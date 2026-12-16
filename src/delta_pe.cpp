@@ -169,7 +169,7 @@ X64Insn x64_decode(const uint8_t *code, size_t n) {
     int op = byte(p++);
     if (op < 0)
         return {};
-    // map: 0 one-byte, 1 0F, 2 0F38, 3 0F3A
+    // map: 0 one-byte, 1 0F, 2 0F38
     int map = 0;
     // 62 (EVEX), 82, C4 and C5 (VEX) are not in ApplyDeltaB's table; the sweep
     // resyncs on the next byte. activationvdev.dll 9818 has encrypted code
@@ -187,10 +187,11 @@ X64Insn x64_decode(const uint8_t *code, size_t n) {
         if (op == 0x38) {
             map = 2;
             op = byte(p++);
-        } else if (op == 0x3a) {
-            map = 3;
-            op = byte(p++);
         } else
+            // 0F 3A opens no three-byte table for ApplyDeltaB: it is an opcode of
+            // its own without ModRM. msmpeg2enc.dll 10068 has 66 0f 3a 42 c6 05
+            // (mpsadbw xmm0,xmm6,5), where it maps 42 c6 05 ... as a REX mov
+            // byte [rip+disp32],imm8 (checked against ApplyDeltaB).
             map = 1;
         if (op < 0)
             return {};
@@ -286,7 +287,7 @@ X64Insn x64_decode(const uint8_t *code, size_t n) {
             return {};
     } else if (map == 1) {
         if (op == 0x05 || op == 0x06 || op == 0x07 || op == 0x08 || op == 0x09 || op == 0x0b || op == 0x0e ||
-            op == 0x30 || op == 0x31 || op == 0x32 || op == 0x33 || op == 0x34 || op == 0x35 || op == 0x37 ||
+            op == 0x30 || op == 0x31 || op == 0x32 || op == 0x33 || op == 0x34 || op == 0x35 || op == 0x37 || op == 0x3a ||
             op == 0x77 || op == 0xa0 || op == 0xa1 || op == 0xa2 || op == 0xa8 || op == 0xa9 || op == 0xaa ||
             (op >= 0xc8 && op <= 0xcf))
             ;
@@ -303,10 +304,8 @@ X64Insn x64_decode(const uint8_t *code, size_t n) {
             return {};
         else
             modrm = true;
-    } else if (map == 2) {
-        modrm = true;
     } else {
-        modrm = true, imm = 1;
+        modrm = true;
     }
     size_t rip = 0;
     if (modrm) {
