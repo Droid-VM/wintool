@@ -1197,7 +1197,10 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
     // E8 bytes there; verified against the 26100.1742 LTSC image's copy). The
     // jumps count too: Virtualization.Client.Wizards 9278 has an E9 in IL data
     // whose rel32 ApplyDeltaB maps (checked against it on Windows).
-    if (x86 && il_only) {
+    // A mixed (C++/CLI) i386 image keeps its managed data out the same way: the
+    // IL of microsoft.appv.appvclientcomconsumer.dll (wow64, 26200.10253) has a
+    // bne.un.s offset 0xe8 whose next four bytes ApplyDeltaB leaves alone.
+    if (x86 && cli) {
         if (!native_tables)
             pe.mark_data();
         // IL code is data for the CALL and its target; the metadata and other
@@ -1207,8 +1210,7 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
             for (size_t i = pos; i < std::min(pe.b.size(), pos + n); ++i)
                 pe.hint[i] |= bits;
         pe.x86_code(changes, false, 1 | 4, 8);
-    }
-    if (x86 && !il_only)
+    } else if (x86)
         pe.x86_code(changes);
     if (arm64ec || plain_x64)
         pe.x64_code(changes, arm64ec);
