@@ -506,10 +506,13 @@ struct PE {
         }
         return !amd64_ranges.empty();
     }
-    // A plain AMD64 image: all of its executable sections hold AMD64 code.
+    // A plain AMD64 image: all of its executable or code sections hold AMD64
+    // code. ntoskrnl.exe 26100.10248's INITDATA (0xc2000020: code, not
+    // executable) has functions in .pdata, and ApplyDeltaB maps their unwind
+    // handlers (checked against ApplyDeltaB on Windows).
     bool mark_all_amd64() {
         for (const auto &s : sections)
-            if (s.size && (s.flags & 0x20000000U))
+            if (s.size && (s.flags & 0x20000020U))
                 amd64_ranges.push_back({s.rva, s.rva + uint32_t(std::min<uint64_t>(s.size, get(s.header + 8, 4)))});
         return !amd64_ranges.empty();
     }
@@ -593,6 +596,14 @@ struct PE {
         // operand follows the map, whatever the instruction and wherever its target
         // lies in the image (uninitialized data included). Code outside the functions
         // (leaf code without unwind data) is left alone.
+        // A rift that starts inside an instruction leaves the code from that rift on
+        // untransformed, page by page, until a page boundary that no instruction
+        // straddles: ntoskrnl.exe 26100.10248 (the 10253 LCU delta) has its only such
+        // rift at INIT 0xc20000, inside a 3-byte test at 0xc1fffe; ApplyDeltaB keeps
+        // every operand from there through the page at 0xc21000 (straddled at
+        // 0xc20ffc) and maps them again past 0xc22000 (checked against ApplyDeltaB
+        // on Windows; the end is only bounded by the bytes the target copies).
+        uint32_t raw_from = 0, raw_to = 0;
         for (auto [lo, hi] : functions) {
             auto [at, avail] = extent(lo);
             size_t end = at + std::min<size_t>(avail, hi - lo);
@@ -600,6 +611,20 @@ struct PE {
                 auto insn = x64_decode(b.data() + p, end - p);
                 if (!insn.length) {
                     ++p;
+                    continue;
+                }
+                const uint32_t here = lo + uint32_t(p - at);
+                if (raw_to && here >= raw_to)
+                    raw_to = 0;
+                if (raw_to && here + insn.length > raw_to)
+                    raw_to += 0x1000;
+                if (!raw_to)
+                    if (auto k = m.next(here); k > int64_t(here) && k < int64_t(here + insn.length)) {
+                        raw_from = uint32_t(k);
+                        raw_to = (raw_from & ~0xfffU) + 0x1000;
+                    }
+                if (raw_to && here >= raw_from) {
+                    p += insn.length;
                     continue;
                 }
                 // CALL, JMP and Jcc rel32 inside a function follow the map as decoded
