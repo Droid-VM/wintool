@@ -1928,10 +1928,19 @@ bool manifest_declares_os_loader(std::span<const uint8_t> raw, const CsiIdentity
     }
     return found == 1;
 }
+static size_t append_groups(S &text, xmlNode *root, const char *name, const CsiIdentity *relative);
 namespace {
 void record_staged(xmlNode *n, CbsComponent &c) {
     S text;
-    append_declaration(text, n, &c.assembly);
+    // A networkComponents declaration split into sibling sections
+    // (Microsoft-Windows-Network-Security 26100.10248 amd64) is one
+    // declaration: all its sections, in signed order, recorded once.
+    if (xmlStrEqual(n->name, BAD_CAST "networkComponents")) {
+        if (c.staged_declarations.contains("networkComponents"))
+            return;
+        append_groups(text, n->parent, "networkComponents", &c.assembly);
+    } else
+        append_declaration(text, n, &c.assembly);
     need(c.staged_declarations
              .emplace(reinterpret_cast<const char *>(n->name),
                       digest({reinterpret_cast<const uint8_t *>(text.data()), text.size()}))
@@ -2949,7 +2958,7 @@ bool same_inherited_xml(std::span<const uint8_t> raw, const CsiIdentity &expecte
         return false;
     for (const auto &[name, hash] : updated.inherited_xml) {
         if (name == "memberships" || name == "mof" || name == "taskScheduler" ||
-            name == "WinsockTransportOnlineInstall") {
+            name == "WinsockTransportOnlineInstall" || name == "networkComponents") {
             if (installer_groups_hash(root, name.c_str(), expected) != hash)
                 return false;
             continue;
@@ -3421,7 +3430,7 @@ std::vector<S> inherited_xml_differences(std::span<const uint8_t> raw, const Csi
         out.push_back("localization");
     for (const auto &[name, hash] : updated.inherited_xml) {
         if (name == "memberships" || name == "mof" || name == "taskScheduler" ||
-            name == "WinsockTransportOnlineInstall") {
+            name == "WinsockTransportOnlineInstall" || name == "networkComponents") {
             if (installer_groups_hash(root, name.c_str(), expected) != hash)
                 out.push_back(name);
             continue;
@@ -3772,6 +3781,10 @@ bool same_staged_declarations(std::span<const uint8_t> raw, const CsiIdentity &e
         if (name == "mof") {
             for (auto m = xmlFirstElementChild(root); m && !n; m = xmlNextElementSibling(m))
                 if (is(m, asm3, "mof") && !attr(m, "uninstallmof").empty())
+                    n = m;
+        } else if (name == "networkComponents") {
+            for (auto m = xmlFirstElementChild(root); m && !n; m = xmlNextElementSibling(m))
+                if (is(m, asm3, "networkComponents"))
                     n = m;
         } else
             n = unique(root, asm3, name.c_str(), false);
@@ -5958,7 +5971,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                     staged_membership = true;
                     continue;
                 }
-                if ((unique(root, asm3, "networkComponents", false) && staged_net_services(m, out)) ||
+                if ((installer_groups_hash(root, "networkComponents", out.assembly) && staged_net_services(m, out)) ||
                     staged_shortcut(m, out)) {
                     staged_membership = true;
                     continue;
@@ -6065,18 +6078,18 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             only_children(f, asm3, {"netAdapterDriver", "netAdapter", "protocolDriver", "filterDriver", "clientDriver",
                                     "serviceDriver"})) {
             // netAdapter: the virtual interfaces of Microsoft-Windows-Tunnel (Teredo, IP-HTTPS).
-            // Only the unchanged declaration is supported (retained below).
+            // Only the unchanged declaration is supported (retained below). CSI may
+            // split it into sibling sections (Microsoft-Windows-Network-Security
+            // 26100.10248 amd64: WfpLwfs's upper and lower filters, then its vSwitch
+            // filter); their filters add up and all of them are retained.
             if (native_arch(out.assembly.arch)) {
-                if (auto protocols = read_network_protocols(f)) {
-                    out.network_protocols = std::move(*protocols);
-                    out.inherited_xml["networkComponents"] = alias_hash(f, out.assembly);
-                } else if (auto filters = read_network_filters(f)) {
-                    out.network_filters = std::move(*filters);
-                    out.inherited_xml["networkComponents"] = alias_hash(f, out.assembly);
-                } else {
+                if (auto protocols = read_network_protocols(f))
+                    out.network_protocols.insert(out.network_protocols.end(), protocols->begin(), protocols->end());
+                else if (auto filters = read_network_filters(f))
+                    out.network_filters.insert(out.network_filters.end(), filters->begin(), filters->end());
+                else
                     out.retained_network_components = true;
-                    out.inherited_xml["networkComponents"] = alias_hash(f, out.assembly);
-                }
+                out.inherited_xml["networkComponents"] = *installer_groups_hash(root, "networkComponents", out.assembly);
             }
             record_staged(f, out);
             continue;
