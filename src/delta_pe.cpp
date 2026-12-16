@@ -1255,7 +1255,13 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
             bool in_gap = false;
             for (auto [from, to] : heap_gaps)
                 in_gap |= pos > from && pos < to;
-            if ((pos >= first && pos < last && !in_gap) || (previous == d && !section_starts.contains(pos)))
+            // Only ARM64 keeps a repeated shift that starts a target section. Elsewhere it
+            // is no rift either (microsoft.appv.appvclientpowershell.dll 26200.10253, an
+            // IL-only AMD64 image: the tail of the source .text maps across the target
+            // .rsrc start with the last section shift, and ApplyDeltaB keeps the CLR
+            // window's last shift there up to the .rsrc rift itself).
+            if ((pos >= first && pos < last && !in_gap) ||
+                (previous == d && (!arm || !section_starts.contains(pos))))
                 continue;
             merged.add(pos, d);
             previous = d;
