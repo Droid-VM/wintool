@@ -98,9 +98,6 @@ Bytes dev(const std::array<uint8_t, 16> &disk, const std::array<uint8_t, 16> &p)
 Bytes dev(const Layout &l, const std::array<uint8_t, 16> &p) {
     return dev(l.disk_id, p);
 }
-Bytes dev(const BcdDiskIds &ids, const std::array<uint8_t, 16> &p) {
-    return dev(ids.disk_id, p);
-}
 struct Names {
     hive_node_h *ptr;
     ~Names() {
@@ -191,6 +188,13 @@ const ElementName element_names[] = {
     {"hypervisorhostport", 0x250000fe, 'O'}, {"hypervisordebugpages", 0x250000ff, 'O'},
     {"tpmbootentropy", 0x25000100, 'O'}, {"hypervisorusekey", 0x22000110, 'O'},
     {"hypervisoriommupolicy", 0x25000115, 'O'}, {"hypervisorschedulertype", 0x2500011a, 'O'},
+    // Device options ({ramdiskoptions} and other ramdisk SDI options)
+    {"ramdiskimageoffset", 0x35000001, 'D'}, {"ramdisktftpclientport", 0x35000002, 'D'},
+    {"ramdisksdidevice", 0x31000003, 'D'}, {"ramdisksdipath", 0x32000004, 'D'},
+    {"ramdiskimagelength", 0x35000005, 'D'}, {"exportascd", 0x36000006, 'D'},
+    {"ramdisktftpblocksize", 0x35000007, 'D'}, {"ramdisktftpwindowsize", 0x35000008, 'D'},
+    {"ramdiskmcenabled", 0x36000009, 'D'}, {"ramdiskmctftpfallback", 0x3600000a, 'D'},
+    {"ramdisktftpvarwindow", 0x3600000b, 'D'},
 };
 // Named values of enumerated integer elements, as bcdedit accepts them.
 struct EnumName {
@@ -208,7 +212,9 @@ const EnumName enum_names[] = {
     {0x250000e0, "ignorecheckpointfailures", 4}, {0x250000e0, "displayshutdownfailures", 5},
     {0x250000e0, "displaybootfailures", 6}, {0x250000e0, "displaycheckpointfailures", 7},
     {0x250000f0, "off", 0}, {0x250000f0, "auto", 1}, {0x15000011, "serial", 0}, {0x15000011, "1394", 1},
-    {0x15000011, "usb", 2}, {0x15000011, "net", 6}, {0x15000047, "default", 0},
+    // debugtype NET is 3 (bcdedit 10.0.28000), LOCAL 4.
+    {0x15000011, "usb", 2}, {0x15000011, "net", 3}, {0x15000011, "local", 4}, {0x15000047, "default", 0},
+    {0x250000f3, "serial", 0}, {0x250000f3, "1394", 1}, {0x250000f3, "net", 3},
     {0x15000047, "disallowmm", 1}, {0x250000a6, "default", 0}, {0x250000a6, "legacy", 1},
     {0x250000a6, "enhanced", 2}, {0x250000c1, "useerrorcontrol", 0}, {0x250000c1, "allowall", 1},
     {0x25000071, "default", 0}, {0x25000071, "forcedisable", 1},
@@ -225,6 +231,7 @@ const std::pair<const char *, const char *> aliases[] = {
     {"{bootloadersettings}", "{6efb52bf-1766-41db-a6b3-0ee5eff72bd7}"},
     {"{hypervisorsettings}", "{7ff607e0-4395-11db-b0de-0800200c9a66}"},
     {"{resumeloadersettings}", "{1afa9c49-16ab-4a5c-901b-212802da9460}"},
+    {"{ramdiskoptions}", "{ae5534e0-a924-466c-b836-758539a3ee3a}"},
 };
 const std::pair<uint32_t, const char *> object_types[] = {
     {0x10100001, "fwbootmgr"}, {0x10100002, "bootmgr"}, {0x10200003, "osloader"},
@@ -244,6 +251,8 @@ char scope_of(uint32_t type) {
         return 'M';
     if (type == 0x10200003 || type == 0x20200003)
         return 'O';
+    if (type >> 28 == 3)
+        return 'D';
     return 'L';
 }
 std::string hex_id(uint32_t id) {
@@ -402,9 +411,10 @@ class Store {
     }
 };
 
+// bcdedit stores hostip 192.168.0.65 as 0xc0a80041: the first octet is the high byte.
 std::string ipv4(uint64_t v) {
-    return std::to_string(v & 0xff) + "." + std::to_string(v >> 8 & 0xff) + "." + std::to_string(v >> 16 & 0xff) +
-           "." + std::to_string(v >> 24 & 0xff);
+    return std::to_string(v >> 24 & 0xff) + "." + std::to_string(v >> 16 & 0xff) + "." +
+           std::to_string(v >> 8 & 0xff) + "." + std::to_string(v & 0xff);
 }
 uint64_t number(const std::string &s) {
     uint64_t v = 0;
@@ -457,6 +467,464 @@ void save(const Target &t, const Bytes &b) {
     }
 }
 
+// ---- device elements ---------------------------------------------------------
+// A device element (format 1) is a 16-byte options object (the ramdisk SDI
+// options of a ramdisk device, else zero) and a device descriptor, as bootmgr's
+// BL_DEVICE_DESCRIPTOR: u32 type, u32 flags, u32 size (with this header), u32 0.
+//   5 boot       0x38 zero bytes (size 0x48)
+//   6 partition  16 bytes partition (GPT partition GUID, or MBR byte offset u64),
+//                then a local device; a hard disk pads to size 0x48
+//   0 disk       a local device
+//   8 locate     u32 kind (0 by element, 1 by path), u32 element, u32 offset of a
+//                parent descriptor from this one (0: none), UTF-16 path
+// Local device: u32 kind, then for 0 (hard disk) and 6 (virtual disk) u32 0 GPT /
+// 1 MBR and a 16-byte disk signature (GPT disk GUID, or MBR u32 signature), a
+// virtual disk followed by the descriptor of its file; 3 (ramdisk) u64 base, u64
+// size, u32 offset and a file path; 5 (file) a file path. File path: u32 1, u32
+// length (from the 1), u32 5, the parent device's descriptor, UTF-16 path.
+// Verified against bcdedit 10.0.28000 (stores built with every bcdedit device
+// syntax, and the Windows Setup and WinPE media stores).
+//
+// Text form (bcdedit's, with partitions spelled out since there are no drive
+// letters): boot | partition=PART | file=[PARENT]PATH | ramdisk=[PARENT]PATH,{OPTIONS}
+// | vhd=[PARENT]PATH[,locate=custom:ELEMENT] | vdisk=<DEVICE> | disk=gpt:{DISK} |
+// disk=mbr:0xSIGNATURE | locate[=custom:ELEMENT] | locate=\PATH, with ",options={GUID}"
+// for options on another device. PART: gpt:{DISK}:{PARTITION} | mbr:0xSIGNATURE:0xOFFSET
+// | esp | windows (the target disk's own), followed by <DEVICE> for a partition of a
+// virtual disk. PARENT: boot, locate..., a PART, or any device.
+uint32_t rd32(const Bytes &b, size_t o) {
+    return uint32_t(b[o]) | uint32_t(b[o + 1]) << 8 | uint32_t(b[o + 2]) << 16 | uint32_t(b[o + 3]) << 24;
+}
+uint64_t rd64(const Bytes &b, size_t o) {
+    return rd32(b, o) | uint64_t(rd32(b, o + 4)) << 32;
+}
+void wr32(Bytes &b, uint32_t v) {
+    for (int i = 0; i < 4; i++)
+        b.push_back(uint8_t(v >> (8 * i)));
+}
+void wr64(Bytes &b, uint64_t v) {
+    wr32(b, uint32_t(v));
+    wr32(b, uint32_t(v >> 32));
+}
+bool zero(const Bytes &b, size_t from, size_t to) {
+    return std::all_of(b.begin() + from, b.begin() + to, [](uint8_t c) { return !c; });
+}
+std::string guid_at(const Bytes &b, size_t o) {
+    char out[39];
+    snprintf(out, sizeof out, "{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}", rd32(b, o),
+             unsigned(b[o + 4] | b[o + 5] << 8), unsigned(b[o + 6] | b[o + 7] << 8), b[o + 8], b[o + 9], b[o + 10],
+             b[o + 11], b[o + 12], b[o + 13], b[o + 14], b[o + 15]);
+    return out;
+}
+std::array<uint8_t, 16> guid_bytes(const std::string &raw) {
+    std::string g = lower(raw);
+    for (const auto &[alias, id] : aliases)
+        if (g == alias)
+            g = id;
+    if (!guid_name(g))
+        throw std::runtime_error("invalid GUID in BCD device: " + raw);
+    auto hx = [&](size_t p, size_t n) { return std::stoull(g.substr(p, n), nullptr, 16); };
+    std::array<uint8_t, 16> out{};
+    uint32_t d1 = uint32_t(hx(1, 8));
+    unsigned d2 = unsigned(hx(10, 4)), d3 = unsigned(hx(15, 4));
+    for (int i = 0; i < 4; i++)
+        out[i] = uint8_t(d1 >> (8 * i));
+    out[4] = uint8_t(d2), out[5] = uint8_t(d2 >> 8), out[6] = uint8_t(d3), out[7] = uint8_t(d3 >> 8);
+    out[8] = uint8_t(hx(20, 2)), out[9] = uint8_t(hx(22, 2));
+    for (int i = 0; i < 6; i++)
+        out[10 + i] = uint8_t(hx(25 + 2 * i, 2));
+    return out;
+}
+std::string guid_label(const Bytes &b, size_t o) {
+    auto g = guid_at(b, o);
+    auto a = alias_of(g);
+    return a.empty() ? g : a;
+}
+// A NUL-terminated UTF-16 path filling exactly [from, to).
+std::optional<std::string> path_at(const Bytes &b, size_t from, size_t to) {
+    if (to < from + 2 || (to - from) % 2 || b[to - 1] || b[to - 2])
+        return std::nullopt;
+    for (size_t i = from; i + 2 < to; i += 2)
+        if (!b[i] && !b[i + 1])
+            return std::nullopt;
+    return Store::text(Bytes(b.begin() + from, b.begin() + to));
+}
+std::string hex_text(uint64_t v, int width = 0) {
+    char out[24];
+    snprintf(out, sizeof out, "0x%0*llx", width, (unsigned long long)v);
+    return out;
+}
+
+std::optional<std::string> render_desc(const Bytes &b, size_t o, size_t end, const Target &t, bool parent,
+                                       int depth);
+// GPT or MBR partition/disk signature at [d, ...): partition 16 bytes, local kind,
+// partition style, signature.
+std::optional<std::string> render_part(const Bytes &b, size_t d, size_t e, const Target &t, int depth) {
+    if (e - d < 0x28)
+        return std::nullopt;
+    const uint32_t local = rd32(b, d + 16), style = rd32(b, d + 20);
+    std::string spec;
+    if (style == 0) {
+        auto disk = guid_at(b, d + 24), part = guid_at(b, d);
+        if (local == 0 && t.disk && std::equal(t.ids.disk_id.begin(), t.ids.disk_id.end(), b.begin() + d + 24) &&
+            (std::equal(t.ids.esp_id.begin(), t.ids.esp_id.end(), b.begin() + d) ||
+             std::equal(t.ids.os_id.begin(), t.ids.os_id.end(), b.begin() + d)))
+            spec = std::equal(t.ids.esp_id.begin(), t.ids.esp_id.end(), b.begin() + d) ? "esp" : "windows";
+        else
+            spec = "gpt:" + disk + ":" + part;
+    } else if (style == 1) {
+        if (rd64(b, d + 8) || !zero(b, d + 28, d + 40))
+            return std::nullopt;
+        spec = "mbr:" + hex_text(rd32(b, d + 24), 8) + ":" + hex_text(rd64(b, d));
+    } else
+        return std::nullopt;
+    if (local == 0)
+        return e - d == 0x38 && zero(b, d + 0x28, e) ? std::optional(spec) : std::nullopt;
+    if (local != 6)
+        return std::nullopt;
+    auto inner = render_desc(b, d + 0x28, e, t, false, depth + 1);
+    if (!inner || d + 0x28 + rd32(b, d + 0x28 + 8) != e)
+        return std::nullopt;
+    return spec + "<" + *inner + ">";
+}
+// A file path at p: "[PARENT]PATH" and where it ends.
+std::optional<std::pair<std::string, size_t>> render_file(const Bytes &b, size_t p, size_t e, const Target &t,
+                                                          int depth) {
+    if (e - p < 12 + 16 || rd32(b, p) != 1 || rd32(b, p + 8) != 5)
+        return std::nullopt;
+    const size_t len = rd32(b, p + 4), dev = p + 12;
+    if (len > e - p || len < 12 + 16)
+        return std::nullopt;
+    const size_t size = rd32(b, dev + 8);
+    if (size < 16 || size > len - 12)
+        return std::nullopt;
+    auto parent = render_desc(b, dev, dev + size, t, true, depth + 1);
+    auto path = path_at(b, dev + size, p + len);
+    if (!parent || !path)
+        return std::nullopt;
+    return std::make_pair("[" + *parent + "]" + *path, p + len);
+}
+std::optional<std::string> render_desc(const Bytes &b, size_t o, size_t end, const Target &t, bool parent,
+                                       int depth) {
+    if (depth > 8 || end < o || end - o < 16)
+        return std::nullopt;
+    const uint32_t type = rd32(b, o), flags = rd32(b, o + 4), size = rd32(b, o + 8);
+    if (size < 16 || size > end - o || rd32(b, o + 12))
+        return std::nullopt;
+    const size_t d = o + 16, e = o + size;
+    switch (type) {
+    case 5: // boot
+        if (size == 0x48 && !flags && zero(b, d, e))
+            return "boot";
+        return std::nullopt;
+    case 6: { // partition
+        auto part = render_part(b, d, e, t, depth);
+        if (!part || flags)
+            return std::nullopt;
+        return parent ? *part : "partition=" + *part;
+    }
+    case 0: { // disk
+        if (e - d < 4)
+            return std::nullopt;
+        const uint32_t local = rd32(b, d);
+        if (local == 5) {
+            auto f = render_file(b, d + 4, e, t, depth);
+            return f && f->second == e ? std::optional("file=" + f->first) : std::nullopt;
+        }
+        if (local == 3) {
+            if (e - d < 24 || rd64(b, d + 4) || rd64(b, d + 12) || rd32(b, d + 20))
+                return std::nullopt;
+            auto f = render_file(b, d + 24, e, t, depth);
+            return f && f->second == e ? std::optional("ramdisk=" + f->first) : std::nullopt;
+        }
+        if (local == 6) {
+            if (e - d < 24 + 16 || rd32(b, d + 4) || !zero(b, d + 8, d + 24))
+                return std::nullopt;
+            auto inner = render_desc(b, d + 24, e, t, false, depth + 1);
+            if (!inner || d + 24 + rd32(b, d + 24 + 8) != e)
+                return std::nullopt;
+            return "vdisk=<" + *inner + ">";
+        }
+        if (local == 0 && e - d >= 24) {
+            const uint32_t style = rd32(b, d + 4);
+            if (style == 0)
+                return "disk=gpt:" + guid_at(b, d + 8);
+            if (style == 1 && zero(b, d + 12, d + 24))
+                return "disk=mbr:" + hex_text(rd32(b, d + 8), 8);
+        }
+        return std::nullopt;
+    }
+    case 8: { // locate
+        if (e - d < 14 || flags)
+            return std::nullopt;
+        const uint32_t kind = rd32(b, d), element = rd32(b, d + 4), off = rd32(b, d + 8);
+        if (kind == 1 && !element && !off) {
+            auto path = path_at(b, d + 12, e);
+            return path ? std::optional("locate=" + *path) : std::nullopt;
+        }
+        if (kind != 0)
+            return std::nullopt;
+        if (!off)
+            return e == d + 14 && !b[d + 12] && !b[d + 13] ? std::optional("locate=custom:" + hex_id(element))
+                                                          : std::nullopt;
+        // A virtual disk found by its file: bcdedit's vhd=[PARENT]PATH.
+        if (off != 0x1e || b[d + 12] || b[d + 13])
+            return std::nullopt;
+        const size_t v = o + off;
+        if (e - v < 16 + 4 + 20 || rd32(b, v) != 0 || rd32(b, v + 4) || rd32(b, v + 8) != e - v ||
+            rd32(b, v + 16) != 6 || rd32(b, v + 20) || !zero(b, v + 24, v + 40))
+            return std::nullopt;
+        const size_t f = v + 40;
+        if (e - f < 20 || rd32(b, f) != 0 || rd32(b, f + 4) || rd32(b, f + 8) != e - f || rd32(b, f + 16) != 5)
+            return std::nullopt;
+        auto file = render_file(b, f + 20, e, t, depth);
+        if (!file || file->second != e)
+            return std::nullopt;
+        return "vhd=" + file->first + ",locate=custom:" + hex_id(element);
+    }
+    }
+    return std::nullopt;
+}
+
+// Text -> descriptor.
+struct DeviceWriter {
+    const Target &t;
+    uint32_t id; // the element, for locate's default
+    static Bytes header(uint32_t type, uint32_t flags, const Bytes &data) {
+        Bytes out;
+        wr32(out, type);
+        wr32(out, flags);
+        wr32(out, uint32_t(16 + data.size()));
+        wr32(out, 0);
+        out.insert(out.end(), data.begin(), data.end());
+        return out;
+    }
+    uint32_t default_locate() const {
+        return id == 0x21000001 ? 0x22000002 : 0x12000002;
+    }
+    static size_t closing(const std::string &s, size_t open, char a, char z) {
+        int depth = 0;
+        for (size_t i = open; i < s.size(); i++)
+            if (s[i] == a)
+                depth++;
+            else if (s[i] == z && !--depth)
+                return i;
+        throw std::runtime_error("unbalanced " + std::string(1, a) + " in BCD device: " + s);
+    }
+    static uint32_t element_text(const std::string &v) {
+        if (!lower(v).starts_with("custom:") || v.size() != 15 ||
+            v.find_first_not_of("0123456789abcdefABCDEF", 7) != std::string::npos)
+            throw std::runtime_error("expected locate=custom:XXXXXXXX in BCD device: " + v);
+        return uint32_t(std::stoul(v.substr(7), nullptr, 16));
+    }
+    static uint64_t hex_number(const std::string &v) {
+        if (!lower(v).starts_with("0x"))
+            throw std::runtime_error("expected a 0x number in BCD device: " + v);
+        return number(v);
+    }
+    // PART: the partition's descriptor.
+    Bytes partition(const std::string &spec) const {
+        std::string base = spec, nested;
+        if (auto lt = spec.find('<'); lt != std::string::npos) {
+            if (closing(spec, lt, '<', '>') != spec.size() - 1)
+                throw std::runtime_error("trailing text after <...> in BCD device: " + spec);
+            base = spec.substr(0, lt);
+            nested = spec.substr(lt + 1, spec.size() - lt - 2);
+        }
+        Bytes data;
+        uint32_t style = 0;
+        std::array<uint8_t, 16> sig{};
+        auto lb = lower(base);
+        if (lb == "esp" || lb == "windows") {
+            if (!t.disk)
+                throw std::runtime_error("partition=esp|windows needs a disk target");
+            auto &p = lb == "esp" ? t.ids.esp_id : t.ids.os_id;
+            data.insert(data.end(), p.begin(), p.end());
+            sig = t.ids.disk_id;
+        } else if (lb.starts_with("gpt:") && lb.size() == 4 + 38 + 1 + 38 && lb[42] == ':') {
+            auto p = guid_bytes(base.substr(43));
+            data.insert(data.end(), p.begin(), p.end());
+            sig = guid_bytes(base.substr(4, 38));
+        } else if (lb.starts_with("mbr:") && lb.find(':', 4) != std::string::npos) {
+            auto colon = lb.find(':', 4);
+            uint64_t s = hex_number(base.substr(4, colon - 4));
+            if (s > UINT32_MAX)
+                throw std::runtime_error("MBR disk signature is 32 bits: " + base);
+            wr64(data, hex_number(base.substr(colon + 1)));
+            wr64(data, 0);
+            style = 1;
+            for (int i = 0; i < 4; i++)
+                sig[i] = uint8_t(s >> (8 * i));
+        } else
+            throw std::runtime_error("expected gpt:{DISK}:{PARTITION}, mbr:0xSIGNATURE:0xOFFSET, esp or windows: " +
+                                     spec);
+        wr32(data, nested.empty() ? 0 : 6);
+        wr32(data, style);
+        data.insert(data.end(), sig.begin(), sig.end());
+        if (nested.empty())
+            data.resize(0x38);
+        else {
+            auto inner = device(nested, false);
+            data.insert(data.end(), inner.begin(), inner.end());
+        }
+        return header(6, 0, data);
+    }
+    // "[PARENT]PATH" as a file path.
+    Bytes file_path(const std::string &s) const {
+        if (s.empty() || s[0] != '[')
+            throw std::runtime_error("expected [PARENT]PATH in BCD device: " + s);
+        auto close = closing(s, 0, '[', ']');
+        auto dev = device(s.substr(1, close - 1), true);
+        auto path = wide(s.substr(close + 1));
+        Bytes out;
+        wr32(out, 1);
+        wr32(out, uint32_t(12 + dev.size() + path.size()));
+        wr32(out, 5);
+        out.insert(out.end(), dev.begin(), dev.end());
+        out.insert(out.end(), path.begin(), path.end());
+        return out;
+    }
+    Bytes device(const std::string &s, bool parent) const {
+        auto l = lower(s);
+        auto after = [&](size_t n) { return s.substr(n); };
+        if (l == "boot")
+            return header(5, 0, Bytes(0x38));
+        if (l.starts_with("partition="))
+            return partition(after(10));
+        if (l.starts_with("hd_partition="))
+            return partition(after(13));
+        if (parent && (l == "esp" || l == "windows" || l.starts_with("gpt:") || l.starts_with("mbr:")))
+            return partition(s);
+        if (l.starts_with("file=")) {
+            Bytes d;
+            wr32(d, 5);
+            auto f = file_path(after(5));
+            d.insert(d.end(), f.begin(), f.end());
+            return header(0, 0, d);
+        }
+        if (l.starts_with("ramdisk=")) {
+            Bytes d;
+            wr32(d, 3);
+            d.resize(4 + 20);
+            auto f = file_path(after(8));
+            d.insert(d.end(), f.begin(), f.end());
+            return header(0, 1, d);
+        }
+        if (l.starts_with("vhd=")) {
+            auto rest = after(4);
+            uint32_t element = default_locate();
+            if (auto c = lower(rest).rfind(",locate="); c != std::string::npos) {
+                element = element_text(rest.substr(c + 8));
+                rest = rest.substr(0, c);
+            }
+            Bytes file;
+            wr32(file, 5);
+            auto f = file_path(rest);
+            file.insert(file.end(), f.begin(), f.end());
+            Bytes v;
+            wr32(v, 6);
+            v.resize(4 + 20);
+            auto fd = header(0, 0, file);
+            v.insert(v.end(), fd.begin(), fd.end());
+            Bytes loc;
+            wr32(loc, 0);
+            wr32(loc, element);
+            wr32(loc, 0x1e);
+            wr32(loc, 0); // empty path (2 bytes) + start of the parent
+            loc.resize(14);
+            auto vd = header(0, 0, v);
+            loc.insert(loc.end(), vd.begin(), vd.end());
+            return header(8, 0, loc);
+        }
+        if (l.starts_with("vdisk=<") && l.back() == '>') {
+            if (closing(s, 6, '<', '>') != s.size() - 1)
+                throw std::runtime_error("trailing text after vdisk=<...>: " + s);
+            Bytes v;
+            wr32(v, 6);
+            v.resize(4 + 20);
+            auto inner = device(s.substr(7, s.size() - 8), false);
+            v.insert(v.end(), inner.begin(), inner.end());
+            return header(0, 0, v);
+        }
+        if (l.starts_with("disk=gpt:") || l.starts_with("disk=mbr:")) {
+            Bytes d;
+            wr32(d, 0);
+            if (l[5] == 'g') {
+                wr32(d, 0);
+                auto g = guid_bytes(after(9));
+                d.insert(d.end(), g.begin(), g.end());
+            } else {
+                wr32(d, 1);
+                auto sig = hex_number(after(9));
+                if (sig > UINT32_MAX)
+                    throw std::runtime_error("MBR disk signature is 32 bits: " + s);
+                wr32(d, uint32_t(sig));
+                d.resize(24);
+            }
+            return header(0, 0, d);
+        }
+        if (l == "locate" || l.starts_with("locate=")) {
+            Bytes d;
+            auto v = l == "locate" ? std::string() : after(7);
+            if (v.empty() || lower(v).starts_with("custom:")) {
+                wr32(d, 0);
+                wr32(d, v.empty() ? default_locate() : element_text(v));
+                wr32(d, 0);
+                d.resize(14);
+            } else {
+                wr32(d, 1);
+                wr32(d, 0);
+                wr32(d, 0);
+                auto p = wide(v);
+                d.insert(d.end(), p.begin(), p.end());
+            }
+            return header(8, 0, d);
+        }
+        throw std::runtime_error("unknown BCD device (boot, partition=, file=, ramdisk=, vhd=, vdisk=, disk=, "
+                                 "locate): " + s);
+    }
+    // A whole element: options GUID and descriptor.
+    Bytes element(const std::string &s) const {
+        std::array<uint8_t, 16> options{};
+        std::string dev = s;
+        auto l = lower(s);
+        if (l.starts_with("ramdisk=")) {
+            // ramdisk=[PARENT]PATH,{OPTIONS}: the options follow the last comma.
+            auto c = s.rfind(',');
+            if (c == std::string::npos)
+                throw std::runtime_error("expected ramdisk=[PARENT]PATH,{OPTIONS}: " + s);
+            options = guid_bytes(s.substr(c + 1));
+            dev = s.substr(0, c);
+        } else if (auto c = l.rfind(",options="); c != std::string::npos) {
+            options = guid_bytes(s.substr(c + 9));
+            dev = s.substr(0, c);
+        }
+        Bytes out(options.begin(), options.end());
+        auto d = device(dev, false);
+        out.insert(out.end(), d.begin(), d.end());
+        return out;
+    }
+};
+// The text of a device element, when it encodes back to the same bytes.
+std::optional<std::string> render_device(const Target &t, uint32_t id, const Bytes &b) {
+    if (b.size() < 32)
+        return std::nullopt;
+    auto dev = render_desc(b, 16, b.size(), t, false, 0);
+    if (!dev || 16 + rd32(b, 16 + 8) != b.size())
+        return std::nullopt;
+    std::string s = *dev;
+    if (s.starts_with("ramdisk="))
+        s += "," + guid_label(b, 0);
+    else if (!zero(b, 0, 16))
+        s += ",options=" + guid_label(b, 0);
+    try {
+        if (DeviceWriter{t, id}.element(s) == b)
+            return s;
+    } catch (const std::exception &) {
+    }
+    return std::nullopt;
+}
+
 Json::Value decode(const Store &s, const Target &t, uint32_t id, hive_type type, const Bytes &b) {
     switch (format_of(id)) {
     case string:
@@ -505,10 +973,9 @@ Json::Value decode(const Store &s, const Target &t, uint32_t id, hive_type type,
         }
         break;
     case device:
-        if (t.disk && b == dev(t.ids, t.ids.esp_id))
-            return "partition=esp";
-        if (t.disk && b == dev(t.ids, t.ids.os_id))
-            return "partition=windows";
+        if (type == hive_t_binary)
+            if (auto text = render_device(t, id, b))
+                return *text;
         break;
     }
     (void)s;
@@ -576,7 +1043,7 @@ std::pair<hive_type, Bytes> encode(const Store &s, const Target &t, uint32_t id,
                 auto part = number(v.substr(pos, next == std::string::npos ? next : next - pos));
                 if (part > 255)
                     throw std::runtime_error("invalid IPv4 address: " + value);
-                ip |= part << (8 * i);
+                ip |= part << (8 * (3 - i));
                 pos = next + 1;
             }
             return {hive_t_binary, integer(ip)};
@@ -597,12 +1064,7 @@ std::pair<hive_type, Bytes> encode(const Store &s, const Target &t, uint32_t id,
         return {hive_t_binary, out};
     }
     case device:
-        if (v == "partition=esp" || v == "partition=windows") {
-            if (!t.disk)
-                throw std::runtime_error("partition devices need a disk target (or a hex: value)");
-            return {hive_t_binary, dev(t.ids, v == "partition=esp" ? t.ids.esp_id : t.ids.os_id)};
-        }
-        throw std::runtime_error("expected partition=esp|windows or hex: for a device element");
+        return {hive_t_binary, DeviceWriter{t, id}.element(value)};
     }
     throw std::runtime_error("unsupported BCD element format: " + hex_id(id));
 }
