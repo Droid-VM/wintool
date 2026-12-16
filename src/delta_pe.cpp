@@ -464,24 +464,31 @@ struct PE {
         need(pos <= hint.size() && len <= hint.size() - pos, "PE hint range outside file");
         std::fill_n(hint.begin() + pos, len, value);
     }
+    // The file span of each data directory as MSDelta reads it. These are
+    // MSDelta disassembly hints, not PE loader mappings. It tries an RVA
+    // translation for every directory, including the certificate table (whose
+    // address is a file offset), then falls back to a physical file offset.
+    // The span is clipped to the file, not to the starting section.
+    std::vector<std::pair<size_t, size_t>> directory_spans() const {
+        std::vector<std::pair<size_t, size_t>> out;
+        for (unsigned i = 0; i < 16; ++i) {
+            auto va = get(dirs + 8 * i, 4), n = get(dirs + 8 * i + 4, 4);
+            if (!va || !n)
+                continue;
+            auto [p, z] = extent(va);
+            auto start = z ? p : size_t(va);
+            if (start < b.size())
+                out.emplace_back(start, start + std::min<uint64_t>(n, b.size() - start));
+        }
+        return out;
+    }
     void mark_data() {
         for (auto &s : sections)
             if (s.size && !(s.flags & 0x20000000U))
                 mark(s.off, s.size, 1);
         mark(0, std::min<uint64_t>(b.size(), get(opt + 60, 4)), 3);
-        for (unsigned i = 0; i < 16; ++i) {
-            auto va = get(dirs + 8 * i, 4), n = get(dirs + 8 * i + 4, 4);
-            if (!va || !n)
-                continue;
-            // These are MSDelta disassembly hints, not PE loader mappings.
-            // It tries an RVA translation for every directory, including the
-            // certificate table, then falls back to a physical file offset.
-            // The span is clipped to the file, not to the starting section.
-            auto [p, z] = extent(va);
-            auto start = z ? p : size_t(va);
-            if (start < b.size())
-                mark(start, std::min<uint64_t>(n, b.size() - start), 3);
-        }
+        for (auto [from, to] : directory_spans())
+            mark(from, to - from, 3);
     }
     // ARM64EC (machine AMD64 with CHPE metadata): the code map in the load
     // config tells AMD64 code from ARM64 code. Returns whether it holds AMD64
@@ -599,17 +606,20 @@ struct PE {
         // operand follows the map, whatever the instruction and wherever its target
         // lies in the image (uninitialized data included). Code outside the functions
         // (leaf code without unwind data) is left alone.
-        // A page-aligned rift (source and target RVA both on a page boundary) that
-        // starts inside an instruction leaves the code from that rift on
-        // untransformed, page by page, until a page boundary that no instruction
-        // straddles: ntoskrnl.exe 26100.10248 (the 10253 LCU delta) has such a rift
-        // at INIT 0xc20000 -> 0xc86000, inside a 3-byte test at 0xc1fffe; ApplyDeltaB
-        // keeps every operand from there through the page at 0xc21000 (straddled at
-        // 0xc20ffc) and maps them again past 0xc22000 (the end is only bounded by the
-        // bytes the target copies). Unaligned rifts inside instructions change
-        // nothing (mf.dll 26100.10248: three of them). Both checked against
-        // ApplyDeltaB on Windows.
-        uint32_t raw_from = 0, raw_to = 0;
+        // Nor does an operand inside a data directory span as MSDelta reads it
+        // (directory_spans) follow the map. That matters for the certificate table:
+        // its file offset, read as an RVA, can land in code. ntoskrnl.exe 26100.10248
+        // (certificate at 0xc20000, 0x25b8 bytes) keeps every operand of the INIT
+        // code at RVA 0xc20000..0xc225b8 as it is, and so does amdk8.sys in the
+        // 26100.10253 LCU (two deltas: certificate 0x25a0 bytes at 0x3e000 and at
+        // 0x40000). Checked operand by operand against ApplyDeltaB on Windows; an
+        // RVA rift on a page boundary at the same spot without a directory there
+        // (ntoskrnl 0xa0e000) changes nothing.
+        const auto spans = directory_spans();
+        auto in_directory = [&](size_t pos) {
+            return std::any_of(spans.begin(), spans.end(),
+                               [&](const auto &s) { return pos + 4 > s.first && pos < s.second; });
+        };
         for (auto [lo, hi] : functions) {
             auto [at, avail] = extent(lo);
             size_t end = at + std::min<size_t>(avail, hi - lo);
@@ -619,27 +629,12 @@ struct PE {
                     ++p;
                     continue;
                 }
-                const uint32_t here = lo + uint32_t(p - at);
-                if (raw_to && here >= raw_to)
-                    raw_to = 0;
-                if (raw_to && here + insn.length > raw_to)
-                    raw_to += 0x1000;
-                if (!raw_to)
-                    if (auto k = m.next(here); k > int64_t(here) && k < int64_t(here + insn.length) &&
-                                               !(k & 0xfff) && !(m.map(k) & 0xfff)) {
-                        raw_from = uint32_t(k);
-                        raw_to = (raw_from & ~0xfffU) + 0x1000;
-                    }
-                if (raw_to && here >= raw_from) {
-                    p += insn.length;
-                    continue;
-                }
                 // CALL, JMP and Jcc rel32 inside a function follow the map as decoded
                 // instructions; the byte scan below skips function code, where an E8
                 // byte can be a ModRM (cmovle ebp,eax; mov r13d,eax)
                 // (provpackageapi.dll 9278, a mixed AMD64 C++/CLI image; checked
                 // against ApplyDeltaB on Windows).
-                if (insn.rel32) {
+                if (insn.rel32 && !in_directory(p + insn.length - 4)) {
                     uint32_t next = lo + uint32_t(p - at + insn.length);
                     int32_t old = std::bit_cast<int32_t>(uint32_t(get(p + insn.length - 4, 4)));
                     uint32_t target = next + uint32_t(old);
@@ -650,7 +645,7 @@ struct PE {
                 // image too: unionfsapi.dll 26100.10068 has a switch table at the end
                 // of a function whose bytes decode as sbb [rip+disp32] with targets
                 // beyond SizeOfImage, and ApplyDeltaB maps them.
-                if (insn.rip_disp) {
+                if (insn.rip_disp && !in_directory(p + insn.rip_disp)) {
                     uint32_t next = lo + uint32_t(p - at + insn.length);
                     int32_t old = std::bit_cast<int32_t>(uint32_t(get(p + insn.rip_disp, 4)));
                     uint32_t target = next + uint32_t(old);
