@@ -596,13 +596,16 @@ struct PE {
         // operand follows the map, whatever the instruction and wherever its target
         // lies in the image (uninitialized data included). Code outside the functions
         // (leaf code without unwind data) is left alone.
-        // A rift that starts inside an instruction leaves the code from that rift on
+        // A page-aligned rift (source and target RVA both on a page boundary) that
+        // starts inside an instruction leaves the code from that rift on
         // untransformed, page by page, until a page boundary that no instruction
-        // straddles: ntoskrnl.exe 26100.10248 (the 10253 LCU delta) has its only such
-        // rift at INIT 0xc20000, inside a 3-byte test at 0xc1fffe; ApplyDeltaB keeps
-        // every operand from there through the page at 0xc21000 (straddled at
-        // 0xc20ffc) and maps them again past 0xc22000 (checked against ApplyDeltaB
-        // on Windows; the end is only bounded by the bytes the target copies).
+        // straddles: ntoskrnl.exe 26100.10248 (the 10253 LCU delta) has such a rift
+        // at INIT 0xc20000 -> 0xc86000, inside a 3-byte test at 0xc1fffe; ApplyDeltaB
+        // keeps every operand from there through the page at 0xc21000 (straddled at
+        // 0xc20ffc) and maps them again past 0xc22000 (the end is only bounded by the
+        // bytes the target copies). Unaligned rifts inside instructions change
+        // nothing (mf.dll 26100.10248: three of them). Both checked against
+        // ApplyDeltaB on Windows.
         uint32_t raw_from = 0, raw_to = 0;
         for (auto [lo, hi] : functions) {
             auto [at, avail] = extent(lo);
@@ -619,7 +622,8 @@ struct PE {
                 if (raw_to && here + insn.length > raw_to)
                     raw_to += 0x1000;
                 if (!raw_to)
-                    if (auto k = m.next(here); k > int64_t(here) && k < int64_t(here + insn.length)) {
+                    if (auto k = m.next(here); k > int64_t(here) && k < int64_t(here + insn.length) &&
+                                               !(k & 0xfff) && !(m.map(k) & 0xfff)) {
                         raw_from = uint32_t(k);
                         raw_to = (raw_from & ~0xfffU) + 0x1000;
                     }
