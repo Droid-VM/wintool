@@ -330,7 +330,7 @@ Doc soap(const S &op, const S &body, bool secured = false) {
         op + " xmlns=\"" + service + "\">" + body + "</" + op + "></s:Body></s:Envelope>";
     Easy c;
     curl_blob root{const_cast<char *>(wu_root_ca), sizeof(wu_root_ca) - 1, CURL_BLOB_NOCOPY};
-    c.set(CURLOPT_CAINFO_BLOB, &root);
+    c.pin_roots(&root);
 
     std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headers(
         curl_slist_append(nullptr, "Content-Type: application/soap+xml; charset=utf-8"),
