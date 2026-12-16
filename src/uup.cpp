@@ -27,6 +27,7 @@
 #include "csi_mark.hpp"
 #include "zip.hpp"
 #include "appx_package.hpp"
+#include "update_catalog.hpp"
 #include <malloc.h>
 #include <dirent.h>
 #include <curl/curl.h>
@@ -6201,34 +6202,50 @@ J image_set_reserved_storage(const std::vector<S> &a) {
     return out;
 }
 } // namespace
-// DISM /Add-Driver /Driver:INF|DIR [/Recurse] on an offline image (see
-// driver_store.cpp). The package files are written, then SYSTEM is replaced.
-J image_add_driver(const std::vector<S> &a) {
-    require(a.size() == 3 || (a.size() == 4 && a[3] == "--recurse"),
-            "usage: wintool image add-driver DISK INF|DIR [--recurse]");
-    std::vector<S> infs;
+// A private host directory under TMPDIR (or /var/tmp), removed with its
+// contents when it goes out of scope: where a driver archive is unpacked.
+struct DriverScratch {
+    std::filesystem::path path;
+    DriverScratch() {
+        const char *t = std::getenv("TMPDIR");
+        S tmpl = S(t && *t ? t : "/var/tmp") + "/wintool-driver-XXXXXX";
+        require(mkdtemp(tmpl.data()) != nullptr, "cannot create a directory under " + tmpl.substr(0, tmpl.rfind('/')));
+        path = tmpl;
+    }
+    DriverScratch(const DriverScratch &) = delete;
+    DriverScratch &operator=(const DriverScratch &) = delete;
+    ~DriverScratch() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+// The INFs of DIR (its subdirectories too with recurse), sorted.
+std::vector<S> driver_infs(const S &dir, bool recurse) {
     namespace fs = std::filesystem;
-    if (fs::is_directory(a[2])) {
-        auto visit = [&](const fs::path &p) {
-            if (p.extension().string().size() == 4 && lowercase(p.extension().string()) == ".inf")
-                infs.push_back(p.string());
-        };
-        if (a.size() == 4)
-            for (const auto &e : fs::recursive_directory_iterator(a[2]))
-                visit(e.path());
-        else
-            for (const auto &e : fs::directory_iterator(a[2]))
-                visit(e.path());
-        std::sort(infs.begin(), infs.end());
-    } else
-        infs.push_back(a[2]);
-    require(!infs.empty(), "no INF found in " + a[2]);
-    // A trial over private changed sectors of the read-only disk first: a
-    // package that fails (an unsupported INF directive) leaves the image as
-    // it was, rather than its files staged without their registry.
+    std::vector<S> infs;
+    auto visit = [&](const fs::path &p) {
+        if (fs::is_regular_file(p) && p.extension().string().size() == 4 &&
+            lowercase(p.extension().string()) == ".inf")
+            infs.push_back(p.string());
+    };
+    if (recurse)
+        for (const auto &e : fs::recursive_directory_iterator(dir))
+            visit(e.path());
+    else
+        for (const auto &e : fs::directory_iterator(dir))
+            visit(e.path());
+    std::sort(infs.begin(), infs.end());
+    return infs;
+}
+// Import every INF into the image: a trial over private changed sectors of
+// the read-only disk first, so a package that fails (an unsupported INF
+// directive) leaves the image as it was, rather than its files staged without
+// their registry; then the package files are written and SYSTEM and SOFTWARE
+// replaced.
+J add_driver_infs(const S &disk_path, const std::vector<S> &infs) {
     {
-        Fd ro(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
-        require(ro.n >= 0, "cannot open " + a[1]);
+        Fd ro(open(disk_path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+        require(ro.n >= 0, "cannot open " + disk_path);
         ServicingDisk trial(ro.n);
         const auto sys_bytes = trial.hive("SYSTEM"), soft_bytes = trial.hive("SOFTWARE");
         HiveEdit system(sys_bytes), software(soft_bytes);
@@ -6237,8 +6254,8 @@ J image_add_driver(const std::vector<S> &a) {
         (void)system.finish();
         (void)software.finish();
     }
-    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    Fd disk(open(disk_path.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + disk_path + " for writing");
     auto raw = open_writable_disk(disk.n);
     const auto layout = read_layout(*raw);
     ServicingDisk image(layout);
@@ -6253,6 +6270,71 @@ J image_add_driver(const std::vector<S> &a) {
     image.replace_hive("SYSTEM", before, system.finish());
     image.replace_hive("SOFTWARE", soft_before, software.finish());
     raw->sync();
+    return out;
+}
+// DISM /Add-Driver /Driver:INF|DIR [/Recurse] on an offline image (see
+// driver_store.cpp), and a driver .cab or .zip: unpacked to a scratch
+// directory and searched with its subdirectories. The package's OemPath then
+// names that scratch directory.
+J image_add_driver(const std::vector<S> &a) {
+    require(a.size() == 3 || (a.size() == 4 && a[3] == "--recurse"),
+            "usage: wintool image add-driver DISK INF|DIR|CAB|ZIP [--recurse]");
+    namespace fs = std::filesystem;
+    const auto ext = lowercase(fs::path(a[2]).extension().string());
+    std::optional<DriverScratch> scratch;
+    std::vector<S> infs;
+    J unpacked;
+    if (fs::is_directory(a[2]))
+        infs = driver_infs(a[2], a.size() == 4);
+    else if (ext == ".cab" || ext == ".zip") {
+        require(fs::is_regular_file(a[2]), "cannot read " + a[2]);
+        scratch.emplace();
+        unpacked["archive"] = a[2];
+        unpacked["members"] = Json::UInt64(unpack_driver_archive(a[2], scratch->path.string()));
+        infs = driver_infs(scratch->path.string(), true);
+    } else
+        infs.push_back(a[2]);
+    require(!infs.empty(), "no INF found in " + a[2]);
+    J out = add_driver_infs(a[1], infs);
+    if (scratch)
+        out["unpacked"] = unpacked;
+    return out;
+}
+// Download a driver update from the Microsoft Update Catalog (`catalog
+// search` gives its update ID) to a scratch directory, unpack its cabinets and
+// import every INF in them, as `image add-driver` does. The download goes
+// through https_proxy like `catalog download`.
+J image_add_catalog_driver(const std::vector<S> &a) {
+    require(a.size() == 3, "usage: wintool image add-catalog-driver DISK UPDATE_ID");
+    {
+        // The disk must exist before anything is downloaded.
+        Fd ro(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+        require(ro.n >= 0, "cannot open " + a[1]);
+    }
+    DriverScratch scratch;
+    auto update = download_update(a[2], scratch.path.string(), true);
+    std::vector<S> infs;
+    for (const auto &f : update["files"]) {
+        if (!f.isMember("extracted"))
+            continue;
+        for (auto &inf : driver_infs(f["extracted"]["dir"].asString(), true))
+            infs.push_back(std::move(inf));
+    }
+    require(!infs.empty(), "update " + a[2] + " has no driver INF (" + update["title"].asString() + ")");
+    J out = add_driver_infs(a[1], infs);
+    out["update_id"] = update["update_id"];
+    out["title"] = update["title"];
+    out["files"] = J(Json::arrayValue);
+    for (const auto &f : update["files"]) {
+        J row;
+        row["name"] = f["name"];
+        row["size"] = f["size"];
+        if (f.isMember("sha256"))
+            row["sha256"] = f["sha256"];
+        if (f.isMember("sha1"))
+            row["sha1"] = f["sha1"];
+        out["files"].append(row);
+    }
     return out;
 }
 J image_remove_driver(const std::vector<S> &a) {
@@ -9808,6 +9890,7 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"set-reserved-storage", image_set_reserved_storage},
         {"set-timezone", image_set_timezone},
         {"add-driver", image_add_driver},
+        {"add-catalog-driver", image_add_catalog_driver},
         {"remove-driver", image_remove_driver},
         {"add-root-device", image_add_root_device},
         {"export-driver", image_export_driver},

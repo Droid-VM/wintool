@@ -1,6 +1,7 @@
 #include "update_catalog.hpp"
 #include "cabinet.hpp"
 #include "uup_http.hpp"
+#include "zip.hpp"
 #include <libxml/HTMLparser.h>
 #include <libxml/tree.h>
 #include <openssl/evp.h>
@@ -10,6 +11,8 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
@@ -28,6 +31,7 @@ void check(bool ok, const S &what) {
 struct Fd {
     int n = -1;
     explicit Fd(int v) : n(v) {}
+    Fd(Fd &&o) noexcept : n(o.n) { o.n = -1; }
     Fd(const Fd &) = delete;
     Fd &operator=(const Fd &) = delete;
     ~Fd() {
@@ -486,6 +490,83 @@ S download(int dir, const File &f, uint64_t &size) {
     }
     return "downloaded";
 }
+// The file for archive member RAW (a relative path, '\' or '/' separated) under
+// the directory ROOT, its parent directories created. No component may climb
+// out of ROOT. A directory member ("dir/") is only created: the result is -1.
+Fd create_member(int root, const S &raw, const S &archive) {
+    S member = raw;
+    for (char &c : member)
+        if (c == '\\')
+            c = '/';
+    const bool directory = !member.empty() && member.back() == '/';
+    if (directory)
+        member.pop_back();
+    std::vector<S> parts;
+    for (size_t at = 0; at <= member.size();) {
+        auto slash = member.find('/', at);
+        auto part = member.substr(at, slash == S::npos ? S::npos : slash - at);
+        check(plain_name(part), "unsafe member name in " + archive + ": " + raw);
+        parts.push_back(part);
+        if (slash == S::npos)
+            break;
+        at = slash + 1;
+    }
+    int parent = root;
+    std::vector<Fd> held;
+    held.reserve(parts.size());
+    for (size_t k = 0; k + 1 < parts.size() + (directory ? 1 : 0); ++k) {
+        if (mkdirat(parent, parts[k].c_str(), 0755) && errno != EEXIST)
+            throw std::system_error(errno, std::generic_category(), member);
+        held.emplace_back(openat(parent, parts[k].c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+        if (held.back().n < 0)
+            throw std::system_error(errno, std::generic_category(), member);
+        parent = held.back().n;
+    }
+    if (directory)
+        return Fd(-1);
+    Fd file(openat(parent, parts.back().c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644));
+    if (file.n < 0)
+        throw std::system_error(errno, std::generic_category(), member);
+    return file;
+}
+void write_all(int fd, std::span<const uint8_t> b, const S &what) {
+    for (size_t off = 0; off < b.size();) {
+        auto w = write(fd, b.data() + off, b.size() - off);
+        if (w < 0 && errno == EINTR)
+            continue;
+        if (w <= 0)
+            throw std::system_error(errno, std::generic_category(), what);
+        off += size_t(w);
+    }
+}
+// Every member of the cabinet IN unpacked under the directory OUT.
+size_t unpack_cabinet(int in, int out, const S &label) {
+    Cabinet cab(in);
+    for (size_t i = 0; i < cab.count(); ++i) {
+        Fd file = create_member(out, cab.name(i), label);
+        if (file.n >= 0)
+            cab.stream(i, [&](std::span<const uint8_t> b) { write_all(file.n, b, cab.name(i)); });
+    }
+    return cab.count();
+}
+// Every member of the ZIP archive at PATH unpacked under the directory OUT.
+size_t unpack_zip(const S &path, int out) {
+    std::ifstream f(path, std::ios::binary);
+    check(bool(f), "cannot read " + path);
+    f.seekg(0, std::ios::end);
+    const auto size = f.tellg();
+    check(size > 0 && uint64_t(size) <= (4ULL << 30), "unsupported ZIP size: " + path);
+    f.seekg(0);
+    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), {});
+    check(bytes.size() == uint64_t(size), "cannot read " + path);
+    ZipArchive zip(bytes);
+    for (const auto &e : zip.entries()) {
+        Fd file = create_member(out, e.name, path);
+        if (file.n >= 0)
+            write_all(file.n, zip.read(e), e.name);
+    }
+    return zip.entries().size();
+}
 // A driver or update cabinet, unpacked under DIR/<name without .cab>/.
 Json::Value extract(int dir, const S &name) {
     auto stem = name.substr(0, name.size() - 4);
@@ -497,51 +578,9 @@ Json::Value extract(int dir, const S &name) {
     Fd in(openat(dir, name.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
     if (in.n < 0)
         throw std::system_error(errno, std::generic_category(), name);
-    Cabinet cab(in.n);
-    for (size_t i = 0; i < cab.count(); ++i) {
-        S member = cab.name(i);
-        for (char &c : member)
-            if (c == '\\')
-                c = '/';
-        // Member names are relative paths; no component may climb out of DIR.
-        std::vector<S> parts;
-        for (size_t at = 0; at <= member.size();) {
-            auto slash = member.find('/', at);
-            auto part = member.substr(at, slash == S::npos ? S::npos : slash - at);
-            check(plain_name(part), "unsafe member name in " + name + ": " + cab.name(i));
-            parts.push_back(part);
-            if (slash == S::npos)
-                break;
-            at = slash + 1;
-        }
-        int parent = out.n;
-        std::vector<std::unique_ptr<Fd>> held;
-        for (size_t k = 0; k + 1 < parts.size(); ++k) {
-            if (mkdirat(parent, parts[k].c_str(), 0755) && errno != EEXIST)
-                throw std::system_error(errno, std::generic_category(), member);
-            held.push_back(std::make_unique<Fd>(
-                openat(parent, parts[k].c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)));
-            if (held.back()->n < 0)
-                throw std::system_error(errno, std::generic_category(), member);
-            parent = held.back()->n;
-        }
-        Fd file(openat(parent, parts.back().c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644));
-        if (file.n < 0)
-            throw std::system_error(errno, std::generic_category(), member);
-        cab.stream(i, [&](std::span<const uint8_t> b) {
-            for (size_t off = 0; off < b.size();) {
-                auto w = write(file.n, b.data() + off, b.size() - off);
-                if (w < 0 && errno == EINTR)
-                    continue;
-                if (w <= 0)
-                    throw std::system_error(errno, std::generic_category(), member);
-                off += size_t(w);
-            }
-        });
-    }
     Json::Value v;
     v["dir"] = stem;
-    v["members"] = Json::UInt64(cab.count());
+    v["members"] = Json::UInt64(unpack_cabinet(in.n, out.n, name));
     return v;
 }
 unsigned page_number(const S &s) {
@@ -552,6 +591,41 @@ unsigned page_number(const S &s) {
 }
 } // namespace
 
+size_t unpack_driver_archive(const std::string &archive, const std::string &dest) {
+    Fd out(open(dest.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (out.n < 0)
+        throw std::system_error(errno, std::generic_category(), dest);
+    const auto name = lower(archive);
+    if (name.ends_with(".zip"))
+        return unpack_zip(archive, out.n);
+    check(name.ends_with(".cab"), "not a .cab or .zip driver archive: " + archive);
+    Fd in(open(archive.c_str(), O_RDONLY | O_CLOEXEC));
+    if (in.n < 0)
+        throw std::system_error(errno, std::generic_category(), archive);
+    return unpack_cabinet(in.n, out.n, archive);
+}
+
+Json::Value download_update(const std::string &update_id, const std::string &dir_path, bool unpack) {
+    Fd dir(open(dir_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (dir.n < 0)
+        throw std::system_error(errno, std::generic_category(), dir_path);
+    auto u = files(update_id);
+    auto v = describe(u);
+    for (size_t i = 0; i < u.files.size(); ++i) {
+        uint64_t size = 0;
+        auto &j = v["files"][Json::ArrayIndex(i)];
+        j["status"] = download(dir.n, u.files[i], size);
+        j["size"] = Json::UInt64(size);
+        j["path"] = dir_path + "/" + u.files[i].name;
+        if (unpack && lower(u.files[i].name).ends_with(".cab")) {
+            auto x = extract(dir.n, u.files[i].name);
+            x["dir"] = dir_path + "/" + x["dir"].asString();
+            j["extracted"] = x;
+        }
+    }
+    return v;
+}
+
 Json::Value run_update_catalog(const std::vector<std::string> &a) {
     const char *help = "usage: wintool catalog search QUERY [--page N] | catalog files UPDATE_ID | "
                        "catalog download UPDATE_ID DIR [--extract]";
@@ -560,25 +634,7 @@ Json::Value run_update_catalog(const std::vector<std::string> &a) {
         return search(a[1], a.size() == 4 ? page_number(a[3]) : 1);
     if (a[0] == "files" && a.size() == 2)
         return describe(files(a[1]));
-    if (a[0] == "download" && (a.size() == 3 || (a.size() == 4 && a[3] == "--extract"))) {
-        Fd dir(open(a[2].c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-        if (dir.n < 0)
-            throw std::system_error(errno, std::generic_category(), a[2]);
-        auto u = files(a[1]);
-        auto v = describe(u);
-        for (size_t i = 0; i < u.files.size(); ++i) {
-            uint64_t size = 0;
-            auto &j = v["files"][Json::ArrayIndex(i)];
-            j["status"] = download(dir.n, u.files[i], size);
-            j["size"] = Json::UInt64(size);
-            j["path"] = a[2] + "/" + u.files[i].name;
-            if (a.size() == 4 && lower(u.files[i].name).ends_with(".cab")) {
-                auto x = extract(dir.n, u.files[i].name);
-                x["dir"] = a[2] + "/" + x["dir"].asString();
-                j["extracted"] = x;
-            }
-        }
-        return v;
-    }
+    if (a[0] == "download" && (a.size() == 3 || (a.size() == 4 && a[3] == "--extract")))
+        return download_update(a[1], a[2], a.size() == 4);
     throw std::runtime_error(help);
 }
