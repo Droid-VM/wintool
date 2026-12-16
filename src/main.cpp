@@ -2471,21 +2471,31 @@ void ServicingDisk::put(const std::string &component, const std::string &member,
                                      hex(std::span(actual).first(std::max(n, 0))) + ", wants " + hex(security) + ")");
         }
     };
+    // An installed driver's files carry the descriptor its installation
+    // gave them (x64 8037 volume.sys 5074, linked from WinSxS into the
+    // DriverStore repository and System32\drivers: owner TrustedInstaller,
+    // control 0x9014 with SE_SACL_PRESENT and a null SACL, its own ACEs),
+    // not the manifest's (0x9004); a package that names the component
+    // again (bootablesku-drivers-merged 10248) leaves them so. In a driver
+    // package component any descriptor other than the manifest's is the
+    // installation's: VSTAZL6.SYS (mdmcxhv6.inf 3775, linked into its
+    // repository) has owner TrustedInstaller and control 0x9004, no SACL flag.
+    auto driver_installed = [&] {
+        std::vector<uint8_t> actual(65536);
+        int got = security.empty() ? -1 : wt_file_descriptor(a.c_str(), actual.data(), actual.size());
+        if (got < 20 || security.size() < 20)
+            return false;
+        auto sacl_offset = [](const uint8_t *p) { return p[12] | p[13] << 8 | p[14] << 16 | (uint32_t)p[15] << 24; };
+        if ((actual[2] & 0x10) && !sacl_offset(actual.data()) && !(security[2] & 0x10))
+            return true;
+        const auto key = member_key(component);
+        return key.find("_dual_") != key.npos && key.find(".inf_") != key.npos &&
+               !same_file_security(std::span(actual).first(got), security);
+    };
     if (!wt_same_ntfs_inode(a.c_str(), b.c_str())) {
         if (!std::ranges::equal(file_from_windows(a.c_str(), psfx::max_file), data))
             throw std::runtime_error("conflicting file in existing component: " + a);
-        // An installed driver's files carry the descriptor its installation
-        // gave them (x64 8037 volume.sys 5074, linked from WinSxS into the
-        // DriverStore repository and System32\drivers: owner TrustedInstaller,
-        // control 0x9014 with SE_SACL_PRESENT and a null SACL, its own ACEs),
-        // not the manifest's (0x9004); a package that names the component
-        // again (bootablesku-drivers-merged 10248) leaves them so.
-        std::vector<uint8_t> actual(65536);
-        int got = security.empty() ? -1 : wt_file_descriptor(a.c_str(), actual.data(), actual.size());
-        auto sacl_offset = [](const uint8_t *p) { return p[12] | p[13] << 8 | p[14] << 16 | (uint32_t)p[15] << 24; };
-        const bool driver_installed = got >= 20 && security.size() >= 20 && (actual[2] & 0x10) &&
-                                      !sacl_offset(actual.data()) && !(security[2] & 0x10);
-        if (!driver_installed)
+        if (!driver_installed())
             verify_security();
         impl->staged.try_emplace(digest, a);
         return;
@@ -2522,6 +2532,25 @@ void ServicingDisk::put(const std::string &component, const std::string &member,
         if (!live.empty() && std::ranges::equal(live, data)) {
             impl->staged.try_emplace(digest, a);
             return;
+        }
+        // A driver installed only into its repository has no file where the
+        // manifest projects it, and a package naming the component again does
+        // not add one: x64 8037's modem driver ltmdm64.sys (mdmagm64.inf
+        // 6899) links WinSxS and DriverStore alone, before and after DISM 10.0.28000
+        // installs the 10253 LCU (client-desktop-required-package001120 10248).
+        // So does VSTAZL6.SYS (mdmcxhv6.inf 3775), linked with the 26100.1 store
+        // copy too. A new driver component, whose store file holds the
+        // manifest's descriptor (wvid.inf 10248), is projected into its
+        // repository as usual.
+        if (live.empty() && driver_installed() && has_directory(dir)) {
+            const auto key = member_key(alias);
+            const auto names = list_files(dir);
+            if (std::none_of(names.begin(), names.end(), [&](const auto &n) { return member_key(n) == key; })) {
+                if (!std::ranges::equal(file_from_windows(a.c_str(), psfx::max_file), data))
+                    throw std::runtime_error("conflicting file in existing component: " + a);
+                impl->staged.try_emplace(digest, a);
+                return;
+            }
         }
         if (!security.empty())
             verify_security();

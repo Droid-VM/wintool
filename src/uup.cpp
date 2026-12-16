@@ -1687,7 +1687,7 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
     size_t files = 0, reverse_files = 0, null_files = 0;
     uint64_t sidecar_bytes = 0;
     uint64_t bytes = 0;
-    std::set<S> projected;
+    std::set<S> projected, driver_live;
     if (!source.staged_store)
         for (const auto &c : payload.components)
             if (c.migration_manifest && intent == CbsIntent::install && payload.live_components.contains(c.identity))
@@ -1794,9 +1794,20 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
             const S leaf = nested ? file.name.substr(file.name.rfind('\\') + 1) : file.name;
             if (nested && !nested_driver_files.at(c.identity).at(name))
                 dest.clear(); // The driver is staged in FileRepository, not in a live spooler.
-            if (!dest.empty() && active.contains(c.identity))
-                require(projected.insert(lowercase(dest + "/" + leaf)).second,
-                        "conflicting package projections");
+            // Driver packages can name one live file each (mdmcxhv6.inf and
+            // mdmcxpv6.inf both declare VSTBS26.SYS in System32\drivers, in
+            // client-desktop-required-package001120 10248): only installing
+            // the driver puts it there, and an x64 8037 image serviced by DISM
+            // keeps neither (put leaves an uninstalled driver's file out).
+            if (!dest.empty() && active.contains(c.identity)) {
+                const auto key = lowercase(dest + "/" + leaf);
+                if (!c.driver_inf.empty() && !key.starts_with("/windows/system32/driverstore/"))
+                    require(!projected.contains(key) && (driver_live.insert(key), true),
+                            "conflicting package projections");
+                else
+                    require(!driver_live.contains(key) && projected.insert(key).second,
+                            "conflicting package projections");
+            }
             std::vector<uint8_t> sd;
             // A staged (not projected) component only keeps the new template and
             // its recovery data in WinSxS; the live copy is not touched.
