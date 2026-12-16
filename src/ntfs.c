@@ -1442,8 +1442,11 @@ int wt_file_descriptor(const char *path, void *buf, size_t limit) {
         rc = -1;
     return rc;
 }
-// Uncompacted installations keep a complete recovery file in WinSxS. A
-// separate Backup layout or externally backed file needs another installer.
+// Uncompacted installations keep a complete recovery file in WinSxS. An
+// externally backed file needs another installer. A WinSxS\Backup directory
+// (x64 26200.8037: compressed copies of boot files, flagged 0x40 in their
+// COMPONENTS file records) may exist beside it; the WinSxS file itself must
+// still be complete.
 int wt_check_recovery_stream(const char *path, size_t size) {
     if (!wt_readonly()) {
         errno = EINVAL;
@@ -1452,15 +1455,9 @@ int wt_check_recovery_stream(const char *path, size_t size) {
     ntfs_volume *v = wt_mount_windows();
     if (!v)
         return -1;
-    ntfs_inode *i = ntfs_pathname_to_inode(v, NULL, "/Windows/WinSxS/Backup");
     ntfs_attr *a = NULL;
     int rc = -1, saved;
-    if (i || errno != ENOENT) {
-        if (i)
-            errno = ENOTSUP;
-        goto done;
-    }
-    i = ntfs_pathname_to_inode(v, NULL, path);
+    ntfs_inode *i = ntfs_pathname_to_inode(v, NULL, path);
     if (!i)
         goto done;
     if ((i->mrec->flags & MFT_RECORD_IS_DIRECTORY) ||

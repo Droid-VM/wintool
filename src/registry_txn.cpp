@@ -272,6 +272,9 @@ struct RegistryTransaction::Impl {
     size_t winners = 0, newer_winners = 0;
     bool superseded_components = false;
     std::set<S> kept_files; // component/file a staging left as the store keeps it
+    // Component records with a WinSxS\Backup file flag (0x40), by store name
+    // without version and hash; built on first use.
+    std::optional<std::map<S, std::vector<S>>> backup_flagged;
     size_t deployments = 0, ownership_edges = 0, source_marks = 0, installed_marks = 0;
     std::optional<uint32_t> package_state;
     S staged_identity;
@@ -3713,8 +3716,11 @@ void RegistryTransaction::verify_carried_recovery_file(const CbsComponent &c, co
     auto stem = old.store_name();
     need(std::equal(prior.begin(), prior.begin() + 3, wanted.begin()) && prior <= wanted,
          "unchanged boot file predecessor is not an earlier revision of this build");
+    // Plain (1), or plain with 0x40 (w32topl.dll in wow64 ntdsapi 26100.1 on x64
+    // 26200.8037: 0x41, a full store copy hardlinked to SysWOW64; 677 such
+    // records in that image). The store copy is compared byte for byte below.
     if (auto record = inventory.read("DerivedData\\Components\\" + stem, csi_file_reference(file.name));
-        record != reg_dword(1)) {
+        record != reg_dword(1) && record != reg_dword(0x41)) {
         char detail[64] = "absent";
         if (record && record->type == 4 && record->bytes.size() == 4)
             snprintf(detail, sizeof detail, "0x%x", number(record));
@@ -6571,6 +6577,59 @@ void RegistryTransaction::stage_content(const CbsComponent &c, const std::map<S,
         edit.set(key, name, v);
     };
     bool fresh = !edit.read(key, "identity");
+    // A new version of a family takes the Backup flag (0x40) off every file
+    // record of the family's other versions: DISM's KB5143899 install on x64
+    // 26200.8037 clears it on all 1193 such records (w32topl.dll 0x41 -> 1 in
+    // wow64 ntdsapi 26100.1) and on no other; StartComponentCleanup sets it on
+    // the new winner later. What happens to the WinSxS\Backup files at this
+    // point is not observed; they are left alone.
+    if (fresh) {
+        // arch_name_token_version_lang_hash -> arch_name_token_lang
+        auto family_of = [](const S &store) -> S {
+            auto h = store.rfind('_');
+            auto l = h == S::npos ? S::npos : store.rfind('_', h - 1);
+            auto v = l == S::npos ? S::npos : store.rfind('_', l - 1);
+            if (v == S::npos)
+                return {};
+            return store.substr(0, v) + store.substr(l, h - l);
+        };
+        if (!impl->backup_flagged) {
+            impl->backup_flagged.emplace();
+            for (const auto &child : edit.children(parent))
+                for (const auto &name : edit.values(parent + "\\" + child))
+                    if (name.starts_with("f!"))
+                        if (auto v = edit.read(parent + "\\" + child, name);
+                            v && v->type == 4 && v->bytes.size() == 4 && (number(v) & 0x40)) {
+                            (*impl->backup_flagged)[family_of(child)].push_back(child);
+                            break;
+                        }
+        }
+        // The same identity apart from its version (the store name's family part
+        // can be shared by truncated names).
+        auto unversioned = [](S id) {
+            if (auto at = id.find(", Version="); at != S::npos)
+                id.erase(at, id.find(", ", at + 2) == S::npos ? S::npos : id.find(", ", at + 2) - at);
+            return id;
+        };
+        const auto wanted_id = unversioned(c.assembly.app_id());
+        if (auto group = impl->backup_flagged->find(family_of(c.identity)); group != impl->backup_flagged->end()) {
+            std::vector<S> rest;
+            for (const auto &other : group->second) {
+                auto id = edit.read(parent + "\\" + other, "identity");
+                if (other == c.identity || !id || id->type != 3 ||
+                    unversioned(S(id->bytes.begin(), id->bytes.end())) != wanted_id) {
+                    rest.push_back(other);
+                    continue;
+                }
+                for (const auto &name : edit.values(parent + "\\" + other))
+                    if (name.starts_with("f!"))
+                        if (auto v = edit.read(parent + "\\" + other, name);
+                            v && v->type == 4 && v->bytes.size() == 4 && (number(v) & 0x40))
+                            edit.set(parent + "\\" + other, name, reg_dword(number(v) & ~0x40U));
+            }
+            group->second = std::move(rest);
+        }
+    }
     if (impl->superseded_components) {
         if (fresh)
             language_pack_records.insert(c.identity);
