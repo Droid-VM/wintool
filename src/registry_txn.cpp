@@ -1376,7 +1376,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
     std::map<S, std::pair<S, S>> publisher_changes;
     auto registered_module = [&](const S &name, const S &dest, bool wow) {
         const auto &inventory = impl->state("COMPONENTS").edit;
-        need(!wow || (c.assembly.arch == "arm64.x86" && dest == "$(runtime.system32)\\"),
+        need(!wow || ((c.assembly.arch == "arm64.x86" || c.assembly.arch == "wow64") && dest == "$(runtime.system32)\\"),
              "invalid WOW setup launcher destination");
         // On an x64 image the native owner is amd64 (appid-event 7309: srpapi.dll).
         const S native = c.assembly.arch == "amd64" || c.assembly.arch == "wow64" ? "amd64" : "arm64";
@@ -1448,7 +1448,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 // service is already registered with that image path by the
                 // installed predecessor; nothing binds or changes.
                 if (S(e.what()).starts_with("external resource has no installed native projection") &&
-                    c.assembly.arch == "arm64.x86" && dest == "$(runtime.drivers)\\" &&
+                    (c.assembly.arch == "arm64.x86" || c.assembly.arch == "wow64") && dest == "$(runtime.drivers)\\" &&
                     impl->previous_winners.contains(c.identity) && [&] {
                         try {
                             (void)impl->disk.read("/Windows/System32/drivers/" + name, 128U << 20);
@@ -1491,16 +1491,16 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         if (!install && !external.contains(name))
             continue;
         const auto &dest = c.external_modules.at(name);
-        need((c.assembly.arch == "arm64" &&
+        const bool wow_arch = c.assembly.arch == "arm64.x86" || c.assembly.arch == "wow64";
+        need(((c.assembly.arch == "arm64" || c.assembly.arch == "amd64") &&
               (dest == "$(runtime.system32)\\setup\\" ||
                (dest == "$(runtime.system32)\\" &&
                 (c.inherited_xml.contains("unattendActions") || !c.sysprep_hooks.empty())))) ||
-                 (c.assembly.arch == "arm64.x86" && dest == "$(runtime.system32)\\" &&
+                 (wow_arch && dest == "$(runtime.system32)\\" &&
                   c.wow_setup_launchers.contains(name) &&
                   (!c.sysprep_hooks.empty() || c.inherited_xml.contains("unattendActions"))),
              "external Setup callback has the wrong resource location");
-        verify_setup_exports(external.at(name), exports,
-                             c.assembly.arch == "arm64.x86" && !native_fallback.contains(name));
+        verify_setup_exports(external.at(name), exports, wow_arch && !native_fallback.contains(name));
     }
     // A new family's migration rules (migXml) are read by Setup from the stored
     // manifest when it upgrades the OS; offline servicing registers nothing for
@@ -1654,7 +1654,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         // build (PCRPF 9278: its task, beside Setup's migration rules) registers
         // nothing itself; the native component does.
         const bool wow_shared_only =
-            (c.assembly.arch == "arm64.x86" || c.assembly.arch == "x86") && !c.native_contracts.empty() &&
+            (c.assembly.arch == "arm64.x86" || c.assembly.arch == "wow64" || c.assembly.arch == "x86") &&
+            !c.native_contracts.empty() &&
             std::all_of(c.inherited_xml.begin(), c.inherited_xml.end(),
                         [&](const auto &x) { return c.native_contracts.contains(x.first); }) &&
             (c.tasks.empty() || c.native_contracts.contains("taskScheduler")) && !c.os_loader_group &&
@@ -2202,7 +2203,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 auto bytes = impl->disk.read(dir_path + "/" + mof, 1U << 20);
                 const bool registered = impl->disk.member_projects_to(stem, mof, dir_path) &&
                                         manifest_projects_file(xml, stem, mof, macro, bytes, c.assembly.arch);
-                if (registered && c.assembly.arch == "arm64" && c.native_contracts.empty() &&
+                if (registered && (c.assembly.arch == "arm64" || c.assembly.arch == "amd64") &&
+                    c.native_contracts.empty() &&
                     !manifest_projects_file(incoming, c.identity, mof, macro, bytes, c.assembly.arch)) {
                     // A changed source (smbwmiv2.mof): its classes are
                     // recompiled from the new source at commit, the predecessor's
@@ -2219,7 +2221,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 // native sources: the autorecover lists name System32 paths alone
                 // (the WOW list is empty in the base). With no SysWOW64 entry the
                 // WOW copy was never compiled, so it needs no recompilation.
-                if (registered && c.assembly.arch == "arm64.x86" &&
+                if (registered && (c.assembly.arch == "arm64.x86" || c.assembly.arch == "wow64") &&
                     !manifest_projects_file(incoming, c.identity, mof, macro, bytes, c.assembly.arch) &&
                     manifest_wbem_digest(incoming, mof, macro)) {
                     auto names_wow = [&](const std::optional<HiveValue> &l) {
@@ -2342,7 +2344,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             need(dll != c.files.end(), "native MVID placeholder has no System32 DLL");
             const auto &leaf = dll->first;
             auto bytes = impl->disk.read("/Windows/WinSxS/" + stem + "/" + leaf, 128U << 20);
-            const bool wow = c.assembly.arch == "arm64.x86";
+            const bool wow = c.assembly.arch == "arm64.x86" || c.assembly.arch == "wow64";
             need((!install ||
                   impl->disk.member_projects_to(stem, leaf, wow ? "/Windows/SysWOW64" : "/Windows/System32")) &&
                      manifest_projects_file(xml, stem, leaf, "$(runtime.system32)\\", bytes, c.assembly.arch),
@@ -2998,7 +3000,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             auto member = c.files.find(leaf);
             need(member != c.files.end() &&
                      folded(member->second.destination) == "$(runtime.system32)\\" &&
-                     (!install || impl->disk.member_projects_to(stem,leaf,c.assembly.arch=="arm64.x86"?"/Windows/SysWOW64":"/Windows/System32")),
+                     (!install || impl->disk.member_projects_to(stem,leaf,c.assembly.arch=="arm64.x86"||c.assembly.arch=="wow64"?"/Windows/SysWOW64":"/Windows/System32")),
                  "inherited event message needs the previous native resource projection");
             auto image = impl->disk.read("/Windows/WinSxS/" + stem + "/" + leaf, 128U << 20);
             need(manifest_projects_file(xml, stem, leaf, "$(runtime.system32)\\",image,c.assembly.arch),
@@ -3049,7 +3051,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                         // is tolerated.
                         if (install ||
                             (c.assembly.arch != "x86" && c.assembly.arch != "arm64.x86" &&
-                             !c.driver_inf.empty()) ||
+                             c.assembly.arch != "wow64" && !c.driver_inf.empty()) ||
                             !S(e.what()).starts_with("staged localization dependency missing"))
                             throw;
                     }
@@ -4409,7 +4411,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 // A WOW component's satellites are stored as arm64.x86 or as
                 // pure x86 (JScript9.Resources is x86_ in the base image).
                 std::vector<S> arches{request.arch};
-                if (request.arch == "arm64.x86")
+                if (request.arch == "arm64.x86" || request.arch == "wow64")
                     arches.push_back("x86");
                 for (const auto &arch : arches)
                 for (const auto &name : names)

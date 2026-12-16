@@ -20,6 +20,10 @@ void need(bool ok, const S &msg) {
     if (!ok)
         throw std::runtime_error(msg);
 }
+// The image's native and WOW architectures: arm64 and arm64.x86, or on an x64
+// image amd64 and wow64.
+bool native_arch(const S &arch) { return arch == "arm64" || arch == "amd64"; }
+bool wow_arch(const S &arch) { return arch == "arm64.x86" || arch == "wow64"; }
 bool is(xmlNode *n, const char *ns, const char *name) {
     return n && n->type == XML_ELEMENT_NODE && n->ns && xmlStrEqual(n->ns->href, BAD_CAST ns) &&
            xmlStrEqual(n->name, BAD_CAST name);
@@ -89,7 +93,7 @@ bool read_event_providers(xmlNode *events, CbsComponent &out) {
         return true;
     };
     // amd64 and wow64 too: an x64 image's own (mfplay 10068, KB5143899).
-    if ((out.assembly.arch != "arm64" && out.assembly.arch != "arm64.x86" && out.assembly.arch != "x86" &&
+    if ((!native_arch(out.assembly.arch) && !wow_arch(out.assembly.arch) && out.assembly.arch != "x86" &&
          out.assembly.arch != "amd64" && out.assembly.arch != "wow64") ||
         !is(events, evt, "events") || !schema_location_only(events))
         return false;
@@ -480,7 +484,7 @@ bool read_event_providers(xmlNode *events, CbsComponent &out) {
     if (!cmi || parsed.empty() || !out.event_providers.empty())
         return false;
     // A plain x86 copy (msmpeg2enc in the WOW64 codecs package) is a WOW copy too.
-    if (out.assembly.arch == "arm64.x86" || out.assembly.arch == "x86") {
+    if (wow_arch(out.assembly.arch) || out.assembly.arch == "x86") {
         constexpr std::string_view sys = "%systemroot%\\system32\\";
         // A message table is the native winner's too (wlansvc): the WOW copy must
         // equal its declaration (native contract) and registers nothing itself.
@@ -498,7 +502,7 @@ bool read_event_providers(xmlNode *events, CbsComponent &out) {
         out.native_contracts.insert("instrumentation");
     }
     out.event_providers = std::move(parsed);
-    out.event_message_table = message_table && out.assembly.arch != "arm64.x86" && out.assembly.arch != "x86";
+    out.event_message_table = message_table && !wow_arch(out.assembly.arch) && out.assembly.arch != "x86";
     return true;
 }
 bool service_name(const S &s) {
@@ -687,7 +691,7 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
     if (xmlHasProp(n, BAD_CAST "launchProtected")) {
         constexpr std::string_view sys = "%systemroot%\\system32\\";
         const auto path = lower(v.command);
-        if (!scm || !typed || out.assembly.arch != "arm64" ||
+        if (!scm || !typed || !native_arch(out.assembly.arch) ||
             attr(n, "launchProtected") != "windowsLight" || attr(n, "type") != "win32OwnProcess" ||
             v.account != "LocalSystem" || !path.starts_with(sys) || !path.ends_with(".exe") ||
             !service_name(path.substr(sys.size())))
@@ -708,7 +712,7 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
     v.group = attr(n, "group");
     if (n != xmlFirstElementChild(instance)) {
         auto first = xmlFirstElementChild(instance);
-        v.paired_display_driver = scm && typed && out.assembly.arch == "arm64" &&
+        v.paired_display_driver = scm && typed && native_arch(out.assembly.arch) &&
                                   out.assembly.name == "Microsoft-Windows-LDDMCore" &&
                                   xmlChildElementCount(instance) == 2 && v.group == "Video Init" &&
                                   attr(first, "group") == v.group && lower(v.name) == "cdd" &&
@@ -3667,7 +3671,8 @@ bool same_native_contracts(std::span<const uint8_t> raw, const CsiIdentity &expe
     const bool same_identity = expected.arch == "arm64.x86" || expected.arch == "wow64"
                                    ? stem(declared) == stem(expected.store_name())
                                    : declared == expected.store_name();
-    if ((expected.arch != "arm64" && expected.arch != "arm64.x86" && expected.arch != "x86" && expected.arch != "wow64") ||
+    if ((expected.arch != "arm64" && expected.arch != "arm64.x86" && expected.arch != "x86" && expected.arch != "wow64" &&
+         expected.arch != "amd64") ||
         (wow.assembly.arch != "arm64.x86" && wow.assembly.arch != "x86" && wow.assembly.arch != "wow64") ||
         expected.name != wow.assembly.name || expected.token != wow.assembly.token || !same_identity)
         return false;
@@ -3706,7 +3711,8 @@ std::map<S, HiveValue> registered_time_zone_values(std::span<const uint8_t> raw,
                                                    const S &dynamic_entry) {
     auto doc = document(raw, true);
     auto root = xmlDocGetRootElement(doc.get());
-    need(expected.arch == "arm64" && expected.name == "Microsoft-Windows-International-TimeZones" &&
+    need((expected.arch == "arm64" || expected.arch == "amd64") &&
+             expected.name == "Microsoft-Windows-International-TimeZones" &&
              reference_identity(unique(root, asm3, "assemblyIdentity")).store_name() ==
                  expected.store_name(),
          "wrong native time zone source");
@@ -5488,7 +5494,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                 source == "$(runtime.windows)\\boot" &&
                 // The x86 PCAT boot manager components declare the same action:
                 // it services this image's boot environment, whatever the owner.
-                (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86" ||
+                (native_arch(out.assembly.arch) || wow_arch(out.assembly.arch) ||
                  out.assembly.arch == "x86") &&
                 out.assembly.token == "31bf3856ad364e35";
             if (boot_service || !out.efi_transports.empty()) {
@@ -5500,20 +5506,20 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         // volume; offline it must equal the predecessor's declaration.
         if (is(f, asm3, "fveUpdateAI") && only_attrs(f, {"fveCommand"}) && !xmlChildElementCount(f) &&
             attr(f, "fveCommand") == "bootmgr" && unique(root, asm3, "fveUpdateAI") == f &&
-            (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86" || out.assembly.arch == "x86")) {
+            (native_arch(out.assembly.arch) || wow_arch(out.assembly.arch) || out.assembly.arch == "x86")) {
             out.inherited_xml["fveUpdateAI"] = alias_hash(f, out.assembly);
             continue;
         }
         // The time zone resource installer refreshes the cached display names
         // (Display, Std and Dlt of each time zone) from a language's tzres.dll.mui.
         if (is(f, asm3, "timezoneresourceAI") && only_attrs(f, {}) && !xmlChildElementCount(f) &&
-            (out.assembly.arch == "arm64" || out.assembly.arch == "amd64") &&
+            (native_arch(out.assembly.arch) || out.assembly.arch == "amd64") &&
             lower(out.assembly.language) != "neutral" && out.timezone_resources.empty()) {
             out.timezone_resources = "tzres.dll.mui";
             continue;
         }
         if (is(f, asm3, "mvid") && only_attrs(f, {"value"}) && !xmlChildElementCount(f) &&
-            (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86" || out.assembly.arch == "amd64") &&
+            (native_arch(out.assembly.arch) || wow_arch(out.assembly.arch) || out.assembly.arch == "amd64") &&
             lower(out.assembly.scope) == "nonsxs" &&
             attr(f, "value") == "00112233445566778899aabbccddeeff" &&
             unique(root, asm3, "mvid") == f) {
@@ -5522,8 +5528,8 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         }
         // Firewall rules live in the SYSTEM hive (no WOW view); the x86 build
         // declares its own rules (WMP-In-UDP-x86) for the SysWOW64 binary.
-        if ((out.assembly.arch == "arm64" || out.assembly.arch == "amd64" ||
-             ((out.assembly.arch == "arm64.x86" || out.assembly.arch == "wow64") && is(f, asm3, "firewallRule"))) &&
+        if ((native_arch(out.assembly.arch) || out.assembly.arch == "amd64" ||
+             ((wow_arch(out.assembly.arch) || out.assembly.arch == "wow64") && is(f, asm3, "firewallRule"))) &&
             ((is(f,asm3,"firewallRule") && read_firewall_rule(f,out.firewall)) ||
              (is(f,asm3,"HTTPAI") && read_http_reservation(f,out.firewall))))
             continue;
@@ -5531,7 +5537,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             continue;
         // The x86 build repeats the native Sysprep provider (enrollengine,
         // syssetup); ActionFiles registers it once for the native winner.
-        if (is(f, asm3, "imaging") && out.assembly.arch == "arm64.x86" && unique(root, asm3, "imaging") == f &&
+        if (is(f, asm3, "imaging") && wow_arch(out.assembly.arch) && unique(root, asm3, "imaging") == f &&
             out.sysprep_hooks.empty() && !out.sysprep_registry) {
             out.inherited_xml["imaging"] = alias_hash(f, out.assembly);
             out.native_contracts.insert("imaging");
@@ -5546,7 +5552,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             continue;
         }
         if (is(f, asm3, "configuration") && !out.wcm &&
-            (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86" ||
+            (native_arch(out.assembly.arch) || wow_arch(out.assembly.arch) ||
              out.assembly.arch == "x86") && // a pure x86 component (IE-PDM-Configuration)
             unique(root, asm3, "configuration") == f) {
             out.opaque_wcm = true;
@@ -5572,9 +5578,10 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         }
         if (is(f, asm3, "timezoneAI") && only_attrs(f, {}) && !xmlChildElementCount(f) &&
             out.assembly.name == "Microsoft-Windows-International-TimeZones" &&
-            (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86")) {
+            (native_arch(out.assembly.arch) || wow_arch(out.assembly.arch) || out.assembly.arch == "amd64" ||
+             out.assembly.arch == "wow64")) {
             out.time_zone_update = true;
-            if (out.assembly.arch == "arm64.x86")
+            if (wow_arch(out.assembly.arch) || out.assembly.arch == "wow64")
                 out.native_contracts.insert("timezoneAI");
             out.inherited_xml["timezoneAI"] = alias_hash(f, out.assembly);
             continue;
@@ -5582,8 +5589,10 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         // These are Setup pass registrations, never CBS-time commands. The
         // registered predecessor and projected executable are checked before
         // retaining the signed declaration in the new versioned manifest.
+        // amd64 and wow64 are an x64 image's native and WOW architectures.
+        const bool unattend_wow = wow_arch(out.assembly.arch) || out.assembly.arch == "wow64";
         if (is(f, asm3, "unattendActions") &&
-            (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86") && only_attrs(f, {}) &&
+            (native_arch(out.assembly.arch) || out.assembly.arch == "amd64" || unattend_wow) && only_attrs(f, {}) &&
             xmlChildElementCount(f) == 1) {
             auto a = xmlFirstElementChild(f);
             constexpr std::string_view root = "$(runtime.system32)\\";
@@ -5614,7 +5623,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                     service_name(args.substr(sep + 1))) {
                     out.inherited_xml["unattendActions"] = alias_hash(f, out.assembly);
                     out.external_modules["rundll32.exe"] = S(root);
-                    if (out.assembly.arch == "arm64.x86")
+                    if (unattend_wow)
                         out.wow_setup_launchers.insert("rundll32.exe");
                     bool owned = false;
                     for (auto n = xmlFirstElementChild(f->parent); n; n = xmlNextElementSibling(n))
@@ -5622,12 +5631,12 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                     // Not owned: another component's module, verified as installed.
                     // A WOW copy runs the x86 one in SysWOW64 (mpssvc-svc's
                     // cmifw.dll belongs to the x86 firewall config installer).
-                    if (owned || (out.assembly.arch != "arm64" && out.assembly.arch != "arm64.x86"))
+                    if (owned || (!native_arch(out.assembly.arch) && out.assembly.arch != "amd64" && !unattend_wow))
                         out.setup_exports[dll].insert(args.substr(sep + 1));
                     else {
                         out.external_modules[dll] = S(root);
                         out.external_setup_exports[dll].insert(args.substr(sep + 1));
-                        if (out.assembly.arch == "arm64.x86")
+                        if (unattend_wow)
                             out.wow_setup_launchers.insert(dll);
                     }
                     continue;
@@ -5639,7 +5648,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                 path.ends_with(".exe")) {
                 out.inherited_xml["unattendActions"] = alias_hash(f, out.assembly);
                 out.external_modules[path.substr(root.size())] = S(root);
-                if (out.assembly.arch == "arm64.x86")
+                if (unattend_wow)
                     out.native_contracts.insert("unattendActions");
                 continue;
             }
@@ -5650,7 +5659,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         // A push-button reset plugin. Reset consumes it online; offline the
         // declaration must equal the predecessor's and its own module must
         // export the method.
-        if (is(f, asm3, "pbr") && out.assembly.arch == "arm64" && only_attrs(f, {}) &&
+        if (is(f, asm3, "pbr") && native_arch(out.assembly.arch) && only_attrs(f, {}) &&
             xmlChildElementCount(f) == 1 && unique(root, asm3, "pbr") == f) {
             auto info = xmlFirstElementChild(f);
             bool ok = is(info, asm3, "pluginInformation") && only_attrs(info, {}) && xmlChildElementCount(info) >= 1 &&
@@ -5674,7 +5683,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         }
         // An empty UpgradeAI marker invokes its advanced installer only during
         // an OS upgrade; offline it must equal the predecessor's marker.
-        if (is(f, asm3, "UpgradeAI") && out.assembly.arch == "arm64" && only_attrs(f, {}) &&
+        if (is(f, asm3, "UpgradeAI") && native_arch(out.assembly.arch) && only_attrs(f, {}) &&
             !xmlChildElementCount(f) && !f->children && unique(root, asm3, "UpgradeAI") == f) {
             out.inherited_xml["UpgradeAI"] = alias_hash(f, out.assembly);
             continue;
@@ -5682,13 +5691,13 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         // A Disk Cleanup cache declaration (Defender definition updates). Online
         // cleanup consumes it; offline it must stay unchanged from the predecessor.
         // The WOW copy repeats it (windows-defender-service arm64.x86).
-        if (is(f, asm3, "cleanupCache") && (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86") &&
+        if (is(f, asm3, "cleanupCache") && (native_arch(out.assembly.arch) || wow_arch(out.assembly.arch)) &&
             only_attrs(f, {"CacheType", "Location", "LocationType"}) && !xmlChildElementCount(f) &&
             unique(root, asm3, "cleanupCache") == f) {
             out.inherited_xml["cleanupCache"] = alias_hash(f, out.assembly);
             continue;
         }
-        if (is(f, asm3, "WinsockTransportOnlineInstall") && out.assembly.arch == "arm64") {
+        if (is(f, asm3, "WinsockTransportOnlineInstall") && native_arch(out.assembly.arch)) {
             if (auto t = winsock_transport(f)) {
                 out.transports.push_back(std::move(*t));
                 continue;
@@ -5696,7 +5705,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         }
         // The x86 build repeats the native transport declaration: it must be
         // unchanged from its predecessor and equal the native one.
-        if (is(f, asm3, "WinsockTransportOnlineInstall") && out.assembly.arch == "arm64.x86" &&
+        if (is(f, asm3, "WinsockTransportOnlineInstall") && wow_arch(out.assembly.arch) &&
             winsock_transport(f)) {
             // Hashed over every transport group (a WOW manifest may repeat several).
             out.inherited_xml["WinsockTransportOnlineInstall"] =
@@ -5704,7 +5713,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             out.native_contracts.insert("WinsockTransportOnlineInstall");
             continue;
         }
-        if (out.assembly.arch == "arm64" && !out.namespace_service &&
+        if (native_arch(out.assembly.arch) && !out.namespace_service &&
             is(f, asm3, "WinsockNameSpaceOnlineInstall") &&
             (out.namespace_service = winsock_namespace(f))) {
             out.inherited_xml["WinsockNameSpaceOnlineInstall"] = alias_hash(f, out.assembly);
@@ -5712,17 +5721,17 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         }
         // The x86 build repeats the native namespace provider: it must equal the
         // native winner's declaration (like WinsockTransportOnlineInstall).
-        if (out.assembly.arch == "arm64.x86" && is(f, asm3, "WinsockNameSpaceOnlineInstall") &&
+        if (wow_arch(out.assembly.arch) && is(f, asm3, "WinsockNameSpaceOnlineInstall") &&
             unique(root, asm3, "WinsockNameSpaceOnlineInstall") == f && winsock_namespace(f)) {
             out.inherited_xml["WinsockNameSpaceOnlineInstall"] = alias_hash(f, out.assembly);
             out.native_contracts.insert("WinsockNameSpaceOnlineInstall");
             continue;
         }
-        if ((out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86") &&
+        if ((native_arch(out.assembly.arch) || wow_arch(out.assembly.arch)) &&
             !out.winsock_application && is(f, asm3, "WinsockAppPermittedLspCategories") &&
             (out.winsock_application = winsock_app(f))) {
             out.inherited_xml["WinsockAppPermittedLspCategories"] = alias_hash(f, out.assembly);
-            if (out.assembly.arch == "arm64.x86")
+            if (wow_arch(out.assembly.arch))
                 out.native_contracts.insert("WinsockAppPermittedLspCategories");
             continue;
         }
@@ -5760,7 +5769,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                             }
                         return providers > 0;
                     };
-                    if (out.assembly.arch == "arm64" && programdata_only()) {
+                    if (native_arch(out.assembly.arch) && programdata_only()) {
                         out.inherited_xml["instrumentation"] = alias_hash(f, out.assembly);
                         continue;
                     }
@@ -5772,7 +5781,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                         continue;
                     // The x86 build repeats the native provider (Task Manager's
                     // WorkUnit counters); Perflib has one 64-bit registration.
-                    if (out.assembly.arch == "arm64.x86" && xmlChildElementCount(f) == 1) {
+                    if (wow_arch(out.assembly.arch) && xmlChildElementCount(f) == 1) {
                         std::vector<PerfProvider> probe;
                         if (read_perf_providers(g, probe)) {
                             out.native_contracts.insert("instrumentation");
@@ -5780,16 +5789,16 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                             continue;
                         }
                     }
-                    if (out.assembly.arch != "arm64" || !read_perf_providers(g, out.performance))
+                    if (!native_arch(out.assembly.arch) || !read_perf_providers(g, out.performance))
                         out.other_actions.insert("performance counter registration");
                 } else if (is(g, asm3, "counters") && only_attrs(g, {}) && xmlChildElementCount(g) &&
-                           out.assembly.arch == "arm64") {
+                           native_arch(out.assembly.arch)) {
                     // A counters block in the assembly namespace (w32time) is
                     // not compiled by the Perflib installer from the manifest; the
                     // provider is registered already. Keep the whole section
                     // equal to the predecessor's.
                     out.inherited_xml["instrumentation"] = alias_hash(f, out.assembly);
-                } else if (is(g, asm3, "events") && out.assembly.arch == "arm64" && xmlChildElementCount(g)) {
+                } else if (is(g, asm3, "events") && native_arch(out.assembly.arch) && xmlChildElementCount(g)) {
                     // An events block in the assembly namespace (OpenSSH): its publisher
                     // is registered already (the base holds OpenSSH's). Keep the whole
                     // section equal to the predecessor's.
@@ -5802,7 +5811,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         // A pure x86 build (ie-feedsbs, msmq-runtime in the WOW64 packages)
         // repeats the native MOF like an arm64.x86 one.
         if (is(f, asm3, "mof") &&
-            (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86" || out.assembly.arch == "x86") &&
+            (native_arch(out.assembly.arch) || wow_arch(out.assembly.arch) || out.assembly.arch == "x86") &&
             only_attrs(f, {"name"}) && !xmlChildElementCount(f) && out.staged_mofs.empty()) {
             constexpr std::string_view wbem = "$(runtime.wbem)\\";
             auto path = lower(attr(f, "name"));
@@ -5817,12 +5826,12 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                     need(h.has_value(), "missing signed MOF declarations");
                     out.inherited_xml.emplace("mof", *h);
                 }
-                if (out.assembly.arch == "arm64.x86" || out.assembly.arch == "x86")
+                if (wow_arch(out.assembly.arch) || out.assembly.arch == "x86")
                     out.native_contracts.insert("mof");
                 continue;
             }
         }
-        if (is(f, asm3, "mof") && (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86" || out.assembly.arch == "x86") &&
+        if (is(f, asm3, "mof") && (native_arch(out.assembly.arch) || wow_arch(out.assembly.arch) || out.assembly.arch == "x86") &&
             only_attrs(f, {"name", "uninstallmof"}) && !xmlChildElementCount(f) &&
             out.staged_mofs.empty() && out.registered_mofs.empty()) {
             // WBEM, or System32 (DeliveryOptimizationMIProv.mof).
@@ -5846,7 +5855,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                 for (auto n = xmlFirstElementChild(root); n; n = xmlNextElementSibling(n))
                     owned |= is(n, asm3, "file") && lower(attr(n, "name")) == source &&
                              wbem_path(attr(n, "destinationPath")) == S(wbem);
-                if (owned && (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86")) {
+                if (owned && (native_arch(out.assembly.arch) || wow_arch(out.assembly.arch))) {
                     out.retained_mofs.emplace_back(S(wbem), source);
                     if (!out.inherited_xml.contains("mof")) {
                         auto h = installer_groups_hash(root, "mof", out.assembly);
@@ -5863,7 +5872,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         // compilation when the registered predecessor compiled identical bytes;
         // registry_txn compares both signed digests before retaining it.
         if (is(f, asm3, "mof") &&
-            (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86" || out.assembly.arch == "amd64" ||
+            (native_arch(out.assembly.arch) || wow_arch(out.assembly.arch) || out.assembly.arch == "amd64" ||
              out.assembly.arch == "wow64" ||
              out.assembly.arch == "x86") && // a pure x86 build's MFL (ie-feedsbs ja-JP, WOW64 package)
             only_attrs(f, {"name", "uninstallmof"}) && !xmlChildElementCount(f)) {
@@ -6010,7 +6019,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                     attr(ident, "publicKeyToken") == out.assembly.token &&
                     (attr(ident, "processorArchitecture") == out.assembly.arch ||
                      ((mui_category || inventory_category) &&
-                      (out.assembly.arch == "arm64.x86" || out.assembly.arch == "wow64") &&
+                      (wow_arch(out.assembly.arch) || out.assembly.arch == "wow64") &&
                       attr(ident, "processorArchitecture") == "x86"))) {
                     if (attr(ident, "name") == out.assembly.name)
                         out.self_category = true;
@@ -6057,7 +6066,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                                     "serviceDriver"})) {
             // netAdapter: the virtual interfaces of Microsoft-Windows-Tunnel (Teredo, IP-HTTPS).
             // Only the unchanged declaration is supported (retained below).
-            if (out.assembly.arch == "arm64") {
+            if (native_arch(out.assembly.arch)) {
                 if (auto protocols = read_network_protocols(f)) {
                     out.network_protocols = std::move(*protocols);
                     out.inherited_xml["networkComponents"] = alias_hash(f, out.assembly);
@@ -6179,9 +6188,9 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                 // Managed satellites of a native component are msil (Microsoft.Ink.Resources).
                 (attr(i, "processorArchitecture") == out.assembly.arch ||
                  (attr(i, "processorArchitecture") == "msil" &&
-                  (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86")) ||
+                  (native_arch(out.assembly.arch) || wow_arch(out.assembly.arch))) ||
                  // A WOW component names its x86 satellites, stored as arm64.x86.
-                 (attr(i, "processorArchitecture") == "x86" && out.assembly.arch == "arm64.x86")) &&
+                 (attr(i, "processorArchitecture") == "x86" && wow_arch(out.assembly.arch))) &&
                 attr(i, "publicKeyToken") == out.assembly.token &&
                 (lower(attr(i, "name")) == lower(out.assembly.name) + ".resources" ||
                  // Assembly names may contain parentheses ("...-(MDAC)-SQLXML-Rll.Resources"),
@@ -6203,7 +6212,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                                                     attr(i, "version"),
                                                     out.assembly.token,
                                                     attr(i, "processorArchitecture") == "x86" &&
-                                                            out.assembly.arch == "arm64.x86"
+                                                            wow_arch(out.assembly.arch)
                                                         ? S("arm64.x86")
                                                         : attr(i, "processorArchitecture"),
                                                     attr(i, "versionScope"),
@@ -6256,7 +6265,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         if (is(f, asm3, "migration"))
             continue;
         if (is(f, asm3, "imaging") && only_attrs(f, {}) && xmlChildElementCount(f) == 1 &&
-            out.assembly.arch == "arm64" && out.assembly.name != "Microsoft-Windows-ServicingStack") {
+            native_arch(out.assembly.arch) && out.assembly.name != "Microsoft-Windows-ServicingStack") {
             // A staged optional component does not enroll its callbacks in
             // the active generalize/specialize lists. Preserve its declaration
             // only if every module belongs to it and both lists agree.
@@ -6421,7 +6430,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             for (auto k = f->children; k; k = k->next) {
                 if (k->type != XML_ELEMENT_NODE)
                     continue;
-                if (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86") {
+                if (native_arch(out.assembly.arch) || wow_arch(out.assembly.arch)) {
                     auto profile = empty_profile_key(k);
                     if (!profile.empty()) {
                         need(out.retained_profile_keys.insert(profile).second,
@@ -6583,7 +6592,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                 // (Microsoft-OneCore-SecurityModel-Capabilities 2454, re-registered
                 // by KB5143899: HKCU\Software\Microsoft\TabletTip\1.7 with an
                 // owner/group descriptor).
-                if ((out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86" ||
+                if ((native_arch(out.assembly.arch) || wow_arch(out.assembly.arch) ||
                      out.assembly.arch == "amd64") &&
                     user_template_key(action.name) &&
                     only_attrs(k, {"keyName"}) && !action.disable_recurse &&
@@ -6619,7 +6628,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         // InboxApplications entry (registryKeys); AppX registers the package
         // from that list at logon. The factory image has no AppX repository.
         if (is(f, asm3, "appxRegistration") && only_attrs(f, {}) && !xmlChildElementCount(f) &&
-            out.assembly.arch == "arm64") {
+            native_arch(out.assembly.arch)) {
             auto keys = inbox_keys(root);
             if (!keys.empty() && keys.size() <= 64 &&
                 std::all_of(keys.begin(), keys.end(), [&](const auto &k) {
@@ -6674,7 +6683,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         if (!is(f, asm3, "file")) {
             if (is(f, asm3, "SecureBoot") && only_attrs(f, {"UpdateType"}) && !xmlChildElementCount(f) &&
                 !attr(f, "UpdateType").empty() && unique(root, asm3, "SecureBoot") == f &&
-                (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86" ||
+                (native_arch(out.assembly.arch) || wow_arch(out.assembly.arch) ||
                  // x64 too: isolatedusermode-policy 10248 under KB5143899; DISM's
                  // SYSTEM has AvailableUpdates 0x402 before and after.
                  out.assembly.arch == "amd64")) {
@@ -6696,7 +6705,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                                                  "categoryDefinitions"};
             const S tag = reinterpret_cast<const char *>(f->name);
             if (declarative.contains(tag) && is(f, asm3, tag.c_str()) &&
-                (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86" || out.assembly.arch == "wow64") &&
+                (native_arch(out.assembly.arch) || wow_arch(out.assembly.arch) || out.assembly.arch == "wow64") &&
                 unique(root, asm3, tag.c_str()) == f) {
                 out.inherited_xml[tag] = alias_hash(f, out.assembly);
                 continue;
@@ -6726,7 +6735,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         };
         const bool system_data = attr(f, "writeableType") == "systemData" &&
                                  !xmlHasProp(f, BAD_CAST "compress") &&
-                                 (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86" ||
+                                 (native_arch(out.assembly.arch) || wow_arch(out.assembly.arch) ||
                                   out.assembly.arch == "amd64" || // a ja-JP Perflib 0411 template
                                   out.assembly.arch == "wow64" || // PowerShell PSGet resources (ja-JP)
                                   out.assembly.arch == "x86" || // vulkan-loader 7705 (WOW64 package)
@@ -6773,7 +6782,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             if (is(child, asm3, "lodctrDat") && attr(f, "writeableType") == "systemData")
                 continue;
             if (is(child, asm3, "lodctr") && only_attrs(child, {}) && !xmlChildElementCount(child) &&
-                out.assembly.arch == "arm64" && out.classic_counter_inis.size() < 8) {
+                native_arch(out.assembly.arch) && out.classic_counter_inis.size() < 8) {
                 auto leaf = lower(attr(f, "name")), dest = lower(attr(f, "destinationPath"));
                 if (service_name(leaf) && leaf.ends_with(".ini") &&
                     dest.starts_with("$(runtime.inf)\\") && dest.ends_with("\\0000\\")) {
@@ -6784,7 +6793,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             }
             // A localized counter text INI ($(runtime.inf)\<service>\<lcid>\).
             if (is(child, asm3, "lodctr") && only_attrs(child, {}) && !xmlChildElementCount(child) &&
-                (out.assembly.arch == "arm64" || out.assembly.arch == "amd64") &&
+                (native_arch(out.assembly.arch) || out.assembly.arch == "amd64") &&
                 out.assembly.language != "neutral" && out.retained_counter_inis.size() < 32) {
                 auto leaf = lower(attr(f, "name")), dest = lower(attr(f, "destinationPath"));
                 constexpr std::string_view inf = "$(runtime.inf)\\";
@@ -6827,7 +6836,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             // So is a native module's (NapCrypt 9278: System32 and GAC_Arm64 share one file).
             const bool projected_gac = is(child, asm3, "gac") &&
                                        (out.assembly.arch == "msil" ||
-                                        ((out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86") &&
+                                        ((native_arch(out.assembly.arch) || wow_arch(out.assembly.arch)) &&
                                          lower(attr(f, "name")).ends_with(".dll") &&
                                          attr(f, "name").find('\\') == S::npos &&
                                          service_name(lower(attr(f, "name"))))) &&
@@ -6932,7 +6941,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             // A native component can install a managed module with clrarch
             // "msil" (Microsoft.ConfigCI.Commands); it lands in GAC_MSIL.
             const bool msil_module = is(child, asm3, "gac") && attr(child, "clrarch") == "msil" &&
-                                     out.assembly.arch == "arm64";
+                                     native_arch(out.assembly.arch);
             if (is(child, asm3, "gac") && attr(child, "clrversion") == "2.0")
                 out.clr2_gac = true;
             // A CLR 2 GAC member of a native component (Microsoft.Ink: no
@@ -6942,7 +6951,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             // <ver>_<culture>_<token> (Microsoft.ManagementConsole[.Resources], as in
             // the reference 1742 image).
             if (is(child, asm3, "gac") &&
-                (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86" || out.assembly.arch == "msil") &&
+                (native_arch(out.assembly.arch) || wow_arch(out.assembly.arch) || out.assembly.arch == "msil") &&
                 only_attrs(child, {"managedversion", "managedculture"}) &&
                 !xmlChildElementCount(child) &&
                 (lower(out.assembly.language) == "neutral") == attr(child, "managedculture").empty() &&
@@ -6962,26 +6971,27 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                 continue;
             // A native arm64 module (Microsoft.GroupPolicy.Interop 9278: clrarch arm64,
             // name) lands in GAC_Arm64 under its declared name; an x86 one in GAC_32.
-            const bool native_module = is(child, asm3, "gac") && attr(child, "clrarch") == "arm64" &&
-                                       out.assembly.arch == "arm64" && service_name(attr(child, "name"));
+            // On an x64 image the component's own clrarch is amd64 (GAC_64).
+            const bool native_module = is(child, asm3, "gac") && attr(child, "clrarch") == out.assembly.arch &&
+                                       native_arch(out.assembly.arch) && service_name(attr(child, "name"));
             // An x64 module of a native component (GroupPolicy.Interop 7019: clrarch
             // amd64, from x64DllsForArm64) lands in GAC_64, as KeyDistributionService
             // .Cmdlets does in the reference 1742 image.
             const bool amd64_module = is(child, asm3, "gac") && attr(child, "clrarch") == "amd64" &&
                                       out.assembly.arch == "arm64";
-            const bool gac_arch = out.assembly.arch == "msil" || out.assembly.arch == "arm64.x86" ||
+            const bool gac_arch = out.assembly.arch == "msil" || wow_arch(out.assembly.arch) ||
                                   out.assembly.arch == "x86" || native_module || (gac_native && is(child, asm3, "ngen")) ||
                                   msil_module || (gac_msil && is(child, asm3, "ngen")) || amd64_module ||
                                   (gac_amd64 && is(child, asm3, "ngen")) ||
                                   // A mixed-mode arm64 assembly (AdmTmplEditor 9278) lands in GAC_Arm64.
-                                  (out.assembly.arch == "arm64" && is(child, asm3, "gac") &&
+                                  (native_arch(out.assembly.arch) && is(child, asm3, "gac") &&
                                    !xmlHasProp(child, BAD_CAST "clrarch")) ||
                                   // An x64 (or WOW) satellite lands in GAC_64 (GAC_32): the
                                   // ja-JP AppvClientComConsumer.Resources in the DISM reference.
                                   ((out.assembly.arch == "amd64" || out.assembly.arch == "wow64") &&
                                    is(child, asm3, "gac") && !xmlHasProp(child, BAD_CAST "clrarch") &&
                                    !attr(child, "managedculture").empty()) ||
-                                  (out.assembly.arch == "arm64" && !gac_version.empty() && is(child, asm3, "ngen"));
+                                  (native_arch(out.assembly.arch) && !gac_version.empty() && is(child, asm3, "ngen"));
             if (is(child, asm3, "gac") &&
                 (msil_module    ? only_attrs(child, {"clrversion", "managedversion", "clrarch", "managedculture"})
                  : native_module ? only_attrs(child, {"clrversion", "managedversion", "clrarch", "name"})
@@ -7078,17 +7088,19 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         if (!legacy_gac_version.empty()) {
             auto stem = file.name.substr(0, file.name.rfind('.'));
             need(lower(file.name).ends_with(".dll") && service_name(stem) && file.name.find('\\') == S::npos,
-                 "unsupported GAC file name");
+                 "unsupported GAC file name: " + out.identity + "/" + file.name);
             const S dir = "$(runtime.windows)\\assembly\\" +
                           S(out.assembly.arch == "msil"        ? "GAC_MSIL"
-                            : out.assembly.arch == "arm64.x86" ? "GAC_32"
+                            : wow_arch(out.assembly.arch) ? "GAC_32"
+                            : out.assembly.arch == "amd64" ? "GAC_64"
                                                                 : "GAC_Arm64") +
                           "\\" + (gac_culture.empty() ? stem : out.assembly.name) + "\\" + legacy_gac_version + "_" +
                           gac_culture + "_" + out.assembly.token + "\\";
             out.gac_assemblies.emplace((gac_culture.empty() ? stem : out.assembly.name) + "," + legacy_gac_version +
                                            "," + gac_culture + "," + out.assembly.token + "," +
                                            (out.assembly.arch == "msil"        ? "msil"
-                                            : out.assembly.arch == "arm64.x86" ? "x86"
+                                            : wow_arch(out.assembly.arch) ? "x86"
+                                            : out.assembly.arch == "amd64" ? "amd64"
                                                                                 : "arm64"),
                                        false);
             // A managed assembly without its own destination lives in the GAC only.
@@ -7103,12 +7115,14 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             // A native module may sit in a store subdirectory (GroupPolicy.Interop: arm64).
             const auto leaf = gac_native ? file.name.substr(file.name.rfind('\\') + 1) : file.name;
             auto stem = leaf.substr(0, leaf.rfind('.'));
-            need(lower(leaf).ends_with(".dll") && service_name(stem) && leaf.find('\\') == S::npos,
-                 "unsupported GAC file name");
+            // A managed executable too (Hyper-V vmconnect.exe 10248, amd64).
+            need((lower(leaf).ends_with(".dll") || lower(leaf).ends_with(".exe")) && service_name(stem) &&
+                     leaf.find('\\') == S::npos,
+                 "unsupported GAC file name: " + out.identity + "/" + file.name);
             const S dir = "$(runtime.windows)\\Microsoft.NET\\assembly\\" +
                           S(out.assembly.arch == "msil" || gac_msil      ? "GAC_MSIL"
                             : gac_amd64 || out.assembly.arch == "amd64"  ? "GAC_64"
-                            : gac_native || out.assembly.arch == "arm64" ? "GAC_Arm64"
+                            : gac_native || native_arch(out.assembly.arch) ? "GAC_Arm64"
                                                                          : "GAC_32") +
                           "\\" +
                           // A satellite directory is named as the assembly (MiguiControls.Resources
@@ -7122,7 +7136,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                                "," + gac_version + "," + gac_culture + "," + out.assembly.token + "," +
                                (out.assembly.arch == "msil" || gac_msil      ? "msil"
                                 : gac_amd64 || out.assembly.arch == "amd64"  ? "amd64"
-                                : gac_native || out.assembly.arch == "arm64" ? "arm64"
+                                : gac_native || native_arch(out.assembly.arch) ? "arm64"
                                                                              : "x86")] = true;
             // Every file of a satellite is linked into its GAC directory as well
             // (the reference keeps Appx.psd1 beside Commands.Resources.dll).
@@ -7138,13 +7152,14 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         // A dual-mode print driver's architecture subdirectory: arm64\ for
         // the native driver, I386\ for the x86 one staged for x86 clients
         // (x86_dual_ntprint.inf, spool\drivers\w32x86\3).
-        const S nest = out.assembly.arch == "arm64" ? "arm64" : out.assembly.arch == "x86" ? "i386" : "";
+        const S nest = out.assembly.arch == "amd64" ? "amd64"
+                       : native_arch(out.assembly.arch) ? "arm64" : out.assembly.arch == "x86" ? "i386" : "";
         if (!nest.empty() && out.assembly.type == "dualModeDriver" &&
             out.assembly.token == "31bf3856ad364e35" && key.starts_with(nest + "/") &&
             lower(file.name) == nest + "\\" + lower(attr(f, "sourceName")) && !file.inf_file &&
             !system_data && file.links.empty() && !out.boot_recovery) {
             auto leaf = key.substr(nest.size() + 1), dest = lower(file.destination);
-            const S spool = nest == "arm64" ? "arm64" : "w32x86";
+            const S spool = nest == "arm64" ? "arm64" : nest == "amd64" ? "x64" : "w32x86";
             file.nested_print_file = leaf.size() <= 255 && service_name(leaf) && !leaf.ends_with('.') &&
                                      (dest == "$(runtime.system32)\\" ||
                                       dest == "$(runtime.system32)\\spool\\drivers\\" + spool + "\\3\\");
@@ -7255,16 +7270,16 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         if(task.canonical_task) {
             // The WOW build repeats the native task declaration; TaskCache holds
             // the native registration. Bind the x86 copy to the native winner.
-            if (out.assembly.arch == "arm64.x86" || out.assembly.arch == "wow64") { // wow64: RemoteAssistance
+            if (wow_arch(out.assembly.arch) || out.assembly.arch == "wow64") { // wow64: RemoteAssistance
                 out.native_contracts.insert("taskScheduler");
                 out.inherited_xml["taskScheduler"] =
                     *installer_groups_hash(root, "taskScheduler", out.assembly); // may be several groups
-            } else if (out.assembly.arch != "arm64" && out.assembly.arch != "amd64") // amd64: an x64 image's own
+            } else if (!native_arch(out.assembly.arch) && out.assembly.arch != "amd64") // amd64: an x64 image's own
                 out.other_actions.insert("retained task needs a native owner");
             continue;
         }
         if (task.boot_repair) {
-            need(out.assembly.arch == "arm64" && task.module == "bcdboot.exe" &&
+            need(native_arch(out.assembly.arch) && task.module == "bcdboot.exe" &&
                      task.arguments == "%windir% /sysrepair",
                  "invalid BootEnvironment servicing task");
             out.external_modules[task.module] = "$(runtime.system32)\\";
@@ -7272,30 +7287,30 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         }
         if (task.system_trigger == RegisteredTask::SystemTrigger::expired_time) {
             // The WOW build repeats the native declaration; bind it to the native winner.
-            if (out.assembly.arch == "arm64.x86" && task.module == "cmd.exe" && task.arguments.empty()) {
+            if (wow_arch(out.assembly.arch) && task.module == "cmd.exe" && task.arguments.empty()) {
                 out.native_contracts.insert("taskScheduler");
                 out.inherited_xml["taskScheduler"] = *installer_groups_hash(root, "taskScheduler", out.assembly);
                 continue;
             }
-            need(out.assembly.arch == "arm64" && task.module == "cmd.exe" && task.arguments.empty(),
+            need(native_arch(out.assembly.arch) && task.module == "cmd.exe" && task.arguments.empty(),
                  "unrecognized expired task command");
             out.external_modules[task.module] = "$(runtime.system32)\\";
             continue;
         }
         if (!task.subscription.empty()) {
             out.external_modules[task.module] = "$(runtime.system32)\\";
-            if (out.assembly.arch == "arm64.x86") {
+            if (wow_arch(out.assembly.arch)) {
                 out.native_contracts.insert("taskScheduler");
                 out.inherited_xml["taskScheduler"] =
                     *installer_groups_hash(root, "taskScheduler", out.assembly); // may be several groups
             } else {
-                need(out.assembly.arch == "arm64", "unknown event task architecture");
+                need(native_arch(out.assembly.arch), "unknown event task architecture");
                 out.setup_exports[task.callback_dll].insert(task.callback_export);
             }
             continue;
         }
         if (!task.com_class.empty()) {
-            need(out.assembly.arch == "arm64", "system COM task requires a native handler");
+            need(native_arch(out.assembly.arch), "system COM task requires a native handler");
             out.setup_exports[task.module].insert("DllGetClassObject");
         }
         auto f = out.files.find(task.module);
@@ -7382,12 +7397,12 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         // A Sysprep hook may call into a System32 DLL of another component
         // (eventlog's wevtapi.dll): verify it as an installed external module.
         if (file == out.files.end() &&
-            (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86") && !methods.empty() &&
+            (native_arch(out.assembly.arch) || wow_arch(out.assembly.arch)) && !methods.empty() &&
             out.inherited_xml.contains("imaging") && !out.sysprep_hooks.empty()) {
             out.external_modules[module] = "$(runtime.system32)\\";
             out.external_setup_exports[module].insert(methods.begin(), methods.end());
             // A WOW provider's module is the x86 copy in SysWOW64.
-            if (out.assembly.arch == "arm64.x86")
+            if (wow_arch(out.assembly.arch))
                 out.wow_setup_launchers.insert(module);
             it = out.setup_exports.erase(it);
             continue;
@@ -7408,7 +7423,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         // The transaction verifies this against both module generations and
         // the registered owning publisher before accepting that layout.
         p.check_shared_import =
-            out.assembly.arch == "arm64" && p.channels.size() == 1 && p.channels[0].imported &&
+            native_arch(out.assembly.arch) && p.channels.size() == 1 && p.channels[0].imported &&
             p.channels[0].id == UINT32_MAX && !p.compiled_message && p.inherited_message_refs.empty() &&
             p.control_guid.empty() && (p.parameters.empty() || lower(p.parameters) == lower(p.module)) &&
             std::any_of(out.event_providers.begin(), out.event_providers.end(), [&](const auto &peer) {
@@ -7456,13 +7471,13 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             if (start == S::npos) {
                 // A bare resource DLL is recorded verbatim in WINEVT. It
                 // must be this component's own native System32 projection.
-                correct_path = out.assembly.arch == "arm64" && path == lower(file->second.name) &&
+                correct_path = native_arch(out.assembly.arch) && path == lower(file->second.name) &&
                                lower(file->second.destination) == "$(runtime.system32)\\";
             } else {
                 // A module under Program Files (PhotoAcq.dll, WMPMediaSharing.dll).
                 constexpr std::string_view pf = "%programfiles%\\";
                 S expected = path.starts_with(pf)
-                                 ? (out.assembly.arch == "arm64.x86" || out.assembly.arch == "x86" ? "/program files (x86)"
+                                 ? (wow_arch(out.assembly.arch) || out.assembly.arch == "x86" ? "/program files (x86)"
                                                                                                   : "/program files") +
                                        path.substr(pf.size() - 1)
                                  : "/windows" + path.substr(start);
@@ -7512,7 +7527,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         // system channels from other publishers. Bind to its actual native
         // WinSxS owner and verify the PE template and the imported channel IDs.
         const bool mixed_native =
-            external && out.assembly.arch == "arm64" && path.starts_with(native_dir) &&
+            external && native_arch(out.assembly.arch) && path.starts_with(native_dir) &&
             service_name(path.substr(native_dir.size())) && path.ends_with(".dll") &&
             p.control_guid.empty() && p.inherited_message_refs.empty() &&
             std::any_of(p.channels.begin(), p.channels.end(),
@@ -7528,7 +7543,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         // Imported system channels may sit beside them, or be all there is
         // (Hyper-V-Hypervisor, IsolatedUserMode, System-Events): an unchanged
         // declaration registered those imports as well.
-        const bool own_native = external && !external_allowed && out.assembly.arch == "arm64" && native_module &&
+        const bool own_native = external && !external_allowed && native_arch(out.assembly.arch) && native_module &&
                                 p.control_guid.empty() && p.inherited_message_refs.empty() &&
                                 !p.channels.empty();
         constexpr std::string_view driver_dir = "%systemroot%\\system32\\drivers\\";
@@ -7543,7 +7558,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         // A WOW copy that repeats the native publisher (native contract) registers
         // nothing itself: the native winner's declaration is verified instead
         // (timezone-sync's tzsyncres.dll).
-        if ((out.assembly.arch == "arm64.x86" || out.assembly.arch == "x86") &&
+        if ((wow_arch(out.assembly.arch) || out.assembly.arch == "x86") &&
             out.native_contracts.contains("instrumentation"))
             continue;
         if (external
@@ -7639,7 +7654,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             auto f = out.files.find(name);
             bool owned = f != out.files.end() &&
                          (lower(f->second.destination) == "$(runtime.drivers)\\" ||
-                          (out.assembly.arch == "arm64" &&
+                          (native_arch(out.assembly.arch) &&
                            lower(f->second.destination) == "$(runtime.system32)\\drivers\\"));
             if (svc.paired_display_driver) {
                 owned = f != out.files.end() && lower(f->second.destination) == "$(runtime.system32)\\";
@@ -7652,7 +7667,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             // the one native driver (dam.sys); bind it the same way.
             const bool external_driver =
                 !owned && f == out.files.end() &&
-                (out.assembly.arch == "arm64" || out.assembly.arch == "arm64.x86") && !svc.paired_display_driver &&
+                (native_arch(out.assembly.arch) || wow_arch(out.assembly.arch)) && !svc.paired_display_driver &&
                 !svc.default_driver_path && lower(svc.command) == "system32\\drivers\\" + name &&
                 name.ends_with(".sys") && service_name(name);
             if (external_driver)
