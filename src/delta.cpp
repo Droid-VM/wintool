@@ -73,7 +73,8 @@ Bytes bspatch(View source, View cmds, size_t size) {
         need(add <= size - dest && copy <= size - dest - add, "bsdiff command exceeds target");
         auto diff = take(cmds, add);
         for (uint8_t d : diff) {
-            uint8_t base = origin >= 0 && uint64_t(origin) < source.size() ? source[origin] : 0;            out[dest++] = uint8_t(d + base);
+            uint8_t base = origin >= 0 && uint64_t(origin) < source.size() ? source[origin] : 0;
+            out[dest++] = uint8_t(d + base);
             need(origin != INT64_MAX, "bsdiff source overflow");
             ++origin;
         }

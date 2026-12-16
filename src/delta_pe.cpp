@@ -140,7 +140,7 @@ namespace {
 // One AMD64 instruction at code[0..n): its length, and the offset of a RIP-relative
 // disp32 (0 when it has none). Returns 0 for an encoding this decoder does not
 // know, so a linear sweep can resynchronize. Covers legacy prefixes, REX,
-// one-, two- and three-byte opcodes, as ApplyDeltaB's own table has them (no VEX/EVEX).
+// one- and two-byte opcodes, as ApplyDeltaB's own table has them (no VEX/EVEX).
 struct X64Insn {
     size_t length = 0, rip_disp = 0;
     bool rel32 = false; // CALL, JMP or Jcc rel32, prefixed or not
@@ -169,7 +169,7 @@ X64Insn x64_decode(const uint8_t *code, size_t n) {
     int op = byte(p++);
     if (op < 0)
         return {};
-    // map: 0 one-byte, 1 0F, 2 0F38
+    // map: 0 one-byte, 1 0F
     int map = 0;
     // 62 (EVEX), 82, C4 and C5 (VEX) are not in ApplyDeltaB's table; the sweep
     // resyncs on the next byte. activationvdev.dll 9818 has encrypted code
@@ -182,17 +182,17 @@ X64Insn x64_decode(const uint8_t *code, size_t n) {
     // ends in a mapped JMP rel32. All checked against ApplyDeltaB.
     if (op == 0x62 || op == 0x82 || op == 0xc4 || op == 0xc5)
         return {};
+    // ApplyDeltaB has no three-byte opcode tables: 0F 38 and 0F 3A are opcodes
+    // of their own without ModRM. msmpeg2enc.dll 10068 has 66 0f 3a 42 c6 05
+    // (mpsadbw xmm0,xmm6,5), where it maps 42 c6 05 ... as a REX mov byte
+    // [rip+disp32],imm8. d3dcompiler_47.dll 26100.10248 has 66 41 0f 38 3d e6
+    // 66 41 0f 38 3d ee 66 0f 38 (pmaxsd twice): 3d e6 66 41 0f is cmp
+    // eax,imm32 and 38 3d ee 66 0f 38 a cmp [rip+disp32],bh it maps; ptest
+    // xmm3,[rip+d] (66 0f 38 17 1d) keeps its disp32 (17 does not decode,
+    // then sbb eax,imm32). Both checked against ApplyDeltaB.
     if (op == 0x0f) {
+        map = 1;
         op = byte(p++);
-        if (op == 0x38) {
-            map = 2;
-            op = byte(p++);
-        } else
-            // 0F 3A opens no three-byte table for ApplyDeltaB: it is an opcode of
-            // its own without ModRM. msmpeg2enc.dll 10068 has 66 0f 3a 42 c6 05
-            // (mpsadbw xmm0,xmm6,5), where it maps 42 c6 05 ... as a REX mov
-            // byte [rip+disp32],imm8 (checked against ApplyDeltaB).
-            map = 1;
         if (op < 0)
             return {};
     }
@@ -287,16 +287,20 @@ X64Insn x64_decode(const uint8_t *code, size_t n) {
             return {};
     } else if (map == 1) {
         if (op == 0x05 || op == 0x06 || op == 0x07 || op == 0x08 || op == 0x09 || op == 0x0b || op == 0x0e ||
-            op == 0x30 || op == 0x31 || op == 0x32 || op == 0x33 || op == 0x34 || op == 0x35 || op == 0x37 || op == 0x3a ||
+            op == 0x30 || op == 0x31 || op == 0x32 || op == 0x33 || op == 0x34 || op == 0x35 || op == 0x37 || op == 0x38 ||
+            op == 0x3a ||
             op == 0x77 || op == 0xa0 || op == 0xa1 || op == 0xa2 || op == 0xa8 || op == 0xa9 || op == 0xaa ||
             (op >= 0xc8 && op <= 0xcf))
             ;
         else if (op >= 0x80 && op <= 0x8f)
             imm = 4;
         else if ((op >= 0x70 && op <= 0x73) || op == 0xa4 || op == 0xac || op == 0xba || op == 0xc2 ||
-                 (op >= 0xc4 && op <= 0xc6))
+                 (op >= 0xc4 && op <= 0xc6) || op == 0x0f)
+            // 0F 0F is 3DNow! (ModRM, then the imm8 suffix): d3dcompiler_47.dll
+            // 26100.10248 has 0f 0f 05 0f 0f 06 07 08 in a byte table, and
+            // ApplyDeltaB maps its disp32 (checked on Windows).
             modrm = true, imm = 1;
-        else if (op == 0x0a || op == 0x0c || op == 0x0f || op == 0x04 || op == 0x36 || op == 0x39 || op == 0x3b ||
+        else if (op == 0x0a || op == 0x0c || op == 0x04 || op == 0x36 || op == 0x39 || op == 0x3b ||
                  op == 0x3c || op == 0x3d || op == 0x3e || op == 0x3f || op == 0xff || op == 0x1f)
             // 0F 1F (multi-byte NOP) is not in ApplyDeltaB's table: provprovider.dll
             // 10248 has 0f 1f 40 00 48 8b 01 48 ff c0 48 89 69 08 48 d1 e8, and the
@@ -304,8 +308,6 @@ X64Insn x64_decode(const uint8_t *code, size_t n) {
             return {};
         else
             modrm = true;
-    } else {
-        modrm = true;
     }
     size_t rip = 0;
     if (modrm) {
