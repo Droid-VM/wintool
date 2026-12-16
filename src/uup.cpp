@@ -71,6 +71,13 @@
 namespace {
 using J = Json::Value;
 using S = std::string;
+// Hand freed heap back to the system between large packages. malloc_trim is
+// glibc's; Android's Bionic returns freed memory on its own.
+void trim_heap() {
+#ifdef __GLIBC__
+    malloc_trim(0);
+#endif
+}
 using namespace std::string_literals;
 using namespace std::chrono_literals;
 namespace fs = std::filesystem;
@@ -2674,7 +2681,7 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
             throw std::runtime_error(name + ": " + e.what());
         }
         done.insert(name);
-        malloc_trim(0); // return the package's freed buffers before the next one
+        trim_heap(); // return the package's freed buffers before the next one
         progress("install_rollup_payloads", done.size(), execution.order.size());
     }
     std::map<S, uint32_t> wrapper_state;
@@ -7450,7 +7457,7 @@ static J install_language_pack(std::unique_ptr<PackageCabinet> contents, const S
                                   [](const char *, uint64_t, uint64_t) {}, arch);
         for (const auto &b : r["recovery_backups"])
             backups.append(b);
-        malloc_trim(0);
+        trim_heap();
     }
     std::vector<S> children;
     for (const char *bucket : {"installed_parent_children", "staged_parent_children", "other_parent_children"})

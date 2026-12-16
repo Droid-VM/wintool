@@ -3298,8 +3298,10 @@ int main(int argc, char **argv) {
             // buffer is freed, so later ones stay in per-thread arenas that are
             // never returned (a product build grew past 4 GiB). Keep large buffers
             // mmapped and the arenas few: each one also reserves address space.
+#ifdef __GLIBC__ // glibc tuning (Android's Bionic has neither knob)
             mallopt(M_MMAP_THRESHOLD, 256 << 10);
             mallopt(M_ARENA_MAX, 2);
+#endif
             (void)nice(5);
         }
         auto result = [&](Json::Value v) {
