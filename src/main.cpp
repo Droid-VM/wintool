@@ -703,10 +703,23 @@ template <class F> static Bytes on_readonly_disk(int fd, F read) {
     TargetScope scope(layout, true);
     return read();
 }
+namespace {
+bool config_hive_path(const std::string &path);
+Bytes config_hive_file(const std::string &path, size_t limit,
+                       std::map<std::string, std::pair<Bytes, Bytes>> &replayed);
+} // namespace
 Bytes read_disk_basis(int fd, const std::string &path) {
     if (path.empty() || path.front() != '/')
         throw std::runtime_error("expected absolute path inside Windows partition");
-    return on_readonly_disk(fd, [&] { return file_from_windows(path.c_str(), psfx::max_file); });
+    // A hive with uncommitted transaction logs (.LOG1/.LOG2) is read recovered,
+    // as ServicingDisk reads it: uup servicing-plan --disk reads the CBS state this way.
+    return on_readonly_disk(fd, [&] {
+        if (config_hive_path(path)) {
+            std::map<std::string, std::pair<Bytes, Bytes>> replayed;
+            return config_hive_file(path, psfx::max_file, replayed);
+        }
+        return file_from_windows(path.c_str(), psfx::max_file);
+    });
 }
 extern "C" size_t wt_sxs_created(const char *const **names);
 // The WinSxS directory names of the current target volume. Enumerating the
