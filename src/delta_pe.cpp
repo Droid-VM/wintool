@@ -49,7 +49,7 @@ int64_t integer(const Tree &tree, Bits &b) {
 }
 } // namespace
 void OffsetMap::add(int64_t pos, int64_t delta) {
-    need(runs.size() <= (1U << 20), "excessive rift table");
+    need(runs.size() <= limit, "excessive rift table");
     runs.emplace_back(pos, delta);
 }
 void OffsetMap::order() {
@@ -70,12 +70,13 @@ int64_t OffsetMap::next(int64_t p) const {
 int64_t OffsetMap::map(int64_t p) const {
     return plus(p, delta(p));
 }
-OffsetMap OffsetMap::read(Bits &b) {
+OffsetMap OffsetMap::read(Bits &b, size_t limit) {
     OffsetMap out;
+    out.limit = limit;
     if (b.bits(1)) {
         auto lt = int_tree(b), dt = int_tree(b);
         auto count = b.number();
-        need(count <= (1U << 20), "excessive rift entry count");
+        need(count <= limit, "excessive rift entry count");
         int64_t left = 0, d = 0;
         for (size_t i = 0; i < count; ++i) {
             left = plus(left, integer(lt, b));

@@ -470,7 +470,10 @@ std::vector<uint8_t> restore_reverse(View installed, View rev) {
         bool compressed = false;
         if (kind == 1)
             compressed = s.bits(32) != 0;
-        auto pairs = OffsetMap::read(s);
+        // Byte patches and copies each cover at least one byte of the output:
+        // wow64 windows.storage.dll 26100.8036 (7260016 bytes) restores from
+        // a reversal with more than 2^20 of them.
+        auto pairs = OffsetMap::read(s, std::max<size_t>(1U << 20, size_t(size) + 1));
         Bytes plain;
         View data;
         if (kind == 1) {

@@ -7,6 +7,7 @@ namespace psfx::detail {
 // Each run maps linearly until the next boundary.
 class OffsetMap {
     std::vector<std::pair<int64_t, int64_t>> runs;
+    size_t limit = 1U << 20;
 
   public:
     const auto &entries() const {
@@ -17,7 +18,9 @@ class OffsetMap {
     int64_t delta(int64_t position) const;
     int64_t next(int64_t position) const;
     int64_t map(int64_t position) const;
-    static OffsetMap read(Bits &);
+    // A PE rift table has at most 2^20 entries; a PRSM reversal section may
+    // hold one per byte of its output and passes a larger limit.
+    static OffsetMap read(Bits &, size_t limit = 1U << 20);
     static OffsetMap window(const OffsetMap &from, const OffsetMap &changes, const OffsetMap &to);
 };
 struct PreparedPE {
