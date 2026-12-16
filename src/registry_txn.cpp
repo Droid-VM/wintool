@@ -674,7 +674,8 @@ void RegistryTransaction::require_driver_upgrade(const CbsComponent &d) {
     auto repo = folded(ascii_sz(active));
     // The INF's Active entry is shared by every architecture: an x86 print
     // driver (x86_dual_ntprint.inf) is staged next to the active arm64 one.
-    if (d.assembly.arch != "arm64" && repo.starts_with(d.driver_inf + "_arm64_"))
+    if ((d.assembly.arch != "arm64" && repo.starts_with(d.driver_inf + "_arm64_")) ||
+        (d.assembly.arch != "amd64" && repo.starts_with(d.driver_inf + "_amd64_")))
         return;
     if (!repo.starts_with(d.driver_inf + "_" + d.assembly.arch + "_") || repo.find_first_of("/\\:") != repo.npos)
         throw std::runtime_error("active driver is not the same INF family: " + d.identity + " active " + repo);
@@ -694,7 +695,8 @@ void RegistryTransaction::require_driver_upgrade(const CbsComponent &d) {
 std::map<S, bool> RegistryTransaction::prepare_nested_driver(const CbsComponent &c,
                                                              std::span<const uint8_t> dictionary) {
     need(!c.driver_inf.empty() && !c.driver_repository.empty() && !c.boot_recovery &&
-             (c.assembly.arch == "arm64" || c.assembly.arch == "x86") && c.assembly.type == "dualModeDriver",
+             (c.assembly.arch == "arm64" || c.assembly.arch == "amd64" || c.assembly.arch == "x86") &&
+             c.assembly.type == "dualModeDriver",
          "unrecognized nested driver deployment");
     auto old = c.assembly;
     auto choice = impl->previous_winners.find(c.identity);
@@ -710,7 +712,7 @@ std::map<S, bool> RegistryTransaction::prepare_nested_driver(const CbsComponent 
     // list (ntprint.inf: x86_..., arm64_...; Active stays arm64).
     auto prefix = c.driver_inf + "_" + c.assembly.arch + "_";
     S old_repo;
-    if (c.assembly.arch == "arm64")
+    if (c.assembly.arch == "arm64" || c.assembly.arch == "amd64")
         old_repo = folded(ascii_sz(drivers.read("DriverDatabase\\DriverInfFiles\\" + c.driver_inf, "Active")));
     else if (auto list = drivers.read("DriverDatabase\\DriverInfFiles\\" + c.driver_inf, ""); list && list->type == 7)
         for (const auto &item : registry_multi_items(*list)) {
@@ -720,7 +722,8 @@ std::map<S, bool> RegistryTransaction::prepare_nested_driver(const CbsComponent 
             need(old_repo.empty(), "ambiguous predecessor driver repository");
             old_repo = name;
         }
-    const S nest = c.assembly.arch == "arm64" ? "arm64" : "I386";
+    // x64 8037's repositories nest Amd64 (11 of 12; one amd64).
+    const S nest = c.assembly.arch == "arm64" ? "arm64" : c.assembly.arch == "amd64" ? "Amd64" : "I386";
     need(old_repo.starts_with(prefix) && old_repo.size() == prefix.size() + 16 &&
              old_repo.find_first_not_of("0123456789abcdef", prefix.size()) == S::npos,
          "invalid predecessor driver repository");
@@ -1131,7 +1134,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             need(!request, "ambiguous localized resource family");
             request = &*edge.localized_family;
         }
-        need(request && request->arch == "arm64", "missing declared native localized resource family");
+        need(request && (request->arch == "arm64" || request->arch == "amd64"),
+             "missing declared native localized resource family");
         impl->select_control();
         char cs[24];
         std::snprintf(cs, sizeof cs, "ControlSet%03u", impl->control);
@@ -1181,7 +1185,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             need(manifest_projects_file(
                      raw, stem, mui,
                      (driver ? S("$(runtime.drivers)\\") : S("$(runtime.system32)\\")) + lang + "\\",
-                     image),
+                     image, request->arch),
                  "localized message module differs from its registered manifest");
             check(image, number(sys.read(langs_key + "\\" + language, "LCID")));
         }

@@ -2441,13 +2441,35 @@ void ServicingDisk::put(const std::string &component, const std::string &member,
             return;
         std::vector<uint8_t> actual(65536);
         int n = wt_file_descriptor(a.c_str(), actual.data(), actual.size());
-        if (n < 0 || !same_file_security(std::span(actual).first(n), security))
-            throw std::runtime_error("component file security readback mismatch: " + a);
+        if (n < 0 || !same_file_security(std::span(actual).first(n), security)) {
+            auto hex = [](std::span<const uint8_t> v) {
+                std::string s;
+                for (auto c : v.first(std::min<size_t>(v.size(), 160))) {
+                    s += "0123456789abcdef"[c >> 4];
+                    s += "0123456789abcdef"[c & 15];
+                }
+                return s;
+            };
+            throw std::runtime_error("component file security readback mismatch: " + a + " -> " + b + " (has " +
+                                     hex(std::span(actual).first(std::max(n, 0))) + ", wants " + hex(security) + ")");
+        }
     };
     if (!wt_same_ntfs_inode(a.c_str(), b.c_str())) {
         if (!std::ranges::equal(file_from_windows(a.c_str(), psfx::max_file), data))
             throw std::runtime_error("conflicting file in existing component: " + a);
-        verify_security();
+        // An installed driver's files carry the descriptor its installation
+        // gave them (x64 8037 volume.sys 5074, linked from WinSxS into the
+        // DriverStore repository and System32\drivers: owner TrustedInstaller,
+        // control 0x9014 with SE_SACL_PRESENT and a null SACL, its own ACEs),
+        // not the manifest's (0x9004); a package that names the component
+        // again (bootablesku-drivers-merged 10248) leaves them so.
+        std::vector<uint8_t> actual(65536);
+        int got = security.empty() ? -1 : wt_file_descriptor(a.c_str(), actual.data(), actual.size());
+        auto sacl_offset = [](const uint8_t *p) { return p[12] | p[13] << 8 | p[14] << 16 | (uint32_t)p[15] << 24; };
+        const bool driver_installed = got >= 20 && security.size() >= 20 && (actual[2] & 0x10) &&
+                                      !sacl_offset(actual.data()) && !(security[2] & 0x10);
+        if (!driver_installed)
+            verify_security();
         impl->staged.try_emplace(digest, a);
         return;
     }
@@ -2468,8 +2490,25 @@ void ServicingDisk::put(const std::string &component, const std::string &member,
             readonly = true;
         }
     }
-    if (!security.empty() && !wt_same_ntfs_inode(a.c_str(), a.c_str()))
-        verify_security();
+    if (!wt_same_ntfs_inode(a.c_str(), a.c_str())) {
+        // An installed driver's store file linked into its DriverStore
+        // repository, with a plain copy where the manifest projects it (x64
+        // 8037 HalExtIntcLpioDMA.dll 4202: System32 holds a single-link copy,
+        // the store file the repository's descriptor). A package naming the
+        // component again (bootablesku-drivers-merged 10248) leaves both.
+        Bytes live;
+        try {
+            live = file_from_windows(b.c_str(), psfx::max_file);
+        } catch (const std::exception &) {
+            live.clear();
+        }
+        if (!live.empty() && std::ranges::equal(live, data)) {
+            impl->staged.try_emplace(digest, a);
+            return;
+        }
+        if (!security.empty())
+            verify_security();
+    }
     readonly = false;
     const char *step = nullptr;
     if (wt_project_file(store.c_str(), file.c_str(), dir.c_str(), alias.c_str(), data.data(),

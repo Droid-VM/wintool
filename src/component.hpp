@@ -262,7 +262,7 @@ bool same_active_time_zone(std::span<const uint8_t> previous, std::span<const ui
 bool manifest_owns_file(std::span<const uint8_t> manifest, const std::string &leaf);
 bool manifest_projects_file(std::span<const uint8_t> manifest, const std::string &store,
                             const std::string &file, const std::string &destination,
-                            std::span<const uint8_t> image,const std::string &arch="arm64");
+                            std::span<const uint8_t> image,const std::string &arch="");
 // The signed SHA-256 (base64) of the single <file> named `file` that the
 // manifest projects to `destination` (both lowercase, WBEM macros normalized).
 std::optional<std::string> manifest_wbem_digest(std::span<const uint8_t> manifest,

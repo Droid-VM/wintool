@@ -1893,7 +1893,8 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                 // The x86 INF stays in its repository: /Windows/INF holds the native one.
                 auto alias = file.inf_file && c.assembly.arch != "x86" ? S("/Windows/INF") : repository;
                 if (nested)
-                    alias += c.assembly.arch == "x86" ? "/I386" : "/arm64";
+                    // x64 8037's repositories nest Amd64 (11 of 12; one amd64).
+                    alias += c.assembly.arch == "x86" ? "/I386" : c.assembly.arch == "amd64" ? "/Amd64" : "/arm64";
                 if (lowercase(alias) != lowercase(dest)) {
                     require(projected.insert(lowercase(alias + "/" + leaf)).second,
                             "conflicting inbox driver projection");

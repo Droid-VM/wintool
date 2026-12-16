@@ -2739,7 +2739,8 @@ RegistryDeclarationUpdate registry_declaration_update(std::span<const uint8_t> p
     auto prior = xmlDocGetRootElement(a.get()), next = xmlDocGetRootElement(b.get());
     need(reference_identity(unique(prior, asm3, "assemblyIdentity")).store_name() == old.store_name() &&
              reference_identity(unique(next, asm3, "assemblyIdentity")).store_name() == updated.identity &&
-             old.family_name() == updated.assembly.family_name() && updated.assembly.arch == "arm64" &&
+             old.family_name() == updated.assembly.family_name() &&
+             (updated.assembly.arch == "arm64" || updated.assembly.arch == "amd64") &&
              updated.inherited_xml.contains("registryKeys") && new_defaults,
          "wrong registry declaration family");
     auto machine = [](const S &key) {
@@ -4406,7 +4407,11 @@ bool manifest_projects_file(std::span<const uint8_t> raw, const S &store, const 
     auto doc = document(raw, true);
     auto root = xmlDocGetRootElement(doc.get());
     auto id = reference_identity(unique(root, asm3, "assemblyIdentity"));
-    if ((arch!="arm64" && arch!="arm64.x86" && arch!="x86" && arch!="msil" && arch!="amd64" && arch!="wow64") || id.arch!=arch || id.token != "31bf3856ad364e35" || id.store_name() != store)
+    // No architecture given: the image's native one (arm64, or amd64 on x64).
+    const bool native = arch.empty() && (id.arch == "arm64" || id.arch == "amd64");
+    if (!native && ((arch!="arm64" && arch!="arm64.x86" && arch!="x86" && arch!="msil" && arch!="amd64" && arch!="wow64") || id.arch!=arch))
+        return false;
+    if (id.token != "31bf3856ad364e35" || id.store_name() != store)
         return false;
     xmlNode *member = nullptr;
     for (auto n = xmlFirstElementChild(root); n; n = xmlNextElementSibling(n))
