@@ -1924,13 +1924,36 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             }
         }
         if (!c.profile_actions.empty()) {
-            need(same_profile_declarations(xml, old, c),
-                 "user or logon template declaration changed from predecessor");
+            // A plain per-user value whose data changes with each build (UEVAgent's
+            // HKCU\Software\Microsoft\UEV\Agent UserConsoleVersion, 7920 -> 10248 in
+            // KB5143899) is rewritten in the default user template: offline DISM
+            // changes exactly that value of Users\Default\NTUSER.DAT.
+            std::vector<std::vector<RegistryEntry>> prior(c.profile_actions.size());
+            if (!same_profile_declarations(xml, old, c)) {
+                auto changed = changed_profile_values(xml, old, c);
+                need(changed.has_value(), "user or logon template declaration changed from predecessor");
+                prior = std::move(*changed);
+            }
             if (install) {
                 std::map<S, std::unique_ptr<HiveEdit>> profiles;
-                for (const auto &a : c.profile_actions) {
+                for (size_t index = 0; index < c.profile_actions.size(); ++index) {
+                    const auto &a = c.profile_actions[index];
                     auto t = user_template_key(a.name);
                     need(t.has_value(), "unrecognized registry profile");
+                    if (!prior[index].empty()) {
+                        // The template must still hold the predecessor's values.
+                        need(t->hive == "USER_TEMPLATE", "changed HKU\\.DEFAULT declaration from predecessor");
+                        auto &edit = impl->state("NTUSER").edit;
+                        if (!edit.has_key(t->key))
+                            throw std::runtime_error("missing existing profile template binding: " + a.name);
+                        for (size_t i = 0; i < a.entries.size(); ++i) {
+                            if (edit.read(t->key, prior[index][i].name) != registry_data(prior[index][i], impl->runtime))
+                                throw std::runtime_error("profile template value differs from its predecessor: " +
+                                                         a.name + "/" + a.entries[i].name);
+                            edit.set(t->key, a.entries[i].name, registry_data(a.entries[i], impl->runtime));
+                        }
+                        continue;
+                    }
                     auto &p = profiles[t->hive];
                     if (!p) {
                         auto raw = t->hive == "DEFAULT"

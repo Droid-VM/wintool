@@ -287,6 +287,11 @@ bool same_profile_keys(std::span<const uint8_t> manifest, const CsiIdentity &own
                        const std::set<std::string> &keys);
 bool same_profile_declarations(std::span<const uint8_t> manifest,const CsiIdentity &owner,
                                const CbsComponent &updated);
+// The predecessor's values of each profile key (in profile_actions order) whose
+// declaration changed only in the data of its plain values; empty for an
+// unchanged key. Nothing when anything else changed or nothing changed.
+std::optional<std::vector<std::vector<RegistryEntry>>>
+changed_profile_values(std::span<const uint8_t> manifest, const CsiIdentity &owner, const CbsComponent &updated);
 // A changed machine registry declaration of an updated component: keys added
 // under HKLM\SOFTWARE or HKLM\SYSTEM, and values added, changed or dropped in
 // kept keys, whose security may change. The registry projection writes the new

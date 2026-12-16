@@ -4352,6 +4352,53 @@ bool same_profile_declarations(std::span<const uint8_t> raw, const CsiIdentity &
     }
     return found.size() == updated.profile_declarations.size();
 }
+std::optional<std::vector<std::vector<RegistryEntry>>>
+changed_profile_values(std::span<const uint8_t> raw, const CsiIdentity &expected, const CbsComponent &updated) {
+    auto doc = document(raw, true);
+    auto root = xmlDocGetRootElement(doc.get());
+    if (reference_identity(unique(root, asm3, "assemblyIdentity")).store_name() != expected.store_name())
+        return {};
+    auto group = unique(root, asm3, "registryKeys", false);
+    std::map<S, xmlNode *> prior;
+    for (auto n = xmlFirstElementChild(group); n; n = xmlNextElementSibling(n)) {
+        auto key = lower(attr(n, "keyName"));
+        if (updated.profile_declarations.contains(key) && !prior.emplace(key, n).second)
+            return {};
+    }
+    if (prior.size() != updated.profile_declarations.size())
+        return {};
+    std::vector<std::vector<RegistryEntry>> out(updated.profile_actions.size());
+    bool changed = false;
+    for (size_t i = 0; i < updated.profile_actions.size(); ++i) {
+        const auto &a = updated.profile_actions[i];
+        const auto key = lower(a.name);
+        auto n = prior.at(key);
+        if (alias_hash(n, expected) == updated.profile_declarations.at(key))
+            continue;
+        // Only the data of plain values may differ: the same values with the
+        // same types in the same order, no security, no runtime paths.
+        if (!a.security.empty() || a.entries.empty() || !only_attrs(n, {"keyName"}))
+            return {};
+        size_t index = 0;
+        for (auto v = xmlFirstElementChild(n); v; v = xmlNextElementSibling(v), ++index) {
+            if (index >= a.entries.size() || !is(v, asm3, "registryValue") || xmlFirstElementChild(v) ||
+                !only_attrs(v, {"name", "value", "valueType"}) || !xmlHasProp(v, BAD_CAST "value"))
+                return {};
+            const auto &e = a.entries[index];
+            RegistryEntry was{attr(v, "name"), attr(v, "valueType"), attr(v, "value"), {}, false};
+            if (e.mutable_default || !e.hint.empty() || was.name != e.name || was.type != e.type ||
+                was.value.find("$(") != S::npos || e.value.find("$(") != S::npos)
+                return {};
+            out[i].push_back(std::move(was));
+        }
+        if (index != a.entries.size())
+            return {};
+        changed = true;
+    }
+    if (!changed)
+        return {};
+    return out;
+}
 bool same_profile_keys(std::span<const uint8_t> raw, const CsiIdentity &expected,
                        const std::set<S> &keys) {
     auto doc = document(raw, true);
