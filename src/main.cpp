@@ -1932,7 +1932,7 @@ void ServicingDisk::store_file(const std::string &dir, const std::string &file, 
     if (!template_leaf(file) || security.empty() || data.size() > (1ULL << 30) || !dir.starts_with("/") ||
         dir.find_first_of(":\\") != dir.npos)
         throw std::runtime_error("invalid stored file: " + dir + "/" + file);
-    for (auto &p : fs::path(dir))
+    for (const auto &p : fs::path(dir))
         if (p == "." || p == "..")
             throw std::runtime_error("invalid stored file directory: " + dir);
     TargetScope scope(impl->layout, false);
@@ -1947,7 +1947,7 @@ void ServicingDisk::working_copy(const std::string &dir, const std::string &file
     if (!template_leaf(file) || data.empty() || security.empty() || !dir.starts_with("/") ||
         dir.find_first_of(":\\") != dir.npos || (impl->paths && !impl->paths->permits(dir)))
         throw std::runtime_error("invalid mutable template working copy");
-    for (auto &p : fs::path(dir))
+    for (const auto &p : fs::path(dir))
         if (p == "." || p == "..")
             throw std::runtime_error("invalid mutable template working copy");
     TargetScope scope(impl->layout, false);
@@ -1968,7 +1968,7 @@ void ServicingDisk::check_mutable_template(const std::string &component, const s
         !template_leaf(file) || (!working_name.empty() && !template_leaf(working_name)) ||
         sd.empty() || !working_dir.starts_with("/") || working_dir.find_first_of(":\\") != working_dir.npos)
         throw std::runtime_error("invalid writable system template");
-    for (auto &p : fs::path(working_dir))
+    for (const auto &p : fs::path(working_dir))
         if (p == "." || p == "..")
             throw std::runtime_error("invalid writable system template destination");
     const auto store = "/Windows/WinSxS/" + component + "/" + file;
@@ -2188,7 +2188,7 @@ std::vector<uint8_t> ServicingDisk::read(const std::string &path, size_t limit) 
     if ((!path.starts_with("/Windows/") && (!impl->paths || !impl->paths->permits(path))) ||
         path.find_first_of(":\\") != path.npos || limit > (256U << 20))
         throw std::runtime_error("invalid offline Windows read: " + path);
-    for (auto &p : fs::path(path))
+    for (const auto &p : fs::path(path))
         if (p == "." || p == "..")
             throw std::runtime_error("invalid offline Windows path");
     // A hive changed in the cache is not on NTFS until flush_hives().
