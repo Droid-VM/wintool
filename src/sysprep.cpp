@@ -10,6 +10,13 @@ void need(bool ok) {
     if (!ok)
         throw std::runtime_error("unrecognized offline Sysprep provider registration");
 }
+// Native and guest architectures whose providers sit in the action files: ARM64
+// images (arm64, arm64.x86, x86) and x64 images (amd64, wow64; CommonLog
+// 26100.10248 in KB5143899 rebinds its amd64 Generalize entry, checked against
+// DISM on Windows).
+bool known_arch(const S &arch) {
+    return arch == "arm64" || arch == "arm64.x86" || arch == "x86" || arch == "amd64" || arch == "wow64";
+}
 bool is(xmlNode *n, const char *key) {
     return n && !n->ns && xmlStrEqual(n->name, BAD_CAST key);
 }
@@ -51,7 +58,7 @@ std::vector<uint8_t> rebind_sysprep_registry(std::span<const uint8_t> before, co
         // A provider with several action groups: the action file holds the
         // order and every group verbatim, in manifest order.
         need(old.name == updated.name && old.arch == updated.arch && old.token == updated.token &&
-             (old.arch == "arm64" || old.arch == "arm64.x86" || old.arch == "x86") && declaration.groups.size() <= 8 &&
+             known_arch(old.arch) && declaration.groups.size() <= 8 &&
              (declaration.stage == "Generalize" || declaration.stage == "Specialize" ||
               declaration.stage == "Cleanup"));
         auto doc = action_document(before);
@@ -117,13 +124,13 @@ std::vector<uint8_t> rebind_sysprep_registry(std::span<const uint8_t> before, co
     need(old.name == updated.name && old.arch == updated.arch && old.token == updated.token &&
          !declaration.entries.empty() &&
          declaration.entries.size() <= 128 &&
-         (((declaration.files || !declaration.rows.empty()) && (old.arch == "arm64" || old.arch == "arm64.x86" || old.arch == "x86") &&
+         (((declaration.files || !declaration.rows.empty()) && known_arch(old.arch) &&
            (declaration.stage == "Generalize" || declaration.stage == "Specialize" ||
             declaration.stage == "Cleanup")) ||
-          (old.name == "Microsoft-Windows-WofUtil" && (old.arch == "arm64" || old.arch == "arm64.x86" || old.arch == "x86") &&
+          (old.name == "Microsoft-Windows-WofUtil" && known_arch(old.arch) &&
            declaration.stage == "Specialize" && declaration.entries.size() == 2) ||
-          (old.name == "Microsoft-Windows-TPM-Driver-WMI" &&
-           (old.arch == "arm64" || old.arch == "arm64.x86" || old.arch == "x86") && declaration.stage == "Generalize")));
+          (old.name == "Microsoft-Windows-TPM-Driver-WMI" && known_arch(old.arch) &&
+           declaration.stage == "Generalize")));
     auto doc = action_document(before);
     bool found = false;
     auto fields = [](xmlNode *n, std::initializer_list<std::string_view> allowed) {
@@ -337,7 +344,7 @@ std::vector<uint8_t> add_sysprep_registry(std::span<const uint8_t> before, const
     // A provider the predecessor did not declare (CMISetup 9278, Setup-Component
     // 9444): Sysprep finds it as one more imaging entry, appended after the
     // existing ones, holding the manifest's rows verbatim.
-    need((id.arch == "arm64" || id.arch == "arm64.x86" || id.arch == "x86") && declaration.groups.empty() &&
+    need(known_arch(id.arch) && declaration.groups.empty() &&
          !declaration.files && !declaration.rows.empty() && declaration.rows.size() <= 128 &&
          (declaration.stage == "Generalize" || declaration.stage == "Specialize" ||
           declaration.stage == "Cleanup") &&
@@ -387,7 +394,7 @@ std::vector<uint8_t> add_sysprep_registry(std::span<const uint8_t> before, const
 void add_sysprep_hooks(ServicingDisk &disk, const CsiIdentity &id, const std::map<S, SysprepHook> &hooks) {
     // Module providers the predecessor did not declare (UpdateOrchestratorCore
     // 9278: usosvc.dll GeneralizeForImaging): one imaging entry appended per stage.
-    need(id.arch == "arm64" || id.arch == "arm64.x86");
+    need(id.arch == "arm64" || id.arch == "arm64.x86" || id.arch == "amd64" || id.arch == "wow64");
     for (const auto &[stage, expected] : hooks) {
         need((stage == "generalize" || stage == "cleanup" || stage == "specialize" || stage == "respecialize") &&
              !expected.modules.empty() && expected.modules.size() <= 3 && !expected.order.empty());
