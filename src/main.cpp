@@ -2248,8 +2248,9 @@ static bool user_hive(const std::string &name) {
 }
 std::vector<uint8_t> ServicingDisk::hive(const std::string &name) const {
     if(name=="SCHEMA")return read("/Windows/System32/SMI/Store/Machine/SCHEMA.DAT",256U<<20);
-    if (name != "COMPONENTS" && name != "SOFTWARE" && name != "SYSTEM" && name != "DRIVERS" &&
-        !user_hive(name))
+    // SAM and SECURITY only for the registry editor commands (image reg-*).
+    if (name != "COMPONENTS" && name != "SOFTWARE" && name != "SYSTEM" && name != "DRIVERS" && name != "SAM" &&
+        name != "SECURITY" && !user_hive(name))
         throw std::runtime_error("unsupported offline machine hive");
     if (impl->hives && !user_hive(name)) {
         materialize_live(*impl->hives, name);
@@ -3193,10 +3194,16 @@ static int usage(bool requested = false) {
            "  image disable-feature DISK FEATURE    /Disable-Feature of a feature whose content is\n"
            "                                        installed (TFTP, WorkFolders-Client)\n"
            "  image set-registry DISK KEY NAME TYPE DATA\n"
-           "                                        reg add KEY /v NAME /t TYPE /d DATA /f: KEY under\n"
-           "                                        HKLM\\SOFTWARE or HKLM\\SYSTEM (CurrentControlSet\n"
-           "                                        resolved); REG_SZ, REG_EXPAND_SZ, REG_DWORD, REG_QWORD,\n"
-           "                                        REG_MULTI_SZ (items split by \\0), REG_BINARY (hex)\n"
+           "                                        reg add KEY /v NAME /t TYPE /d DATA /f; REG_SZ,\n"
+           "                                        REG_EXPAND_SZ, REG_DWORD, REG_QWORD, REG_MULTI_SZ\n"
+           "                                        (items split by \\0), REG_BINARY (hex)\n"
+           "  image reg-list DISK KEY              reg query KEY: subkeys and values (JSON)\n"
+           "  image reg-create-key DISK KEY        reg add KEY /f\n"
+           "  image reg-delete-key DISK KEY        reg delete KEY /f (the whole tree)\n"
+           "  image reg-delete-value DISK KEY NAME reg delete KEY /v NAME /f (\"\" = default value)\n"
+           "                                        KEY: HKLM\\{SOFTWARE,SYSTEM,SAM,SECURITY,COMPONENTS,\n"
+           "                                        DRIVERS}, HKU\\.DEFAULT or HKU\\DefaultUser (the\n"
+           "                                        default profile); CurrentControlSet resolved\n"
            "  image add-certificate DISK CERT STORE [STORE ...]\n"
            "                                        certutil -addstore for LocalMachine ROOT, CA,\n"
            "                                        TrustedPublisher, TrustedPeople or Disallowed (DER or PEM)\n"

@@ -81,6 +81,8 @@ class HiveEdit {
     bool retire_value(const std::string &path, const std::string &name, bool keep_empty_key = false);
     // Delete a key and everything under it (image remove-driver).
     void delete_tree(const std::string &path);
+    // The same for any key but the root, a top-level one too (image reg-delete-key).
+    void delete_key_tree(const std::string &path);
     // Delete a key that has neither values nor subkeys; returns whether it did.
     bool delete_empty_key(const std::string &path);
     size_t changed() const;

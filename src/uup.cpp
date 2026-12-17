@@ -8558,24 +8558,233 @@ J image_add_capability(const std::vector<S> &a) {
     }
     return out;
 }
-// `reg add KEY /v NAME /t TYPE /d DATA /f` on an offline image: HKLM\SOFTWARE or
-// HKLM\SYSTEM (CurrentControlSet is Select\Current's control set). A missing
+// An offline registry key as reg.exe names it: the hive and the path inside it
+// (empty for the hive's root). HKLM\SOFTWARE, SYSTEM, SAM, SECURITY, COMPONENTS
+// and DRIVERS are the files in System32\config; HKU\.DEFAULT is config\DEFAULT,
+// HKU\DefaultUser the default profile's Users\Default\NTUSER.DAT.
+struct OfflineKey {
+    S hive, root, path;
+};
+OfflineKey offline_key(const S &key) {
+    S k = key;
+    if (lowercase(k).starts_with("hkey_local_machine\\"))
+        k = "HKLM" + k.substr(18);
+    else if (lowercase(k).starts_with("hkey_users\\"))
+        k = "HKU" + k.substr(10);
+    while (k.size() > 1 && k.back() == '\\')
+        k.pop_back();
+    const auto lower = lowercase(k);
+    static const std::vector<std::pair<S, S>> roots{
+        {"HKLM\\SOFTWARE", "SOFTWARE"}, {"HKLM\\SYSTEM", "SYSTEM"},         {"HKLM\\SAM", "SAM"},
+        {"HKLM\\SECURITY", "SECURITY"}, {"HKLM\\COMPONENTS", "COMPONENTS"}, {"HKLM\\DRIVERS", "DRIVERS"},
+        {"HKU\\.DEFAULT", "DEFAULT"},   {"HKU\\DefaultUser", "NTUSER"}};
+    for (const auto &[root, hive] : roots) {
+        const auto prefix = lowercase(root);
+        if (lower == prefix || lower.starts_with(prefix + "\\")) {
+            OfflineKey out{hive, root, lower == prefix ? S{} : k.substr(prefix.size() + 1)};
+            require(out.path.size() <= 8192 && out.path.find("\\\\") == S::npos && !out.path.starts_with('\\') &&
+                        out.path.find('\0') == S::npos,
+                    "invalid registry key: " + key);
+            return out;
+        }
+    }
+    throw std::runtime_error("KEY must be under HKLM\\SOFTWARE, HKLM\\SYSTEM, HKLM\\SAM, HKLM\\SECURITY, "
+                             "HKLM\\COMPONENTS, HKLM\\DRIVERS, HKU\\.DEFAULT or HKU\\DefaultUser: " +
+                             key);
+}
+// SYSTEM's CurrentControlSet is the control set Select\Current names.
+S resolve_control_set(const HiveEdit &h, const OfflineKey &key) {
+    const auto first = key.path.substr(0, key.path.find('\\'));
+    if (key.hive != "SYSTEM" || lowercase(first) != "currentcontrolset")
+        return key.path;
+    auto current = h.read("Select", "Current");
+    require(current && current->type == 4 && current->bytes.size() == 4, "image has no current control set");
+    const unsigned n = current->bytes[0] | current->bytes[1] << 8;
+    require(n >= 1 && n <= 999, "invalid current control set");
+    char cs[24];
+    std::snprintf(cs, sizeof cs, "ControlSet%03u", n);
+    return S(cs) + key.path.substr(first.size());
+}
+// UTF-16LE registry text up to its first NUL; unpaired surrogates become U+FFFD.
+S registry_utf8(const uint8_t *p, size_t n) {
+    S out;
+    auto put = [&](uint32_t c) {
+        if (c < 0x80)
+            out += char(c);
+        else if (c < 0x800) {
+            out += char(0xc0 | c >> 6);
+            out += char(0x80 | (c & 0x3f));
+        } else if (c < 0x10000) {
+            out += char(0xe0 | c >> 12);
+            out += char(0x80 | ((c >> 6) & 0x3f));
+            out += char(0x80 | (c & 0x3f));
+        } else {
+            out += char(0xf0 | c >> 18);
+            out += char(0x80 | ((c >> 12) & 0x3f));
+            out += char(0x80 | ((c >> 6) & 0x3f));
+            out += char(0x80 | (c & 0x3f));
+        }
+    };
+    for (size_t i = 0; i + 1 < n; i += 2) {
+        uint32_t c = p[i] | p[i + 1] << 8;
+        if (!c)
+            break;
+        if (c >= 0xd800 && c < 0xdc00 && i + 3 < n) {
+            uint32_t d = p[i + 2] | p[i + 3] << 8;
+            if (d >= 0xdc00 && d < 0xe000) {
+                put(0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00));
+                i += 2;
+                continue;
+            }
+        }
+        put(c >= 0xd800 && c < 0xe000 ? 0xfffd : c);
+    }
+    return out;
+}
+J registry_value_json(const S &name, const HiveValue &v) {
+    static const char *const names[] = {"REG_NONE",
+                                        "REG_SZ",
+                                        "REG_EXPAND_SZ",
+                                        "REG_BINARY",
+                                        "REG_DWORD",
+                                        "REG_DWORD_BIG_ENDIAN",
+                                        "REG_LINK",
+                                        "REG_MULTI_SZ",
+                                        "REG_RESOURCE_LIST",
+                                        "REG_FULL_RESOURCE_DESCRIPTOR",
+                                        "REG_RESOURCE_REQUIREMENTS_LIST",
+                                        "REG_QWORD"};
+    J o;
+    o["name"] = name;
+    o["type_id"] = Json::UInt(v.type);
+    o["type"] = v.type < 12 ? S(names[v.type]) : "0x" + [&] {
+        char t[16];
+        std::snprintf(t, sizeof t, "%x", v.type);
+        return S(t);
+    }();
+    S hex;
+    for (auto c : v.bytes) {
+        hex += "0123456789abcdef"[c >> 4];
+        hex += "0123456789abcdef"[c & 15];
+    }
+    o["hex"] = hex;
+    const auto &b = v.bytes;
+    if (v.type == 1 || v.type == 2 || v.type == 6)
+        o["data"] = registry_utf8(b.data(), b.size());
+    else if (v.type == 7) {
+        o["data"] = J(Json::arrayValue);
+        for (size_t i = 0; i + 1 < b.size();) {
+            size_t end = i;
+            while (end + 1 < b.size() && (b[end] || b[end + 1]))
+                end += 2;
+            if (end == i)
+                break; // the terminating empty string
+            o["data"].append(registry_utf8(b.data() + i, end - i));
+            i = end + 2;
+        }
+    } else if (v.type == 4 && b.size() == 4)
+        o["data"] = Json::UInt(b[0] | b[1] << 8 | b[2] << 16 | uint32_t(b[3]) << 24);
+    else if (v.type == 5 && b.size() == 4)
+        o["data"] = Json::UInt(b[3] | b[2] << 8 | b[1] << 16 | uint32_t(b[0]) << 24);
+    else if (v.type == 11 && b.size() == 8) {
+        uint64_t n = 0;
+        for (int i = 7; i >= 0; --i)
+            n = n << 8 | b[i];
+        o["data"] = Json::UInt64(n);
+    } else
+        o["data"] = J(Json::nullValue);
+    return o;
+}
+// `reg query KEY` on an offline image: the key's subkey names and its values
+// (type, decoded data where the type has a text or number form, raw hex).
+J image_reg_list(const std::vector<S> &a) {
+    require(a.size() == 3, "usage: wintool image reg-list DISK KEY");
+    const auto key = offline_key(a[2]);
+    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + a[1]);
+    ServicingDisk image(disk.n);
+    HiveEdit h(image.hive(key.hive));
+    const auto path = resolve_control_set(h, key);
+    require(path.empty() || h.has_key(path), "registry key not found: " + a[2]);
+    J out;
+    out["hive"] = key.hive;
+    out["key"] = key.root + (path.empty() ? S{} : "\\" + path);
+    out["subkeys"] = J(Json::arrayValue);
+    auto subkeys = h.children(path);
+    std::sort(subkeys.begin(), subkeys.end(), [](const S &x, const S &y) { return lowercase(x) < lowercase(y); });
+    for (const auto &s : subkeys)
+        out["subkeys"].append(s);
+    out["values"] = J(Json::arrayValue);
+    if (!path.empty()) // a hive root holds no values
+        for (const auto &name : h.values(path))
+            if (auto v = h.read(path, name))
+                out["values"].append(registry_value_json(name, *v));
+    return out;
+}
+// `reg add KEY /f` without a value: create the key (and missing parents).
+J image_reg_create_key(const std::vector<S> &a) {
+    require(a.size() == 3, "usage: wintool image reg-create-key DISK KEY");
+    const auto key = offline_key(a[2]);
+    require(!key.path.empty(), "cannot create a hive root: " + a[2]);
+    J out;
+    out["hive"] = key.hive;
+    out["changed"] = edit_offline_hive(a[1], key.hive, [&](HiveEdit &h) {
+        const auto path = resolve_control_set(h, key);
+        out["key"] = key.root + "\\" + path;
+        const bool existed = h.has_key(path);
+        out["action"] = existed ? "unchanged" : "created_key";
+        if (existed)
+            return false;
+        h.ensure(path);
+        return true;
+    });
+    return out;
+}
+// `reg delete KEY /f`: the key and everything under it; never a hive root.
+J image_reg_delete_key(const std::vector<S> &a) {
+    require(a.size() == 3, "usage: wintool image reg-delete-key DISK KEY");
+    const auto key = offline_key(a[2]);
+    require(!key.path.empty(), "cannot delete a hive root: " + a[2]);
+    J out;
+    out["hive"] = key.hive;
+    out["changed"] = edit_offline_hive(a[1], key.hive, [&](HiveEdit &h) {
+        const auto path = resolve_control_set(h, key);
+        out["key"] = key.root + "\\" + path;
+        require(h.has_key(path), "registry key not found: " + a[2]);
+        h.delete_key_tree(path);
+        out["action"] = "deleted_key";
+        return true;
+    });
+    return out;
+}
+// `reg delete KEY /v NAME /f` (an empty NAME is the default value, /ve).
+// The key stays even when it loses its last value.
+J image_reg_delete_value(const std::vector<S> &a) {
+    require(a.size() == 4, "usage: wintool image reg-delete-value DISK KEY NAME");
+    const auto key = offline_key(a[2]);
+    require(!key.path.empty(), "a hive root holds no values: " + a[2]);
+    J out;
+    out["hive"] = key.hive;
+    out["name"] = a[3];
+    out["changed"] = edit_offline_hive(a[1], key.hive, [&](HiveEdit &h) {
+        const auto path = resolve_control_set(h, key);
+        out["key"] = key.root + "\\" + path;
+        require(h.has_key(path), "registry key not found: " + a[2]);
+        require(h.retire_value(path, a[3], true), "registry value not found: " + a[3]);
+        out["action"] = "deleted_value";
+        return true;
+    });
+    return out;
+}
+// `reg add KEY /v NAME /t TYPE /d DATA /f` on an offline image, KEY as for
+// reg-list (CurrentControlSet is Select\Current's control set). A missing
 // key is created with its parent's security. REG_MULTI_SZ items are separated
 // by a literal \0, REG_BINARY is hex, REG_DWORD and REG_QWORD decimal or 0x hex.
 J image_set_registry(const std::vector<S> &a) {
     require(a.size() == 6, "usage: wintool image set-registry DISK KEY NAME TYPE DATA");
-    S hive, path;
-    const auto key = lowercase(a[2]);
-    for (const auto &[prefix, name] : std::vector<std::pair<S, S>>{{"hklm\\software", "SOFTWARE"},
-                                                                    {"hkey_local_machine\\software", "SOFTWARE"},
-                                                                    {"hklm\\system", "SYSTEM"},
-                                                                    {"hkey_local_machine\\system", "SYSTEM"}})
-        if (key.starts_with(prefix + "\\") && key.size() > prefix.size() + 1) {
-            hive = name;
-            path = a[2].substr(prefix.size() + 1);
-        }
-    require(!hive.empty() && path.find("\\\\") == S::npos && path.back() != '\\',
-            "KEY must be under HKLM\\SOFTWARE or HKLM\\SYSTEM: " + a[2]);
+    const auto offline = offline_key(a[2]);
+    require(!offline.path.empty(), "a hive root holds no values: " + a[2]);
+    const auto &hive = offline.hive;
     const auto &name = a[3], &data = a[5];
     auto type_name = a[4];
     for (auto &c : type_name)
@@ -8624,17 +8833,8 @@ J image_set_registry(const std::vector<S> &a) {
     out["name"] = name;
     out["type"] = type_name;
     out["changed"] = edit_offline_hive(a[1], hive, [&](HiveEdit &h) {
-        if (hive == "SYSTEM" && lowercase(path.substr(0, path.find('\\'))) == "currentcontrolset") {
-            auto current = h.read("Select", "Current");
-            require(current && current->type == 4 && current->bytes.size() == 4, "image has no current control set");
-            const unsigned n = current->bytes[0] | current->bytes[1] << 8;
-            require(n >= 1 && n <= 999, "invalid current control set");
-            char cs[24];
-            std::snprintf(cs, sizeof cs, "ControlSet%03u", n);
-            auto rest = path.find('\\');
-            path = S(cs) + (rest == S::npos ? S{} : path.substr(rest));
-        }
-        out["key"] = "HKLM\\" + hive + "\\" + path;
+        const auto path = resolve_control_set(h, offline);
+        out["key"] = offline.root + "\\" + path;
         const bool existed = h.has_key(path);
         const auto before = existed ? h.read(path, name) : std::nullopt;
         out["action"] = !existed ? "created_key" : !before ? "created" : *before == value ? "unchanged" : "replaced";
@@ -9932,6 +10132,10 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"enable-feature", image_enable_feature},
         {"disable-feature", image_disable_feature},
         {"set-registry", image_set_registry},
+        {"reg-list", image_reg_list},
+        {"reg-create-key", image_reg_create_key},
+        {"reg-delete-key", image_reg_delete_key},
+        {"reg-delete-value", image_reg_delete_value},
         {"add-certificate", image_add_certificate},
         {"stage-driver", image_stage_driver}};
     auto it = actions.find(args[0]);

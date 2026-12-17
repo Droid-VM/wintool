@@ -575,6 +575,14 @@ void HiveEdit::delete_tree(const std::string &path) {
     impl->removed.insert(path);
     ++impl->changes;
 }
+void HiveEdit::delete_key_tree(const std::string &path) {
+    auto h = impl->h.get();
+    auto k = find(h, path); // never the root: the path is not empty
+    need(k != 0 && k != hivex_root(h), "cannot delete registry key");
+    delete_key(h, k, "delete registry key");
+    impl->removed.insert(path);
+    ++impl->changes;
+}
 bool HiveEdit::delete_empty_key(const std::string &path) {
     auto h = impl->h.get();
     auto k = find(h, path);
