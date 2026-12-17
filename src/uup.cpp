@@ -1531,7 +1531,12 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
         auto winning = requested && registry.select_winner(c.assembly, native);
         if (winning)
             active.insert(c.identity);
-        else if (requested && source.superseded_components)
+        // A NonSxS component of an older version branch than its family's
+        // active one is installed without winning: KB5143899's Package0012
+        // 10253 installs product-d..coreuap-versioninfo 10.0.26100.10253
+        // beside 10.26200.26100.10253, and DISM 10.0.28000 adds it to the 10.0
+        // branch (default left at 10.0.26100.1) under the active 10.26200.
+        else if (requested && (source.superseded_components || registry.newer_branch_active(c.assembly)))
             superseded.insert(c.identity);
         if (winning)
             for (auto &[dir, descriptor] : c.directories) {

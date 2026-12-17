@@ -269,7 +269,9 @@ struct RegistryTransaction::Impl {
     std::map<S, SelectedDriverModel> selected_driver_models;
     unsigned control = 0;
     size_t entries = 0, keys = 0, assemblies = 0, file_refs = 0;
-    size_t winners = 0, newer_winners = 0;
+    // older_branches: those of newer_winners that lost to a NonSxS family's
+    // newer active version branch (installed all the same).
+    size_t winners = 0, newer_winners = 0, older_branches = 0;
     bool superseded_components = false;
     std::set<S> kept_files; // component/file a staging left as the store keeps it
     // Component records with a WinSxS\Backup file flag (0x40), by store name
@@ -6792,6 +6794,19 @@ bool RegistryTransaction::newer_winner_installed(const CsiIdentity &id, bool or_
     }
     return false;
 }
+bool RegistryTransaction::newer_branch_active(const CsiIdentity &id) {
+    S scope = id.scope;
+    for (auto &ch : scope)
+        if (ch >= 'A' && ch <= 'Z')
+            ch += 32;
+    auto current = impl->state("SOFTWARE").edit.read(
+        "Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners\\" + id.family_name(), "");
+    if (scope != "nonsxs" || !current)
+        return false;
+    auto wanted = parse_version(id.version, 4);
+    auto active = parse_version(ascii_sz(current), 2);
+    return active[0] > wanted[0] || (active[0] == wanted[0] && active[1] > wanted[1]);
+}
 void RegistryTransaction::keep_installed_actions(const S &identity) { impl->retained_actions.insert(identity); }
 void RegistryTransaction::defer_new_mofs(bool on) {
     if (on)
@@ -6828,6 +6843,7 @@ bool RegistryTransaction::select_winner(const CsiIdentity &id, const S &native_a
         auto active = parse_version(ascii_sz(current), 2);
         if (active[0] > wanted[0] || (active[0] == wanted[0] && active[1] > wanted[1])) {
             ++impl->newer_winners;
+            ++impl->older_branches;
             return false;
         }
     }
@@ -7788,9 +7804,9 @@ void RegistryTransaction::register_installed_leaf(const CbsPayload &payload) {
     need(!payload.deployment_roots.empty() && impl->installed_marks == size_t(expected) &&
              impl->source_marks == payload.deployment_roots.size() &&
              impl->assemblies == payload.components.size() &&
-             impl->winners + (impl->superseded_components ? impl->newer_winners : 0) ==
+             impl->winners + (impl->superseded_components ? impl->newer_winners : impl->older_branches) ==
                  payload.live_components.size() &&
-             (impl->superseded_components || !impl->newer_winners),
+             (impl->superseded_components || impl->newer_winners == impl->older_branches),
          "incomplete deployment ownership or component winner set");
     // Advanced installers run only for live components; a staged component
     // (an IIS feature's genericCommands) only enters the store.

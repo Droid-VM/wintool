@@ -130,6 +130,9 @@ class RegistryTransaction {
     // Whether a newer version of the component's family stays the winner
     // (`or_same`: or this very version is installed already).
     bool newer_winner_installed(const CsiIdentity &id, bool or_same = false);
+    // A NonSxS family whose active version branch is newer than the
+    // component's (the product versioninfo: 10.26200 over 10.0).
+    bool newer_branch_active(const CsiIdentity &id);
     // Its actions need not run: an equal or newer version stays installed.
     void keep_installed_actions(const std::string &identity);
     bool unchanged_declarations(const CbsComponent &, std::span<const uint8_t> dictionary, std::string *why = nullptr);
