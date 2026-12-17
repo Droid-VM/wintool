@@ -2,6 +2,8 @@
 #include <openssl/pkcs7.h>
 #include <openssl/objects.h>
 #include <openssl/evp.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
 #include <algorithm>
 #include <memory>
 #include <stdexcept>
@@ -237,4 +239,238 @@ size_t verify_pe_catalog_pages(View raw, View file, bool require_pages,
     // image only. A page table that exists must match (checked above).
     (void)require_pages;
     return records;
+}
+
+namespace {
+std::vector<uint8_t> md_digest(const EVP_MD *md, std::initializer_list<View> parts) {
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    need(ctx && EVP_DigestInit_ex(ctx.get(), md, nullptr));
+    for (auto p : parts)
+        if (!p.empty())
+            need(EVP_DigestUpdate(ctx.get(), p.data(), p.size()));
+    std::vector<uint8_t> h(EVP_MAX_MD_SIZE);
+    unsigned n = 0;
+    need(EVP_DigestFinal_ex(ctx.get(), h.data(), &n));
+    h.resize(n);
+    return h;
+}
+// UTF-16 code units (little or big endian) as UTF-8, up to a NUL.
+std::string utf16_text(View v, bool big_endian) {
+    std::string out;
+    for (size_t i = 0; i + 1 < v.size(); i += 2) {
+        unsigned c = big_endian ? (v[i] << 8 | v[i + 1]) : (v[i] | v[i + 1] << 8);
+        if (!c)
+            break;
+        if (c < 0x80)
+            out += char(c);
+        else if (c < 0x800) {
+            out += char(0xc0 | c >> 6);
+            out += char(0x80 | (c & 0x3f));
+        } else {
+            out += char(0xe0 | c >> 12);
+            out += char(0x80 | ((c >> 6) & 0x3f));
+            out += char(0x80 | (c & 0x3f));
+        }
+    }
+    return out;
+}
+std::string name_entry(const X509_NAME *name, int nid) {
+    int i = X509_NAME_get_index_by_NID(name, nid, -1);
+    if (i < 0)
+        return {};
+    unsigned char *utf8 = nullptr;
+    int n = ASN1_STRING_to_UTF8(&utf8, X509_NAME_ENTRY_get_data(X509_NAME_get_entry(name, i)));
+    if (n < 0)
+        return {};
+    std::string out(reinterpret_cast<char *>(utf8), size_t(n));
+    OPENSSL_free(utf8);
+    return out;
+}
+// The Authenticode digest of a PE image: everything but the checksum, the
+// certificate table entry and the certificate table. Empty when not a PE.
+std::vector<uint8_t> authenticode_digest(View file, const EVP_MD *md) {
+    auto le = [&](size_t p, unsigned n) -> std::optional<uint32_t> {
+        if (p > file.size() || n > file.size() - p)
+            return std::nullopt;
+        uint32_t v = 0;
+        for (unsigned i = 0; i < n; ++i)
+            v |= uint32_t(file[p + i]) << (8 * i);
+        return v;
+    };
+    auto mz = le(0, 2), lfanew = le(60, 4);
+    if (!mz || *mz != 0x5a4d || !lfanew)
+        return {};
+    size_t nt = *lfanew, opt = nt + 24;
+    auto sig = le(nt, 4), magic = le(opt, 2);
+    if (!sig || *sig != 0x4550 || !magic || (*magic != 0x10b && *magic != 0x20b))
+        return {};
+    const bool wide = *magic == 0x20b;
+    size_t directories = opt + (wide ? 112 : 96), checksum = opt + 64, security = directories + 4 * 8;
+    auto count = le(directories - 4, 4), hdr = le(opt + 60, 4), cert = le(security, 4), cert_size = le(security + 4, 4);
+    if (!count || *count < 5 || !hdr || !cert || !cert_size || *hdr < security + 8 || *hdr > file.size())
+        return {};
+    size_t start = *cert, size = *cert_size;
+    if (!size)
+        start = file.size();
+    if (start < *hdr || start > file.size() || size > file.size() - start)
+        return {};
+    return md_digest(md, {file.first(checksum), file.subspan(checksum + 4, security - checksum - 4),
+                          file.subspan(security + 8, *hdr - security - 8), file.subspan(*hdr, start - *hdr),
+                          file.subspan(start + size)});
+}
+} // namespace
+
+DriverCatalog read_driver_catalog(View raw, const std::vector<std::vector<uint8_t>> &roots) {
+    DriverCatalog out;
+    auto data = raw.data();
+    std::unique_ptr<PKCS7, decltype(&PKCS7_free)> p7(d2i_PKCS7(nullptr, &data, long(raw.size())), PKCS7_free);
+    need(p7 && data == raw.data() + raw.size() && PKCS7_type_is_signed(p7.get()) && p7->d.sign);
+    auto ctl = p7->d.sign->contents;
+    char oid[64]{};
+    need(ctl && OBJ_obj2txt(oid, sizeof oid, ctl->type, 1) > 0 &&
+         std::string_view(oid) == "1.3.6.1.4.1.311.10.1" && ctl->d.other &&
+         ASN1_TYPE_get(ctl->d.other) == V_ASN1_SEQUENCE);
+    auto seq = ctl->d.other->value.sequence;
+    need(ASN1_STRING_length(seq) > 0);
+    View v(ASN1_STRING_get0_data(seq), size_t(ASN1_STRING_length(seq)));
+    const View content = take(v, 0x30); // the signed content octets
+    need(v.empty());
+    // CertificateTrustList: [version] subjectUsage [listIdentifier]
+    // [sequenceNumber] thisUpdate [nextUpdate] subjectAlgorithm [subjects]
+    // [0] extensions.
+    View obj = content;
+    if (!obj.empty() && obj[0] == 0x02)
+        take(obj, 0x02);
+    take(obj, 0x30);
+    if (!obj.empty() && obj[0] == 0x04)
+        take(obj, 0x04);
+    if (!obj.empty() && obj[0] == 0x02)
+        take(obj, 0x02);
+    need(!obj.empty() && (obj[0] == 0x17 || obj[0] == 0x18));
+    take(obj, obj[0]);
+    if (!obj.empty() && (obj[0] == 0x17 || obj[0] == 0x18))
+        take(obj, obj[0]);
+    take(obj, 0x30);
+    if (!obj.empty() && obj[0] == 0x30) {
+        auto entries = take(obj, 0x30);
+        size_t count = 0;
+        while (!entries.empty()) {
+            need(++count <= 250000);
+            auto entry = take(entries, 0x30);
+            auto id = take(entry, 0x04);
+            out.members.emplace(id.begin(), id.end());
+        }
+    }
+    if (!obj.empty()) {
+        auto extensions = only(only(obj, 0xa0), 0x30);
+        while (!extensions.empty()) {
+            auto ext = take(extensions, 0x30);
+            auto ext_oid = take(ext, 0x06);
+            if (!ext.empty() && ext[0] == 0x01)
+                take(ext, 0x01);
+            auto value = only(ext, 0x04);
+            if (!equals(ext_oid, {0x2b, 6, 1, 4, 1, 0x82, 0x37, 12, 2, 1}))
+                continue; // CAT_NAMEVALUE only
+            auto nv = only(value, 0x30);
+            auto name = take(nv, 0x1e);
+            take(nv, 0x02);
+            auto text = only(nv, 0x04);
+            out.attributes.emplace_back(utf16_text(name, true), utf16_text(text, false));
+        }
+    }
+
+    // The signature: one signer, its messageDigest over the CTL content
+    // octets, its signature over the authenticated attributes, and a chain
+    // from the catalog's certificates to a trusted root.
+    STACK_OF(PKCS7_SIGNER_INFO) *infos = PKCS7_get_signer_info(p7.get());
+    if (!infos || sk_PKCS7_SIGNER_INFO_num(infos) != 1) {
+        out.failure = "not exactly one signer";
+        return out;
+    }
+    PKCS7_SIGNER_INFO *si = sk_PKCS7_SIGNER_INFO_value(infos, 0);
+    X509 *signer = X509_find_by_issuer_and_serial(p7->d.sign->cert, si->issuer_and_serial->issuer,
+                                                  si->issuer_and_serial->serial);
+    const EVP_MD *md = EVP_get_digestbyobj(si->digest_alg->algorithm);
+    if (!signer || !md) {
+        out.failure = "signer certificate or digest algorithm not found";
+        return out;
+    }
+    ASN1_OCTET_STRING *expected = PKCS7_digest_from_attributes(si->auth_attr);
+    ASN1_TYPE *content_type = PKCS7_get_signed_attribute(si, NID_pkcs9_contentType);
+    const auto actual = md_digest(md, {content});
+    if (!expected || size_t(ASN1_STRING_length(expected)) != actual.size() ||
+        !std::equal(actual.begin(), actual.end(), ASN1_STRING_get0_data(expected)) || !content_type ||
+        content_type->type != V_ASN1_OBJECT || OBJ_cmp(content_type->value.object, ctl->type)) {
+        out.failure = "catalog content does not match its signed digest";
+        return out;
+    }
+    unsigned char *attrs = nullptr;
+    int attrs_len = ASN1_item_i2d(reinterpret_cast<ASN1_VALUE *>(si->auth_attr), &attrs,
+                                  ASN1_ITEM_rptr(PKCS7_ATTR_VERIFY));
+    std::unique_ptr<unsigned char, void (*)(unsigned char *)> attrs_owner(
+        attrs, [](unsigned char *p) { OPENSSL_free(p); });
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> vctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    if (attrs_len <= 0 || !vctx ||
+        EVP_DigestVerifyInit(vctx.get(), nullptr, md, nullptr, X509_get0_pubkey(signer)) != 1 ||
+        EVP_DigestVerify(vctx.get(), si->enc_digest->data, size_t(si->enc_digest->length), attrs,
+                         size_t(attrs_len)) != 1) {
+        out.failure = "signature does not verify";
+        return out;
+    }
+    std::unique_ptr<X509_STORE, decltype(&X509_STORE_free)> store(X509_STORE_new(), X509_STORE_free);
+    need(bool(store));
+    for (const auto &der : roots) {
+        const unsigned char *p = der.data();
+        std::unique_ptr<X509, decltype(&X509_free)> root(d2i_X509(nullptr, &p, long(der.size())), X509_free);
+        if (root)
+            X509_STORE_add_cert(store.get(), root.get());
+    }
+    std::unique_ptr<X509_STORE_CTX, decltype(&X509_STORE_CTX_free)> ctx(X509_STORE_CTX_new(), X509_STORE_CTX_free);
+    need(ctx && X509_STORE_CTX_init(ctx.get(), store.get(), signer, p7->d.sign->cert) == 1);
+    X509_STORE_CTX_set_flags(ctx.get(), X509_V_FLAG_NO_CHECK_TIME);
+    if (X509_verify_cert(ctx.get()) != 1) {
+        out.failure = std::string("certificate chain: ") +
+                      X509_verify_cert_error_string(X509_STORE_CTX_get_error(ctx.get()));
+        return out;
+    }
+    auto *chain = X509_STORE_CTX_get0_chain(ctx.get());
+    X509 *top = sk_X509_value(chain, sk_X509_num(chain) - 1);
+    const X509_NAME *root_name = X509_get_subject_name(top);
+    out.microsoft_root = name_entry(root_name, NID_organizationName) == "Microsoft Corporation" &&
+                         name_entry(root_name, NID_commonName).starts_with("Microsoft Root ");
+    out.signer = name_entry(X509_get_subject_name(signer), NID_commonName);
+    if (auto *eku = static_cast<EXTENDED_KEY_USAGE *>(X509_get_ext_d2i(signer, NID_ext_key_usage, nullptr, nullptr))) {
+        for (int i = 0; i < sk_ASN1_OBJECT_num(eku); ++i) {
+            char text[96]{};
+            if (OBJ_obj2txt(text, sizeof text, sk_ASN1_OBJECT_value(eku, i), 1) > 0)
+                out.signer_ekus.insert(text);
+        }
+        EXTENDED_KEY_USAGE_free(eku);
+    }
+    return out;
+}
+
+bool driver_catalog_lists(const DriverCatalog &catalog, View file) {
+    for (const EVP_MD *md : {EVP_sha1(), EVP_sha256()}) {
+        auto digest = authenticode_digest(file, md);
+        if (digest.empty())
+            digest = md_digest(md, {file});
+        if (catalog.members.contains(digest))
+            return true;
+        // Older catalogs name a member by its digest's UTF-16 hex spelling.
+        static const char *hexdigits = "0123456789ABCDEF";
+        std::vector<uint8_t> tag;
+        for (auto b : digest)
+            for (char c : {hexdigits[b >> 4], hexdigits[b & 15]}) {
+                tag.push_back(uint8_t(c));
+                tag.push_back(0);
+            }
+        if (catalog.members.contains(tag))
+            return true;
+        tag.push_back(0);
+        tag.push_back(0);
+        if (catalog.members.contains(tag))
+            return true;
+    }
+    return false;
 }

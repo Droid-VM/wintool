@@ -75,6 +75,8 @@ class ServicingDisk {
     // Remove a superseded DriverStore/FileRepository/<repository> folder (hardlinks only).
     void remove_driver_repository(const std::string &repository);
     void remove_oem_inf(const std::string &name);
+    // System32\CatRoot\{F750E6C3-...}\oemN.cat, if there.
+    void remove_oem_catalog(const std::string &name);
     // Windows\System32\drivers\<name>, a driver image a package's add copied.
     void remove_driver_binary(const std::string &name);
     // Windows\System32\OEMDefaultAssociations.xml (default app associations).

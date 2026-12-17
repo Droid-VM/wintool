@@ -6,30 +6,41 @@
 
 // Offline DISM /Add-Driver of one INF package into an ARM64, x64 or x86 image
 // (the image's PROCESSOR_ARCHITECTURE picks the NTARM64/NTAMD64/NTX86 models),
-// as the reference imports (dism-add-driver-oracle; x64: e2fn on 26200) lay it out:
-// - the package files in DriverStore\FileRepository\<inf>_<arch>_<hash>, and
-//   Windows\INF\oemN.inf;
-// - SYSTEM DriverDatabase: DriverPackages\<package>, DriverInfFiles\oemN.inf,
-//   DeviceIds\<enumerator>\<id>, and the root OemInfMap and UpdateDate.
-// The package hash is wintool's own (DISM's cannot be reproduced): the first
-// 16 hex digits of a SHA-256 over the package's file names and contents.
-Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit &software,
+// as the image's own driver store imports it (DISM 10.0.28000 runs the
+// image's servicing stack; x64 oracle: e2fn on 26200, setupapi.offline.log):
+// - the package files in DriverStore\FileRepository\<inf>_<arch>_<hash>
+//   (drvstore's hash of the INF bytes), Windows\INF\oemN.inf, and the
+//   catalog published as CatRoot\{F750E6C3-...}\oemN.cat;
+// - DriverPackages\<package>, DriverInfFiles\oemN.inf and
+//   DeviceIds\<enumerator>\<id> in a DriverDatabase, SYSTEM's OemInfMap, and
+//   the database's UpdateDate. With a DRIVERS hive that holds a
+//   DriverDatabase (26200), a package whose class is not boot- or
+//   system-critical is only staged there: no services, no Configurations.
+//   Critical packages, and every package of an image without one, go to the
+//   SYSTEM DriverDatabase with their configurations and services;
+// - SignerName/SignerScore from the catalog signature, verified against the
+//   image's ROOT store (unverified: as /ForceUnsigned), CatalogAttributes
+//   from its Declarative/Universal/SigningType/KernelMode attributes.
+// `drivers` is the DRIVERS hive, or null when the image has none.
+Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit &software, HiveEdit *drivers,
                                const std::string &inf_path);
 
 // Offline `devcon install`'s device node: the root-enumerated instance
 // ROOT\<NAME>\0000 of HARDWARE_ID (ROOT\<NAME>), with only its HardwareID and
 // ConfigFlags CONFIGFLAG_REINSTALL, the state generalize leaves every other
 // root device of an install image in (ROOT\VID, ROOT\UMBUS ...). PnP installs
-// it from the driver store at first boot, so a staged package must offer the
-// ID; INF staging (DISM /Add-Driver) never creates such a node.
-Json::Value add_root_device(HiveEdit &system, const std::string &hardware_id);
+// it from the driver store at first boot, so a staged package (in SYSTEM or
+// DRIVERS) must offer the ID; INF staging (DISM /Add-Driver) never creates
+// such a node.
+Json::Value add_root_device(HiveEdit &system, const HiveEdit *drivers, const std::string &hardware_id);
 
 // Offline DISM /Remove-Driver of one published package (oemN.inf), as the
-// reference removal does it: the DriverStore folder and Windows\INF\oemN.inf
-// go; so do DriverPackages\<package>, DriverInfFiles\oemN.inf, the package's
-// DeviceIds entries (and keys left empty), the services it alone owns with
+// reference removal does it: the DriverStore folder, Windows\INF\oemN.inf and
+// the published oemN.cat go; so do DriverPackages\<package>,
+// DriverInfFiles\oemN.inf, the package's DeviceIds entries (and keys left
+// empty) in the database that holds it, the services it alone owns with
 // their event log sources, and the global AddReg values it alone owns under
 // Setup\PnpResources (with emptied keys). OemInfMap loses the bit and
 // UpdateDate is refreshed; GroupOrderList keeps the tags.
-Json::Value remove_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit &software,
+Json::Value remove_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit &software, HiveEdit *drivers,
                                   const std::string &published_name);

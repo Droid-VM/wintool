@@ -3450,8 +3450,9 @@ J image_drivers(const std::vector<S> &a) {
     ServicingDisk image(disk.n);
     J out;
     out["drivers"] = J(Json::arrayValue);
-    // Packages are registered in SYSTEM\DriverDatabase (every package offline
-    // DISM imports, and boot-critical inbox ones) or in the DRIVERS hive.
+    // Packages are registered in SYSTEM\DriverDatabase (those of boot-critical
+    // classes, and every package of an image without a DRIVERS DriverDatabase)
+    // or in the DRIVERS hive (see driver_store.hpp).
     for (const char *hive : {"SYSTEM", "DRIVERS"}) {
         HiveEdit drivers(image.hive(hive));
         const S db = "DriverDatabase";
@@ -6260,38 +6261,64 @@ std::vector<S> driver_infs(const S &dir, bool recurse) {
     std::sort(infs.begin(), infs.end());
     return infs;
 }
+// The DRIVERS hive of an image (empty when the image has none).
+std::vector<uint8_t> drivers_hive_bytes(const ServicingDisk &image) {
+    for (const auto &f : image.list_files("/Windows/System32/config"))
+        if (lowercase(f) == "drivers")
+            return image.hive("DRIVERS");
+    return {};
+}
+// SYSTEM, SOFTWARE and (when present) DRIVERS of one image, edited together.
+struct DriverHives {
+    std::vector<uint8_t> system_before, software_before, drivers_before;
+    HiveEdit system, software;
+    std::optional<HiveEdit> drivers;
+    explicit DriverHives(const ServicingDisk &image)
+        : system_before(image.hive("SYSTEM")), software_before(image.hive("SOFTWARE")),
+          drivers_before(drivers_hive_bytes(image)), system(system_before), software(software_before) {
+        if (!drivers_before.empty())
+            drivers.emplace(drivers_before);
+    }
+    HiveEdit *drivers_edit() { return drivers ? &*drivers : nullptr; }
+    void check() const {
+        (void)system.finish();
+        (void)software.finish();
+        if (drivers)
+            (void)drivers->finish();
+    }
+    void write(ServicingDisk &image) {
+        image.replace_hive("SYSTEM", system_before, system.finish());
+        image.replace_hive("SOFTWARE", software_before, software.finish());
+        if (drivers && drivers->changed())
+            image.replace_hive("DRIVERS", drivers_before, drivers->finish());
+    }
+};
 // Import every INF into the image: a trial over private changed sectors of
 // the read-only disk first, so a package that fails (an unsupported INF
 // directive) leaves the image as it was, rather than its files staged without
-// their registry; then the package files are written and SYSTEM and SOFTWARE
-// replaced.
+// their registry; then the package files are written and SYSTEM, SOFTWARE and
+// DRIVERS replaced.
 J add_driver_infs(const S &disk_path, const std::vector<S> &infs) {
     {
         Fd ro(open(disk_path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
         require(ro.n >= 0, "cannot open " + disk_path);
         ServicingDisk trial(ro.n);
-        const auto sys_bytes = trial.hive("SYSTEM"), soft_bytes = trial.hive("SOFTWARE");
-        HiveEdit system(sys_bytes), software(soft_bytes);
+        DriverHives hives(trial);
         for (const auto &inf : infs)
-            (void)add_driver_package(trial, system, software, inf);
-        (void)system.finish();
-        (void)software.finish();
+            (void)add_driver_package(trial, hives.system, hives.software, hives.drivers_edit(), inf);
+        hives.check();
     }
     Fd disk(open(disk_path.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
     require(disk.n >= 0, "cannot open " + disk_path + " for writing");
     auto raw = open_writable_disk(disk.n);
     const auto layout = read_layout(*raw);
     ServicingDisk image(layout);
-    const auto before = image.hive("SYSTEM");
-    const auto soft_before = image.hive("SOFTWARE");
-    HiveEdit system(before);
-    HiveEdit software(soft_before);
+    DriverHives hives(image);
     J out;
     out["drivers"] = J(Json::arrayValue);
     for (const auto &inf : infs)
-        out["drivers"].append(add_driver_package(image, system, software, inf));
-    image.replace_hive("SYSTEM", before, system.finish());
-    image.replace_hive("SOFTWARE", soft_before, software.finish());
+        out["drivers"].append(add_driver_package(image, hives.system, hives.software, hives.drivers_edit(), inf));
+    hives.write(image);
     raw->sync();
     return out;
 }
@@ -6367,16 +6394,13 @@ J image_remove_driver(const std::vector<S> &a) {
     auto raw = open_writable_disk(disk.n);
     const auto layout = read_layout(*raw);
     ServicingDisk image(layout);
-    const auto before = image.hive("SYSTEM");
-    const auto soft_before = image.hive("SOFTWARE");
-    HiveEdit system(before);
-    HiveEdit software(soft_before);
+    DriverHives hives(image);
     J out;
     out["removed"] = J(Json::arrayValue);
     for (size_t i = 2; i < a.size(); i++)
-        out["removed"].append(remove_driver_package(image, system, software, a[i]));
-    image.replace_hive("SYSTEM", before, system.finish());
-    image.replace_hive("SOFTWARE", soft_before, software.finish());
+        out["removed"].append(
+            remove_driver_package(image, hives.system, hives.software, hives.drivers_edit(), a[i]));
+    hives.write(image);
     raw->sync();
     return out;
 }
@@ -6392,7 +6416,11 @@ J image_add_root_device(const std::vector<S> &a) {
     ServicingDisk image(layout);
     const auto before = image.hive("SYSTEM");
     HiveEdit system(before);
-    J out = add_root_device(system, a[2]);
+    const auto drivers_bytes = drivers_hive_bytes(image);
+    std::optional<HiveEdit> drivers;
+    if (!drivers_bytes.empty())
+        drivers.emplace(drivers_bytes);
+    J out = add_root_device(system, drivers ? &*drivers : nullptr, a[2]);
     image.replace_hive("SYSTEM", before, system.finish());
     raw->sync();
     return out;

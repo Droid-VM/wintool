@@ -1,8 +1,8 @@
 #include "driver_store.hpp"
+#include "catalog.hpp"
 #include "driver_inf.hpp"
 #include "file_security.hpp"
 #include "inf.hpp"
-#include <openssl/evp.h>
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -40,12 +40,6 @@ S hex(std::span<const uint8_t> b) {
     }
     return out;
 }
-Bytes sha256(std::span<const uint8_t> b) {
-    Bytes out(32);
-    unsigned n = 0;
-    need(EVP_Digest(b.data(), b.size(), out.data(), &n, EVP_sha256(), nullptr) == 1 && n == 32, "SHA-256");
-    return out;
-}
 HiveValue multi_sz(const std::vector<S> &items) {
     Bytes b;
     for (const auto &s : items) {
@@ -73,6 +67,57 @@ HiveValue filetime_value(uint64_t ft) {
         b[i] = uint8_t(ft >> (8 * i));
     return {3, b};
 }
+// drvstore's package hash, the last part of a driver store name: h = h * 39 +
+// byte over the INF file (64-bit), printed as its little-endian bytes. It
+// reproduces every FileRepository name of the 26200 images, inbox ones too
+// (3ware.inf_amd64_408ceed6ec8ab6cd) and DISM's e2fn.inf_amd64_65d76b88bd711a24.
+S store_hash(std::span<const uint8_t> inf) {
+    uint64_t h = 0;
+    for (auto c : inf)
+        h = h * 39 + c;
+    Bytes b(8);
+    for (int i = 0; i < 8; i++)
+        b[i] = uint8_t(h >> (8 * i));
+    return hex(b);
+}
+// The image's trusted root certificates: SOFTWARE ROOT store blobs, whose
+// CERT_CERT_PROP_ID (32) property holds the DER certificate.
+std::vector<Bytes> image_roots(const HiveEdit &software) {
+    std::vector<Bytes> out;
+    const S store = "Microsoft\\SystemCertificates\\ROOT\\Certificates";
+    if (!software.has_key(store))
+        return out;
+    for (const auto &c : software.children(store)) {
+        auto blob = software.read(store + "\\" + c, "Blob");
+        if (!blob || blob->type != 3)
+            continue;
+        const auto &b = blob->bytes;
+        auto le = [&](size_t p) { return uint32_t(b[p] | b[p + 1] << 8 | b[p + 2] << 16 | uint32_t(b[p + 3]) << 24); };
+        for (size_t p = 0; p + 12 <= b.size();) {
+            const uint32_t id = le(p), n = le(p + 8);
+            if (n > b.size() - p - 12)
+                break;
+            if (id == 32)
+                out.emplace_back(b.begin() + long(p + 12), b.begin() + long(p + 12 + n));
+            p += 12 + n;
+        }
+    }
+    return out;
+}
+// A device class's boolean class property {6a3433f4-5626-40e8-a9b9-dbd9ecd2884b},
+// pid (3: BootCritical, 9: SystemCritical, as drvstore names them), stored in
+// Control\Class\{guid}\Properties as DEVPROP_TYPE_BOOLEAN TRUE (0xff).
+bool class_flag(const HiveEdit &system, const S &control_set, const S &class_guid, unsigned pid) {
+    char leaf[8];
+    snprintf(leaf, sizeof leaf, "%04X", pid);
+    const S key = control_set + "\\Control\\Class\\" + class_guid +
+                  "\\Properties\\{6a3433f4-5626-40e8-a9b9-dbd9ecd2884b}\\" + leaf;
+    if (!system.has_key(key))
+        return false;
+    auto v = system.read(key, "");
+    return v && v->type == 0xffff0011 && v->bytes.size() == 1 && v->bytes[0];
+}
+bool fold_equal(const S &a, const S &b) { return inf_fold(a) == inf_fold(b); }
 // A host directory entry, matched case-insensitively.
 fs::path host_file(const fs::path &dir, const S &name) {
     for (const auto &e : fs::directory_iterator(dir))
@@ -623,7 +668,7 @@ void expand_configuration(Install &in, const S &config) {
 }
 } // namespace
 
-Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit &software,
+Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit &software, HiveEdit *drivers,
                                const std::string &inf_path) {
     const fs::path inf_file = fs::absolute(inf_path);
     const fs::path dir = inf_file.parent_path();
@@ -693,21 +738,27 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
 
     std::map<S, Bytes> data;
     uint64_t total = 0;
-    Bytes identity;
     for (const auto &[name, path] : files) {
         auto b = read_host(path);
         total += b.size();
-        auto h = sha256(b);
-        identity.insert(identity.end(), name.begin(), name.end());
-        identity.push_back(0);
-        identity.insert(identity.end(), h.begin(), h.end());
         data.emplace(path.filename().string(), std::move(b));
     }
-    const S package = inf_fold(inf_name) + "_" + arch.csi + "_" + hex(sha256(identity)).substr(0, 16);
+    const S package = inf_fold(inf_name) + "_" + arch.csi + "_" + store_hash(inf_bytes);
 
     const S db = "DriverDatabase";
     need(system.has_key(db + "\\DriverPackages"), "image has no SYSTEM DriverDatabase");
-    need(!system.has_key(db + "\\DriverPackages\\" + package), "package already in the driver store: " + package);
+    // A split store (26200: SYSTEM and DRIVERS each hold a DriverDatabase) keeps
+    // the packages of boot- or system-critical classes in SYSTEM, configured
+    // (their services written), and stages every other package in DRIVERS
+    // only: no services and no Configurations, as the image's drvstore imports
+    // e2fn ("No critical drivers to configure"). SYSTEM then changes only in
+    // its OemInfMap. A store without DRIVERS keeps everything in SYSTEM.
+    const bool split = drivers && drivers->has_key(db + "\\DriverPackages");
+    const bool critical = class_flag(system, cs, version.class_guid, 3) || class_flag(system, cs, version.class_guid, 9);
+    const bool staged = split && !critical;
+    HiveEdit &store = staged ? *drivers : system;
+    for (HiveEdit *h : {&system, drivers})
+        need(!h || !h->has_key(db + "\\DriverPackages\\" + package), "package already in the driver store: " + package);
     const S repository = "/Windows/System32/DriverStore/FileRepository";
     need(!image.has_directory(repository + "/" + package), "package directory already exists: " + package);
 
@@ -721,6 +772,7 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
         const S name = "oem" + std::to_string(n) + ".inf";
         return (n / 8 < map.size() && (map[n / 8] & (0x80 >> (n % 8)))) ||
                system.has_key(db + "\\DriverInfFiles\\" + name) ||
+               (drivers && drivers->has_key(db + "\\DriverInfFiles\\" + name)) ||
                std::any_of(inf_names.begin(), inf_names.end(), [&](const S &f) { return inf_fold(f) == name; });
     };
     while (taken(oem))
@@ -734,11 +786,34 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
     // reaches (DDInstall, DDInstall.HW, the AddService install sections:
     // qcpep's pep_Service_Inst writes Control\Power and a WMI autologger).
     bool global_reg = false;
+    // StatusFlags, as the image's packages carry them: 0x10 an install copies
+    // files, 0x20 it names %13% (runs from the driver store), 0x4 a global
+    // AddReg, 0x100 an Include directive, 0x1000 a UMDF service.
+    bool copies = false, include = false, umdf = false, dirid13 = false;
+    for (const auto &sec : inf.section_names())
+        if (auto *s = inf.section(sec))
+            for (const auto &l : *s) {
+                auto has13 = [](const S &t) { return t.find("%13%") != S::npos; };
+                if ((l.has_key && has13(l.key)) || std::any_of(l.fields.begin(), l.fields.end(), has13))
+                    dirid13 = true;
+            }
     // Service images in System32\drivers (%12%): offline DISM copies them there,
     // since a boot-start driver (rdmapool) loads before PnP could install its
-    // device. Folded name -> the package file's name.
+    // device. Folded name -> the package file's name. A staged package
+    // configures nothing, so nothing is copied.
     std::map<S, S> system_drivers;
     for (const auto &config : configurations) {
+        for (const S suffix : {S(""), S(".HW"), S(".Services"), S(".CoInstallers"), S(".Wdf"), S(".Interfaces"),
+                               S(".Filters"), S(".Components"), S(".Software"), S(".Events")})
+            if (!directive_sections(inf, config + suffix, "Include").empty())
+                include = true;
+        for (const S suffix : {S(""), S(".CoInstallers")})
+            if (!directive_sections(inf, config + suffix, "CopyFiles").empty())
+                copies = true;
+        if (auto *w = inf.section(config + ".Wdf"))
+            for (const auto &l : *w)
+                if (l.has_key && fold_equal(l.key, "UmdfService"))
+                    umdf = true;
         std::vector<S> reached{config, config + ".HW"};
         for (const auto &svc_line : *([&]() -> const std::vector<InfLine> * {
                  static const std::vector<InfLine> none;
@@ -748,7 +823,7 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
             if (svc_line.has_key && inf_fold(svc_line.key) == "addservice" && svc_line.fields.size() >= 3) {
                 reached.push_back(svc_line.fields[2]);
                 const S binary = inf.value(svc_line.fields[2], "ServiceBinary");
-                if (svc_line.fields[0].empty() || !inf_fold(binary).starts_with("%12%\\"))
+                if (staged || svc_line.fields[0].empty() || !inf_fold(binary).starts_with("%12%\\"))
                     continue;
                 const S leaf = binary.substr(5);
                 need(!leaf.empty() && leaf.find_first_of("\\/:") == S::npos && leaf != "." && leaf != "..",
@@ -766,66 +841,150 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
                             global_reg = true;
     }
 
-    // Files: the package directory, its files, and the published INF.
-    // Every descriptor before the first write.
+    // The catalog, as the import verifies it ("Verify Driver Package"): its
+    // signature chains to a root of the image's ROOT store and lists every
+    // other package file. The signer's EKU picks the score (setupapi's
+    // SIGNERSCORE_*). An unverified package is imported as /ForceUnsigned
+    // does: no signer name, score 0x0D000004.
+    const auto cat_it = std::find_if(data.begin(), data.end(), [&](const auto &d) { return fold_equal(d.first, catalog); });
+    need(cat_it != data.end(), "catalog " + catalog + " not read");
+    uint32_t catalog_attributes = 0, signer_score = 0x0d000004;
+    S signer, failure, submission_id;
+    try {
+        const auto cat = read_driver_catalog(cat_it->second, image_roots(software));
+        // Catalog attributes drvstore records: CatalogAttributes, and the
+        // Hardware Dev Center "Submission ID" (copied into a MAX_PATH buffer).
+        for (const auto &[name, value] : cat.attributes) {
+            if (fold_equal(name, "Submission ID")) {
+                need(value.size() < 260, "driver: catalog Submission ID is too long");
+                submission_id = value;
+            } else if (fold_equal(name, "Declarative") && fold_equal(value, "True"))
+                catalog_attributes |= 1;
+            else if (fold_equal(name, "Universal") && fold_equal(value, "True"))
+                catalog_attributes |= 2;
+            else if (fold_equal(name, "SigningType") && fold_equal(value, "PreProd"))
+                catalog_attributes |= 4;
+            else if (fold_equal(name, "KernelMode") && !fold_equal(value, "False"))
+                catalog_attributes |= 8;
+        }
+        failure = cat.failure;
+        for (const auto &[name, b] : data)
+            if (failure.empty() && name != cat_it->first && !driver_catalog_lists(cat, b))
+                failure = name + " is not listed in " + catalog;
+        if (failure.empty()) {
+            signer = cat.signer;
+            if (!cat.microsoft_root)
+                signer_score = 0x0f000000; // AUTHENTICODE
+            else if (cat.signer_ekus.contains("1.3.6.1.4.1.311.10.3.5"))
+                signer_score = 0x0d000005; // WHQL
+            else if (cat.signer_ekus.contains("1.3.6.1.4.1.311.10.3.6"))
+                signer_score = 0x0d000003; // INBOX
+            else
+                signer_score = 0x0d000004; // UNCLASSIFIED
+        }
+    } catch (const std::exception &e) {
+        failure = e.what();
+    }
+
+    // Files: the package directory, its files, the published INF and the
+    // published catalog (CatRoot\{F750E6C3-...}\oemN.cat). Every descriptor
+    // before the first write.
+    const S catroot = "/Windows/System32/CatRoot/{F750E6C3-38EE-11D1-85E5-00C04FC295EE}";
+    const S published_cat = published.substr(0, published.size() - 4) + ".cat";
     const auto repo_sd = image.directory_security(repository);
     const auto dir_sd = inherited_security_descriptor(repo_sd, true);
     const auto file_sd = inherited_security_descriptor(repo_sd, false);
     const auto inf_sd = inherited_security_descriptor(image.directory_security("/Windows/INF"), false);
-    const S drivers = "/Windows/System32/drivers";
+    const auto cat_sd = inherited_security_descriptor(image.directory_security(catroot), false);
+    const S drivers_dir = "/Windows/System32/drivers";
     const auto drivers_sd = system_drivers.empty()
                                 ? Bytes()
-                                : inherited_security_descriptor(image.directory_security(drivers), false);
+                                : inherited_security_descriptor(image.directory_security(drivers_dir), false);
     // An identical file already there is kept; a different one is an error.
     for (const auto &[folded, name] : system_drivers)
-        image.store_file(drivers, name, data.at(name), drivers_sd);
+        image.store_file(drivers_dir, name, data.at(name), drivers_sd);
     image.directory(repository + "/" + package, dir_sd);
     for (const auto &[name, b] : data)
         image.store_file(repository + "/" + package, name, b, file_sd);
     image.store_file("/Windows/INF", published, inf_bytes, inf_sd);
+    image.store_file(catroot, published_cat, cat_it->second, cat_sd);
 
-    // SYSTEM DriverDatabase.
+    // The DriverDatabase of the store the package goes to.
     const auto now = filetime_now();
     const S key = db + "\\DriverPackages\\" + package;
-    system.ensure(key);
-    system.set(key, "", reg_string(published));
-    system.set(key, "Catalog", reg_string(catalog));
-    system.set(key, "CatalogAttributes", reg_dword(0));
-    system.set(key, "FileSize", qword(total));
-    system.set(key, "ImportDate", filetime_value(now));
-    system.set(key, "InfName", reg_string(inf_name));
-    system.set(key, "LockLevel", reg_dword(2));
-    system.set(key, "ManifestHash", qword(~0ULL));
-    system.set(key, "OemPath", reg_string(dir.string()));
+    store.ensure(key);
+    store.set(key, "", reg_string(published));
+    store.set(key, "Catalog", reg_string(catalog));
+    store.set(key, "CatalogAttributes", reg_dword(catalog_attributes));
+    store.set(key, "FileSize", qword(total));
+    store.set(key, "ImportDate", filetime_value(now));
+    store.set(key, "InfName", reg_string(inf_name));
+    store.set(key, "LockLevel", reg_dword(2));
+    store.set(key, "ManifestHash", qword(~0ULL));
+    store.set(key, "OemPath", reg_string(dir.string()));
     if (floor)
-        system.set(key, "OsVersionFloor", reg_dword(*floor));
-    system.set(key, "Provider", reg_string(inf.expand(inf.value("Version", "Provider"))));
-    system.set(key, "SignerName", reg_string(""));
-    system.set(key, "SignerScore", reg_dword(0x0d000004)); // not verified: as /ForceUnsigned
-    system.set(key, "StatusFlags", reg_dword(global_reg ? 0x34 : 0x30));
+        store.set(key, "OsVersionFloor", reg_dword(*floor));
+    store.set(key, "Provider", reg_string(inf.expand(inf.value("Version", "Provider"))));
+    store.set(key, "SignerName", reg_string(signer));
+    store.set(key, "SignerScore", reg_dword(signer_score));
+    store.set(key, "StatusFlags", reg_dword((copies ? 0x10 : 0) | (dirid13 ? 0x20 : 0) | (global_reg ? 0x4 : 0) |
+                                            (include ? 0x100 : 0) | (umdf ? 0x1000 : 0)));
     // A third-party package starts its Version with 00 ff (an inbox one with ff ff).
     auto package_version = driver_package_version(version, driver_processor_architecture(arch.csi));
     package_version.at(0) = 0;
-    system.set(key, "Version", {3, package_version});
+    store.set(key, "Version", {3, package_version});
+    // The submission ID as the package property {4da162c1-...},9 (a
+    // DEVPROP_TYPE_STRING).
+    if (!submission_id.empty()) {
+        const S prop = key + "\\Properties\\{4da162c1-5eb1-4140-a444-5064c9814e76}\\0009";
+        store.ensure(prop);
+        store.set(prop, "", {0xffff0012, reg_utf16(submission_id)});
+    }
 
     const S infkey = db + "\\DriverInfFiles\\" + published;
-    system.ensure(infkey);
-    system.set(infkey, "", multi_sz({package}));
-    system.set(infkey, "Active", reg_string(package));
-    system.set(infkey, "Configurations", multi_sz(configurations));
+    store.ensure(infkey);
+    store.set(infkey, "", multi_sz({package}));
+    store.set(infkey, "Active", reg_string(package));
+    if (!staged)
+        store.set(infkey, "Configurations", multi_sz(configurations));
 
     for (const auto &[id, rank] : device_ids) {
         auto idkey = db + "\\DeviceIds\\" + id;
-        system.ensure(idkey);
-        system.set(idkey, published, {3, Bytes{rank, 0xff, 0, 0}});
+        store.ensure(idkey);
+        store.set(idkey, published, {3, Bytes{rank, 0xff, 0, 0}});
     }
     // The class index: DeviceIds\{ClassGuid} names every package of the class.
     const S class_key = db + "\\DeviceIds\\" + inf_fold(version.class_guid);
-    system.ensure(class_key);
-    system.set(class_key, published, {0, {}});
-    // Rewritten by every package of one session.
+    store.ensure(class_key);
+    store.set(class_key, published, {0, {}});
+    // Rewritten by every package of one session; OemInfMap is SYSTEM's alone.
     system.replace(db, "OemInfMap", {3, map});
-    system.replace(db, "UpdateDate", filetime_value(now));
+    store.replace(db, "UpdateDate", filetime_value(now));
+
+    Json::Value out;
+    out["published_name"] = published;
+    out["driver_store_name"] = package;
+    out["original_file_name"] = inf_name;
+    out["files"] = Json::UInt64(data.size());
+    out["bytes"] = Json::UInt64(total);
+    out["database"] = staged ? "DRIVERS" : "SYSTEM";
+    out["device_ids"] = Json::UInt64(device_ids.size());
+    out["signer_name"] = signer;
+    {
+        char score[16];
+        snprintf(score, sizeof score, "0x%08X", signer_score);
+        out["signer_score"] = score;
+    }
+    if (!failure.empty())
+        out["signature_unverified"] = failure;
+    out["configurations"] = Json::arrayValue;
+    out["system_drivers"] = Json::arrayValue;
+    if (staged)
+        return out; // configured at first boot, by PnP
+    for (const auto &c : configurations)
+        out["configurations"].append(c);
+    for (const auto &[folded, name] : system_drivers)
+        out["system_drivers"].append(name);
 
     // Install expansion: each configuration, its services, and the
     // descriptors and strings the device picker reads.
@@ -861,20 +1020,6 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
         for (const auto &[k, v] : strings)
             system.set(key + "\\Strings", k, reg_string(v));
     }
-
-    Json::Value out;
-    out["published_name"] = published;
-    out["driver_store_name"] = package;
-    out["original_file_name"] = inf_name;
-    out["files"] = Json::UInt64(data.size());
-    out["bytes"] = Json::UInt64(total);
-    out["configurations"] = Json::arrayValue;
-    for (const auto &c : configurations)
-        out["configurations"].append(c);
-    out["device_ids"] = Json::UInt64(device_ids.size());
-    out["system_drivers"] = Json::arrayValue;
-    for (const auto &[folded, name] : system_drivers)
-        out["system_drivers"].append(name);
     return out;
 }
 
@@ -918,7 +1063,7 @@ bool drop_owner(HiveEdit &hive, const S &key, const S &published, bool &owned) {
 }
 } // namespace
 
-Json::Value remove_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit &software,
+Json::Value remove_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit &software, HiveEdit *drivers,
                                   const std::string &name) {
     const S published = inf_fold(name);
     need(published.size() > 7 && published.starts_with("oem") && published.ends_with(".inf") &&
@@ -926,12 +1071,15 @@ Json::Value remove_driver_package(ServicingDisk &image, HiveEdit &system, HiveEd
          "remove-driver takes a published name such as oem0.inf, not " + name);
     const S db = "DriverDatabase";
     const S infkey = db + "\\DriverInfFiles\\" + published;
-    need(system.has_key(infkey), "no driver package published as " + published);
-    const auto packages = multi_sz_items(system.read(infkey, ""));
+    // A staged package lives in the DRIVERS DriverDatabase (see add).
+    const bool staged = !system.has_key(infkey) && drivers && drivers->has_key(infkey);
+    HiveEdit &store = staged ? *drivers : system;
+    need(store.has_key(infkey), "no driver package published as " + published);
+    const auto packages = multi_sz_items(store.read(infkey, ""));
     need(packages.size() == 1, "unexpected DriverInfFiles entry for " + published);
     const S package = packages[0];
     const S pkey = db + "\\DriverPackages\\" + package;
-    need(system.has_key(pkey), "missing DriverPackages\\" + package);
+    need(store.has_key(pkey), "missing DriverPackages\\" + package);
     auto current = system.read("Select", "Current");
     need(current && current->type == 4 && current->bytes.size() == 4, "image has no current control set");
     char cs[24];
@@ -939,6 +1087,7 @@ Json::Value remove_driver_package(ServicingDisk &image, HiveEdit &system, HiveEd
     Json::Value out;
     out["published_name"] = published;
     out["driver_store_name"] = package;
+    out["database"] = staged ? "DRIVERS" : "SYSTEM";
 
     // Services this package alone owns go, with their event log sources;
     // shared ones only lose the owner. GroupOrderList keeps the tag (DISM).
@@ -1005,18 +1154,22 @@ Json::Value remove_driver_package(ServicingDisk &image, HiveEdit &system, HiveEd
     }
     out["registry_values_removed"] = Json::UInt64(values_removed);
 
-    // The device ID index: this package's IDs and its class entry.
+    // The device ID index: this package's IDs and its class entry. A staged
+    // package has no Descriptors: every DeviceIds key naming it is visited.
     std::vector<S> descriptors;
-    if (system.has_key(pkey + "\\Descriptors"))
-        walk_keys(system, pkey + "\\Descriptors", "", descriptors);
+    if (staged)
+        walk_keys(store, db + "\\DeviceIds", "", descriptors);
+    else if (store.has_key(pkey + "\\Descriptors"))
+        walk_keys(store, pkey + "\\Descriptors", "", descriptors);
     for (const auto &id : descriptors)
-        system.retire_value(db + "\\DeviceIds\\" + id, published);
-    for (const auto &c : system.children(db + "\\DeviceIds"))
+        if (store.has_key(db + "\\DeviceIds\\" + id) && store.read(db + "\\DeviceIds\\" + id, published))
+            store.retire_value(db + "\\DeviceIds\\" + id, published);
+    for (const auto &c : store.children(db + "\\DeviceIds"))
         if (c.starts_with("{"))
-            system.retire_value(db + "\\DeviceIds\\" + c, published);
+            store.retire_value(db + "\\DeviceIds\\" + c, published);
 
-    system.delete_tree(pkey);
-    system.delete_tree(infkey);
+    store.delete_tree(pkey);
+    store.delete_tree(infkey);
     auto map = system.read(db, "OemInfMap");
     const size_t index = std::stoul(published.substr(3));
     if (map && map->bytes.size() > index / 8) {
@@ -1024,7 +1177,7 @@ Json::Value remove_driver_package(ServicingDisk &image, HiveEdit &system, HiveEd
         b[index / 8] &= uint8_t(~(0x80 >> (index % 8)));
         system.replace(db, "OemInfMap", {3, b});
     }
-    system.replace(db, "UpdateDate", filetime_value(filetime_now()));
+    store.replace(db, "UpdateDate", filetime_value(filetime_now()));
 
     out["system_drivers_removed"] = Json::Value(Json::arrayValue);
     if (!service_images.empty()) {
@@ -1047,10 +1200,11 @@ Json::Value remove_driver_package(ServicingDisk &image, HiveEdit &system, HiveEd
     }
     image.remove_driver_repository(package);
     image.remove_oem_inf(published);
+    image.remove_oem_catalog(published.substr(0, published.size() - 4) + ".cat");
     return out;
 }
 
-Json::Value add_root_device(HiveEdit &system, const std::string &hardware_id) {
+Json::Value add_root_device(HiveEdit &system, const HiveEdit *drivers, const std::string &hardware_id) {
     const S prefix = "root\\";
     need(hardware_id.size() > prefix.size() && inf_fold(hardware_id.substr(0, prefix.size())) == prefix,
          "not a root-enumerated hardware ID (ROOT\\NAME): " + hardware_id);
@@ -1061,10 +1215,11 @@ Json::Value add_root_device(HiveEdit &system, const std::string &hardware_id) {
          "invalid root device name in " + hardware_id);
     const S ids = "DriverDatabase\\DeviceIds\\" + hardware_id;
     std::vector<S> offered;
-    if (system.has_key(ids))
-        for (const auto &v : system.values(ids))
-            if (!v.empty())
-                offered.push_back(v);
+    for (const HiveEdit *h : {static_cast<const HiveEdit *>(&system), drivers})
+        if (h && h->has_key(ids))
+            for (const auto &v : h->values(ids))
+                if (!v.empty())
+                    offered.push_back(v);
     need(!offered.empty(), "no driver package in the image offers " + hardware_id + "; add its driver first");
     auto current = system.read("Select", "Current");
     need(current && current->type == 4 && current->bytes.size() == 4, "image has no current control set");

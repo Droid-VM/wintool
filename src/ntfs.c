@@ -497,6 +497,30 @@ int wt_remove_oem_inf(const char *name) {
         errno = saved;
     return rc;
 }
+// Delete System32\CatRoot\{F750E6C3-...}\oemN.cat, the catalog a removed
+// driver package published; nothing when it is not there.
+int wt_remove_oem_catalog(const char *name) {
+    static const char *dir = "/Windows/System32/CatRoot/{F750E6C3-38EE-11D1-85E5-00C04FC295EE}";
+    size_t n = name ? strlen(name) : 0;
+    if (wt_readonly() || n < 8 || n > 16 || strncmp(name, "oem", 3) || strcmp(name + n - 4, ".cat") ||
+        strspn(name + 3, "0123456789") != n - 7) {
+        errno = EINVAL;
+        return -1;
+    }
+    ntfs_volume *v = wt_mount_windows();
+    if (!v)
+        return -1;
+    ntfs_inode *d = ntfs_pathname_to_inode(v, NULL, dir);
+    u64 ref = d ? ntfs_inode_lookup_by_mbsname(d, name) : (u64)-1;
+    if (d)
+        ntfs_inode_close(d);
+    int rc = ref == (u64)-1 ? 0 : delete_repo_entry(v, dir, name), saved = errno;
+    if (ntfs_umount(v, FALSE))
+        rc = -1;
+    else
+        errno = saved;
+    return rc;
+}
 int wt_remove_driver_binary(const char *name) {
     size_t n = name ? strlen(name) : 0;
     if (wt_readonly() || !n || n > 255 || strpbrk(name, "/\\:") || !strcmp(name, ".") || !strcmp(name, "..")) {

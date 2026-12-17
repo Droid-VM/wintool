@@ -1389,6 +1389,11 @@ void ServicingDisk::remove_oem_inf(const std::string &name) {
     if (wt_remove_oem_inf(name.c_str()))
         throw std::system_error(errno, std::generic_category(), "remove Windows\\INF\\" + name);
 }
+void ServicingDisk::remove_oem_catalog(const std::string &name) {
+    TargetScope scope(impl->layout, false);
+    if (wt_remove_oem_catalog(name.c_str()))
+        throw std::system_error(errno, std::generic_category(), "remove CatRoot " + name);
+}
 void ServicingDisk::remove_driver_binary(const std::string &name) {
     TargetScope scope(impl->layout, false);
     if (wt_remove_driver_binary(name.c_str()))
