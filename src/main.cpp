@@ -3340,6 +3340,11 @@ int main(int argc, char **argv) {
         bool background = (cmd == "--worker" || cmd == "--inspect-worker" || cmd == "--plan-worker" ||
                            cmd == "--uup-worker");
         if (background) {
+#ifndef __ANDROID__
+            // Bionic's Scudo reserves its regions up front (an arm64 phone's
+            // wintool has a 10.8 GB VmSize with 3.5 MB resident): an address
+            // space limit there fails the next allocation, and the crash_dump64
+            // debuggerd starts inherits it and aborts in turn, over and over.
             struct rlimit lim{};
             if (!getrlimit(RLIMIT_AS, &lim)) {
                 // A serviced build (--uup-worker) holds the canonical image's CBS
@@ -3351,6 +3356,7 @@ int main(int argc, char **argv) {
                 if (setrlimit(RLIMIT_AS, &lim))
                     throw std::runtime_error("worker memory limit failed");
             }
+#endif
             // Payload restoration decodes files of many megabytes on several
             // threads. glibc raises its dynamic mmap threshold after the first such
             // buffer is freed, so later ones stay in per-thread arenas that are
