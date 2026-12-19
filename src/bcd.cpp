@@ -30,16 +30,13 @@ struct Fd {
         if (fd >= 0)
             close(fd);
     }
-    std::string path() const {
-        return "/proc/self/fd/" + std::to_string(fd);
-    }
 };
 void check(bool value, const char *msg) {
     if (!value)
         throw std::runtime_error(std::string(msg) + ": " + strerror(errno));
 }
-Hive open_h(const std::string &path, bool write) {
-    Hive h(hivex_open(path.c_str(), write ? HIVEX_OPEN_WRITE : 0), hivex_close);
+Hive open_h_mem(const Bytes &b, bool write) {
+    Hive h(hivex_open_mem(b.data(), b.size(), write ? HIVEX_OPEN_WRITE : 0), hivex_close);
     check(bool(h), "open registry hive");
     return h;
 }
@@ -116,9 +113,12 @@ std::string name_of(hive_h *h, hive_node_h n) {
     check(bool(s), "read key name");
     return s.get();
 }
-void commit(hive_h *h, int fd) {
-    std::string p = "/proc/self/fd/" + std::to_string(fd);
-    check(hivex_commit(h, p.c_str(), 0) == 0, "commit BCD");
+Bytes commit_mem(hive_h *h) {
+    size_t sz = 0;
+    const void *ptr = hivex_commit_mem(h, &sz);
+    check(ptr != nullptr && sz > 0 && sz <= 64 * 1024 * 1024, "commit BCD");
+    const auto *p = static_cast<const uint8_t *>(ptr);
+    return Bytes(p, p + sz);
 }
 } // namespace
 namespace {
@@ -297,14 +297,14 @@ std::string type_name(uint32_t type) {
 
 // A BCD hive held in memory and edited through hivex.
 class Store {
-    Fd file{memfd_create("wintool-bcd-edit", MFD_CLOEXEC)};
+    Bytes backing;
     Hive hive{nullptr, hivex_close};
 
   public:
     explicit Store(const Bytes &b, bool write) {
-        check(file.fd >= 0, "allocate memory hive");
-        check(::write(file.fd, b.data(), b.size()) == (ssize_t)b.size(), "copy BCD");
-        hive = open_h(file.path(), write);
+        if (!write)
+            backing = b;
+        hive = open_h_mem(write ? b : backing, write);
         child(hive.get(), hivex_root(hive.get()), "Objects");
     }
     hive_h *h() const {
@@ -314,14 +314,7 @@ class Store {
         return child(h(), hivex_root(h()), "Objects");
     }
     Bytes save() const {
-        Fd out{memfd_create("wintool-bcd-out", MFD_CLOEXEC)};
-        check(out.fd >= 0, "allocate memory hive");
-        commit(h(), out.fd);
-        struct stat st{};
-        check(!fstat(out.fd, &st) && st.st_size > 0 && st.st_size <= 64 * 1024 * 1024, "BCD size");
-        Bytes b(st.st_size);
-        check(pread(out.fd, b.data(), b.size(), 0) == (ssize_t)b.size(), "read BCD");
-        return b;
+        return commit_mem(h());
     }
     std::vector<hive_node_h> object_nodes() const {
         Names list{hivex_node_children(h(), objects())};
@@ -1312,11 +1305,7 @@ int bcd_command(int argc, char **argv) {
     return bcd_usage();
 }
 Bytes make_bcd(const Bytes &source, const Layout &l, const std::string &description) {
-    Fd src{memfd_create("wintool-bcd-template", MFD_CLOEXEC)},
-        out{memfd_create("wintool-bcd", MFD_CLOEXEC)};
-    check(src.fd >= 0 && out.fd >= 0, "allocate memory hive");
-    check(write(src.fd, source.data(), source.size()) == (ssize_t)source.size(), "copy template");
-    auto hive = open_h(src.path(), true);
+    auto hive = open_h_mem(source, true);
     auto *h = hive.get();
     // BCD-Template is not a deployed system store. Boot Manager can load
     // Windows without these markers, but Sysprep refuses the store in specialize.
@@ -1384,18 +1373,10 @@ Bytes make_bcd(const Bytes &source, const Layout &l, const std::string &descript
     // its description even when it is the only entry and there is no menu.
     element(h, loader, "12000004", hive_t_string, wide(description.empty() ? "Windows" : description));
     element(h, loader, "22000002", hive_t_string, wide("\\Windows"));
-    commit(h, out.fd);
-    struct stat st{};
-    check(!fstat(out.fd, &st) && st.st_size > 0 && st.st_size <= 64 * 1024 * 1024, "BCD size");
-    Bytes b(st.st_size);
-    check(pread(out.fd, b.data(), b.size(), 0) == (ssize_t)b.size(), "read completed BCD");
-    return b;
+    return commit_mem(h);
 }
 Json::Value verify_bcd(const Bytes &data, const Layout &l) {
-    Fd fd{memfd_create("wintool-verify-bcd", MFD_CLOEXEC)};
-    check(fd.fd >= 0, "create memory hive");
-    check(write(fd.fd, data.data(), data.size()) == (ssize_t)data.size(), "copy hive");
-    auto hive = open_h(fd.path(), false);
+    auto hive = open_h_mem(data, false);
     auto *h = hive.get();
     // Boot Manager loads Windows from a store without System and
     // TreatAsSystem, but Sysprep's specialize pass opens the system store and

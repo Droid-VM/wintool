@@ -1,5 +1,6 @@
 #pragma once
 #include "hive_edit.hpp"
+#include "spill_store.hpp"
 #include <array>
 #include <functional>
 #include <memory>
@@ -86,6 +87,7 @@ void verify_registered_task(const HiveEdit &software, const RegisteredTask &task
 class TaskBaseline {
   public:
     explicit TaskBaseline(std::function<std::vector<uint8_t>()> source);
+    explicit TaskBaseline(std::shared_ptr<const wt_spill::SpillBlob> blob);
     std::string verify(const HiveEdit &installed, const RegisteredTask &task);
     void verify_reopened(const HiveEdit &installed);
     // A later component registered this task anew: its earlier retention no
@@ -108,7 +110,9 @@ class TaskBaseline {
 
   private:
     std::function<std::vector<uint8_t>()> source;
-    std::shared_ptr<const HiveEdit> original;
+    std::shared_ptr<const wt_spill::SpillBlob> blob;
+    const wt_spill::SpillBlob &ensure_blob();
+    std::string verify_with(const HiveEdit &installed, const RegisteredTask &task, const HiveEdit &orig);
     std::map<std::string, RegisteredTask> retained;
     std::set<std::string> rewritten_uris;
     struct Update {

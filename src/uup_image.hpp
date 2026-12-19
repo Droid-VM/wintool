@@ -31,4 +31,5 @@ struct UupServicing {
 // The disk writer borrows a complete resource set; it never exports install.wim.
 Json::Value write_uup_disk(WIMStruct *image, unsigned index, const std::string &output,
                            unsigned size_mib, unsigned sector, Json::Value origin,
-                           const UupServicing *servicing = nullptr);
+                           const UupServicing *servicing = nullptr,
+                           const std::string &format = "qcow2");

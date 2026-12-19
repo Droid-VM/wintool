@@ -19,13 +19,16 @@ UpdateRange msu_member(int fd, const std::string &name);
 // Whether the MSU's .mumx.esd is a MumX v2 container (v1 duplicates the WIM).
 bool mumx_container_v2(int fd, UpdateRange esd);
 
+class MumxCollection;
 class PackageMetadata {
   public:
     virtual ~PackageMetadata() = default;
+    virtual std::shared_ptr<const MumxCollection> mumx_shared() const { return nullptr; }
     virtual std::string exact_manifest(const std::string &prefix) const = 0;
     // Batch independent reads when the source is a solid WIM; memory-backed
     // sources already provide cheap random access.
     virtual void prefetch_members(const std::vector<std::string> &) const {}
+    virtual void clear_cache() const {}
     void prefetch_mums(const std::vector<std::string> &packages) const {
         std::vector<std::string> members;
         members.reserve(packages.size());
@@ -53,7 +56,9 @@ class UpdateMetadata final : public PackageMetadata {
     // members the WIM lacks (MumX v2).
     UpdateMetadata(int fd, UpdateRange range, UpdateRange container = {});
     ~UpdateMetadata() override;
+    std::shared_ptr<const MumxCollection> mumx_shared() const override;
     void prefetch_members(const std::vector<std::string> &members) const override;
+    void clear_cache() const override;
     std::string exact_manifest(const std::string &prefix) const override;
     bool contains(const std::string &name) const override;
     std::vector<uint8_t> read(const std::string &name, size_t limit) const override;

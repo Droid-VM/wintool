@@ -22,6 +22,117 @@ Digest sha(View v) {
          "cannot hash reversal");
     return d;
 }
+Digest sha_blob(const wt_spill::SpillBlob &b) {
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    need(ctx && EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) == 1, "cannot init reversal hash");
+    std::vector<uint8_t> buf(std::min<size_t>(b.size(), 262144));
+    for (size_t off = 0; off < b.size();) {
+        size_t take = std::min(buf.size(), b.size() - off);
+        b.pread_exact(off, buf.data(), take);
+        need(EVP_DigestUpdate(ctx.get(), buf.data(), take) == 1, "cannot update reversal hash");
+        off += take;
+    }
+    Digest d;
+    unsigned n = 0;
+    need(EVP_DigestFinal_ex(ctx.get(), d.data(), &n) == 1 && n == d.size(), "cannot finalize reversal hash");
+    return d;
+}
+
+// Forward-sliding 4 MiB byte source over either an in-memory View or a SpillBlob (0 extra RAM).
+class BasisSource {
+    View span_{};
+    const wt_spill::SpillBlob *blob_ = nullptr;
+    size_t len_ = 0;
+    static constexpr size_t kWin = 4U << 20;
+    mutable size_t win_off_ = 0;
+    mutable size_t win_len_ = 0;
+    mutable std::vector<uint8_t> win_;
+
+    void ensure(size_t pos, size_t need_len) const {
+        if (!blob_)
+            return;
+        if (pos >= win_off_ && pos + need_len <= win_off_ + win_len_)
+            return;
+        if (win_.size() < kWin)
+            win_.resize(kWin);
+        win_off_ = pos;
+        win_len_ = std::min(kWin, len_ - pos);
+        if (win_len_)
+            blob_->pread_exact(win_off_, win_.data(), win_len_);
+    }
+
+  public:
+    explicit BasisSource(View v) : span_(v), len_(v.size()) {}
+    explicit BasisSource(const wt_spill::SpillBlob &b) : blob_(&b), len_(b.size()) {}
+    size_t size() const noexcept { return len_; }
+    Digest digest() const { return blob_ ? sha_blob(*blob_) : sha(span_); }
+    uint8_t at(size_t pos) const {
+        if (!blob_)
+            return span_[pos];
+        ensure(pos, 1);
+        return win_[pos - win_off_];
+    }
+    void read_exact(size_t pos, uint8_t *dst, size_t n) const {
+        if (!n)
+            return;
+        if (!blob_) {
+            memcpy(dst, span_.data() + pos, n);
+            return;
+        }
+        while (n) {
+            ensure(pos, 1);
+            size_t avail = (win_off_ + win_len_) - pos;
+            size_t take = std::min(n, avail);
+            memcpy(dst, win_.data() + (pos - win_off_), take);
+            dst += take;
+            pos += take;
+            n -= take;
+        }
+    }
+    bool equals(size_t pos, const uint8_t *other, size_t n) const {
+        if (!n)
+            return true;
+        if (!blob_)
+            return memcmp(span_.data() + pos, other, n) == 0;
+        while (n) {
+            ensure(pos, 1);
+            size_t avail = (win_off_ + win_len_) - pos;
+            size_t take = std::min(n, avail);
+            if (memcmp(win_.data() + (pos - win_off_), other, take) != 0)
+                return false;
+            other += take;
+            pos += take;
+            n -= take;
+        }
+        return true;
+    }
+    size_t common_prefix(size_t pos, const uint8_t *inst, size_t bound) const {
+        if (!blob_) {
+            size_t n = 0;
+            const uint8_t *bp = span_.data() + pos;
+            while (n + 16 <= bound && !memcmp(inst + n, bp + n, 16))
+                n += 16;
+            while (n < bound && inst[n] == bp[n])
+                ++n;
+            return n;
+        }
+        size_t n = 0;
+        while (n < bound) {
+            ensure(pos + n, 1);
+            size_t avail = std::min(bound - n, (win_off_ + win_len_) - (pos + n));
+            const uint8_t *bp = win_.data() + ((pos + n) - win_off_);
+            size_t m = 0;
+            while (m + 16 <= avail && !memcmp(inst + n + m, bp + m, 16))
+                m += 16;
+            while (m < avail && inst[n + m] == bp[m])
+                ++m;
+            n += m;
+            if (m < avail)
+                break;
+        }
+        return n;
+    }
+};
 uint64_t le(View b) {
     uint64_t v = 0;
     for (size_t i = 0; i < b.size(); ++i)
@@ -106,7 +217,7 @@ void table(Writer &w, const std::vector<Run> &runs, bool copies) {
 }
 // Greedy anchors in the new file, plus the aligned run at the current offset.
 // Literal bytes are used whenever a verified equal span cannot be located.
-void split(View installed, View basis, std::vector<Run> &copies, std::vector<Run> &literals,
+void split(View installed, const BasisSource &basis, std::vector<Run> &copies, std::vector<Run> &literals,
            Bytes &deleted) {
     constexpr size_t smallest_match = 16, max_runs = 1U << 20;
     size_t minimum = smallest_match;
@@ -136,8 +247,11 @@ void split(View installed, View basis, std::vector<Run> &copies, std::vector<Run
     auto literal = [&](size_t start, size_t end) {
         if (end == start)
             return;
-        literals.push_back({uint32_t(start), 0, uint32_t(end - start)});
-        deleted.insert(deleted.end(), basis.begin() + start, basis.begin() + end);
+        size_t len = end - start;
+        literals.push_back({uint32_t(start), 0, uint32_t(len)});
+        size_t old_sz = deleted.size();
+        deleted.resize(old_sz + len);
+        basis.read_exact(start, deleted.data() + old_sz, len);
     };
     int64_t shift = 0;
     size_t start = 0;
@@ -147,13 +261,9 @@ void split(View installed, View basis, std::vector<Run> &copies, std::vector<Run
             if (from < 0 || uint64_t(from) >= installed.size())
                 return;
             size_t bound = std::min(installed.size() - size_t(from), basis.size() - pos);
-            if (bound < minimum || memcmp(installed.data() + from, basis.data() + pos, minimum))
+            if (bound < minimum || !basis.equals(pos, installed.data() + from, minimum))
                 return;
-            size_t n = minimum;
-            while (n + 16 <= bound && !memcmp(installed.data() + from + n, basis.data() + pos + n, 16))
-                n += 16;
-            while (n < bound && installed[from + n] == basis[pos + n])
-                ++n;
+            size_t n = minimum + basis.common_prefix(pos + minimum, installed.data() + from + minimum, bound - minimum);
             if (n > count) {
                 count = n;
                 where = from;
@@ -161,7 +271,9 @@ void split(View installed, View basis, std::vector<Run> &copies, std::vector<Run
         };
         probe(int64_t(pos) + shift);
         if (!count && pos + minimum <= basis.size()) {
-            auto v = key(basis.data() + pos);
+            uint8_t kbuf[8];
+            basis.read_exact(pos, kbuf, 8);
+            auto v = key(kbuf);
             auto s = slot(v);
             if (filter[s >> 6] >> (s & 63) & 1)
                 if (auto k = anchors.find(v); k != anchors.end())
@@ -367,10 +479,86 @@ int64_t read_length(Bits &b) {
     }
     return sym >= 126 ? ~int64_t(value) : int64_t(value);
 }
-} // namespace
-std::vector<uint8_t> make_reverse(View installed, View basis, uint64_t types, uint64_t type,
-                                  uint64_t flags) {
-    using namespace detail;
+struct Header {
+    uint64_t size;
+    View source_hash, dest_hash, body;
+};
+Header reverse_header(View rev);
+
+// Streaming verification of a freshly constructed PRSM reversal against `basis`
+// without allocating a full-size `out` buffer (0 MiB vs 295 MiB on msedge.dll).
+void verify_reverse_streaming(View installed, View rev, const BasisSource &basis) {
+    need(installed.size() <= max_file, "oversized reversal input");
+    auto [size, source_hash, dest_hash, patch] = reverse_header(rev);
+    need(size == basis.size(), "reverse output size mismatch");
+    need(std::ranges::equal(source_hash, sha(installed)), "reverse input SHA-256 mismatch");
+    need(std::ranges::equal(dest_hash, basis.digest()), "reverse target SHA-256 mismatch");
+    Bits body(patch);
+    need(body.bits(32) == 0x4d535250 && body.bits(32) == 1, "unsupported PRSM stream");
+    std::vector<std::pair<uint32_t, uint32_t>> spans;
+    unsigned sections = 0;
+    while (body.remaining()) {
+        need(++sections <= 16, "excessive reversal sections");
+        Bits s(body.buffer());
+        auto kind = s.bits(32);
+        need(s.bits(32) == 1, "unsupported reversal section");
+        bool compressed = false;
+        if (kind == 1)
+            compressed = s.bits(32) != 0;
+        auto pairs = OffsetMap::read(s, std::max<size_t>(1U << 20, size_t(size) + 1));
+        Bytes plain;
+        View data;
+        if (kind == 1) {
+            data = s.buffer();
+            if (compressed) {
+                plain = unpack_literals(data);
+                data = plain;
+            }
+        }
+        size_t cursor = 0;
+        const auto &list = pairs.entries();
+        if (kind == 0) {
+            for (auto [at, shift] : list) {
+                auto n = read_length(s);
+                int64_t ref = at + shift;
+                if (n <= 0 || at < 0 || ref < 0 || uint64_t(at) >= size || uint64_t(ref) >= installed.size())
+                    continue;
+                auto count = std::min({uint64_t(n), size - uint64_t(at), uint64_t(installed.size()) - uint64_t(ref)});
+                need(basis.equals(size_t(at), installed.data() + ref, size_t(count)),
+                     "reverse delta copy mismatch");
+                spans.emplace_back(uint32_t(at), uint32_t(at + count));
+            }
+        } else if (kind == 1) {
+            for (auto [at, shift] : list) {
+                int64_t ref = at + shift;
+                need(at >= 0 && uint64_t(at) <= size && ref >= 0 && uint64_t(ref) <= size - at &&
+                         uint64_t(ref) <= data.size() - cursor,
+                     "invalid reversal literal");
+                if (ref) {
+                    need(basis.equals(size_t(at), data.data() + cursor, size_t(ref)),
+                         "reverse delta literal mismatch");
+                    spans.emplace_back(uint32_t(at), uint32_t(at + ref));
+                }
+                cursor += size_t(ref);
+            }
+        } else {
+            need(kind == 2 && list.empty(), "unexpected reversal byte patch");
+        }
+        need(cursor == data.size(), "unused reversal literals");
+        s.finish();
+    }
+    body.finish();
+    std::sort(spans.begin(), spans.end());
+    uint64_t covered = 0;
+    for (auto [a, b] : spans) {
+        need(a == covered && b >= a, "reverse delta coverage gap or overlap");
+        covered = b;
+    }
+    need(covered == size, "reverse delta did not cover basis");
+}
+
+std::vector<uint8_t> make_reverse_impl(View installed, const BasisSource &basis, uint64_t types, uint64_t type,
+                                       uint64_t flags) {
     need(installed.size() <= max_file && basis.size() <= max_file, "oversized reversal input");
     std::vector<Run> copies, literals;
     Bytes deleted;
@@ -378,55 +566,87 @@ std::vector<uint8_t> make_reverse(View installed, View basis, uint64_t types, ui
     Writer body;
     body.bits(0x4d535250, 32);
     body.bits(1, 32);
-    Writer copy;
-    copy.bits(0, 32);
-    copy.bits(1, 32);
-    table(copy, copies, true);
-    for (auto &r : copies)
-        write_int(copy, r.length);
-    body.buffer(copy.finish());
-    auto packed = pack_literals(deleted);
-    Writer insert;
-    insert.bits(1, 32);
-    insert.bits(1, 32);
-    insert.bits(!packed.empty(), 32);
-    table(insert, literals, false);
-    insert.buffer(packed.empty() ? View(deleted) : View(packed));
-    body.buffer(insert.finish());
-    Writer patches;
-    patches.bits(2, 32);
-    patches.bits(1, 32);
-    patches.bits(0, 1);
-    body.buffer(patches.finish());
-    Writer h;
-    h.number(types | 0x100);
-    h.number(type);
-    h.number(flags);
-    h.number(basis.size());
-    h.number(0x800c);
-    h.buffer(sha(basis));
-    h.number(136);
-    h.number(1);
-    h.number(0);
-    h.buffer(sha(installed));
-    Writer outer;
-    outer.buffer(h.finish());
-    outer.buffer(body.finish());
-    auto encoded = outer.finish();
-    Bytes result{0, 0, 0, 0, 'P', 'A', '3', '1', 0, 0, 0, 0, 0, 0, 0, 0};
+    {
+        Writer copy;
+        copy.bits(0, 32);
+        copy.bits(1, 32);
+        table(copy, copies, true);
+        for (auto &r : copies)
+            write_int(copy, r.length);
+        copies.clear();
+        copies.shrink_to_fit();
+        body.buffer(copy.finish());
+    }
+    {
+        auto packed = pack_literals(deleted);
+        if (!packed.empty()) {
+            deleted.clear();
+            deleted.shrink_to_fit();
+        }
+        Writer insert;
+        insert.bits(1, 32);
+        insert.bits(1, 32);
+        insert.bits(!packed.empty(), 32);
+        table(insert, literals, false);
+        literals.clear();
+        literals.shrink_to_fit();
+        insert.buffer(packed.empty() ? View(deleted) : View(packed));
+        deleted.clear();
+        deleted.shrink_to_fit();
+        packed.clear();
+        packed.shrink_to_fit();
+        body.buffer(insert.finish());
+    }
+    {
+        Writer patches;
+        patches.bits(2, 32);
+        patches.bits(1, 32);
+        patches.bits(0, 1);
+        body.buffer(patches.finish());
+    }
+    Bytes encoded;
+    {
+        Writer h;
+        h.number(types | 0x100);
+        h.number(type);
+        h.number(flags);
+        h.number(basis.size());
+        h.number(0x800c);
+        h.buffer(basis.digest());
+        h.number(136);
+        h.number(1);
+        h.number(0);
+        h.buffer(sha(installed));
+        Writer outer;
+        outer.buffer(h.finish());
+        outer.buffer(body.finish());
+        encoded = outer.finish();
+    }
+    Bytes result;
+    result.reserve(16 + encoded.size());
+    const uint8_t prefix[16] = {0, 0, 0, 0, 'P', 'A', '3', '1', 0, 0, 0, 0, 0, 0, 0, 0};
+    result.insert(result.end(), prefix, prefix + 16);
     result.insert(result.end(), encoded.begin(), encoded.end());
+    encoded.clear();
+    encoded.shrink_to_fit();
     uint32_t crc = ieee_crc32(result.data() + 4, result.size() - 4);
     for (unsigned i = 0; i < 4; ++i)
         result[i] = uint8_t(crc >> (8 * i));
-    need(std::ranges::equal(restore_reverse(installed, result), basis),
-         "reverse delta did not recover basis");
+    verify_reverse_streaming(installed, result, basis);
     return result;
 }
+} // namespace
+std::vector<uint8_t> make_reverse(View installed, View basis, uint64_t types, uint64_t type,
+                                  uint64_t flags) {
+    BasisSource src(basis);
+    return make_reverse_impl(installed, src, types, type, flags);
+}
+std::vector<uint8_t> make_reverse_blob(View installed, const wt_spill::SpillBlob &basis, uint64_t types,
+                                       uint64_t type, uint64_t flags) {
+    BasisSource src(basis);
+    return make_reverse_impl(installed, src, types, type, flags);
+}
 namespace {
-struct Header {
-    uint64_t size;
-    View source_hash, dest_hash, body;
-};
 Header reverse_header(View rev) {
     need(rev.size() >= 17 && rev.size() <= max_file + 65536, "invalid reversal size");
     need(le(rev.first(4)) == ieee_crc32(rev.data() + 4, rev.size() - 4) &&

@@ -1,4 +1,5 @@
 #include "hive_edit.hpp"
+#include "spill_store.hpp"
 #include "windows_guid.hpp"
 #include "file_security.hpp"
 #include <array>
@@ -33,26 +34,16 @@ void sys(bool ok, const char *why) {
     if (!ok)
         throw std::system_error(errno, std::generic_category(), why);
 }
-struct MemoryFile {
-    int fd = memfd_create("wintool-offline-hive", MFD_CLOEXEC);
-    MemoryFile() {
-        sys(fd >= 0, "create registry memory file");
-    }
-    ~MemoryFile() {
-        close(fd);
-    }
-    std::string path() const {
-        return "/proc/self/fd/" + std::to_string(fd);
-    }
-};
 // hivex_node_get_child scans and recodes every child name on each lookup;
 // with tens of thousands of subkeys (COMPONENTS, CLSID) that dominated whole
 // installs. Each hive handle keeps a lazily built per-node index (ASCII
-// case-insensitive, first match wins, like hivex). Adding a key updates it;
-// deleting or moving keys drops it; closing the handle forgets it.
+// case-insensitive, first match wins, like hivex), bounded in entry count so
+// large hives cannot grow RAM without bound.
 class NodeIndex {
+    static constexpr size_t kMaxCachedEntries = 32768;
     hive_h *h;
     std::unordered_map<hive_node_h, std::unordered_map<std::string, hive_node_h>> kids;
+    size_t total_entries = 0;
     static std::string fold(std::string s) {
         for (auto &c : s)
             if (c >= 'A' && c <= 'Z')
@@ -60,6 +51,13 @@ class NodeIndex {
         return s;
     }
     std::unordered_map<std::string, hive_node_h> &children(hive_node_h k) {
+        auto existing = kids.find(k);
+        if (existing != kids.end())
+            return existing->second;
+        if (total_entries >= kMaxCachedEntries) {
+            kids.clear();
+            total_entries = 0;
+        }
         auto [it, fresh] = kids.try_emplace(k);
         if (fresh) {
             errno = 0;
@@ -74,7 +72,8 @@ class NodeIndex {
                     kids.erase(k);
                     sys(false, "read registry subkey name");
                 }
-                it->second.try_emplace(fold(name.get()), *p);
+                if (it->second.try_emplace(fold(name.get()), *p).second)
+                    ++total_entries;
             }
         }
         return it->second;
@@ -90,14 +89,23 @@ class NodeIndex {
     // A deleted key: its parent forgets it, and every node of its subtree forgets
     // its own children (hivex may reuse their cells).
     void removed(hive_node_h parent, hive_node_h node, const std::vector<hive_node_h> &subtree) {
-        if (auto it = kids.find(parent); it != kids.end())
+        if (auto it = kids.find(parent); it != kids.end()) {
+            size_t before = it->second.size();
             std::erase_if(it->second, [&](const auto &e) { return e.second == node; });
-        for (auto n : subtree)
-            kids.erase(n);
+            total_entries -= (before - it->second.size());
+        }
+        for (auto n : subtree) {
+            if (auto it = kids.find(n); it != kids.end()) {
+                total_entries -= it->second.size();
+                kids.erase(it);
+            }
+        }
     }
     void added(hive_node_h parent, const std::string &name, hive_node_h node) {
-        if (auto it = kids.find(parent); it != kids.end())
-            it->second.try_emplace(fold(name), node);
+        if (auto it = kids.find(parent); it != kids.end()) {
+            if (it->second.try_emplace(fold(name), node).second)
+                ++total_entries;
+        }
     }
 };
 std::unordered_map<hive_h *, NodeIndex> &node_indexes() {
@@ -205,11 +213,10 @@ std::optional<HiveValue> get(hive_h *h, hive_node_h k, const std::string &name) 
 std::vector<uint8_t> key_security(hive_h *h, const std::string &path) {
     auto key = find(h, path);
     need(key, "missing secured registry key");
-    std::vector<uint8_t> buf(65536);
-    int n = wt_hive_get_security(h, key, buf.data(), buf.size());
+    uint8_t buf[65536];
+    int n = wt_hive_get_security(h, key, buf, sizeof(buf));
     sys(n >= 20, "read registry security cell");
-    buf.resize(n);
-    return buf;
+    return std::vector<uint8_t>(buf, buf + n);
 }
 } // namespace
 // Registry paths compare case-insensitively: two declarations of one key may
@@ -225,6 +232,9 @@ struct PathLess {
 struct HiveEdit::Impl {
     Hive h{nullptr, close_hive};
     size_t changes = 0;
+    size_t total_changes = 0;
+    size_t base_size = 0;
+    size_t since_check = 0;
     bool open_transaction = false; // begin_transaction() .. end_transaction()
     std::map<std::string, hive_node_h> moved;
     std::set<std::string> removed;
@@ -238,21 +248,64 @@ struct HiveEdit::Impl {
     std::map<std::string, std::vector<std::vector<uint8_t>>, PathLess> declared_descriptors;
     std::map<std::pair<std::string, std::string>, HiveValue> wanted;
     Impl() = default;
-    explicit Impl(std::span<const uint8_t> bytes) {
+    explicit Impl(std::span<const uint8_t> bytes) : base_size(bytes.size()) {
         header(bytes);
-        MemoryFile f;
-        for (size_t i = 0; i < bytes.size();) {
-            auto n = write(f.fd, bytes.data() + i, bytes.size() - i);
-            if (n < 0 && errno == EINTR)
-                continue;
-            sys(n > 0, "buffer registry hive");
-            i += n;
-        }
-        h.reset(hivex_open(f.path().c_str(), HIVEX_OPEN_WRITE));
+        h.reset(hivex_open_mem(bytes.data(), bytes.size(), HIVEX_OPEN_WRITE));
         sys(bool(h), "open writable hive copy");
+    }
+    explicit Impl(const wt_spill::SpillBlob &blob) : base_size(blob.size()) {
+        need(blob.size() >= 4096 && blob.size() <= working_hive_limit,
+             "invalid registry hive or pending log replay");
+        std::array<uint8_t, 4096> hdr{};
+        blob.pread_exact(0, hdr.data(), hdr.size());
+        header(hdr);
+        h.reset(hivex_open_mem_owned(blob.read_all_malloc(), blob.size(), HIVEX_OPEN_WRITE));
+        sys(bool(h), "open writable hive copy");
+    }
+    void maybe_compact(size_t observed_offset, bool force_check = false) {
+        if (!h)
+            return;
+        const size_t cur_size = hivex_raw_size(h.get());
+        const bool offset_high = observed_offset > base_size + (16U << 20) || cur_size > base_size + (16U << 20);
+        const bool rss_high = force_check && since_check >= 256 && wt_spill::current_rss_mib() >= 330;
+        if (!offset_high && !rss_high)
+            return;
+        if (cur_size <= base_size + (8U << 20)) {
+            since_check = 0;
+            return;
+        }
+        // Verify moved subtree handles before compacting so their invariant holds across compaction.
+        for (const auto &[key, id] : moved)
+            need(find(h.get(), key) == id, "component index subtree changed during relocation");
+        size_t raw_size = 0;
+        const void *raw_ptr = hivex_commit_mem(h.get(), &raw_size);
+        sys(raw_ptr != nullptr && raw_size >= 4096, "serialize hive for inline compaction");
+        auto compact_bytes = compact_hive(std::span<const uint8_t>(static_cast<const uint8_t *>(raw_ptr), raw_size));
+        h.reset();
+        wt_spill::trim_heap();
+        void *owned = malloc(compact_bytes.size());
+        sys(owned != nullptr, "allocate compacted hive");
+        memcpy(owned, compact_bytes.data(), compact_bytes.size());
+        const size_t csize = compact_bytes.size();
+        compact_bytes.clear();
+        compact_bytes.shrink_to_fit();
+        h.reset(hivex_open_mem_owned(owned, csize, HIVEX_OPEN_WRITE));
+        sys(bool(h), "reopen compacted hive");
+        for (auto &[key, id] : moved) {
+            id = find(h.get(), key);
+            need(id != 0, "relocated component index subtree lost during compaction");
+        }
+        base_size = csize;
+        total_changes = 0;
+        since_check = 0;
+        if (const char *e = std::getenv("WINTOOL_MEM_LOG"); e && *e && *e != '0')
+            fprintf(stderr, "[mem] hive:inline_compact raw=%zuMiB compact=%zuMiB moved=%zu\n",
+                    raw_size >> 20, base_size >> 20, moved.size());
+        wt_spill::log_rss("hive:inline_compact");
     }
 };
 HiveEdit::HiveEdit(std::span<const uint8_t> image) : impl(std::make_unique<Impl>(image)) {}
+HiveEdit::HiveEdit(const wt_spill::SpillBlob &blob) : impl(std::make_unique<Impl>(blob)) {}
 HiveEdit::HiveEdit(std::unique_ptr<Impl> copy) : impl(std::move(copy)) {}
 std::unique_ptr<HiveEdit> HiveEdit::clone() const {
     need(!impl->open_transaction, "cannot copy a hive inside a registry transaction");
@@ -260,6 +313,7 @@ std::unique_ptr<HiveEdit> HiveEdit::clone() const {
     copy->h.reset(hivex_dup(impl->h.get()));
     sys(bool(copy->h), "copy an open registry hive");
     copy->changes = impl->changes;
+    copy->base_size = impl->base_size;
     return std::unique_ptr<HiveEdit>(new HiveEdit(std::move(copy)));
 }
 HiveEdit::~HiveEdit() = default;
@@ -354,9 +408,12 @@ void HiveEdit::set_security(const std::string &path, std::span<const uint8_t> sd
     }
     if (same_file_security(security(path), sd))
         return;
-    sys(wt_hive_set_security(impl->h.get(), find(impl->h.get(), path), sd.data(), sd.size()) == 0,
+    auto node = find(impl->h.get(), path);
+    sys(wt_hive_set_security(impl->h.get(), node, sd.data(), sd.size()) == 0,
         "write registry security cell");
     ++impl->changes;
+    if ((++impl->since_check & 63) == 0)
+        impl->maybe_compact(size_t(node), true);
 }
 void HiveEdit::apply_disable_recurse(const std::string &path) {
     ensure(path); // a key new to the image gets its policy as it is created
@@ -392,8 +449,9 @@ void HiveEdit::require_disable_virtualization(const std::string &path) {
 }
 void HiveEdit::ensure(const std::string &path) {
     auto h = impl->h.get();
+    hive_node_h created = 0;
     if (!find(h, path)) {
-        find(h, path, true);
+        created = find(h, path, true);
         ++impl->changes;
         // A key a step deleted and a later step writes again stands (image
         // set-input-locale with the image's own TIPs: their CTF\TIP\{clsid}
@@ -410,6 +468,10 @@ void HiveEdit::ensure(const std::string &path) {
         });
     }
     impl->keys.insert(path);
+    if (created) {
+        ++impl->since_check;
+        impl->maybe_compact(size_t(created), (impl->since_check & 63) == 0);
+    }
 }
 void HiveEdit::replace(const std::string &path, const std::string &name, const HiveValue &value) {
     impl->wanted.erase(std::pair{path, name});
@@ -445,6 +507,12 @@ void HiveEdit::set(const std::string &path, const std::string &name, const HiveV
                             : reinterpret_cast<char *>(const_cast<uint8_t *>(value.bytes.data()))};
     sys(hivex_node_set_value(h, k, &set, 0) == 0, "write offline registry value");
     ++impl->changes;
+    if ((++impl->since_check & 63) == 0) {
+        size_t off = 0;
+        if (auto v = hivex_node_get_value(h, k, name.c_str()))
+            off = size_t(v);
+        impl->maybe_compact(off, true);
+    }
 }
 void HiveEdit::retire_publisher_leaf(const std::string &guid,
                                      const std::map<std::string, HiveValue> &expected) {
@@ -778,6 +846,9 @@ void HiveEdit::move_wcm_schema(const std::string &before, const std::string &aft
 size_t HiveEdit::changed() const {
     return impl->changes;
 }
+size_t HiveEdit::total_changed() const {
+    return impl->total_changes + impl->changes;
+}
 // Read-only path lookup for a hive that no longer changes (the readback in
 // finish()). hivex_node_get_child scans and recodes every child name per
 // lookup; on keys with tens of thousands of children (COMPONENTS, CLSID) the
@@ -846,7 +917,18 @@ void HiveEdit::begin_transaction() {
     impl->wanted.clear();
 }
 void HiveEdit::end_transaction() {
+    impl->total_changes += impl->changes;
     impl->open_transaction = false;
+    impl->moved.clear();
+    impl->removed.clear();
+    impl->removed_values.clear();
+    impl->disable_recurse.clear();
+    impl->disable_virtualization.clear();
+    impl->keys.clear();
+    impl->descriptors.clear();
+    impl->original_descriptors.clear();
+    impl->declared_descriptors.clear();
+    impl->wanted.clear();
 }
 void HiveEdit::verify_open() const {
     auto h = impl->h.get();
@@ -876,52 +958,51 @@ void HiveEdit::verify_open() const {
         if (!same_file_security(key_security(h, path), sd))
             throw std::runtime_error("registry security readback mismatch: " + path);
 }
+std::shared_ptr<const wt_spill::SpillBlob> HiveEdit::finish_to_blob() const {
+    size_t raw_size = 0;
+    const void *raw_ptr = hivex_commit_mem(impl->h.get(), &raw_size);
+    sys(raw_ptr != nullptr, "serialize registry transaction");
+    if (raw_size < 4096 || raw_size > working_hive_limit)
+        throw std::runtime_error("invalid serialized registry size: " + std::to_string(raw_size));
+    std::span<const uint8_t> raw(static_cast<const uint8_t *>(raw_ptr), raw_size);
+    header(raw);
+    if (!impl->moved.empty() || !impl->removed.empty() || !impl->removed_values.empty() ||
+        !impl->keys.empty() || !impl->disable_recurse.empty() || !impl->disable_virtualization.empty() ||
+        !impl->wanted.empty() || !impl->descriptors.empty()) {
+        Hive verify(hivex_open_mem(raw_ptr, raw_size, 0), close_hive);
+        sys(bool(verify), "reopen registry transaction");
+        ChildIndex index(verify.get());
+        for (const auto &[key, id] : impl->moved)
+            need(index.find(key) == id, "component index subtree changed during relocation");
+        for (const auto &key : impl->removed)
+            if (index.find(key))
+                throw std::runtime_error("old versioned index still present: " + key);
+        for (const auto &[key, name] : impl->removed_values)
+            if (get(verify.get(), index.find(key), name))
+                throw std::runtime_error("retired registry value still present: " + key + " : " + name);
+        for (const auto &path : impl->keys)
+            need(index.find(path), "registry key lost during commit");
+        for (const auto &path : impl->disable_recurse) {
+            auto node = index.find(path);
+            need(node && (wt_hive_virtualization_flags(verify.get(), node) & ~0x4) == 0xa,
+                 "registry key virtualization policy lost during commit");
+        }
+        for (const auto &path : impl->disable_virtualization) {
+            auto node = index.find(path);
+            int flags = node ? wt_hive_virtualization_flags(verify.get(), node) : -1;
+            need(flags >= 0 && (flags & 0x2), "registry key virtualization policy lost during commit");
+        }
+        for (const auto &[loc, value] : impl->wanted)
+            need(get(verify.get(), index.find(loc.first), loc.second) == value,
+                 "registry value readback mismatch");
+        for (const auto &[path, sd] : impl->descriptors)
+            if (!same_file_security(key_security(verify.get(), path), sd))
+                throw std::runtime_error("registry security readback mismatch after commit: " + path);
+    }
+    return std::make_shared<const wt_spill::SpillBlob>(raw, "wt-hive-out");
+}
 std::vector<uint8_t> HiveEdit::finish() const {
-    MemoryFile f;
-    sys(hivex_commit(impl->h.get(), f.path().c_str(), 0) == 0, "serialize registry transaction");
-    struct stat st{};
-    sys(!fstat(f.fd, &st), "stat serialized hive");
-    if (st.st_size < 4096 || uint64_t(st.st_size) > working_hive_limit)
-        throw std::runtime_error("invalid serialized registry size: " + std::to_string(st.st_size));
-    std::vector<uint8_t> out(st.st_size);
-    for (size_t p = 0; p < out.size();) {
-        auto n = pread(f.fd, out.data() + p, out.size() - p, p);
-        if (n < 0 && errno == EINTR)
-            continue;
-        sys(n > 0, "read serialized registry");
-        p += n;
-    }
-    header(out);
-    Hive verify(hivex_open(f.path().c_str(), 0), close_hive);
-    sys(bool(verify), "reopen registry transaction");
-    ChildIndex index(verify.get());
-    for (const auto &[key, id] : impl->moved)
-        need(index.find(key) == id, "component index subtree changed during relocation");
-    for (const auto &key : impl->removed)
-        if (index.find(key))
-            throw std::runtime_error("old versioned index still present: " + key);
-    for (const auto &[key, name] : impl->removed_values)
-        if (get(verify.get(), index.find(key), name))
-            throw std::runtime_error("retired registry value still present: " + key + " : " + name);
-    for (const auto &path : impl->keys)
-        need(index.find(path), "registry key lost during commit");
-    for (const auto &path : impl->disable_recurse) {
-        auto node = index.find(path);
-        need(node && (wt_hive_virtualization_flags(verify.get(), node) & ~0x4) == 0xa,
-             "registry key virtualization policy lost during commit");
-    }
-    for (const auto &path : impl->disable_virtualization) {
-        auto node = index.find(path);
-        int flags = node ? wt_hive_virtualization_flags(verify.get(), node) : -1;
-        need(flags >= 0 && (flags & 0x2), "registry key virtualization policy lost during commit");
-    }
-    for (const auto &[loc, value] : impl->wanted)
-        need(get(verify.get(), index.find(loc.first), loc.second) == value,
-             "registry value readback mismatch");
-    for (const auto &[path, sd] : impl->descriptors)
-        if (!same_file_security(key_security(verify.get(), path), sd))
-            throw std::runtime_error("registry security readback mismatch after commit: " + path);
-    return out;
+    return finish_to_blob()->read_all();
 }
 std::vector<uint8_t> reg_utf16(const std::string &s) {
     need(s.size() <= 16U << 20 && s.find('\0') == s.npos, "invalid registry string");
@@ -963,19 +1044,139 @@ std::string reg_text(const HiveValue &value) {
     return result;
 }
 namespace {
+// Compact open-addressing map (uint32_t old_off -> uint32_t cell index).
+// Uses ~8 bytes/slot (~32 MiB for 2M cells) instead of std::unordered_map's ~130 MiB.
+class FlatOffsetMap {
+    static constexpr uint32_t kEmpty = 0xffffffffU;
+    struct Slot {
+        uint32_t key = kEmpty;
+        uint32_t val = 0;
+    };
+    std::vector<Slot> table_;
+    size_t count_ = 0;
+
+    static uint32_t mix(uint32_t k) noexcept {
+        k ^= k >> 16;
+        k *= 0x45d9f3bU;
+        k ^= k >> 16;
+        return k;
+    }
+    void grow(size_t new_cap) {
+        std::vector<Slot> next(new_cap);
+        const size_t mask = new_cap - 1;
+        for (const auto &s : table_) {
+            if (s.key == kEmpty)
+                continue;
+            size_t pos = mix(s.key) & mask;
+            while (next[pos].key != kEmpty)
+                pos = (pos + 1) & mask;
+            next[pos] = s;
+        }
+        table_.swap(next);
+    }
+
+  public:
+    FlatOffsetMap() { table_.resize(1024); }
+    uint32_t find(uint32_t key) const noexcept {
+        if (key == kEmpty || table_.empty())
+            return kEmpty;
+        const size_t mask = table_.size() - 1;
+        size_t pos = mix(key) & mask;
+        while (true) {
+            const auto &s = table_[pos];
+            if (s.key == key)
+                return s.val;
+            if (s.key == kEmpty)
+                return kEmpty;
+            pos = (pos + 1) & mask;
+        }
+    }
+    bool contains(uint32_t key) const noexcept { return find(key) != kEmpty; }
+    void emplace(uint32_t key, uint32_t val) {
+        if ((count_ + 1) * 10 >= table_.size() * 7)
+            grow(table_.size() * 2);
+        const size_t mask = table_.size() - 1;
+        size_t pos = mix(key) & mask;
+        while (table_[pos].key != kEmpty && table_[pos].key != key)
+            pos = (pos + 1) & mask;
+        if (table_[pos].key == kEmpty)
+            ++count_;
+        table_[pos] = {key, val};
+    }
+};
+
+// Fixed-RAM (4 MiB) 2-way set-associative page cache over a SpillBlob (0 RssFile mmap).
+class HiveBlobReader {
+    static constexpr size_t kPageShift = 16; // 64 KiB
+    static constexpr size_t kPageSize = size_t(1) << kPageShift;
+    static constexpr size_t kSets = 32; // 32 sets x 2 ways x 64 KiB = 4 MiB ceiling
+    struct Way {
+        uint64_t page = UINT64_MAX;
+        uint64_t tick = 0;
+        size_t valid = 0;
+        std::vector<uint8_t> data;
+    };
+    const wt_spill::SpillBlob *blob_ = nullptr;
+    size_t len_ = 0;
+    mutable std::array<std::array<Way, 2>, kSets> sets_{};
+    mutable uint64_t clock_ = 0;
+
+    const Way &fetch(uint64_t page) const {
+        auto &set = sets_[size_t(page & (kSets - 1))];
+        if (set[0].page == page) {
+            set[0].tick = ++clock_;
+            return set[0];
+        }
+        if (set[1].page == page) {
+            set[1].tick = ++clock_;
+            return set[1];
+        }
+        Way &w = (set[0].tick <= set[1].tick) ? set[0] : set[1];
+        if (w.data.size() != kPageSize)
+            w.data.resize(kPageSize);
+        uint64_t off = page << kPageShift;
+        size_t want = size_t(std::min<uint64_t>(kPageSize, len_ - off));
+        blob_->pread_exact(off, w.data.data(), want);
+        w.page = page;
+        w.valid = want;
+        w.tick = ++clock_;
+        return w;
+    }
+
+  public:
+    HiveBlobReader() = default;
+    explicit HiveBlobReader(const wt_spill::SpillBlob &blob) : blob_(&blob), len_(blob.size()) {}
+    size_t size() const noexcept { return len_; }
+    void read(size_t off, void *dst, size_t n) const {
+        need(off <= len_ && n <= len_ - off, "truncated registry hive");
+        auto *out = static_cast<uint8_t *>(dst);
+        while (n) {
+            uint64_t page = uint64_t(off) >> kPageShift;
+            size_t in_page = off & (kPageSize - 1);
+            const Way &w = fetch(page);
+            size_t take = std::min(n, w.valid - in_page);
+            memcpy(out, w.data.data() + in_page, take);
+            out += take;
+            off += take;
+            n -= take;
+        }
+    }
+};
+
 // Rebuild a registry hive with only the cells reachable from its root key.
 // hivex never reuses freed cells: after a large update the DRIVERS hive grew
 // from 1 MiB to 184 MiB. Cells keep their sizes; every offset is translated.
 class HiveCompactor {
-    std::span<const uint8_t> in;
-    std::vector<uint8_t> out;
+    std::span<const uint8_t> in_span;
+    std::optional<HiveBlobReader> in_reader;
+    size_t in_size = 0;
     enum Role : uint8_t { NK, SK, VALUE_LIST, VK, DATA, DB, DB_LIST, LEAF_LIST, INDEX_ROOT, CLASS };
     struct Cell {
         uint32_t old_off, new_off, size;
         Role role;
     };
     std::vector<Cell> cells;
-    std::unordered_map<uint32_t, size_t> seen; // old offset -> cells index
+    FlatOffsetMap seen;                        // old offset -> cells index
     std::vector<uint32_t> sk_order;            // old sk offsets, first-use order
     std::unordered_map<uint32_t, uint32_t> sk_refs;
     uint32_t total_end = 0;
@@ -984,15 +1185,30 @@ class HiveCompactor {
     std::multimap<uint32_t, size_t> holes;           // room left -> bin
     static constexpr uint32_t none = 0xffffffffU;
 
+    void read_in(size_t p, void *dst, size_t n) const {
+        need(p <= in_size && n <= in_size - p, "truncated registry hive");
+        if (in_reader)
+            in_reader->read(p, dst, n);
+        else
+            memcpy(dst, in_span.data() + p, n);
+    }
     uint32_t rd32(size_t p) const {
-        need(p + 4 <= in.size(), "truncated registry hive");
-        return uint32_t(in[p]) | uint32_t(in[p + 1]) << 8 | uint32_t(in[p + 2]) << 16 | uint32_t(in[p + 3]) << 24;
+        uint8_t b[4];
+        read_in(p, b, 4);
+        return uint32_t(b[0]) | uint32_t(b[1]) << 8 | uint32_t(b[2]) << 16 | uint32_t(b[3]) << 24;
     }
     uint16_t rd16(size_t p) const {
-        need(p + 2 <= in.size(), "truncated registry hive");
-        return uint16_t(in[p] | in[p + 1] << 8);
+        uint8_t b[2];
+        read_in(p, b, 2);
+        return uint16_t(b[0] | b[1] << 8);
     }
-    static void wr32(std::vector<uint8_t> &b, size_t p, uint32_t v) {
+    static uint32_t buf_rd32(std::span<const uint8_t> b, size_t p) noexcept {
+        return uint32_t(b[p]) | uint32_t(b[p + 1]) << 8 | uint32_t(b[p + 2]) << 16 | uint32_t(b[p + 3]) << 24;
+    }
+    static uint16_t buf_rd16(std::span<const uint8_t> b, size_t p) noexcept {
+        return uint16_t(b[p] | b[p + 1] << 8);
+    }
+    static void wr32(std::span<uint8_t> b, size_t p, uint32_t v) noexcept {
         for (unsigned i = 0; i < 4; ++i)
             b[p + i] = uint8_t(v >> (8 * i));
     }
@@ -1002,7 +1218,7 @@ class HiveCompactor {
     }
     uint32_t cell_size(uint32_t off) const {
         int32_t s = int32_t(rd32(4096 + size_t(off)));
-        need(s < 0 && uint32_t(-s) >= 8 && uint32_t(-s) % 8 == 0 && 4096 + size_t(off) + uint32_t(-s) <= in.size(),
+        need(s < 0 && uint32_t(-s) >= 8 && uint32_t(-s) % 8 == 0 && 4096 + size_t(off) + uint32_t(-s) <= in_size,
              "invalid registry cell");
         return uint32_t(-s);
     }
@@ -1011,9 +1227,9 @@ class HiveCompactor {
     // the newest bin left the tail of every earlier one free (COMPONENTS after
     // the ja-JP language pack: 794 KB free in bins against DISM's 101 KB).
     size_t take(uint32_t off, Role role) {
-        if (auto it = seen.find(off); it != seen.end()) {
-            need(cells[it->second].role == role, "registry cell reused in another role");
-            return it->second;
+        if (uint32_t idx = seen.find(off); idx != none) {
+            need(cells[idx].role == role, "registry cell reused in another role");
+            return idx;
         }
         uint32_t size = cell_size(off);
         size_t bin;
@@ -1033,9 +1249,11 @@ class HiveCompactor {
         // Cell sizes and bin offsets are multiples of 8: any room left holds a free cell.
         if (uint32_t left = bins[bin].first + bins[bin].second - cursors[bin])
             holes.emplace(left, bin);
+        need(cells.size() < none, "too many registry cells");
+        uint32_t idx = uint32_t(cells.size());
         cells.push_back({off, at, size, role});
-        seen.emplace(off, cells.size() - 1);
-        return cells.size() - 1;
+        seen.emplace(off, idx);
+        return idx;
     }
     void list(uint32_t off) {
         auto d = data(off);
@@ -1093,109 +1311,165 @@ class HiveCompactor {
     uint32_t map(uint32_t off) const {
         if (off == none)
             return none;
-        auto it = seen.find(off);
-        need(it != seen.end(), "dangling registry cell reference");
-        return cells[it->second].new_off;
+        uint32_t idx = seen.find(off);
+        need(idx != none, "dangling registry cell reference");
+        return cells[idx].new_off;
     }
 
-  public:
-    explicit HiveCompactor(std::span<const uint8_t> image) : in(image) {}
-    std::vector<uint8_t> run() {
-        need(in.size() >= 8192 && !memcmp(in.data(), "regf", 4), "invalid registry hive");
-        key(rd32(0x24));
-        const uint32_t total = total_end;
-        out.assign(4096 + size_t(total), 0);
-        std::copy_n(in.begin(), 4096, out.begin());
-        for (auto [start, size] : bins) {
-            auto p = 4096 + size_t(start);
-            memcpy(&out[p], "hbin", 4);
-            wr32(out, p + 4, start);
-            wr32(out, p + 8, size);
-            // A single free cell fills every bin first; allocated cells split it below.
-            wr32(out, p + 32, size - 32);
-        }
-        for (const auto &c : cells) {
-            auto src = 4096 + size_t(c.old_off), dst = 4096 + size_t(c.new_off);
-            std::copy_n(in.begin() + src, c.size, out.begin() + dst);
-            auto d = dst + 4;
-            switch (c.role) {
-            case NK: {
-                auto s = src + 4;
-                auto parent = rd32(s + 16);
-                wr32(out, d + 16, seen.contains(parent) ? map(parent) : parent);
-                if (rd32(s + 20))
-                    wr32(out, d + 28, map(rd32(s + 28)));
-                wr32(out, d + 32, none);
-                if (rd32(s + 36))
-                    wr32(out, d + 40, map(rd32(s + 40)));
-                wr32(out, d + 44, map(rd32(s + 44)));
-                if (auto cls = rd32(s + 48); cls != none && rd16(s + 74))
-                    wr32(out, d + 48, map(cls));
-                break;
-            }
-            case VALUE_LIST:
-            case DB_LIST:
-                for (size_t i = 4; i + 4 <= c.size; i += 4) {
-                    auto v = rd32(src + i);
-                    if (seen.contains(v))
-                        wr32(out, dst + i, map(v));
-                }
-                break;
-            case VK: {
-                uint32_t len = rd32(src + 8), where = rd32(src + 12);
-                if (!(len & 0x80000000U) && len && where != none)
-                    wr32(out, d + 8, map(where));
-                break;
-            }
-            case DB:
-                wr32(out, d + 4, map(rd32(src + 8)));
-                break;
-            case LEAF_LIST:
-            case INDEX_ROOT: {
-                uint16_t sig = rd16(src + 4), n = rd16(src + 6);
-                const unsigned stride = sig == 0x696c || sig == 0x6972 ? 4 : 8;
-                for (unsigned i = 0; i < n; ++i)
-                    wr32(out, d + 4 + stride * i, map(rd32(src + 8 + stride * i)));
-                break;
-            }
-            default:
-                break;
-            }
-        }
-        // Free space after the last cell of each bin.
-        std::map<uint32_t, uint32_t> ends; // bin start -> end of its last cell
-        for (const auto &c : cells) {
-            auto bin = std::upper_bound(bins.begin(), bins.end(), std::pair{c.new_off, UINT32_MAX}) - 1;
-            auto &e = ends[bin->first];
-            e = std::max(e, c.new_off + c.size);
-        }
-        for (auto [start, size] : bins) {
-            auto end = ends.contains(start) ? ends[start] : start + 32;
-            if (end < start + size)
-                wr32(out, 4096 + size_t(end), start + size - end);
-        }
-        // The security descriptors form one circular list in first-use order.
+    template <typename EmitFn>
+    void stream_compacted(uint32_t total, EmitFn &&emit) {
+        // Free layout structures no longer needed during emission.
+        holes.clear();
+        cursors.clear();
+        cursors.shrink_to_fit();
+
+        struct SkFixup {
+            uint32_t next, prev, refs;
+        };
+        std::unordered_map<uint32_t, SkFixup> sk_fixup;
+        sk_fixup.reserve(sk_order.size());
         for (size_t i = 0; i < sk_order.size(); ++i) {
-            auto d = 4096 + size_t(map(sk_order[i])) + 4;
-            wr32(out, d + 4, map(sk_order[(i + 1) % sk_order.size()]));
-            wr32(out, d + 8, map(sk_order[(i + sk_order.size() - 1) % sk_order.size()]));
-            wr32(out, d + 12, sk_refs[sk_order[i]]);
+            sk_fixup.emplace(sk_order[i], SkFixup{
+                map(sk_order[(i + 1) % sk_order.size()]),
+                map(sk_order[(i + sk_order.size() - 1) % sk_order.size()]),
+                sk_refs[sk_order[i]],
+            });
         }
-        wr32(out, 0x24, map(rd32(0x24)));
-        wr32(out, 0x28, total);
+        sk_order.clear();
+        sk_order.shrink_to_fit();
+        sk_refs.clear();
+
+        // Sort cell indices by new_off so we can emit one hbin at a time sequentially.
+        std::vector<uint32_t> order(cells.size());
+        for (size_t i = 0; i < cells.size(); ++i)
+            order[i] = uint32_t(i);
+        std::sort(order.begin(), order.end(),
+                  [&](uint32_t a, uint32_t b) { return cells[a].new_off < cells[b].new_off; });
+
+        // Emit 4096-byte regf header first.
+        std::array<uint8_t, 4096> hdr{};
+        read_in(0, hdr.data(), 4096);
+        wr32(hdr, 0x24, map(buf_rd32(hdr, 0x24)));
+        wr32(hdr, 0x28, total);
         uint32_t sum = 0;
         for (size_t i = 0; i < 508; i += 4)
-            sum ^= uint32_t(out[i]) | uint32_t(out[i + 1]) << 8 | uint32_t(out[i + 2]) << 16 |
-                   uint32_t(out[i + 3]) << 24;
+            sum ^= uint32_t(hdr[i]) | uint32_t(hdr[i + 1]) << 8 | uint32_t(hdr[i + 2]) << 16 |
+                   uint32_t(hdr[i + 3]) << 24;
         if (sum == 0)
             sum = 1;
         else if (sum == UINT32_MAX)
             sum = UINT32_MAX - 1;
-        wr32(out, 0x1fc, sum);
-        return std::move(out);
+        wr32(hdr, 0x1fc, sum);
+        emit(hdr.data(), hdr.size());
+
+        // Emit each hbin in order using a small reusable buffer (0 RssFile mmap).
+        std::vector<uint8_t> hbin;
+        size_t pos = 0;
+        for (auto [start, size] : bins) {
+            hbin.assign(size, 0);
+            memcpy(hbin.data(), "hbin", 4);
+            wr32(hbin, 4, start);
+            wr32(hbin, 8, size);
+            // A single free cell fills every bin first; allocated cells split it below.
+            wr32(hbin, 32, size - 32);
+            uint32_t max_end = start + 32;
+            const uint32_t bin_end = start + size;
+            while (pos < order.size() && cells[order[pos]].new_off < bin_end) {
+                const Cell &c = cells[order[pos++]];
+                const size_t dst = size_t(c.new_off - start);
+                read_in(4096 + size_t(c.old_off), hbin.data() + dst, c.size);
+                const size_t d = dst + 4;
+                switch (c.role) {
+                case NK: {
+                    auto parent = buf_rd32(hbin, d + 16);
+                    if (uint32_t pidx = seen.find(parent); pidx != none)
+                        wr32(hbin, d + 16, cells[pidx].new_off);
+                    if (buf_rd32(hbin, d + 20))
+                        wr32(hbin, d + 28, map(buf_rd32(hbin, d + 28)));
+                    wr32(hbin, d + 32, none);
+                    if (buf_rd32(hbin, d + 36))
+                        wr32(hbin, d + 40, map(buf_rd32(hbin, d + 40)));
+                    wr32(hbin, d + 44, map(buf_rd32(hbin, d + 44)));
+                    if (auto cls = buf_rd32(hbin, d + 48); cls != none && buf_rd16(hbin, d + 74))
+                        wr32(hbin, d + 48, map(cls));
+                    break;
+                }
+                case SK: {
+                    const auto &sk = sk_fixup.at(c.old_off);
+                    wr32(hbin, d + 4, sk.next);
+                    wr32(hbin, d + 8, sk.prev);
+                    wr32(hbin, d + 12, sk.refs);
+                    break;
+                }
+                case VALUE_LIST:
+                case DB_LIST:
+                    for (size_t i = 4; i + 4 <= c.size; i += 4) {
+                        auto v = buf_rd32(hbin, dst + i);
+                        if (uint32_t vidx = seen.find(v); vidx != none)
+                            wr32(hbin, dst + i, cells[vidx].new_off);
+                    }
+                    break;
+                case VK: {
+                    uint32_t len = buf_rd32(hbin, dst + 8), where = buf_rd32(hbin, dst + 12);
+                    if (!(len & 0x80000000U) && len && where != none)
+                        wr32(hbin, d + 8, map(where));
+                    break;
+                }
+                case DB:
+                    wr32(hbin, d + 4, map(buf_rd32(hbin, dst + 8)));
+                    break;
+                case LEAF_LIST:
+                case INDEX_ROOT: {
+                    uint16_t sig = buf_rd16(hbin, dst + 4), n = buf_rd16(hbin, dst + 6);
+                    const unsigned stride = sig == 0x696c || sig == 0x6972 ? 4 : 8;
+                    for (unsigned i = 0; i < n; ++i)
+                        wr32(hbin, d + 4 + stride * i, map(buf_rd32(hbin, dst + 8 + stride * i)));
+                    break;
+                }
+                default:
+                    break;
+                }
+                max_end = std::max(max_end, c.new_off + c.size);
+            }
+            if (max_end < bin_end)
+                wr32(hbin, size_t(max_end - start), bin_end - max_end);
+            emit(hbin.data(), hbin.size());
+        }
+    }
+
+  public:
+    explicit HiveCompactor(std::span<const uint8_t> image) : in_span(image), in_size(image.size()) {}
+    explicit HiveCompactor(const wt_spill::SpillBlob &blob) : in_reader(blob), in_size(blob.size()) {}
+    std::vector<uint8_t> run() {
+        uint8_t magic[4];
+        need(in_size >= 8192, "invalid registry hive");
+        read_in(0, magic, 4);
+        need(!memcmp(magic, "regf", 4), "invalid registry hive");
+        key(rd32(0x24));
+        const uint32_t total = total_end;
+        std::vector<uint8_t> out;
+        out.reserve(4096 + size_t(total));
+        stream_compacted(total, [&](const uint8_t *p, size_t n) { out.insert(out.end(), p, p + n); });
+        return out;
+    }
+    std::shared_ptr<const wt_spill::SpillBlob> run_to_blob() {
+        uint8_t magic[4];
+        need(in_size >= 8192, "invalid registry hive");
+        read_in(0, magic, 4);
+        need(!memcmp(magic, "regf", 4), "invalid registry hive");
+        key(rd32(0x24));
+        const uint32_t total = total_end;
+        wt_spill::SpillFile out;
+        stream_compacted(total, [&](const uint8_t *p, size_t n) {
+            (void)out.append(std::span<const uint8_t>(p, n));
+        });
+        return wt_spill::SpillBlob::from_file(std::move(out));
     }
 };
 } // namespace
 std::vector<uint8_t> compact_hive(std::span<const uint8_t> image) {
     return HiveCompactor(image).run();
+}
+std::shared_ptr<const wt_spill::SpillBlob> compact_hive_blob(const wt_spill::SpillBlob &blob) {
+    return HiveCompactor(blob).run_to_blob();
 }

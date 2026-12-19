@@ -17,7 +17,11 @@
 #include "update_metadata.hpp"
 #include "mumx.hpp"
 #include "update_catalog.hpp"
+#include "image_export.hpp"
+#include "spill_store.hpp"
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <atomic>
 #include <map>
 #include <set>
 #include <cctype>
@@ -119,7 +123,9 @@ extern "C" int wt_sync() {
     return adapter([&] { target->esp.disk.sync(); });
 }
 extern "C" int wt_media_dup_fd() {
-    return fcntl(input->fd, F_DUPFD_CLOEXEC, 3);
+    if (input->fd >= 0)
+        return fcntl(input->fd, F_DUPFD_CLOEXEC, 3);
+    return open("/dev/null", O_RDONLY | O_CLOEXEC);
 }
 extern "C" uint64_t wt_media_size() {
     return input->image->size;
@@ -204,34 +210,27 @@ struct Wim {
     }
 };
 extern "C" int wt_wim_read_blob(WIMStruct *, const uint8_t *, void *, size_t);
-std::string read_express_index(int fd, uint64_t offset, uint64_t size) {
-    Source view(fd, offset, size);
-    Wim w(view);
-    wimlib_resource_entry resource{};
-    auto entry = +[](const wimlib_dir_entry *e, void *p) {
-        *static_cast<wimlib_resource_entry *>(p) = e->streams[0].resource;
-        return 0;
-    };
-    if (w.info.image_count != 1)
-        throw std::runtime_error("ambiguous LCU metadata WIM");
-    wc(wimlib_iterate_dir_tree(w.w, 1, "/express.psf.cix.xml",
-                               WIMLIB_ITERATE_DIR_TREE_FLAG_RESOURCES_NEEDED, entry, &resource),
-       "find express index");
-    if (!resource.uncompressed_size || resource.uncompressed_size > (128U << 20))
-        throw std::runtime_error("invalid express index size");
-    std::string xml(resource.uncompressed_size, 0);
-    wc(wt_wim_read_blob(w.w, resource.sha1_hash, xml.data(), xml.size()), "read express index");
-    uint8_t digest[EVP_MAX_MD_SIZE];
-    unsigned length = 0;
-    if (!EVP_Digest(xml.data(), xml.size(), digest, &length, EVP_sha1(), nullptr) ||
-        length != sizeof(resource.sha1_hash) || memcmp(digest, resource.sha1_hash, length))
-        throw std::runtime_error("express index WIM resource hash mismatch");
-    return xml;
-}
-// One file of a standalone WIM held in a byte range of fd, checked against its SHA-1.
-static std::vector<uint8_t> read_wim_file(int fd, uint64_t offset, uint64_t size, const char *path,
-                                          size_t limit) {
-    Source view(fd, offset, size);
+extern "C" int wt_wim_stream_blob(WIMStruct *, const uint8_t *, uint64_t, uint64_t,
+                                  int (*)(const void *, size_t, void *), void *);
+
+struct MemReader final : Reader {
+    std::span<const uint8_t> data;
+    explicit MemReader(std::span<const uint8_t> d) : data(d) { size = d.size(); }
+    void read(uint64_t off, void *buf, size_t n) override {
+        if (off > data.size() || n > data.size() - off)
+            throw std::runtime_error("memory WIM read past end");
+        if (n)
+            memcpy(buf, data.data() + off, n);
+    }
+};
+struct SpillReader final : Reader {
+    const wt_spill::SpillFile *file;
+    explicit SpillReader(const wt_spill::SpillFile &f) : file(&f) { size = f.size(); }
+    void read(uint64_t off, void *buf, size_t n) override { file->pread_exact(off, buf, n); }
+};
+// Stream a single WIM member directly to an in-memory chunked SpillFile while verifying SHA-1.
+static wt_spill::SpillFile read_wim_file_to_spill(Source &view, const char *path, size_t limit,
+                                                  const char *tag) {
     Wim w(view);
     wimlib_resource_entry resource{};
     auto entry = +[](const wimlib_dir_entry *e, void *p) {
@@ -245,49 +244,135 @@ static std::vector<uint8_t> read_wim_file(int fd, uint64_t offset, uint64_t size
        "find WIM member");
     if (!resource.uncompressed_size || resource.uncompressed_size > limit)
         throw std::runtime_error(std::string("invalid WIM member size: ") + path);
-    std::vector<uint8_t> data(resource.uncompressed_size);
-    wc(wt_wim_read_blob(w.w, resource.sha1_hash, data.data(), data.size()), "read WIM member");
+
+    wt_spill::SpillFile spill(tag);
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> md(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    if (!md || !EVP_DigestInit_ex(md.get(), EVP_sha1(), nullptr))
+        throw std::runtime_error("cannot initialize SHA-1 verifier");
+    struct StreamCtx {
+        wt_spill::SpillFile *spill;
+        EVP_MD_CTX *md;
+        std::exception_ptr err;
+    } sctx{&spill, md.get(), nullptr};
+    auto consume = +[](const void *chunk, size_t len, void *raw) -> int {
+        auto *c = static_cast<StreamCtx *>(raw);
+        try {
+            if (len) {
+                (void)c->spill->append(std::span<const uint8_t>(static_cast<const uint8_t *>(chunk), len));
+                if (!EVP_DigestUpdate(c->md, chunk, len))
+                    throw std::runtime_error("SHA-1 update failed");
+            }
+            return 0;
+        } catch (...) {
+            c->err = std::current_exception();
+            return WIMLIB_ERR_WRITE;
+        }
+    };
+    int rc = wt_wim_stream_blob(w.w, resource.sha1_hash, resource.uncompressed_size, 0, consume, &sctx);
+    if (sctx.err)
+        std::rethrow_exception(sctx.err);
+    wc(rc, "stream WIM member");
     uint8_t digest[EVP_MAX_MD_SIZE];
     unsigned length = 0;
-    if (!EVP_Digest(data.data(), data.size(), digest, &length, EVP_sha1(), nullptr) ||
-        length != sizeof(resource.sha1_hash) || memcmp(digest, resource.sha1_hash, length))
+    if (!EVP_DigestFinal_ex(md.get(), digest, &length) || length != sizeof(resource.sha1_hash) ||
+        memcmp(digest, resource.sha1_hash, length))
         throw std::runtime_error(std::string("WIM resource hash mismatch: ") + path);
-    return data;
+    return spill;
 }
-// Whether an MSU's .mumx.esd holds a MumX v2 collection. A v1 one (26100.9457
-// KB5129195: "MUMX" version 1, manifests among its members) duplicates the
-// metadata WIM, which still carries every .mum and .cat.
+static wt_spill::SpillFile read_wim_file_to_spill(int fd, uint64_t offset, uint64_t size, const char *path,
+                                                  size_t limit, const char *tag) {
+    Source view(fd, offset, size);
+    return read_wim_file_to_spill(view, path, limit, tag);
+}
+
+std::shared_ptr<wt_spill::SpillFile> read_express_index_spill(int fd, uint64_t offset, uint64_t size) {
+    return std::make_shared<wt_spill::SpillFile>(
+        read_wim_file_to_spill(fd, offset, size, "/express.psf.cix.xml", 256U << 20, "wt-cix"));
+}
+
+// Whether an MSU's .mumx.esd holds a MumX v2 collection. Reads only the first
+// 8 bytes of /collection.mumx instead of decompressing hundreds of MiB.
 bool mumx_container_v2(int fd, UpdateRange esd) {
-    auto c = read_wim_file(fd, esd.offset, esd.length, "/collection.mumx", 512U << 20);
-    if (c.size() < 8 || memcmp(c.data(), "MUMX", 4))
+    Source view(fd, esd.offset, esd.length);
+    Wim w(view);
+    wimlib_resource_entry resource{};
+    auto entry = +[](const wimlib_dir_entry *e, void *p) {
+        *static_cast<wimlib_resource_entry *>(p) = e->streams[0].resource;
+        return 0;
+    };
+    if (w.info.image_count != 1)
+        throw std::runtime_error("ambiguous WIM holding /collection.mumx");
+    wc(wimlib_iterate_dir_tree(w.w, 1, "/collection.mumx", WIMLIB_ITERATE_DIR_TREE_FLAG_RESOURCES_NEEDED,
+                               entry, &resource),
+       "find MumX collection");
+    if (resource.uncompressed_size < 8 || resource.uncompressed_size > (512U << 20))
+        throw std::runtime_error("invalid MumX container: size");
+    std::vector<uint8_t> head;
+    head.reserve(8);
+    auto consume = +[](const void *chunk, size_t len, void *raw) -> int {
+        auto *buf = static_cast<std::vector<uint8_t> *>(raw);
+        const auto *p = static_cast<const uint8_t *>(chunk);
+        size_t take = std::min<size_t>(len, 8 - buf->size());
+        buf->insert(buf->end(), p, p + take);
+        return 0;
+    };
+    wc(wt_wim_stream_blob(w.w, resource.sha1_hash, resource.uncompressed_size, 8, consume, &head),
+       "read MumX header");
+    if (head.size() < 8 || memcmp(head.data(), "MUMX", 4))
         throw std::runtime_error("invalid MumX container: signature");
-    const uint32_t version = uint32_t(c[4]) << 24 | uint32_t(c[5]) << 16 | uint32_t(c[6]) << 8 | c[7];
+    const uint32_t version =
+        uint32_t(head[4]) << 24 | uint32_t(head[5]) << 16 | uint32_t(head[6]) << 8 | head[7];
     if (version != 1 && version != 2)
         throw std::runtime_error("invalid MumX container: version");
     return version == 2;
 }
 // collection.mumx of a MumX v2 update's .mumx.esd, in the MSU or stored on NTFS.
-static std::unique_ptr<MumxCollection> mumx_collection(int fd, UpdateRange esd) {
-    return std::make_unique<MumxCollection>(
-        read_wim_file(fd, esd.offset, esd.length, "/collection.mumx", 512U << 20));
+static std::shared_ptr<const MumxCollection> mumx_collection(int fd, UpdateRange esd) {
+    Source view(fd, esd.offset, esd.length);
+    Wim w(view);
+    wimlib_resource_entry resource{};
+    auto entry = +[](const wimlib_dir_entry *e, void *p) {
+        *static_cast<wimlib_resource_entry *>(p) = e->streams[0].resource;
+        return 0;
+    };
+    if (w.info.image_count != 1)
+        throw std::runtime_error("ambiguous WIM holding /collection.mumx");
+    wc(wimlib_iterate_dir_tree(w.w, 1, "/collection.mumx", WIMLIB_ITERATE_DIR_TREE_FLAG_RESOURCES_NEEDED,
+                               entry, &resource),
+       "find MumX collection");
+    if (!resource.uncompressed_size || resource.uncompressed_size > (512U << 20))
+        throw std::runtime_error("invalid WIM member size: /collection.mumx");
+    if (!resource.packed && resource.uncompressed_size == resource.compressed_size &&
+        resource.offset <= esd.length && resource.uncompressed_size <= esd.length - resource.offset) {
+        // Zero-RAM path: /collection.mumx is stored uncompressed inside the .mumx.esd WIM.
+        // Verify its SHA-1 once in 256 KiB chunks and read blocks on demand from fd!
+        auto slice = wt_spill::SpillBlob::from_input_slice(fd, esd.offset + resource.offset,
+                                                           resource.uncompressed_size, false);
+        std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> md(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+        if (!md || !EVP_DigestInit_ex(md.get(), EVP_sha1(), nullptr))
+            throw std::runtime_error("cannot initialize SHA-1 verifier");
+        std::vector<uint8_t> buf(262144);
+        for (uint64_t off = 0; off < resource.uncompressed_size;) {
+            size_t take = std::min<size_t>(buf.size(), size_t(resource.uncompressed_size - off));
+            slice->pread_exact(off, buf.data(), take);
+            if (!EVP_DigestUpdate(md.get(), buf.data(), take))
+                throw std::runtime_error("SHA-1 update failed");
+            off += take;
+        }
+        uint8_t digest[EVP_MAX_MD_SIZE];
+        unsigned length = 0;
+        if (!EVP_DigestFinal_ex(md.get(), digest, &length) || length != sizeof(resource.sha1_hash) ||
+            memcmp(digest, resource.sha1_hash, length))
+            throw std::runtime_error("WIM resource hash mismatch: /collection.mumx");
+        return std::make_shared<MumxCollection>(std::move(slice));
+    }
+    return std::make_shared<MumxCollection>(
+        read_wim_file_to_spill(view, "/collection.mumx", 512U << 20, "wt-mumx-raw"));
 }
 static std::shared_ptr<const MumxCollection> mumx_collection(std::span<const uint8_t> esd) {
-    int fd = memfd_create("wintool-mumx", MFD_CLOEXEC);
-    if (fd < 0)
-        throw std::system_error(errno, std::generic_category(), "create MumX buffer");
-    struct Closer {
-        int fd;
-        ~Closer() {
-            close(fd);
-        }
-    } closer{fd};
-    for (size_t off = 0; off < esd.size();) {
-        auto n = write(fd, esd.data() + off, esd.size() - off);
-        if (n <= 0)
-            throw std::system_error(errno, std::generic_category(), "fill MumX buffer");
-        off += size_t(n);
-    }
-    return mumx_collection(fd, UpdateRange{0, esd.size()});
+    Source view(std::make_unique<MemReader>(esd));
+    return std::make_shared<MumxCollection>(
+        read_wim_file_to_spill(view, "/collection.mumx", 512U << 20, "wt-mumx-raw"));
 }
 namespace {
 std::string member_key(std::string name) {
@@ -300,106 +385,36 @@ std::string member_key(std::string name) {
 extern "C" int wt_wim_read_blobs(WIMStruct *, const uint8_t (*)[20], const size_t *, void *const *,
                                  size_t);
 struct UpdateMetadata::Impl {
-    Source source;
-    Wim wim;
-    struct Blob {
-        std::array<uint8_t, 20> hash;
-        uint64_t length;
-        uint64_t resource = 0, offset = 0; // solid resource, offset inside it
+    std::optional<Source> source;
+    std::optional<Wim> wim;
+    struct MemberEntry {
+        uint32_t name_off = 0;
+        uint16_t name_len = 0;
+        std::array<uint8_t, 20> hash{};
+        uint64_t length = 0;
     };
-    std::map<std::string, Blob> members;
+    std::string name_arena;
+    std::vector<MemberEntry> members;
     std::map<std::array<uint8_t, 20>, std::vector<uint8_t>> cached;
+    size_t cached_bytes = 0;
     std::exception_ptr error;
-    std::unique_ptr<MumxCollection> mumx; // MumX v2: the .mum/.cat the WIM lacks
-    // Batch installs read the manifests of hundreds of packages. Each read of
-    // a member in an LZMS solid resource decompresses whole chunks again, which
-    // made metadata reads most of a KB5043080 install. From the second
-    // prefetch on, every member is read once in resource order (each chunk is
-    // decompressed once) and kept XPRESS-compressed in 64 KiB blocks.
-    static constexpr size_t block = 65536;
-    std::map<std::array<uint8_t, 20>, std::vector<std::vector<uint8_t>>> packed;
-    bool loaded = false;
-    unsigned prefetches = 0;
-    void load_all() {
-        if (loaded)
-            return;
-        std::vector<const Blob *> order;
-        std::set<std::array<uint8_t, 20>> seen;
-        for (const auto &[name, blob] : members)
-            if (blob.length && seen.insert(blob.hash).second)
-                order.push_back(&blob);
-        std::sort(order.begin(), order.end(), [](const Blob *a, const Blob *b) {
-            return std::tie(a->resource, a->offset) < std::tie(b->resource, b->offset);
-        });
-        wimlib_compressor *c = nullptr;
-        wc(wimlib_create_compressor(WIMLIB_COMPRESSION_TYPE_XPRESS, block, 0, &c), "create metadata cache");
-        std::unique_ptr<wimlib_compressor, decltype(&wimlib_free_compressor)> compressor(c, wimlib_free_compressor);
-        std::vector<uint8_t> out(block);
-        constexpr size_t batch_limit = 256U << 20;
-        for (size_t i = 0; i < order.size();) {
-            size_t total = 0, j = i;
-            while (j < order.size() && j - i < 65536 && (j == i || total + order[j]->length <= batch_limit))
-                total += order[j++]->length;
-            // wt_wim_read_blobs takes ascending digests and reads them in
-            // resource order itself.
-            std::sort(order.begin() + i, order.begin() + j,
-                      [](const Blob *a, const Blob *b) { return a->hash < b->hash; });
-            using Digest = uint8_t[20];
-            auto hashes = std::make_unique<Digest[]>(j - i);
-            std::vector<size_t> sizes;
-            std::vector<std::vector<uint8_t>> buffers(j - i);
-            std::vector<void *> destinations;
-            for (size_t k = i; k < j; ++k) {
-                std::copy(order[k]->hash.begin(), order[k]->hash.end(), hashes[k - i]);
-                buffers[k - i].resize(order[k]->length);
-                sizes.push_back(order[k]->length);
-                destinations.push_back(buffers[k - i].data());
-            }
-            wc(wt_wim_read_blobs(wim.w, hashes.get(), sizes.data(), destinations.data(), j - i),
-               "read CBS metadata");
-            for (size_t k = i; k < j; ++k) {
-                const auto &bytes = buffers[k - i];
-                auto &blocks = packed[order[k]->hash];
-                for (size_t p = 0; p < bytes.size(); p += block) {
-                    auto len = std::min(block, bytes.size() - p);
-                    auto size = wimlib_compress(bytes.data() + p, len, out.data(), len - 1, compressor.get());
-                    std::vector<uint8_t> stored(1 + (size ? size : len));
-                    stored[0] = size ? 1 : 0;
-                    std::copy_n(size ? out.data() : bytes.data() + p, stored.size() - 1, stored.begin() + 1);
-                    blocks.push_back(std::move(stored));
-                }
-            }
-            i = j;
-        }
-        cached.clear();
-        loaded = true;
+    std::shared_ptr<const MumxCollection> mumx; // MumX v2: the .mum/.cat the WIM lacks
+
+    std::string_view entry_name(const MemberEntry &e) const noexcept {
+        return std::string_view(name_arena.data() + e.name_off, e.name_len);
     }
-    std::vector<uint8_t> expand(const Blob &b) {
-        auto it = packed.find(b.hash);
-        if (it == packed.end())
-            throw std::runtime_error("missing cached CBS metadata");
-        wimlib_decompressor *d = nullptr;
-        wc(wimlib_create_decompressor(WIMLIB_COMPRESSION_TYPE_XPRESS, block, &d), "create metadata decoder");
-        std::unique_ptr<wimlib_decompressor, decltype(&wimlib_free_decompressor)> decoder(
-            d, wimlib_free_decompressor);
-        std::vector<uint8_t> bytes(b.length);
-        size_t p = 0;
-        for (const auto &stored : it->second) {
-            auto len = std::min(block, bytes.size() - p);
-            if (stored[0])
-                wc(wimlib_decompress(stored.data() + 1, stored.size() - 1, bytes.data() + p, len, d),
-                   "expand cached CBS metadata");
-            else
-                std::copy(stored.begin() + 1, stored.end(), bytes.begin() + p);
-            p += len;
-        }
-        if (p != bytes.size())
-            throw std::runtime_error("truncated cached CBS metadata");
-        return bytes;
+    const MemberEntry *find_member(std::string_view key) const noexcept {
+        auto it = std::lower_bound(members.begin(), members.end(), key,
+                                   [&](const MemberEntry &e, std::string_view k) { return entry_name(e) < k; });
+        if (it == members.end() || entry_name(*it) != key)
+            return nullptr;
+        return &*it;
     }
-    Impl(int fd, UpdateRange range, UpdateRange container)
-        : source(fd, range.offset, range.length), wim(source) {
-        if (wim.info.image_count != 1)
+
+    Impl(int fd, UpdateRange range, UpdateRange container) {
+        source.emplace(fd, range.offset, range.length);
+        wim.emplace(*source);
+        if (wim->info.image_count != 1)
             throw std::runtime_error("invalid servicing metadata WIM");
         auto scan = +[](const wimlib_dir_entry *e, void *ctx) {
             auto &self = *static_cast<Impl *>(ctx);
@@ -413,13 +428,15 @@ struct UpdateMetadata::Impl {
                 const auto &r = e->streams[0].resource;
                 auto name = member_key(e->filename);
                 if (name.size() > 512 || self.members.size() >= 300000 || r.is_missing ||
-                    e->num_named_streams)
+                    e->num_named_streams || self.name_arena.size() > UINT32_MAX - name.size())
                     throw std::runtime_error("invalid CBS metadata resource");
-                Blob blob{{}, r.uncompressed_size, r.packed ? r.raw_resource_offset_in_wim : r.offset,
-                          r.packed ? r.offset : 0};
-                std::copy_n(r.sha1_hash, 20, blob.hash.begin());
-                if (!self.members.emplace(std::move(name), blob).second)
-                    throw std::runtime_error("duplicate CBS metadata member");
+                MemberEntry ent;
+                ent.name_off = uint32_t(self.name_arena.size());
+                ent.name_len = uint16_t(name.size());
+                std::copy_n(r.sha1_hash, 20, ent.hash.begin());
+                ent.length = r.uncompressed_size;
+                self.name_arena.append(name);
+                self.members.push_back(ent);
                 return 0;
             } catch (...) {
                 self.error = std::current_exception();
@@ -427,17 +444,35 @@ struct UpdateMetadata::Impl {
             }
         };
         auto rc =
-            wimlib_iterate_dir_tree(wim.w, 1, "/", WIMLIB_ITERATE_DIR_TREE_FLAG_CHILDREN, scan, this);
+            wimlib_iterate_dir_tree(wim->w, 1, "/", WIMLIB_ITERATE_DIR_TREE_FLAG_CHILDREN, scan, this);
         if (error)
             std::rethrow_exception(error);
         wc(rc, "index CBS metadata");
+        std::sort(members.begin(), members.end(),
+                  [&](const MemberEntry &a, const MemberEntry &b) { return entry_name(a) < entry_name(b); });
+        for (size_t i = 1; i < members.size(); ++i)
+            if (entry_name(members[i - 1]) == entry_name(members[i]))
+                throw std::runtime_error("duplicate CBS metadata member");
+        members.shrink_to_fit();
+        name_arena.shrink_to_fit();
+        // Drop wimlib's parsed image-1 dentry tree (~100-120 MiB for 300k files)
+        // by reopening the WIM without iterating dir entries; wt_wim_read_blob(s)
+        // only needs wim->blob_table.
+        wim.reset();
+        wt_spill::trim_heap();
+        wim.emplace(*source);
+        wt_spill::log_rss("after_meta_wim_reopen");
         if (container.length)
             mumx = mumx_collection(fd, container);
+        wt_spill::log_rss("after_mumx_open");
     }
 };
 UpdateMetadata::UpdateMetadata(int fd, UpdateRange range, UpdateRange container)
     : impl(std::make_unique<Impl>(fd, range, container)) {}
 UpdateMetadata::~UpdateMetadata() = default;
+std::shared_ptr<const MumxCollection> UpdateMetadata::mumx_shared() const {
+    return impl->mumx;
+}
 std::unique_ptr<PackageCabinet> open_package_file(int fd) {
     char magic[8]{};
     if (pread(fd, magic, sizeof magic, 0) != ssize_t(sizeof magic) || memcmp(magic, "MSWIM\0\0\0", 8))
@@ -527,27 +562,45 @@ std::unique_ptr<PackageCabinet> open_package_file(int fd) {
 }
 extern "C" int wt_wim_read_blobs(WIMStruct *, const uint8_t (*)[20], const size_t *, void *const *,
                                  size_t);
+void UpdateMetadata::clear_cache() const {
+    if (!impl->cached.empty()) {
+        impl->cached.clear();
+        impl->cached_bytes = 0;
+        wt_spill::trim_heap();
+    }
+}
 void UpdateMetadata::prefetch_members(const std::vector<std::string> &members) const {
     if (members.size() < 2)
         return;
-    if (++impl->prefetches >= 2) {
-        impl->load_all();
-        return;
-    }
-    impl->cached.clear();
-    decltype(impl->cached) batch;
-    constexpr size_t limit = 96U << 20;
-    size_t total = 0;
+    constexpr size_t limit = 12U << 20;
+    // Count missing bytes; clear the bounded cache if adding this batch would exceed limit.
+    size_t missing_bytes = 0;
     for (const auto &name : members) {
-        auto found = impl->members.find(member_key(name));
-        if (found == impl->members.end())
+        const auto *blob = impl->find_member(member_key(name));
+        if (!blob)
             continue;
-        auto &blob = found->second;
-        if (!blob.length || blob.length > (32U << 20) || blob.length > limit - total ||
-            batch.size() >= 65536 || batch.contains(blob.hash))
+        if (!blob->length || blob->length > (8U << 20) || impl->cached.contains(blob->hash))
             continue;
-        batch[blob.hash].resize(blob.length);
-        total += blob.length;
+        missing_bytes += blob->length;
+    }
+    if (!missing_bytes)
+        return;
+    if (impl->cached_bytes + missing_bytes > limit) {
+        impl->cached.clear();
+        impl->cached_bytes = 0;
+        wt_spill::trim_heap();
+    }
+    decltype(impl->cached) batch;
+    size_t total = impl->cached_bytes;
+    for (const auto &name : members) {
+        const auto *blob = impl->find_member(member_key(name));
+        if (!blob)
+            continue;
+        if (!blob->length || blob->length > (8U << 20) || blob->length > limit - total ||
+            batch.size() >= 65536 || impl->cached.contains(blob->hash) || batch.contains(blob->hash))
+            continue;
+        batch[blob->hash].resize(blob->length);
+        total += blob->length;
     }
     if (batch.empty())
         return;
@@ -560,54 +613,62 @@ void UpdateMetadata::prefetch_members(const std::vector<std::string> &members) c
         sizes.push_back(bytes.size());
         destinations.push_back(bytes.data());
     }
-    wc(wt_wim_read_blobs(impl->wim.w, hashes.get(), sizes.data(), destinations.data(), batch.size()),
+    wc(wt_wim_read_blobs(impl->wim->w, hashes.get(), sizes.data(), destinations.data(), batch.size()),
        "read selected CBS manifests");
-    impl->cached.swap(batch);
+    for (auto &[hash, bytes] : batch) {
+        impl->cached_bytes += bytes.size();
+        impl->cached.emplace(hash, std::move(bytes));
+    }
 }
 std::string UpdateMetadata::exact_manifest(const std::string &prefix) const {
     std::string key = member_key(prefix), match;
-    for (auto it = impl->members.lower_bound(key);
-         it != impl->members.end() && it->first.starts_with(key); ++it) {
-        if (!it->first.ends_with(".manifest") || it->first.size() != key.size() + 16 + 9)
+    auto it = std::lower_bound(impl->members.begin(), impl->members.end(), std::string_view(key),
+                               [&](const Impl::MemberEntry &e, std::string_view k) {
+                                   return impl->entry_name(e) < k;
+                               });
+    for (; it != impl->members.end(); ++it) {
+        auto n = impl->entry_name(*it);
+        if (!n.starts_with(key))
+            break;
+        if (!n.ends_with(".manifest") || n.size() != key.size() + 16 + 9)
             continue;
         if (!match.empty())
             throw std::runtime_error("ambiguous WinSxS manifest identity");
-        match = it->first.substr(0, it->first.size() - 9);
+        match.assign(n.data(), n.size() - 9);
     }
     return match;
 }
 bool UpdateMetadata::contains(const std::string &name) const {
-    return impl->members.contains(member_key(name)) || (impl->mumx && impl->mumx->contains(name));
+    return impl->find_member(member_key(name)) != nullptr || (impl->mumx && impl->mumx->contains(name));
 }
 std::vector<uint8_t> UpdateMetadata::read(const std::string &name, size_t limit) const {
-    auto it = impl->members.find(member_key(name));
-    if (it == impl->members.end() && impl->mumx && impl->mumx->contains(name))
+    const auto *b = impl->find_member(member_key(name));
+    if (!b && impl->mumx && impl->mumx->contains(name))
         return impl->mumx->read(name, limit);
-    if (it == impl->members.end() || !it->second.length || it->second.length > limit)
+    if (!b || !b->length || b->length > limit)
         throw std::runtime_error("missing or oversized CBS metadata: " + name);
-    const auto &b = it->second;
-    if (impl->loaded)
-        return impl->expand(b);
-    if (auto cached = impl->cached.find(b.hash); cached != impl->cached.end())
+    if (auto cached = impl->cached.find(b->hash); cached != impl->cached.end())
         return cached->second;
-    std::vector<uint8_t> bytes(b.length);
-    wc(wt_wim_read_blob(impl->wim.w, b.hash.data(), bytes.data(), bytes.size()), "read CBS metadata");
+    std::vector<uint8_t> bytes(b->length);
+    wc(wt_wim_read_blob(impl->wim->w, b->hash.data(), bytes.data(), bytes.size()), "read CBS metadata");
     std::array<uint8_t, 20> digest;
     unsigned n = 0;
     if (!EVP_Digest(bytes.data(), bytes.size(), digest.data(), &n, EVP_sha1(), nullptr) || n != 20 ||
-        digest != b.hash)
+        digest != b->hash)
         throw std::runtime_error("damaged CBS metadata: " + name);
     return bytes;
 }
 std::vector<std::string> UpdateMetadata::names(const std::string &suffix) const {
     std::vector<std::string> ret;
-    for (const auto &[n, _] : impl->members)
+    for (const auto &e : impl->members) {
+        auto n = impl->entry_name(e);
         if (n.ends_with(suffix))
-            ret.push_back(n);
+            ret.emplace_back(n);
+    }
     if (impl->mumx)
         for (auto &n : impl->mumx->names(suffix))
-            if (!impl->members.contains(n))
-                ret.push_back(n);
+            if (!impl->find_member(n))
+                ret.push_back(std::move(n));
     return ret;
 }
 static int visit(const struct wimlib_dir_entry *, void *) {
@@ -671,7 +732,9 @@ static Options options(int argc, char **argv, int start) {
         else
             throw std::runtime_error("unknown option " + k);
     }
-    if (o.mib < 512 || o.mib > 262144 || (o.format != "raw" && o.format != "qcow2"))
+    if (o.mib < 512 || o.mib > 262144 ||
+        (o.format != "raw" && o.format != "qcow2" && o.format != "wim" && o.format != "esd" &&
+         o.format != "iso"))
         throw std::runtime_error("invalid disk format or size");
     if (o.sector != 512 && o.sector != 4096)
         throw std::runtime_error("sector size must be 512 or 4096");
@@ -704,9 +767,10 @@ template <class F> static Bytes on_readonly_disk(int fd, F read) {
     return read();
 }
 namespace {
+using ReplayedHiveMap = std::map<
+    std::string, std::pair<std::shared_ptr<const wt_spill::SpillBlob>, std::shared_ptr<const wt_spill::SpillBlob>>>;
 bool config_hive_path(const std::string &path);
-Bytes config_hive_file(const std::string &path, size_t limit,
-                       std::map<std::string, std::pair<Bytes, Bytes>> &replayed);
+Bytes config_hive_file(const std::string &path, size_t limit, ReplayedHiveMap &replayed);
 } // namespace
 Bytes read_disk_basis(int fd, const std::string &path) {
     if (path.empty() || path.front() != '/')
@@ -715,7 +779,7 @@ Bytes read_disk_basis(int fd, const std::string &path) {
     // as ServicingDisk reads it: uup servicing-plan --disk reads the CBS state this way.
     return on_readonly_disk(fd, [&] {
         if (config_hive_path(path)) {
-            std::map<std::string, std::pair<Bytes, Bytes>> replayed;
+            ReplayedHiveMap replayed;
             return config_hive_file(path, psfx::max_file, replayed);
         }
         return file_from_windows(path.c_str(), psfx::max_file);
@@ -1000,9 +1064,9 @@ struct ServicingDisk::Impl {
     std::unique_ptr<CatalogDatabase> trust;
     Bytes db_before, map_before;
     std::map<std::string, std::pair<uint64_t, uint64_t>> catalogs;
-    // Catalogs whose registration was verified, with the bytes checked: a
+    // Catalogs whose registration was verified, with the SHA-256 checked: a
     // package verifies its catalog once per signed file otherwise.
-    std::map<std::string, std::vector<uint8_t>> verified_catalogs;
+    std::map<std::string, std::string> verified_catalogs;
     CatalogBindings bindings;
     // MumX containers in \Windows\servicing\MumX by stored package name, loaded
     // on first use, and the package catalogs only a container holds.
@@ -1011,7 +1075,7 @@ struct ServicingDisk::Impl {
     std::set<std::string> container_catalogs;
     // Hives recovered from their transaction logs, by lowercase path: the
     // dirty bytes on disk and the recovered hive read in their place.
-    std::map<std::string, std::pair<Bytes, Bytes>> replayed;
+    ReplayedHiveMap replayed;
     explicit Impl(int fd)
         : base(open_disk(fd)), overlay(std::make_unique<ChangedSectors>(*base)),
           layout(read_layout(*overlay)) {}
@@ -1203,7 +1267,28 @@ void ServicingDisk::delta_resource(const std::string &component, const std::stri
                                 "write verified WinSxS delta " + dir + "/" + file + " (" +
                                     std::to_string(data.size()) + " bytes)");
     readonly = true;
-    if (!std::ranges::equal(file_from_windows((dir + "/" + file).c_str(), psfx::max_file + 65536), data))
+    if (wt_verify_ntfs_file_mem((dir + "/" + file).c_str(), data.data(), data.size()))
+        throw std::runtime_error("WinSxS delta NTFS readback failed");
+}
+void ServicingDisk::delta_resource_blob(const std::string &component, const std::string &member, char kind,
+                                        const wt_spill::SpillBlob &blob) {
+    const auto [subdir, file] = store_member(component, member);
+    if ((kind != 'r' && kind != 'n') || component.empty() || file.empty() || component.size() > 255 ||
+        file.size() > 255 || component.find_first_of("/\\:*?\"<>|") != component.npos ||
+        file.find_first_of("/\\:*?\"<>|") != file.npos || component.ends_with('.') ||
+        file.ends_with('.') || file.ends_with(' '))
+        throw std::runtime_error("invalid WinSxS delta path");
+    auto dir = "/Windows/WinSxS/" + component + "/" + kind + subdir;
+    TargetScope scope(impl->layout, false);
+    auto *bctx = const_cast<wt_spill::SpillBlob *>(&blob);
+    if (kind == 'r' && !wt_verify_ntfs_file_cb((dir + "/" + file).c_str(), wt_spill::SpillBlob::read_cb, bctx, blob.size()))
+        return;
+    if (wt_store_metadata_cb_sec(dir.c_str(), file.c_str(), wt_spill::SpillBlob::read_cb, bctx, blob.size(), 1, nullptr, 0))
+        throw std::system_error(errno, std::generic_category(),
+                                "write verified WinSxS delta " + dir + "/" + file + " (" +
+                                    std::to_string(blob.size()) + " bytes)");
+    readonly = true;
+    if (wt_verify_ntfs_file_cb((dir + "/" + file).c_str(), wt_spill::SpillBlob::read_cb, bctx, blob.size()))
         throw std::runtime_error("WinSxS delta NTFS readback failed");
 }
 void ServicingDisk::versioned_file(const std::string &component, const std::string &member,
@@ -1230,7 +1315,34 @@ void ServicingDisk::versioned_file(const std::string &component, const std::stri
         if (n <= 0 || !same_file_security(std::span(stored).first(n), security))
             throw std::runtime_error("versioned component security readback mismatch: " + file);
     }
-    if (!std::ranges::equal(file_from_windows((dir + "/" + file).c_str(), psfx::max_file), data))
+    if (wt_verify_ntfs_file_mem((dir + "/" + file).c_str(), data.data(), data.size()))
+        throw std::runtime_error("versioned component file readback mismatch: " + file);
+}
+void ServicingDisk::versioned_file_blob(const std::string &component, const std::string &member,
+                                        const wt_spill::SpillBlob &blob, std::span<const uint8_t> security) {
+    auto leaf = [](const std::string &name) {
+        return !name.empty() && name.size() <= 255 && !name.ends_with('.') && !name.ends_with(' ') &&
+               name.find_first_of("/\\:*?\"<>|") == name.npos &&
+               std::all_of(name.begin(), name.end(), [](unsigned char c) { return c >= 32 && c < 127; });
+    };
+    const auto [subdir, file] = store_member(component, member);
+    if (!leaf(component) || !leaf(file))
+        throw std::runtime_error("invalid versioned component file");
+    auto dir = "/Windows/WinSxS/" + component + subdir;
+    TargetScope scope(impl->layout, false);
+    auto *bctx = const_cast<wt_spill::SpillBlob *>(&blob);
+    if (wt_store_metadata_cb_sec(dir.c_str(), file.c_str(), wt_spill::SpillBlob::read_cb, bctx, blob.size(), 1,
+                                 security.data(), security.size()))
+        throw std::system_error(errno, std::generic_category(),
+                                "store versioned component file: " + file);
+    readonly = true;
+    if (!security.empty()) {
+        std::vector<uint8_t> stored(65536);
+        int n = wt_file_descriptor((dir + "/" + file).c_str(), stored.data(), stored.size());
+        if (n <= 0 || !same_file_security(std::span(stored).first(n), security))
+            throw std::runtime_error("versioned component security readback mismatch: " + file);
+    }
+    if (wt_verify_ntfs_file_cb((dir + "/" + file).c_str(), wt_spill::SpillBlob::read_cb, bctx, blob.size()))
         throw std::runtime_error("versioned component file readback mismatch: " + file);
 }
 void ServicingDisk::check_recovery_stream(const std::string &component, const std::string &file,
@@ -1375,14 +1487,13 @@ std::vector<uint8_t> ServicingDisk::directory_security(const std::string &dir) c
         if (part == "." || part == "..")
             throw std::runtime_error("invalid CSI directory traversal");
     TargetScope scope(impl->layout, true);
-    std::vector<uint8_t> old(65536);
+    uint8_t old[65536];
     if (wt_check_csi_dir(dir.c_str(), false, false))
         throw std::runtime_error("missing CSI directory for partial security: " + dir);
-    int n = wt_file_descriptor(dir.c_str(), old.data(), old.size());
+    int n = wt_file_descriptor(dir.c_str(), old, sizeof(old));
     if (n <= 0)
         throw std::runtime_error("cannot read existing CSI directory security: " + dir);
-    old.resize(n);
-    return old;
+    return std::vector<uint8_t>(old, old + n);
 }
 void ServicingDisk::remove_oem_inf(const std::string &name) {
     TargetScope scope(impl->layout, false);
@@ -1470,12 +1581,11 @@ std::vector<uint8_t> ServicingDisk::appx_security(const std::string &path) const
     if (!appx_path(path, true))
         throw std::runtime_error("invalid AppX path: " + path);
     TargetScope scope(impl->layout, true);
-    std::vector<uint8_t> sd(65536);
-    int n = wt_file_descriptor(path.c_str(), sd.data(), sd.size());
+    uint8_t sd[65536];
+    int n = wt_file_descriptor(path.c_str(), sd, sizeof(sd));
     if (n <= 0)
         throw std::runtime_error("cannot read the security of " + path);
-    sd.resize(n);
-    return sd;
+    return std::vector<uint8_t>(sd, sd + n);
 }
 std::vector<uint8_t> ServicingDisk::appx_file(const std::string &path, size_t limit, bool *exists) const {
     if (!appx_path(path, true) || limit > (1U << 30))
@@ -1643,12 +1753,34 @@ std::vector<uint8_t> ServicingDisk::container_metadata(const std::string &name, 
         if (has_directory(dir))
             for (const auto &file : list_files(dir))
                 if (member_key(file).ends_with(".mumx.esd")) {
-                    Bytes esd;
+                    wt_spill::SpillFile esd_mem;
+                    auto write_cb = +[](void *ctx, const void *src, size_t n) -> int {
+                        try {
+                            auto *sf = static_cast<wt_spill::SpillFile *>(ctx);
+                            if (sf->size() + n > (1ULL << 30)) {
+                                errno = EFBIG;
+                                return -1;
+                            }
+                            (void)sf->append(std::span<const uint8_t>(static_cast<const uint8_t *>(src), n));
+                            return 0;
+                        } catch (...) {
+                            errno = ENOMEM;
+                            return -1;
+                        }
+                    };
                     {
                         TargetScope scope(impl->layout, true);
-                        esd = file_from_windows((dir + "/" + file).c_str(), 1U << 30);
+                        if (wt_ntfs_fs_get_cb((dir + "/" + file).c_str(), write_cb, &esd_mem, nullptr))
+                            throw std::system_error(errno, std::generic_category(), "read MumX container " + file);
                     }
-                    impl->mumx.emplace_back(file.substr(0, file.size() - 9), mumx_collection(esd));
+                    if (esd_mem.size() == 0 || esd_mem.size() > (1U << 30))
+                        throw std::runtime_error("invalid stored MumX container size: " + file);
+                    esd_mem.finalize_chunks();
+                    Source view(std::make_unique<SpillReader>(esd_mem));
+                    impl->mumx.emplace_back(
+                        file.substr(0, file.size() - 9),
+                        std::make_shared<MumxCollection>(
+                            read_wim_file_to_spill(view, "/collection.mumx", 512U << 20, "wt-mumx-raw")));
                 }
     }
     auto stem = name.substr(0, name.size() - 4);
@@ -1665,9 +1797,14 @@ std::vector<uint8_t> ServicingDisk::container_metadata(const std::string &name, 
     }
     return {};
 }
-std::string ServicingDisk::store_mumx_container(const std::string &package, std::span<const uint8_t> esd) {
+std::string ServicingDisk::store_mumx_container_fd(const std::string &package, int fd, uint64_t offset,
+                                                   uint64_t length,
+                                                   std::shared_ptr<const MumxCollection> existing) {
+    if (length == 0 || length > (1U << 30))
+        throw std::runtime_error("oversized MumX container");
     const std::string dir = "/Windows/servicing/MumX";
-    auto collection = mumx_collection(esd);
+    std::shared_ptr<const MumxCollection> collection =
+        existing ? std::move(existing) : std::shared_ptr<const MumxCollection>(mumx_collection(fd, UpdateRange{offset, length}));
     auto mum = collection->spelled(package + ".mum");
     if (mum.empty())
         throw std::runtime_error("MumX container lacks its package: " + package);
@@ -1680,10 +1817,52 @@ std::string ServicingDisk::store_mumx_container(const std::string &package, std:
         directory(dir, directory_security("/Windows/servicing/Packages"));
     {
         TargetScope scope(impl->layout, false);
-        if (wt_store_metadata(dir.c_str(), file.c_str(), esd.data(), esd.size(), 0, nullptr, 0))
+        if (wt_store_metadata_fd(dir.c_str(), file.c_str(), fd, offset, size_t(length)))
             throw std::system_error(errno, std::generic_category(), "store MumX container " + file);
         readonly = true;
-        if (!std::ranges::equal(file_from_windows((dir + "/" + file).c_str(), 1U << 30), esd))
+        if (wt_verify_ntfs_file_range((dir + "/" + file).c_str(), fd, offset, size_t(length)))
+            throw std::runtime_error("MumX container NTFS readback mismatch: " + file);
+    }
+    if (std::none_of(impl->mumx.begin(), impl->mumx.end(),
+                     [&](const auto &c) { return member_key(c.first) == member_key(name); }))
+        impl->mumx.emplace_back(name, std::move(collection));
+    return name;
+}
+std::string ServicingDisk::store_mumx_container(const std::string &package, std::span<const uint8_t> esd) {
+    if (esd.empty() || esd.size() > (1U << 30))
+        throw std::runtime_error("oversized MumX container");
+    const std::string dir = "/Windows/servicing/MumX";
+    std::shared_ptr<const MumxCollection> collection = mumx_collection(esd);
+    auto mum = collection->spelled(package + ".mum");
+    if (mum.empty())
+        throw std::runtime_error("MumX container lacks its package: " + package);
+    auto name = mum.substr(0, mum.size() - 4), file = name + ".mumx.esd";
+    if (std::count(name.begin(), name.end(), '~') != 4 || name.size() > 200 ||
+        name.find_first_of("/\\:*?\"<>|") != name.npos)
+        throw std::runtime_error("invalid MumX container name: " + name);
+    (void)container_metadata(mum);
+    if (!has_directory(dir))
+        directory(dir, directory_security("/Windows/servicing/Packages"));
+    {
+        TargetScope scope(impl->layout, false);
+        struct MemCtx {
+            const uint8_t *p;
+            size_t len;
+        } mctx{esd.data(), esd.size()};
+        auto mread = +[](void *ctx, uint64_t off, void *dst, size_t n) -> int {
+            auto *m = static_cast<MemCtx *>(ctx);
+            if (off > m->len || n > m->len - off) {
+                errno = EIO;
+                return -1;
+            }
+            if (n)
+                memcpy(dst, m->p + off, n);
+            return 0;
+        };
+        if (wt_store_metadata_cb_sec(dir.c_str(), file.c_str(), mread, &mctx, esd.size(), 0, nullptr, 0))
+            throw std::system_error(errno, std::generic_category(), "store MumX container " + file);
+        readonly = true;
+        if (wt_verify_ntfs_file_mem((dir + "/" + file).c_str(), esd.data(), esd.size()))
             throw std::runtime_error("MumX container NTFS readback mismatch: " + file);
     }
     if (std::none_of(impl->mumx.begin(), impl->mumx.end(),
@@ -1771,11 +1950,12 @@ void ServicingDisk::verify_package_catalog(const std::string &package,
     auto it = impl->catalogs.find(file);
     if (!impl->trust || it == impl->catalogs.end())
         throw std::runtime_error("catalog not enrolled: " + file);
+    const auto digest = file_digest(bytes);
     if (auto done = impl->verified_catalogs.find(file);
-        done != impl->verified_catalogs.end() && std::ranges::equal(done->second, bytes))
+        done != impl->verified_catalogs.end() && done->second == digest)
         return;
     impl->trust->verify(file, bytes, it->second.first, it->second.second);
-    impl->verified_catalogs[file].assign(bytes.begin(), bytes.end());
+    impl->verified_catalogs[file] = digest;
 }
 static void service_existing_boot_files();
 void ServicingDisk::service_boot_files() {
@@ -1824,16 +2004,15 @@ void ServicingDisk::write_catroot2_file(const std::string &rel, std::span<const 
                                         std::span<const uint8_t> after) {
     const std::string root = "/Windows/System32/catroot2", path = root + "/" + rel;
     if (before.empty()) { // a new archived log, as the log's descriptor
-        Bytes sd(64 * 1024);
+        uint8_t sd[64 * 1024];
         int n;
         {
             TargetScope scope(impl->layout, true);
-            n = wt_file_descriptor((root + "/edb.log").c_str(), sd.data(), sd.size());
+            n = wt_file_descriptor((root + "/edb.log").c_str(), sd, sizeof(sd));
         }
         if (n <= 0 || rel.find('/') != rel.npos)
             throw std::runtime_error("cannot create CatRoot2 log " + rel);
-        sd.resize(n);
-        store_file(root, rel, after, sd);
+        store_file(root, rel, after, std::span<const uint8_t>(sd, size_t(n)));
         return;
     }
     {
@@ -1942,12 +2121,11 @@ std::vector<uint8_t> ServicingDisk::store_file_security(const std::string &compo
     if (!template_leaf(component) || component.find(' ') != component.npos || !template_leaf(file))
         throw std::runtime_error("invalid component store file");
     TargetScope scope(impl->layout, true);
-    std::vector<uint8_t> sd(65536);
-    int n = wt_file_descriptor(("/Windows/WinSxS/" + component + "/" + file).c_str(), sd.data(), sd.size());
+    uint8_t sd[65536];
+    int n = wt_file_descriptor(("/Windows/WinSxS/" + component + "/" + file).c_str(), sd, sizeof(sd));
     if (n <= 0)
         throw std::runtime_error("cannot read component store file security: " + component + "/" + file);
-    sd.resize(n);
-    return sd;
+    return std::vector<uint8_t>(sd, sd + n);
 }
 void ServicingDisk::store_file(const std::string &dir, const std::string &file, std::span<const uint8_t> data,
                                std::span<const uint8_t> security) {
@@ -1961,7 +2139,24 @@ void ServicingDisk::store_file(const std::string &dir, const std::string &file, 
     if (wt_store_metadata(dir.c_str(), file.c_str(), data.data(), data.size(), 0, security.data(), security.size()))
         throw std::system_error(errno, std::generic_category(), "write " + dir + "/" + file);
     readonly = true;
-    if (!std::ranges::equal(file_from_windows((dir + "/" + file).c_str(), 1U << 30), data))
+    if (wt_verify_ntfs_file_mem((dir + "/" + file).c_str(), data.data(), data.size()))
+        throw std::runtime_error("stored file readback mismatch: " + dir + "/" + file);
+}
+void ServicingDisk::store_file_blob(const std::string &dir, const std::string &file,
+                                    const wt_spill::SpillBlob &blob, std::span<const uint8_t> security) {
+    if (!template_leaf(file) || security.empty() || blob.size() > (1ULL << 30) || !dir.starts_with("/") ||
+        dir.find_first_of(":\\") != dir.npos)
+        throw std::runtime_error("invalid stored file: " + dir + "/" + file);
+    for (const auto &p : fs::path(dir))
+        if (p == "." || p == "..")
+            throw std::runtime_error("invalid stored file directory: " + dir);
+    TargetScope scope(impl->layout, false);
+    auto *bctx = const_cast<wt_spill::SpillBlob *>(&blob);
+    if (wt_store_metadata_cb_sec(dir.c_str(), file.c_str(), wt_spill::SpillBlob::read_cb, bctx, blob.size(), 0,
+                                 security.data(), security.size()))
+        throw std::system_error(errno, std::generic_category(), "write " + dir + "/" + file);
+    readonly = true;
+    if (wt_verify_ntfs_file_cb((dir + "/" + file).c_str(), wt_spill::SpillBlob::read_cb, bctx, blob.size()))
         throw std::runtime_error("stored file readback mismatch: " + dir + "/" + file);
 }
 void ServicingDisk::working_copy(const std::string &dir, const std::string &file, std::span<const uint8_t> data,
@@ -1976,7 +2171,7 @@ void ServicingDisk::working_copy(const std::string &dir, const std::string &file
     if (wt_store_metadata(dir.c_str(), file.c_str(), data.data(), data.size(), 0, security.data(), security.size()))
         throw std::system_error(errno, std::generic_category(), "write mutable template working copy: " + file);
     readonly = true;
-    if (!std::ranges::equal(file_from_windows((dir + "/" + file).c_str(), 64U << 20), data))
+    if (wt_verify_ntfs_file_mem((dir + "/" + file).c_str(), data.data(), data.size()))
         throw std::runtime_error("mutable template working copy readback mismatch: " + file);
 }
 void ServicingDisk::check_mutable_template(const std::string &component, const std::string &file,
@@ -2108,8 +2303,7 @@ bool config_hive_path(const std::string &path) {
 // loading it; the disk keeps the dirty file until a write replaces it with the
 // recovered hive, whose sequence numbers are past every logged entry, so
 // Windows ignores the old logs. Needs a read-only TargetScope.
-Bytes config_hive_file(const std::string &path, size_t limit,
-                       std::map<std::string, std::pair<Bytes, Bytes>> &replayed) {
+Bytes config_hive_file(const std::string &path, size_t limit, ReplayedHiveMap &replayed) {
     auto bytes = file_from_windows(path.c_str(), limit);
     if (!hive_log::dirty(bytes))
         return bytes;
@@ -2129,10 +2323,11 @@ Bytes config_hive_file(const std::string &path, size_t limit,
         throw std::runtime_error(path + " was not closed cleanly: " + e.what());
     }
     auto &slot = replayed[ascii_lower(path)];
-    if (slot.second != r.hive)
+    if (!slot.second || !slot.second->equals(r.hive))
         fprintf(stderr, "wintool: %s was not closed cleanly; replayed %u transaction log entr%s (sequence %u-%u, %s)\n",
                 path.c_str(), r.entries, r.entries == 1 ? "y" : "ies", r.first, r.last, r.logs.c_str());
-    slot = {std::move(bytes), r.hive};
+    slot = {std::make_shared<const wt_spill::SpillBlob>(bytes, "wt-hive-dirty"),
+            std::make_shared<const wt_spill::SpillBlob>(r.hive, "wt-hive-replayed")};
     return std::move(r.hive);
 }
 // "/Windows/System32/config/<NAME>" of a cacheable machine hive, any case.
@@ -2159,23 +2354,84 @@ std::string cached_hive_name(const std::string &path) {
 } // namespace
 namespace {
 // Serialize a live hive committed since its last read. hivex only appends:
-// once the hive grew by half since the last compaction, compact it and drop
-// the live HiveEdit so the next transaction opens the compact image.
+// once the hive grew by half (or > 16 MiB) since the last compaction, compact
+// it and drop the live HiveEdit so the next transaction opens the compact image.
 void materialize_live(HiveCache &cache, const std::string &name) {
     if (cache.poisoned)
         throw std::runtime_error("offline hive cache abandoned after a failed registry transaction");
     if (!cache.dirty.erase(name))
         return;
-    auto bytes = cache.live.at(name)->finish();
     auto &floor = cache.compacted[name];
-    if (!floor)
-        floor = cache.current.at(name)->size();
-    if (bytes.size() > floor + floor / 2) {
-        bytes = compact_hive(bytes);
-        floor = bytes.size();
-        cache.live.erase(name);
+    if (!floor) {
+        auto cit = cache.current.find(name);
+        if (cit != cache.current.end() && cit->second)
+            floor = cit->second->size();
     }
-    cache.current[name] = std::make_shared<const std::vector<uint8_t>>(std::move(bytes));
+    auto blob = cache.live.at(name)->finish_to_blob();
+    if (!floor)
+        floor = blob->size();
+    bool compacted = false;
+    if (blob->size() > floor + std::min<size_t>(floor / 2, 16U << 20)) {
+        // Release the old open HiveEdit AND any other unpinned clean live hives
+        // BEFORE compacting so compact_hive_blob never overlaps with another live hive.
+        cache.live.erase(name);
+        cache.live_tick.erase(name);
+        cache.current.erase(name);
+        for (auto it = cache.live.begin(); it != cache.live.end();) {
+            if (it->second && it->second.use_count() == 1 && !cache.dirty.contains(it->first)) {
+                cache.live_tick.erase(it->first);
+                it = cache.live.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        wt_spill::trim_heap();
+        blob = compact_hive_blob(*blob);
+        floor = blob->size();
+        compacted = true;
+    }
+    cache.current[name] = std::move(blob);
+    if (compacted)
+        wt_spill::trim_heap();
+}
+size_t estimated_live_bytes(const HiveCache &cache) {
+    size_t sum = 0;
+    for (const auto &[k, ptr] : cache.live) {
+        if (!ptr)
+            continue;
+        size_t sz = 32U << 20;
+        if (auto it = cache.current.find(k); it != cache.current.end() && it->second)
+            sz = it->second->size();
+        else if (auto fit = cache.compacted.find(k); fit != cache.compacted.end() && fit->second)
+            sz = fit->second;
+        // libhivex allocates the hive buffer + bitmap + NodeIndex (~1.7x on-disk size).
+        sum += sz * 2;
+    }
+    return sum;
+}
+void evict_cold_live_hives(HiveCache &cache, const std::string &keep, size_t incoming, size_t max_bytes) {
+    bool evicted_any = false;
+    while (estimated_live_bytes(cache) + incoming > max_bytes) {
+        std::string victim;
+        uint64_t oldest = UINT64_MAX;
+        for (const auto &[k, ptr] : cache.live) {
+            if (k == keep || !ptr || ptr.use_count() > 1)
+                continue;
+            uint64_t t = cache.live_tick.contains(k) ? cache.live_tick.at(k) : 0;
+            if (t < oldest) {
+                oldest = t;
+                victim = k;
+            }
+        }
+        if (victim.empty())
+            break;
+        materialize_live(cache, victim);
+        cache.live.erase(victim);
+        cache.live_tick.erase(victim);
+        evicted_any = true;
+    }
+    if (evicted_any)
+        wt_spill::trim_heap();
 }
 } // namespace
 std::shared_ptr<HiveEdit> ServicingDisk::live_hive(const std::string &name) {
@@ -2185,13 +2441,39 @@ std::shared_ptr<HiveEdit> ServicingDisk::live_hive(const std::string &name) {
     if (impl->hives->poisoned)
         throw std::runtime_error("offline hive cache abandoned after a failed registry transaction");
     auto &slot = impl->hives->live[name];
-    if (!slot)
-        slot = std::make_shared<HiveEdit>(hive(name));
+    impl->hives->live_tick[name] = ++impl->hives->live_clock;
+    if (!slot) {
+        // Keep open libhivex heap bounded on low-memory devices while never
+        // evicting hives pinned by an active RegistryTransaction (use_count > 1).
+        size_t max_live = 140U << 20;
+        if (const char *env = std::getenv("WINTOOL_LIVE_HIVE_MIB"); env && *env) {
+            unsigned long mib = std::strtoul(env, nullptr, 10);
+            if (mib >= 32 && mib <= 2048)
+                max_live = size_t(mib) << 20;
+        }
+        size_t sz = 32U << 20;
+        if (auto cit = impl->hives->current.find(name); cit != impl->hives->current.end() && cit->second)
+            sz = cit->second->size();
+        else if (auto fit = impl->hives->compacted.find(name); fit != impl->hives->compacted.end() && fit->second)
+            sz = fit->second;
+        size_t incoming = sz * 2;
+        evict_cold_live_hives(*impl->hives, name, incoming,
+                              wt_spill::current_rss_mib() >= 365 ? 0 : max_live);
+        auto blob = hive_blob(name);
+        slot = std::make_shared<HiveEdit>(*blob);
+        impl->hives->live_tick[name] = ++impl->hives->live_clock;
+        wt_spill::log_rss(("live_hive:" + name).c_str());
+    }
     return slot;
 }
 void ServicingDisk::live_hive_committed(const std::string &name) {
     if (name == "SOFTWARE")
         impl->paths.reset();
+    if (auto cit = impl->hives->current.find(name); cit != impl->hives->current.end() && cit->second) {
+        if (!impl->hives->compacted[name])
+            impl->hives->compacted[name] = cit->second->size();
+        impl->hives->current.erase(cit);
+    }
     impl->hives->dirty.insert(name);
 }
 void ServicingDisk::poison_live_hives() {
@@ -2220,7 +2502,7 @@ std::vector<uint8_t> ServicingDisk::read(const std::string &path, size_t limit) 
             if (auto it = impl->hives->current.find(name); it != impl->hives->current.end()) {
                 if (it->second->size() > limit)
                     throw std::runtime_error("oversized offline Windows file");
-                return *it->second;
+                return it->second->read_all();
             }
         }
     const std::string packages = "/Windows/servicing/Packages/";
@@ -2253,16 +2535,36 @@ static std::string offline_hive_file(const std::string &name) {
 static bool user_hive(const std::string &name) {
     return name == "DEFAULT" || name == "NTUSER";
 }
-std::vector<uint8_t> ServicingDisk::hive(const std::string &name) const {
-    if(name=="SCHEMA")return read("/Windows/System32/SMI/Store/Machine/SCHEMA.DAT",256U<<20);
-    // SAM and SECURITY only for the registry editor commands (image reg-*).
+static HiveDigest digest_blob(const wt_spill::SpillBlob &blob) {
+    HiveDigest d;
+    d.size = blob.size();
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    if (!ctx || EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) != 1)
+        throw std::runtime_error("cannot hash hive");
+    std::vector<uint8_t> buf(std::min<size_t>(size_t(blob.size()), 262144));
+    for (uint64_t off = 0; off < blob.size();) {
+        size_t take = std::min<size_t>(buf.size(), size_t(blob.size() - off));
+        blob.pread_exact(off, buf.data(), take);
+        if (EVP_DigestUpdate(ctx.get(), buf.data(), take) != 1)
+            throw std::runtime_error("cannot hash hive");
+        off += take;
+    }
+    unsigned n = 0;
+    if (EVP_DigestFinal_ex(ctx.get(), d.sha256.data(), &n) != 1 || n != 32)
+        throw std::runtime_error("cannot finalize hive hash");
+    return d;
+}
+std::shared_ptr<const wt_spill::SpillBlob> ServicingDisk::hive_blob(const std::string &name) const {
+    if (name == "SCHEMA")
+        return std::make_shared<const wt_spill::SpillBlob>(
+            read("/Windows/System32/SMI/Store/Machine/SCHEMA.DAT", 256U << 20), "wt-hive-cur");
     if (name != "COMPONENTS" && name != "SOFTWARE" && name != "SYSTEM" && name != "DRIVERS" && name != "SAM" &&
         name != "SECURITY" && !user_hive(name))
         throw std::runtime_error("unsupported offline machine hive");
     if (impl->hives && !user_hive(name)) {
         materialize_live(*impl->hives, name);
         if (auto it = impl->hives->current.find(name); it != impl->hives->current.end())
-            return *it->second;
+            return it->second;
     }
     const std::string path = offline_hive_file(name);
     std::vector<uint8_t> bytes;
@@ -2270,15 +2572,19 @@ std::vector<uint8_t> ServicingDisk::hive(const std::string &name) const {
         TargetScope scope(impl->layout, true);
         bytes = config_hive_file(path, 256U << 20, impl->replayed);
     }
+    auto shared = std::make_shared<const wt_spill::SpillBlob>(bytes, "wt-hive-cur");
+    bytes.clear();
+    bytes.shrink_to_fit();
     if (impl->hives && !user_hive(name)) {
-        auto shared = std::make_shared<const std::vector<uint8_t>>(bytes);
         impl->hives->current[name] = shared;
-        // A replayed hive differs from the file on disk, so flush_hives() writes it.
         auto it = impl->replayed.find(ascii_lower(path));
-        impl->hives->on_disk[name] =
-            it == impl->replayed.end() ? shared : std::make_shared<const std::vector<uint8_t>>(it->second.first);
+        const auto &disk_blob = it == impl->replayed.end() ? *shared : *it->second.first;
+        impl->hives->on_disk_digest[name] = digest_blob(disk_blob);
     }
-    return bytes;
+    return shared;
+}
+std::vector<uint8_t> ServicingDisk::hive(const std::string &name) const {
+    return hive_blob(name)->read_all();
 }
 HiveCache *ServicingDisk::hive_cache() const {
     return impl->hives;
@@ -2286,74 +2592,177 @@ HiveCache *ServicingDisk::hive_cache() const {
 void ServicingDisk::use_hive_cache(HiveCache *cache) {
     impl->hives = cache;
 }
-void ServicingDisk::replace_hive(const std::string &name, std::span<const uint8_t> before,
-                                 std::span<const uint8_t> after) {
+void ServicingDisk::replace_hive_blob(const std::string &name, const wt_spill::SpillBlob &before,
+                                      const wt_spill::SpillBlob &after) {
     if (name == "SOFTWARE")
         impl->paths.reset();
     if (impl->hives && name != "SCHEMA" && !user_hive(name)) {
-        // Deferred: checked against the cached content, written by flush_hives().
         auto it = impl->hives->current.find(name);
-        if (it == impl->hives->current.end() || !std::ranges::equal(*it->second, before))
+        if (it == impl->hives->current.end() || !it->second->equals(before))
             throw std::runtime_error("cached " + name + " hive changed underneath the transaction");
         if (after.size() < 4096 || after.size() > (256U << 20))
             throw std::runtime_error("invalid offline " + name + " hive size");
-        // hivex only appends: compact once the hive grew by half since the last
-        // compaction, so later transactions parse and copy a small image.
-        std::vector<uint8_t> next(after.begin(), after.end());
         auto &floor = impl->hives->compacted[name];
         if (!floor)
             floor = before.size();
-        if (next.size() > floor + floor / 2) {
-            next = compact_hive(next);
-            floor = next.size();
+        if (after.size() > floor + std::min<size_t>(floor / 2, 16U << 20)) {
+            auto next = compact_hive_blob(after);
+            floor = next->size();
+            it->second = std::move(next);
+            wt_spill::trim_heap();
+        } else {
+            it->second = after.clone("wt-hive-cur");
         }
-        it->second = std::make_shared<const std::vector<uint8_t>>(std::move(next));
         return;
     }
-    // A hive read through its transaction logs replaces the dirty file on disk.
-    std::span<const uint8_t> stored = before;
+    const wt_spill::SpillBlob *stored_blob = &before;
     auto replayed = impl->replayed.find(ascii_lower(offline_hive_file(name)));
-    if (replayed != impl->replayed.end() && std::ranges::equal(replayed->second.second, before))
-        stored = replayed->second.first;
-    TargetScope scope(impl->layout, false);
-    failure.clear();
-    if (wt_replace_hive(name.c_str(), stored.data(), stored.size(), after.data(), after.size()))
-        replace_failed("replace offline " + name + " hive");
+    if (replayed != impl->replayed.end() && replayed->second.second && replayed->second.second->equals(before))
+        stored_blob = replayed->second.first.get();
+    {
+        TargetScope scope(impl->layout, false);
+        failure.clear();
+        if (wt_replace_hive_cb(name.c_str(), wt_spill::SpillBlob::read_cb,
+                               const_cast<wt_spill::SpillBlob *>(stored_blob), stored_blob->size(),
+                               wt_spill::SpillBlob::read_cb, const_cast<wt_spill::SpillBlob *>(&after),
+                               after.size()))
+            replace_failed("replace offline " + name + " hive");
+    }
     if (replayed != impl->replayed.end())
         impl->replayed.erase(replayed);
-    if (!std::ranges::equal(hive(name), after))
-        throw std::runtime_error("NTFS hive readback mismatch: " + name);
+    {
+        TargetScope scope(impl->layout, true);
+        if (wt_verify_ntfs_file_cb(offline_hive_file(name).c_str(), wt_spill::SpillBlob::read_cb,
+                                   const_cast<wt_spill::SpillBlob *>(&after), after.size()))
+            throw std::runtime_error("NTFS hive readback mismatch: " + name);
+    }
+    wt_spill::trim_heap();
 }
-void ServicingDisk::flush_hives() {
+void ServicingDisk::replace_hive(const std::string &name, std::span<const uint8_t> before,
+                                 std::span<const uint8_t> after) {
+    wt_spill::SpillBlob b(before, "wt-hive-b"), a(after, "wt-hive-a");
+    replace_hive_blob(name, b, a);
+}
+void ServicingDisk::trim_live_hives(size_t max_bytes) {
+    if (!impl->hives || !impl->hives->live_edits || impl->hives->poisoned)
+        return;
+    // Periodically compact & drop any live hive that has accumulated many
+    // append-only libhivex mutations so its in-memory heap never bloats.
+    std::vector<std::string> bloated;
+    for (const auto &[k, ptr] : impl->hives->live) {
+        if (ptr && ptr.use_count() == 1 && ptr->total_changed() >= 2500)
+            bloated.push_back(k);
+    }
+    for (const auto &k : bloated) {
+        auto blob = impl->hives->live.at(k)->finish_to_blob();
+        if (const char *e = std::getenv("WINTOOL_MEM_LOG"); e && *e && *e != '0')
+            fprintf(stderr, "[mem] trim_bloat:%s raw=%zuMiB changes=%zu\n",
+                    k.c_str(), blob->size() >> 20, impl->hives->live.at(k)->total_changed());
+        impl->hives->dirty.erase(k);
+        impl->hives->live.erase(k);
+        impl->hives->live_tick.erase(k);
+        wt_spill::trim_heap();
+        auto &floor = impl->hives->compacted[k];
+        if (!floor) {
+            auto cit = impl->hives->current.find(k);
+            floor = (cit != impl->hives->current.end() && cit->second) ? cit->second->size() : blob->size();
+        }
+        impl->hives->current.erase(k);
+        if (blob->size() > floor + std::min<size_t>(floor / 2, 16U << 20)) {
+            blob = compact_hive_blob(*blob);
+            floor = blob->size();
+        }
+        impl->hives->current[k] = std::move(blob);
+        wt_spill::trim_heap();
+    }
+    evict_cold_live_hives(*impl->hives, "", 0, max_bytes);
+}
+void ServicingDisk::release_live_hives() {
     if (!impl->hives)
         return;
     if (impl->hives->poisoned)
         throw std::runtime_error("offline hive cache abandoned after a failed registry transaction");
-    for (const auto &name : std::set<std::string>(impl->hives->dirty))
-        materialize_live(*impl->hives, name);
-    for (auto &[name, current] : impl->hives->current) {
-        auto &stored = impl->hives->on_disk.at(name);
-        if (stored == current || *stored == *current) {
-            stored = current;
-            continue;
+    for (auto it = impl->hives->live.begin(); it != impl->hives->live.end();) {
+        if (!impl->hives->dirty.contains(it->first)) {
+            impl->hives->live_tick.erase(it->first);
+            it = impl->hives->live.erase(it);
+        } else {
+            ++it;
         }
+    }
+    wt_spill::trim_heap();
+    for (const auto &name : std::set<std::string>(impl->hives->dirty)) {
+        impl->hives->dirty.erase(name);
+        auto blob = impl->hives->live.at(name)->finish_to_blob();
+        impl->hives->live.erase(name);
+        impl->hives->live_tick.erase(name);
+        impl->hives->current[name] = std::move(blob);
+        wt_spill::trim_heap();
+    }
+    impl->hives->live.clear();
+    impl->hives->live_tick.clear();
+    wt_spill::trim_heap();
+}
+void ServicingDisk::flush_hives() {
+    if (!impl->hives)
+        return;
+    release_live_hives();
+    wt_spill::log_rss("flush_hives:live_cleared");
+    for (auto &[name, current] : impl->hives->current) {
+        auto &stored = impl->hives->on_disk_digest.at(name);
+        auto cur_digest = digest_blob(*current);
+        if (stored.size == cur_digest.size && stored.sha256 == cur_digest.sha256)
+            continue;
         // Write the compact form: only the cells reachable from the root.
         if (current->size() != impl->hives->compacted[name]) {
-            current = std::make_shared<const std::vector<uint8_t>>(compact_hive(*current));
+            current = compact_hive_blob(*current);
             impl->hives->compacted[name] = current->size();
+            cur_digest = digest_blob(*current);
+            wt_spill::trim_heap();
+            wt_spill::log_rss(("flush_hives:compact:" + name).c_str());
         }
         {
             TargetScope scope(impl->layout, false);
             failure.clear();
-            if (wt_replace_hive(name.c_str(), stored->data(), stored->size(), current->data(), current->size()))
+            struct ShaVerifyCtx {
+                std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> md{EVP_MD_CTX_new(), EVP_MD_CTX_free};
+                std::array<uint8_t, 32> expected;
+                bool ok = false;
+            } vctx;
+            vctx.expected = stored.sha256;
+            vctx.ok = vctx.md && EVP_DigestInit_ex(vctx.md.get(), EVP_sha256(), nullptr) == 1;
+            auto vfeed = +[](void *ctx, const void *src, size_t n) -> int {
+                auto *v = static_cast<ShaVerifyCtx *>(ctx);
+                if (!v->ok || EVP_DigestUpdate(v->md.get(), src, n) != 1) {
+                    v->ok = false;
+                    return -1;
+                }
+                return 0;
+            };
+            auto vdone = +[](void *ctx) -> int {
+                auto *v = static_cast<ShaVerifyCtx *>(ctx);
+                std::array<uint8_t, 32> got{};
+                unsigned len = 0;
+                if (!v->ok || EVP_DigestFinal_ex(v->md.get(), got.data(), &len) != 1 || len != 32 ||
+                    got != v->expected)
+                    return -1;
+                return 0;
+            };
+            if (wt_replace_hive_checked_cb(name.c_str(), size_t(stored.size), vfeed, &vctx, vdone,
+                                           wt_spill::SpillBlob::read_cb,
+                                           const_cast<wt_spill::SpillBlob *>(current.get()), current->size()))
                 replace_failed("replace offline " + name + " hive");
         }
         impl->replayed.erase(ascii_lower("/Windows/System32/config/" + name));
-        TargetScope scope(impl->layout, true);
-        if (!std::ranges::equal(file_from_windows(("/Windows/System32/config/" + name).c_str(), 256U << 20),
-                                *current))
-            throw std::runtime_error("NTFS hive readback mismatch: " + name);
-        stored = current;
+        {
+            TargetScope scope(impl->layout, true);
+            if (wt_verify_ntfs_file_cb(("/Windows/System32/config/" + name).c_str(),
+                                       wt_spill::SpillBlob::read_cb,
+                                       const_cast<wt_spill::SpillBlob *>(current.get()), current->size()))
+                throw std::runtime_error("NTFS hive readback mismatch: " + name);
+        }
+        stored = cur_digest;
+        wt_spill::trim_heap();
     }
 }
 void ServicingDisk::replace_wmi_file(const std::string &leaf, std::span<const uint8_t> before,
@@ -2466,16 +2875,16 @@ void ServicingDisk::put(const std::string &component, const std::string &member,
     auto verify_security = [&](bool existing = false) {
         if (security.empty())
             return;
-        std::vector<uint8_t> actual(65536);
-        int n = wt_file_descriptor(a.c_str(), actual.data(), actual.size());
-        bool ok = n >= 0 && same_file_security(std::span(actual).first(n), security);
+        uint8_t actual[65536];
+        int n = wt_file_descriptor(a.c_str(), actual, sizeof(actual));
+        bool ok = n >= 0 && same_file_security(std::span<const uint8_t>(actual, size_t(n)), security);
         // Base WIM files with an unprotected inherited DACL (SHORTCUT_FILE_DEFAULT_SDDL:
         // Networking-MPSSVC-Shortcut 7019 in KB5143899 Package0410) carry
         // SE_DACL_AUTO_INHERITED (0x0400, control 0x8404), whereas CSI writes 0x8004
         // for newly projected files; DISM leaves the existing file untouched.
         if (!ok && existing && n >= 20 && security.size() >= 20 &&
             !(security[3] & 0x10) && !(security[3] & 0x04) && (actual[3] & 0x04)) {
-            std::vector<uint8_t> norm(actual.begin(), actual.begin() + n);
+            std::vector<uint8_t> norm(actual, actual + n);
             norm[3] &= uint8_t(~0x04);
             ok = same_file_security(norm, security);
         }
@@ -2489,7 +2898,8 @@ void ServicingDisk::put(const std::string &component, const std::string &member,
                 return s;
             };
             throw std::runtime_error("component file security readback mismatch: " + a + " -> " + b + " (has " +
-                                     hex(std::span(actual).first(std::max(n, 0))) + ", wants " + hex(security) + ")");
+                                     hex(std::span<const uint8_t>(actual, size_t(std::max(n, 0)))) + ", wants " +
+                                     hex(security) + ")");
         }
     };
     // An installed driver's files carry the descriptor its installation
@@ -2514,7 +2924,7 @@ void ServicingDisk::put(const std::string &component, const std::string &member,
                !same_file_security(std::span(actual).first(got), security);
     };
     if (!wt_same_ntfs_inode(a.c_str(), b.c_str())) {
-        if (!std::ranges::equal(file_from_windows(a.c_str(), psfx::max_file), data))
+        if (wt_verify_ntfs_file_mem(a.c_str(), data.data(), data.size()))
             throw std::runtime_error("conflicting file in existing component: " + a);
         if (!driver_installed())
             verify_security(true);
@@ -2527,7 +2937,7 @@ void ServicingDisk::put(const std::string &component, const std::string &member,
     size_t packed_size = 0;
     if (!wt_get_ntfs_file(a.c_str(), &packed, &packed_size, psfx::max_file) && packed) {
         std::unique_ptr<void, decltype(&free)> mem(packed, free);
-        const Bytes stored((uint8_t *)packed, (uint8_t *)packed + packed_size);
+        const std::span<const uint8_t> stored((const uint8_t *)packed, packed_size);
         if (psfx::is_dcs(stored) && !std::ranges::equal(stored, data)) {
             if (!std::ranges::equal(psfx::unpack_dcs(stored), data))
                 throw std::runtime_error("conflicting compressed file in existing component: " + a);
@@ -2539,35 +2949,16 @@ void ServicingDisk::put(const std::string &component, const std::string &member,
         }
     }
     if (!wt_same_ntfs_inode(a.c_str(), a.c_str())) {
-        // An installed driver's store file linked into its DriverStore
-        // repository, with a plain copy where the manifest projects it (x64
-        // 8037 HalExtIntcLpioDMA.dll 4202: System32 holds a single-link copy,
-        // the store file the repository's descriptor). A package naming the
-        // component again (bootablesku-drivers-merged 10248) leaves both.
-        Bytes live;
-        try {
-            live = file_from_windows(b.c_str(), psfx::max_file);
-        } catch (const std::exception &) {
-            live.clear();
-        }
-        if (!live.empty() && std::ranges::equal(live, data)) {
+        if (!data.empty() && !wt_verify_ntfs_file_mem(b.c_str(), data.data(), data.size())) {
             impl->staged.try_emplace(digest, a);
             return;
         }
-        // A driver installed only into its repository has no file where the
-        // manifest projects it, and a package naming the component again does
-        // not add one: x64 8037's modem driver ltmdm64.sys (mdmagm64.inf
-        // 6899) links WinSxS and DriverStore alone, before and after DISM 10.0.28000
-        // installs the 10253 LCU (client-desktop-required-package001120 10248).
-        // So does VSTAZL6.SYS (mdmcxhv6.inf 3775), linked with the 26100.1 store
-        // copy too. A new driver component, whose store file holds the
-        // manifest's descriptor (wvid.inf 10248), is projected into its
-        // repository as usual.
-        if (live.empty() && driver_installed() && has_directory(dir)) {
+        bool live_absent = (errno == ENOENT);
+        if (live_absent && driver_installed() && has_directory(dir)) {
             const auto key = member_key(alias);
             const auto names = list_files(dir);
             if (std::none_of(names.begin(), names.end(), [&](const auto &n) { return member_key(n) == key; })) {
-                if (!std::ranges::equal(file_from_windows(a.c_str(), psfx::max_file), data))
+                if (wt_verify_ntfs_file_mem(a.c_str(), data.data(), data.size()))
                     throw std::runtime_error("conflicting file in existing component: " + a);
                 impl->staged.try_emplace(digest, a);
                 return;
@@ -2583,7 +2974,80 @@ void ServicingDisk::put(const std::string &component, const std::string &member,
         throw std::system_error(errno, std::generic_category(), std::string("NTFS ") + step + ": " + b);
     readonly = true;
     if (wt_same_ntfs_inode(a.c_str(), b.c_str()) ||
-        !std::ranges::equal(file_from_windows(a.c_str(), psfx::max_file), data))
+        wt_verify_ntfs_file_mem(a.c_str(), data.data(), data.size()))
+        throw std::runtime_error("NTFS hardlink or content readback failed: " + b);
+    verify_security();
+    impl->staged.try_emplace(digest, a);
+}
+void ServicingDisk::put_blob(const std::string &component, const std::string &member, const std::string &dir,
+                             const wt_spill::SpillBlob &blob, std::span<const uint8_t> security,
+                             const std::string &target_name) {
+    const auto [subdir, file] = store_member(component, member);
+    const auto &alias = target_name.empty() ? file : target_name;
+    auto valid_leaf = [](const std::string &s) {
+        return !s.empty() && s.size() <= 255 && !s.ends_with('.') && !s.ends_with(' ') &&
+               s.find_first_of("/\\:*?\"<>|") == s.npos &&
+               std::none_of(s.begin(), s.end(), [](unsigned char c) { return c < 32; });
+    };
+    if (!valid_leaf(component) || !valid_leaf(file) || !valid_leaf(alias))
+        throw std::runtime_error("invalid projected filename");
+    if (impl->paths ? !impl->paths->permits(dir)
+                    : !(CsiPaths::canonical().permits(dir) &&
+                        (dir == "/Windows" || dir.starts_with("/Windows/"))))
+        throw std::runtime_error("invalid component projection path");
+    std::string store = "/Windows/WinSxS/" + component + subdir;
+    TargetScope scope(impl->layout, true);
+    auto a = store + "/" + file, b = dir + "/" + alias;
+    std::array<uint8_t, 32> digest;
+    {
+        std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+        unsigned n = 0;
+        if (!ctx || EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) != 1)
+            throw std::runtime_error("cannot index a verified projection");
+        std::vector<uint8_t> buf(std::min<size_t>(blob.size(), 262144));
+        for (size_t off = 0; off < blob.size();) {
+            size_t take = std::min(buf.size(), blob.size() - off);
+            blob.pread_exact(off, buf.data(), take);
+            if (EVP_DigestUpdate(ctx.get(), buf.data(), take) != 1)
+                throw std::runtime_error("cannot index a verified projection");
+            off += take;
+        }
+        if (EVP_DigestFinal_ex(ctx.get(), digest.data(), &n) != 1 || n != digest.size())
+            throw std::runtime_error("cannot index a verified projection");
+    }
+    auto verify_security = [&] {
+        if (security.empty())
+            return;
+        std::vector<uint8_t> actual(65536);
+        int n = wt_file_descriptor(a.c_str(), actual.data(), actual.size());
+        if (n < 0 || !same_file_security(std::span(actual).first(n), security))
+            throw std::runtime_error("component file security readback mismatch: " + a + " -> " + b);
+    };
+    auto *bctx = const_cast<wt_spill::SpillBlob *>(&blob);
+    if (!wt_same_ntfs_inode(a.c_str(), b.c_str())) {
+        if (wt_verify_ntfs_file_cb(a.c_str(), wt_spill::SpillBlob::read_cb, bctx, blob.size()))
+            throw std::runtime_error("conflicting file in existing component: " + a);
+        verify_security();
+        impl->staged.try_emplace(digest, a);
+        return;
+    }
+    if (!wt_same_ntfs_inode(a.c_str(), a.c_str())) {
+        if (blob.size() && !wt_verify_ntfs_file_cb(b.c_str(), wt_spill::SpillBlob::read_cb, bctx, blob.size())) {
+            impl->staged.try_emplace(digest, a);
+            return;
+        }
+        if (!security.empty())
+            verify_security();
+    }
+    readonly = false;
+    const char *step = nullptr;
+    if (wt_project_file_cb(store.c_str(), file.c_str(), dir.c_str(), alias.c_str(),
+                           wt_spill::SpillBlob::read_cb, bctx, blob.size(), security.data(),
+                           security.size(), &step))
+        throw std::system_error(errno, std::generic_category(), std::string("NTFS ") + step + ": " + b);
+    readonly = true;
+    if (wt_same_ntfs_inode(a.c_str(), b.c_str()) ||
+        wt_verify_ntfs_file_cb(a.c_str(), wt_spill::SpillBlob::read_cb, bctx, blob.size()))
         throw std::runtime_error("NTFS hardlink or content readback failed: " + b);
     verify_security();
     impl->staged.try_emplace(digest, a);
@@ -2783,7 +3247,9 @@ static void verify_geometry(const Layout &l) {
 struct Output {
     int fd = -1, dir = -1;
     bool device = false; // a block device written in place, not a new file
+    bool published = false;
     std::string name;
+    std::string tmp_name; // non-empty when using staging file fallback (Android/FUSE)
     Output(const std::string &path, bool overwrite_device) {
         if (path.empty())
             throw std::runtime_error("--output required");
@@ -2814,13 +3280,32 @@ struct Output {
             close(dir);
             throw std::runtime_error("target already exists or is inaccessible");
         }
-        // No orphan to unlink after SIGKILL; one inode, even while publishing.
+        // On Android SELinux, linkat(/proc/self/fd/N) to publish an O_TMPFILE
+        // is denied (EACCES), and FUSE (/sdcard) lacks O_TMPFILE altogether.
+        // Use a hidden staging file in the target directory on Android or when
+        // O_TMPFILE is unavailable, and publish atomically without overwrite.
+#ifndef __ANDROID__
         fd = openat(dir, ".", O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+#endif
         if (fd < 0) {
-            int e = errno;
-            close(dir);
-            throw std::system_error(e, std::generic_category(),
-                                    "target filesystem must support unnamed temporary inodes");
+            static std::atomic<uint64_t> seq{0};
+            for (unsigned attempt = 0; attempt < 64 && fd < 0; ++attempt) {
+                std::string cand = ".wintool-" + std::to_string(getpid()) + "-" +
+                                   std::to_string(++seq) + ".tmp";
+                int cfd = openat(dir, cand.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+                if (cfd >= 0) {
+                    fd = cfd;
+                    tmp_name = std::move(cand);
+                    break;
+                }
+                if (errno != EEXIST)
+                    break;
+            }
+            if (fd < 0) {
+                int e = errno;
+                close(dir);
+                throw std::system_error(e, std::generic_category(), "create temporary output file");
+            }
         }
     }
     // Gives up the exclusive claim on an output device, so it can be verified by name.
@@ -2833,18 +3318,38 @@ struct Output {
         checked();
         if (device)
             return; // written in place and synced before verification
-        auto src = "/proc/self/fd/" + std::to_string(fd);
-        if (linkat(AT_FDCWD, src.c_str(), dir, name.c_str(), AT_SYMLINK_FOLLOW) < 0)
-            throw std::system_error(errno, std::generic_category(), "publish without overwrite");
-        if (fsync(dir) < 0)
+        if (!tmp_name.empty()) {
+            struct stat st{};
+            if (fstatat(dir, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0)
+                throw std::system_error(EEXIST, std::generic_category(), "publish without overwrite");
+            long rc = -1;
+#ifdef SYS_renameat2
+            rc = syscall(SYS_renameat2, dir, tmp_name.c_str(), dir, name.c_str(), 1U /* RENAME_NOREPLACE */);
+#endif
+            if (rc < 0 && (errno == ENOSYS || errno == EINVAL || errno == EOPNOTSUPP || errno == EPERM))
+                rc = renameat(dir, tmp_name.c_str(), dir, name.c_str());
+            if (rc < 0)
+                throw std::system_error(errno, std::generic_category(), "publish without overwrite");
+            published = true;
+            tmp_name.clear();
+        } else {
+            auto src = "/proc/self/fd/" + std::to_string(fd);
+            if (linkat(AT_FDCWD, src.c_str(), dir, name.c_str(), AT_SYMLINK_FOLLOW) < 0)
+                throw std::system_error(errno, std::generic_category(), "publish without overwrite");
+            published = true;
+        }
+        if (fsync(dir) < 0 && errno != EINVAL && errno != EROFS)
             throw std::system_error(errno, std::generic_category(),
                                     "output linked but directory sync failed");
     }
     ~Output() {
         if (fd >= 0)
             close(fd);
-        if (dir >= 0)
+        if (dir >= 0) {
+            if (!published && !tmp_name.empty())
+                unlinkat(dir, tmp_name.c_str(), 0);
             close(dir);
+        }
     }
 };
 static Json::Value verify_file(const char *, bool, bool = false);
@@ -2986,17 +3491,69 @@ static Json::Value build_disk(Wim &w, const Options &o, Json::Value origin = Jso
 static void build(const Options &o) {
     Source source(o.src);
     Wim w(source);
+    if (o.index < 1 || o.index > w.info.image_count)
+        throw std::runtime_error("invalid image index");
+    if (o.format == "wim" || o.format == "esd") {
+        if (o.out.empty())
+            throw std::runtime_error("missing --output");
+        std::cout << json(export_wim_or_esd(w.w, o.index, o.out, o.format, {}, phase, &stop_requested)) << '\n';
+        return;
+    }
+    if (o.format == "iso") {
+        if (o.out.empty())
+            throw std::runtime_error("missing --output");
+        std::cout << json(export_iso_from_wim(&source, w.w, o.index, o.out, {}, phase, &stop_requested)) << '\n';
+        return;
+    }
     std::cout << json(build_disk(w, o)) << '\n';
 }
 Json::Value write_uup_disk(WIMStruct *image, unsigned index, const std::string &output,
                            unsigned size_mib, unsigned sector, Json::Value origin,
-                           const UupServicing *servicing) {
+                           const UupServicing *servicing, const std::string &format) {
     signal(SIGINT, stop);
     signal(SIGTERM, stop);
     Wim w(image);
+    if (format == "wim" || format == "esd" || format == "iso") {
+        if (!servicing) {
+            if (format == "iso")
+                return export_iso_from_wim(nullptr, w.w, index, output, std::move(origin), phase,
+                                           &stop_requested);
+            return export_wim_or_esd(w.w, index, output, format, std::move(origin), phase, &stop_requested);
+        }
+        // Serviced UUP export: stage to a temporary sparse raw disk, apply LCU servicing,
+        // then capture the serviced NTFS partition into the requested WIM/ESD/ISO.
+        std::string stage_raw = output + ".stage." + std::to_string(getpid()) + ".raw";
+        struct StageRawGuard {
+            std::string path;
+            ~StageRawGuard() { unlink(path.c_str()); }
+        } stage_guard{stage_raw};
+        Options so;
+        so.index = index;
+        so.out = stage_raw;
+        so.format = "raw";
+        so.mib = size_mib;
+        so.sector = sector;
+        Json::Value staged = build_disk(w, so, std::move(origin), servicing);
+        int fd = open(stage_raw.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0)
+            throw std::system_error(errno, std::generic_category(), "open staged disk");
+        struct FdCloser {
+            int fd;
+            ~FdCloser() { close(fd); }
+        } closer{fd};
+        auto d = open_disk(fd);
+        auto l = read_layout(*d);
+        TargetScope scope(l, true);
+        std::string img_name = w.prop(int(index), "NAME");
+        bool is_arm64 = w.prop(int(index), "WINDOWS/ARCH") == "12";
+        if (format == "iso")
+            return export_iso_from_ntfs(img_name, is_arm64, output, staged["source"], phase, &stop_requested);
+        return export_wim_or_esd_from_ntfs(img_name, output, format, staged["source"], phase, &stop_requested);
+    }
     Options o;
     o.index = index;
     o.out = output;
+    o.format = format.empty() ? "qcow2" : format;
     o.mib = size_mib;
     o.sector = sector;
     return build_disk(w, o, std::move(origin), servicing);
@@ -3129,7 +3686,7 @@ static int usage(bool requested = false) {
            "  inspect SOURCE                        list the images of a source\n"
            "  plan SOURCE [OPTIONS]                 check a build without writing it\n"
            "  build SOURCE --output FILE [OPTIONS]  write a disk\n"
-           "      OPTIONS: --index N  --size-mib N  --format raw|qcow2  --data-only\n"
+           "      OPTIONS: --index N  --size-mib N  --format raw|qcow2|wim|esd|iso  --data-only\n"
            "               --sector-size 512|4096 (4096: GPT, FAT and NTFS for a 4Kn device, e.g. UFS)\n"
            "               --overwrite-device: FILE is a block device, repartitioned whole in place; its\n"
            "               size and sector size are used (raw), and it must not be in use\n"
@@ -3307,6 +3864,16 @@ static int usage(bool requested = false) {
            "                                        image add-catalog-driver DISK UPDATE_ID)\n"
            "  HTTPS through the usual proxy variables (https_proxy).\n"
            "\n"
+           "Disk filesystem (windows NTFS or efi FAT32 partition):\n"
+           "  fs ls DISK PART [PATH]                list directory entries\n"
+           "  fs get DISK PART SRC DEST             extract file to host path (or - for stdout)\n"
+           "  fs put DISK PART SRC DEST [--overwrite]\n"
+           "                                        write host file into partition\n"
+           "  fs mkdir DISK PART PATH [--parents]   create directory\n"
+           "  fs rm DISK PART PATH [--recursive]    remove file or directory\n"
+           "  fs mv DISK PART SRC DST               rename or move entry within partition\n"
+           "  PART: windows (or ntfs) | efi (or esp)\n"
+           "\n"
            "Boot configuration:\n"
            "  bcd enum TARGET [OBJECT]              bcdedit /enum all /v\n"
            "  bcd set TARGET OBJECT ELEMENT VALUE   /set (ELEMENT: bcdedit name or hex ID)\n"
@@ -3337,6 +3904,250 @@ static int usage(bool requested = false) {
            "  help, --help, -h                      show this text\n";
     return requested ? 0 : 2;
 }
+static std::string normalize_fs_path(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size() + 1);
+    size_t i = 0;
+    while (i < raw.size() && (raw[i] == '/' || raw[i] == '\\'))
+        ++i;
+    while (i < raw.size()) {
+        size_t j = i;
+        while (j < raw.size() && raw[j] != '/' && raw[j] != '\\')
+            ++j;
+        std::string_view seg = raw.substr(i, j - i);
+        if (seg == "." || seg == "..")
+            throw std::runtime_error("invalid path segment: " + std::string(seg));
+        for (unsigned char c : seg) {
+            if (c < 32 || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|')
+                throw std::runtime_error("invalid character in path");
+        }
+        out.push_back('/');
+        out.append(seg);
+        i = j;
+        while (i < raw.size() && (raw[i] == '/' || raw[i] == '\\'))
+            ++i;
+    }
+    return out.empty() ? "/" : out;
+}
+
+static int parse_fs_partition(const std::string &part) {
+    std::string p = member_key(part);
+    if (p == "windows" || p == "ntfs" || p == "os")
+        return WT_NTFS;
+    if (p == "efi" || p == "esp" || p == "fat" || p == "fat32")
+        return WT_ESP;
+    throw std::runtime_error("unknown partition: " + part + " (expected windows or efi)");
+}
+
+static bool fs_path_is_prefix_ci(const std::string &prefix, const std::string &path) {
+    if (prefix == "/")
+        return true;
+    std::string a = member_key(prefix), b = member_key(path);
+    return b.size() > a.size() && b.compare(0, a.size(), a) == 0 && b[a.size()] == '/';
+}
+
+static int run_fs_command(const std::vector<std::string> &args) {
+    if (args.empty() || args[0] == "--help" || args[0] == "-h")
+        return usage(args.size() == 1 && (args[0] == "--help" || args[0] == "-h"));
+    const std::string &op = args[0];
+    if (args.size() < 3)
+        throw std::runtime_error("fs " + op + " requires DISK and PART");
+    const std::string &disk_path = args[1];
+    const int part = parse_fs_partition(args[2]);
+    const std::string part_name = part == WT_NTFS ? "windows" : "efi";
+    const bool write_op = (op == "put" || op == "mkdir" || op == "rm" || op == "mv");
+
+    struct FdGuard {
+        int fd = -1;
+        ~FdGuard() {
+            if (fd >= 0)
+                close(fd);
+        }
+    };
+    if (!setlocale(LC_CTYPE, "C.UTF-8"))
+        setlocale(LC_CTYPE, "");
+    FdGuard disk_fd{open(disk_path.c_str(), (write_op ? O_RDWR : O_RDONLY) | O_CLOEXEC)};
+    if (disk_fd.fd < 0)
+        throw std::system_error(errno, std::generic_category(), "open " + disk_path);
+    auto disk = write_op ? open_writable_disk(disk_fd.fd) : open_disk(disk_fd.fd);
+    auto layout = read_layout(*disk);
+    if (part == WT_ESP && !layout.esp.size)
+        throw std::runtime_error("disk has no EFI system partition");
+    TargetScope scope(layout, !write_op);
+
+    if (op == "ls") {
+        if (args.size() > 4)
+            throw std::runtime_error("usage: wintool fs ls DISK PART [PATH]");
+        std::string path = normalize_fs_path(args.size() == 4 ? args[3] : "/");
+        struct Entry {
+            std::string name;
+            bool is_dir;
+            uint64_t size;
+            uint64_t mtime;
+        };
+        std::vector<Entry> list;
+        auto cb = +[](const char *name, int is_dir, uint64_t size, uint64_t mtime, void *ctx) -> int {
+            static_cast<std::vector<Entry> *>(ctx)->push_back({name, is_dir != 0, size, mtime});
+            return 0;
+        };
+        int rc = (part == WT_NTFS) ? wt_ntfs_fs_ls(path.c_str(), cb, &list) : wt_fat_fs_ls(path.c_str(), cb, &list);
+        if (rc)
+            throw std::system_error(errno, std::generic_category(), "fs ls " + path);
+        std::sort(list.begin(), list.end(), [](const Entry &a, const Entry &b) {
+            if (a.is_dir != b.is_dir)
+                return a.is_dir > b.is_dir;
+            return member_key(a.name) < member_key(b.name);
+        });
+        Json::Value out(Json::objectValue);
+        out["partition"] = part_name;
+        out["path"] = path;
+        Json::Value entries(Json::arrayValue);
+        for (const auto &e : list) {
+            Json::Value item(Json::objectValue);
+            item["name"] = e.name;
+            item["path"] = (path == "/" ? "/" : path + "/") + e.name;
+            item["is_dir"] = e.is_dir;
+            item["size"] = Json::UInt64(e.size);
+            item["mtime"] = Json::UInt64(e.mtime);
+            entries.append(std::move(item));
+        }
+        out["entries"] = std::move(entries);
+        std::cout << json(out) << '\n';
+        return 0;
+    }
+    if (op == "get") {
+        if (args.size() != 5)
+            throw std::runtime_error("usage: wintool fs get DISK PART SRC DEST");
+        std::string src = normalize_fs_path(args[3]);
+        const std::string &dest = args[4];
+        bool to_stdout = (dest == "-");
+        FdGuard out_guard;
+        int out_fd = STDOUT_FILENO;
+        if (!to_stdout) {
+            out_guard.fd = open(dest.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+            if (out_guard.fd < 0)
+                throw std::system_error(errno, std::generic_category(), "open " + dest);
+            out_fd = out_guard.fd;
+        }
+        uint64_t bytes = 0;
+        int rc = (part == WT_NTFS) ? wt_ntfs_fs_get(src.c_str(), out_fd, &bytes)
+                                   : wt_fat_fs_get(src.c_str(), out_fd, &bytes);
+        if (rc)
+            throw std::system_error(errno, std::generic_category(), "fs get " + src);
+        if (!to_stdout) {
+            Json::Value out(Json::objectValue);
+            out["partition"] = part_name;
+            out["path"] = src;
+            out["dest"] = dest;
+            out["bytes"] = Json::UInt64(bytes);
+            std::cout << json(out) << '\n';
+        }
+        return 0;
+    }
+    if (op == "put") {
+        if (args.size() < 5 || args.size() > 6)
+            throw std::runtime_error("usage: wintool fs put DISK PART SRC DEST [--overwrite]");
+        bool overwrite = false;
+        if (args.size() == 6) {
+            if (args[5] != "--overwrite")
+                throw std::runtime_error("unknown option: " + args[5]);
+            overwrite = true;
+        }
+        const std::string &src_host = args[3];
+        std::string dst = normalize_fs_path(args[4]);
+        if (dst == "/")
+            throw std::runtime_error("destination must be a file path");
+        FdGuard in_guard;
+        int in_fd = STDIN_FILENO;
+        if (src_host != "-") {
+            in_guard.fd = open(src_host.c_str(), O_RDONLY | O_CLOEXEC);
+            if (in_guard.fd < 0)
+                throw std::system_error(errno, std::generic_category(), "open " + src_host);
+            in_fd = in_guard.fd;
+        }
+        int overwritten = 0;
+        uint64_t bytes = 0;
+        int rc = (part == WT_NTFS) ? wt_ntfs_fs_put(dst.c_str(), in_fd, overwrite ? 1 : 0, &overwritten, &bytes)
+                                   : wt_fat_fs_put(dst.c_str(), in_fd, overwrite ? 1 : 0, &overwritten, &bytes);
+        if (rc)
+            throw std::system_error(errno, std::generic_category(), "fs put " + dst);
+        Json::Value out(Json::objectValue);
+        out["partition"] = part_name;
+        out["path"] = dst;
+        out["bytes"] = Json::UInt64(bytes);
+        out["overwritten"] = overwritten != 0;
+        std::cout << json(out) << '\n';
+        return 0;
+    }
+    if (op == "mkdir") {
+        if (args.size() < 4 || args.size() > 5)
+            throw std::runtime_error("usage: wintool fs mkdir DISK PART PATH [--parents]");
+        bool parents = false;
+        if (args.size() == 5) {
+            if (args[4] != "--parents")
+                throw std::runtime_error("unknown option: " + args[4]);
+            parents = true;
+        }
+        std::string path = normalize_fs_path(args[3]);
+        int created = 0;
+        int rc = (part == WT_NTFS) ? wt_ntfs_fs_mkdir(path.c_str(), parents ? 1 : 0, &created)
+                                   : wt_fat_fs_mkdir(path.c_str(), parents ? 1 : 0, &created);
+        if (rc)
+            throw std::system_error(errno, std::generic_category(), "fs mkdir " + path);
+        Json::Value out(Json::objectValue);
+        out["partition"] = part_name;
+        out["path"] = path;
+        out["created"] = created != 0;
+        std::cout << json(out) << '\n';
+        return 0;
+    }
+    if (op == "rm") {
+        if (args.size() < 4 || args.size() > 5)
+            throw std::runtime_error("usage: wintool fs rm DISK PART PATH [--recursive]");
+        bool recursive = false;
+        if (args.size() == 5) {
+            if (args[4] != "--recursive")
+                throw std::runtime_error("unknown option: " + args[4]);
+            recursive = true;
+        }
+        std::string path = normalize_fs_path(args[3]);
+        if (path == "/")
+            throw std::runtime_error("refusing to remove partition root");
+        uint64_t removed = 0;
+        int rc = (part == WT_NTFS) ? wt_ntfs_fs_rm(path.c_str(), recursive ? 1 : 0, &removed)
+                                   : wt_fat_fs_rm(path.c_str(), recursive ? 1 : 0, &removed);
+        if (rc)
+            throw std::system_error(errno, std::generic_category(), "fs rm " + path);
+        Json::Value out(Json::objectValue);
+        out["partition"] = part_name;
+        out["path"] = path;
+        out["removed"] = Json::UInt64(removed);
+        std::cout << json(out) << '\n';
+        return 0;
+    }
+    if (op == "mv") {
+        if (args.size() != 5)
+            throw std::runtime_error("usage: wintool fs mv DISK PART SRC DST");
+        std::string src = normalize_fs_path(args[3]);
+        std::string dst = normalize_fs_path(args[4]);
+        if (src == "/" || dst == "/")
+            throw std::runtime_error("cannot move partition root");
+        if (fs_path_is_prefix_ci(src, dst))
+            throw std::runtime_error("cannot move directory into itself");
+        int rc = (part == WT_NTFS) ? wt_ntfs_fs_mv(src.c_str(), dst.c_str())
+                                   : wt_fat_fs_mv(src.c_str(), dst.c_str());
+        if (rc)
+            throw std::system_error(errno, std::generic_category(), "fs mv " + src + " -> " + dst);
+        Json::Value out(Json::objectValue);
+        out["partition"] = part_name;
+        out["from"] = src;
+        out["to"] = dst;
+        std::cout << json(out) << '\n';
+        return 0;
+    }
+    throw std::runtime_error("unknown fs subcommand: " + op);
+}
+
 int main(int argc, char **argv) {
     setlocale(LC_ALL, "");
     wimlib_set_print_errors(true);
@@ -3352,6 +4163,10 @@ int main(int argc, char **argv) {
         bool uup_build = cmd == "uup" && argc > 2 && std::string_view(argv[2]) == "build";
         bool background = (cmd == "--worker" || cmd == "--inspect-worker" || cmd == "--plan-worker" ||
                            cmd == "--uup-worker");
+#ifdef __GLIBC__ // glibc tuning (Android's Bionic has neither knob)
+        mallopt(M_MMAP_THRESHOLD, 256 << 10);
+        mallopt(M_ARENA_MAX, 2);
+#endif
         if (background) {
 #ifndef __ANDROID__
             // Bionic's Scudo reserves its regions up front (an arm64 phone's
@@ -3369,15 +4184,6 @@ int main(int argc, char **argv) {
                 if (setrlimit(RLIMIT_AS, &lim))
                     throw std::runtime_error("worker memory limit failed");
             }
-#endif
-            // Payload restoration decodes files of many megabytes on several
-            // threads. glibc raises its dynamic mmap threshold after the first such
-            // buffer is freed, so later ones stay in per-thread arenas that are
-            // never returned (a product build grew past 4 GiB). Keep large buffers
-            // mmapped and the arenas few: each one also reserves address space.
-#ifdef __GLIBC__ // glibc tuning (Android's Bionic has neither knob)
-            mallopt(M_MMAP_THRESHOLD, 256 << 10);
-            mallopt(M_ARENA_MAX, 2);
 #endif
             (void)nice(5);
         }
@@ -3484,8 +4290,11 @@ int main(int argc, char **argv) {
         } else if (cmd == "--worker") {
             signal(SIGINT, stop);
             signal(SIGTERM, stop);
-            build(options(argc, argv, 2));
-        } else if (cmd == "bcd")
+            auto o = options(argc, argv, 2);
+            build(o);
+        } else if (cmd == "fs")
+            return run_fs_command({argv + 2, argv + argc});
+        else if (cmd == "bcd")
             return bcd_command(argc - 1, argv + 1);
         else if (cmd == "catalog") {
             if (argc == 2)

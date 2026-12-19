@@ -1,7 +1,7 @@
 #include "registry_txn.hpp"
+#include "delta.hpp"
 #include "cbs.hpp"
 #include "catalog.hpp"
-#include "delta.hpp"
 #include "pe_version.hpp"
 #include "csi_paths.hpp"
 #include "csi_mark.hpp"
@@ -12,9 +12,11 @@
 #include "mof_tpm.hpp"
 #include "mof_compiler.hpp"
 #include "perf_ini.hpp"
+#include "spill_store.hpp"
 #include "sysprep.hpp"
 #include <ctime>
 #include <map>
+#include <unordered_map>
 #include <algorithm>
 #include <chrono>
 #include <charconv>
@@ -34,12 +36,12 @@ void need(bool v, const char *m) {
         throw std::runtime_error(m);
 }
 struct State {
-    Bytes original; // empty for a live hive
+    std::shared_ptr<const wt_spill::SpillBlob> original; // empty for a live hive
     std::shared_ptr<HiveEdit> owned;
     HiveEdit &edit;
     bool live = false;
-    explicit State(Bytes raw)
-        : original(std::move(raw)), owned(std::make_shared<HiveEdit>(original)), edit(*owned) {}
+    explicit State(std::shared_ptr<const wt_spill::SpillBlob> raw)
+        : original(std::move(raw)), owned(std::make_shared<HiveEdit>(*original)), edit(*owned) {}
     // The hive install_checkpoint keeps open across transactions.
     explicit State(std::shared_ptr<HiveEdit> shared) : owned(std::move(shared)), edit(*owned), live(true) {
         edit.begin_transaction();
@@ -284,15 +286,20 @@ struct RegistryTransaction::Impl {
     std::optional<bool> whole_aces;
     explicit Impl(ServicingDisk &d) : disk(d) {}
     bool committed = false;
+    std::set<S> suspended_changed;
     // A live hive changed by a transaction that did not commit cannot be
     // rolled back: poison the cache so the checkpoint fails as a whole.
     ~Impl() {
-        if (!committed)
+        if (!committed) {
+            bool dirty = !suspended_changed.empty();
             for (auto &[name, s] : states)
                 if (s && s->live && s->edit.changed()) {
-                    disk.poison_live_hives();
+                    dirty = true;
                     break;
                 }
+            if (dirty)
+                disk.poison_live_hives();
+        }
     }
     // 28000 (26H1) stores a generic container ACE of a key whole, mapped to
     // concrete rights with its inheritance flags; earlier builds split it.
@@ -312,7 +319,7 @@ struct RegistryTransaction::Impl {
         auto &p = states[name];
         if (!p) {
             auto live = disk.live_hive(name);
-            p = live ? std::make_unique<State>(std::move(live)) : std::make_unique<State>(disk.hive(name));
+            p = live ? std::make_unique<State>(std::move(live)) : std::make_unique<State>(disk.hive_blob(name));
         }
         return *p;
     }
@@ -2356,8 +2363,11 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             std::vector<std::span<const uint8_t>> sources;
             for (const auto &[_, b] : retained)
                 sources.push_back(b);
-            if (!sources.empty())
+            if (!sources.empty()) {
+                suspend_live_hives();
                 verify_retained_mof_classes(impl->disk, sources);
+                wt_spill::trim_heap();
+            }
         }
         // Staging runs no firewall installer: changed rules of a staged
         // component (Networking-MpsSvc-Rules-RemoteDesktop 7705 under a Core
@@ -3709,9 +3719,6 @@ RegistryTransaction::mutable_template_security(const CbsComponent &c, const Comp
     if (xml.size() >= 4 && !memcmp(xml.data(), "DCM\1", 4))
         xml = decode_manifest(dictionary, xml);
     auto before = impl->disk.read("/Windows/WinSxS/" + stem + "/" + name, 16U << 20);
-    // A staged predecessor keeps its store copy DCS-compressed (the zh-CN
-    // PerformanceCounterInfrastructureExecutable.Resources 7705 perfc.dat of
-    // x64 26100.8521): its content is the expanded file.
     if (psfx::is_dcs(before))
         before = psfx::unpack_dcs(before);
     // A changed template (mmc.exe.config, the COM+ catalog) only replaces the
@@ -3836,6 +3843,15 @@ void RegistryTransaction::refresh_timezone_names(std::span<const uint8_t> mui) {
                 sw.set(key, cached, reg_string(name->second));
         }
     }
+}
+bool RegistryTransaction::needs_event_module(const S &component, const S &filename) const {
+    const auto leaf = folded(filename);
+    if ((component.starts_with("arm64_") || component.starts_with("amd64_")) &&
+        (impl->deferred_external_modules.contains(leaf) || impl->pending_perf_texts.contains({"*", leaf})))
+        return true;
+    return impl->pending_perf_texts.contains({component, leaf}) ||
+           impl->setup_exports.contains({component, leaf}) ||
+           impl->pending_templates.contains({component, leaf});
 }
 void RegistryTransaction::verify_event_module(const S &component, const S &filename,
                                               std::span<const uint8_t> file) {
@@ -4380,11 +4396,167 @@ S store_family(const S &stem) {
         return folded(stem);
     return folded(stem.substr(0, version) + stem.substr(lang, hash - lang));
 }
+} // namespace
+// Compact index of HKLM/HKCR registry keys declared by store manifests.
+// Uses 128-bit SHA-256 key digests + interned family IDs (~14 MiB total) and
+// spills per-manifest key lists to an unlinked SpillFile instead of keeping
+// hundreds of MiB of std::map<string, set/vector<string>> in RAM.
+struct DeclaredKeysIndex {
+    struct KeyDigest {
+        uint64_t a = 0, b = 0;
+        bool operator==(const KeyDigest &o) const noexcept { return a == o.a && b == o.b; }
+    };
+    struct KeyDigestHash {
+        size_t operator()(const KeyDigest &d) const noexcept { return size_t(d.a ^ (d.b * 11400714819323198485ULL)); }
+    };
+    struct FamilySet {
+        static constexpr uint32_t kEmpty = UINT32_MAX;
+        uint32_t first = kEmpty;
+        uint32_t second = kEmpty;
+        std::unique_ptr<std::vector<uint32_t>> extra;
+
+        void insert(uint32_t id) {
+            if (first == kEmpty || first == id) {
+                first = id;
+                return;
+            }
+            if (second == kEmpty || second == id) {
+                second = id;
+                return;
+            }
+            if (!extra)
+                extra = std::make_unique<std::vector<uint32_t>>();
+            if (std::find(extra->begin(), extra->end(), id) == extra->end())
+                extra->push_back(id);
+        }
+        bool has_other_than(uint32_t id) const noexcept {
+            if (first != kEmpty && first != id)
+                return true;
+            if (second != kEmpty && second != id)
+                return true;
+            if (extra)
+                for (uint32_t v : *extra)
+                    if (v != id)
+                        return true;
+            return false;
+        }
+        bool has_outside(const std::set<uint32_t> &excluded) const {
+            if (first != kEmpty && !excluded.contains(first))
+                return true;
+            if (second != kEmpty && !excluded.contains(second))
+                return true;
+            if (extra)
+                for (uint32_t v : *extra)
+                    if (!excluded.contains(v))
+                        return true;
+            return false;
+        }
+    };
+
+    std::unordered_map<std::string, uint32_t> family_ids;
+    std::unordered_map<KeyDigest, FamilySet, KeyDigestHash> keys;
+    wt_spill::SpillFile manifest_spill{"wt-mkeys"};
+    std::unordered_map<std::string, std::pair<uint64_t, uint32_t>> manifest_spans;
+
+    static KeyDigest digest_key(std::string_view key) {
+        std::array<uint8_t, 32> h{};
+        unsigned n = 0;
+        if (!EVP_Digest(key.data(), key.size(), h.data(), &n, EVP_sha256(), nullptr) || n != 32)
+            throw std::runtime_error("cannot hash declared registry key");
+        KeyDigest d;
+        memcpy(&d.a, h.data(), 8);
+        memcpy(&d.b, h.data() + 8, 8);
+        return d;
+    }
+
+    uint32_t intern_family(const std::string &family) {
+        auto [it, fresh] = family_ids.emplace(family, uint32_t(family_ids.size()));
+        return it->second;
+    }
+
+    void add(std::string_view key, const std::string &family) {
+        keys[digest_key(key)].insert(intern_family(family));
+    }
+
+    bool has_other_family(std::string_view key, const std::string &own_family) const {
+        auto it = keys.find(digest_key(key));
+        if (it == keys.end())
+            return false;
+        auto fid = family_ids.find(own_family);
+        if (fid == family_ids.end())
+            return it->second.first != FamilySet::kEmpty;
+        return it->second.has_other_than(fid->second);
+    }
+
+    std::set<uint32_t> lookup_family_ids(const std::set<std::string> &families) const {
+        std::set<uint32_t> out;
+        for (const auto &f : families)
+            if (auto it = family_ids.find(f); it != family_ids.end())
+                out.insert(it->second);
+        return out;
+    }
+
+    bool has_family_outside(std::string_view key, const std::set<uint32_t> &excluded) const {
+        auto it = keys.find(digest_key(key));
+        if (it == keys.end())
+            return false;
+        return it->second.has_outside(excluded);
+    }
+
+    void store_manifest_keys(const std::string &stem, const std::vector<std::string> &own) {
+        if (own.empty())
+            return;
+        std::vector<uint8_t> buf;
+        size_t bytes = 4;
+        for (const auto &k : own)
+            bytes += 4 + k.size();
+        buf.reserve(bytes);
+        auto put32 = [&](uint32_t v) {
+            uint8_t b[4] = {uint8_t(v), uint8_t(v >> 8), uint8_t(v >> 16), uint8_t(v >> 24)};
+            buf.insert(buf.end(), b, b + 4);
+        };
+        put32(uint32_t(own.size()));
+        for (const auto &k : own) {
+            put32(uint32_t(k.size()));
+            buf.insert(buf.end(), k.begin(), k.end());
+        }
+        uint64_t off = manifest_spill.append(buf);
+        manifest_spans.emplace(stem, std::make_pair(off, uint32_t(buf.size())));
+    }
+
+    std::vector<std::string> load_manifest_keys(const std::string &stem) const {
+        auto it = manifest_spans.find(stem);
+        if (it == manifest_spans.end())
+            return {};
+        auto buf = manifest_spill.read_vec(it->second.first, it->second.second);
+        std::vector<std::string> out;
+        if (buf.size() < 4)
+            return out;
+        auto get32 = [&](size_t pos) -> uint32_t {
+            return uint32_t(buf[pos]) | (uint32_t(buf[pos + 1]) << 8) | (uint32_t(buf[pos + 2]) << 16) |
+                   (uint32_t(buf[pos + 3]) << 24);
+        };
+        uint32_t count = get32(0);
+        out.reserve(count);
+        size_t pos = 4;
+        for (uint32_t i = 0; i < count && pos + 4 <= buf.size(); ++i) {
+            uint32_t len = get32(pos);
+            pos += 4;
+            if (pos + len > buf.size())
+                break;
+            out.emplace_back(reinterpret_cast<const char *>(buf.data() + pos), len);
+            pos += len;
+        }
+        return out;
+    }
+};
+
+namespace {
 // The HKLM keys every store manifest declares, by component family.
-void index_declared_keys(ServicingDisk &disk, std::span<const uint8_t> dictionary, std::map<S, std::vector<S>> &by_manifest,
-                         std::map<S, std::set<S>> &out) {
+void index_declared_keys(ServicingDisk &disk, std::span<const uint8_t> dictionary, DeclaredKeysIndex &index) {
     const S dir = "/Windows/WinSxS/Manifests/";
     constexpr std::string_view attr = "keyname=\"";
+    std::vector<S> own;
     for (const auto &name : disk.list_files(dir)) {
         if (!folded(name).ends_with(".manifest"))
             continue;
@@ -4398,8 +4570,10 @@ void index_declared_keys(ServicingDisk &disk, std::span<const uint8_t> dictionar
         }
         const auto stem = folded(name.substr(0, name.size() - 9));
         auto family = store_family(stem);
-        auto &own = by_manifest[stem];
+        own.clear();
         S text(reinterpret_cast<const char *>(m.data()), m.size());
+        m.clear();
+        m.shrink_to_fit();
         text = folded(text);
         for (size_t p = text.find(attr); p != S::npos; p = text.find(attr, p)) {
             p += attr.size();
@@ -4412,14 +4586,18 @@ void index_declared_keys(ServicingDisk &disk, std::span<const uint8_t> dictionar
                 for (size_t q; (q = key.find(entity)) != S::npos;)
                     key.replace(q, strlen(entity), ch);
             if (key.starts_with("hkey_local_machine\\")) {
-                out[key].insert(family);
-                own.push_back(key);
+                index.add(key, family);
+                own.push_back(std::move(key));
             } else if (key.starts_with("hkey_classes_root\\")) {
-                out[key].insert(family); // for uninstall; upgrades look up HKLM keys only
+                index.add(key, family); // for uninstall; upgrades look up HKLM keys only
             }
             p = end;
         }
+        if (!own.empty())
+            index.store_manifest_keys(stem, own);
     }
+    index.manifest_spill.finalize_chunks();
+    wt_spill::trim_heap();
 }
 } // namespace
 void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> dictionary) {
@@ -5791,20 +5969,17 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
     // or one applied in this session, declares it. Only a leaf key whose values
     // all come from the old declaration is removed. The family index needs a
     // hive cache; the SSU path (no dictionary) never removes anything.
-    std::map<S, std::set<S>> *declared = nullptr;
-    std::map<S, std::vector<S>> *by_manifest = nullptr;
+    DeclaredKeysIndex *declared = nullptr;
     if (auto *cache = impl->disk.hive_cache(); cache && !dictionary.empty()) {
-        if (!cache->declared_keys) {
-            cache->declared_keys = std::make_shared<std::map<S, std::set<S>>>();
-            cache->manifest_keys = std::make_shared<std::map<S, std::vector<S>>>();
-            index_declared_keys(impl->disk, dictionary, *cache->manifest_keys, *cache->declared_keys);
+        if (!cache->declared_index) {
+            cache->declared_index = std::make_shared<DeclaredKeysIndex>();
+            index_declared_keys(impl->disk, dictionary, *cache->declared_index);
         }
-        declared = cache->declared_keys.get();
-        by_manifest = cache->manifest_keys.get();
+        declared = cache->declared_index.get();
         const auto family = store_family(c.identity);
         for (const auto &a : c.registry)
             if (auto key = folded(a.name); key.starts_with("hkey_local_machine\\"))
-                (*declared)[key].insert(family);
+                declared->add(key, family);
     }
     if (declared && c.driver_inf.empty())
         if (auto prev = impl->previous_winners.find(c.identity);
@@ -5833,16 +6008,12 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                     // Retired by the inbox application successor check.
                     key.find("\\appx\\appxalluserstore\\inboxapplications\\") != S::npos)
                     return false;
-                auto other = declared->find(key);
-                return other == declared->end() ||
-                       std::none_of(other->second.begin(), other->second.end(),
-                                    [&](const S &f) { return f != own; });
+                return !declared->has_other_family(key, own);
             };
             // The store index lists the predecessor's keys; decode it only
             // when one of them was dropped (for its value names).
-            auto listed = stem.empty() ? by_manifest->end() : by_manifest->find(folded(stem));
-            if (listed != by_manifest->end() &&
-                std::any_of(listed->second.begin(), listed->second.end(), dropped)) {
+            auto listed = stem.empty() ? std::vector<S>{} : declared->load_manifest_keys(folded(stem));
+            if (!listed.empty() && std::any_of(listed.begin(), listed.end(), dropped)) {
                 auto old_manifest = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
                 if (old_manifest.size() >= 4 && !memcmp(old_manifest.data(), "DCM\1", 4))
                     old_manifest = decode_manifest(dictionary, old_manifest);
@@ -5877,11 +6048,8 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
     if (auto retired = impl->retired_registry_values.find(c.identity); retired != impl->retired_registry_values.end()) {
         const auto own = store_family(c.identity);
         for (const auto &[key, names] : retired->second) {
-            if (declared)
-                if (auto other = declared->find(key); other != declared->end() &&
-                    !std::all_of(other->second.begin(), other->second.end(),
-                                 [&](const S &f) { return f == own; }))
-                    continue; // another owner may declare the values (LimitedAccessFeatures)
+            if (declared && declared->has_other_family(key, own))
+                continue; // another owner may declare the values (LimitedAccessFeatures)
             if (key.starts_with("hkey_local_machine\\system\\currentcontrolset"))
                 impl->select_control();
             auto t = machine_key_view(key, impl->control, c.assembly.arch);
@@ -5899,9 +6067,12 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
     // (its blob changed) but Microsoft's Pro 26200.8037 media keep Pro's
     // OSProductPfn and OSProductContentId, which both versions declare as
     // Enterprise's.
-    std::optional<Bytes> predecessor_manifest;
+    // Parse the registered predecessor's manifest ONCE into a flat hash map
+    // (avoiding re-parsing multi-MB manifests like OneCoreUapCommonProxyStub or
+    // shell32 thousands of times and fragmenting the heap).
+    std::optional<std::unordered_map<S, std::optional<RegistryEntry>>> predecessor_values;
     bool predecessor_read = false;
-    auto declared_before = [&](const S &key, const RegistryEntry &v) {
+    auto lookup_predecessor_value = [&](const S &key, const S &name) -> std::optional<RegistryEntry> {
         if (!predecessor_read) {
             predecessor_read = true;
             auto prior = impl->previous_winners.find(c.identity);
@@ -5916,14 +6087,27 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                     auto m = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
                     if (m.size() >= 4 && !memcmp(m.data(), "DCM\1", 4))
                         m = decode_manifest(dictionary, m);
-                    predecessor_manifest = std::move(m);
+                    predecessor_values = all_declared_registry_values(m);
+                    m.clear();
+                    m.shrink_to_fit();
+                    wt_spill::trim_heap();
                 } catch (const std::runtime_error &) {
                 }
             }
         }
-        if (!predecessor_manifest)
-            return false;
-        auto was = declared_registry_value(*predecessor_manifest, key, v.name);
+        if (!predecessor_values)
+            return std::nullopt;
+        S full = folded(key);
+        full.push_back('\0');
+        full += folded(name);
+        auto it = predecessor_values->find(full);
+        if (it == predecessor_values->end())
+            return std::nullopt;
+        need(it->second.has_value(), "ambiguous declared registry value");
+        return *it->second;
+    };
+    auto declared_before = [&](const S &key, const RegistryEntry &v) {
+        auto was = lookup_predecessor_value(key, v.name);
         if (!was || folded(was->type) != folded(v.type) || was->hint != v.hint)
             return false;
         // The same declaration text needs no evaluation (a value with a
@@ -6451,22 +6635,8 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                                 was != prev->second.end())
                                 unconfigured = *old == registry_data(was->second, impl->runtime);
                     if (!unconfigured)
-                        if (auto prior = impl->previous_winners.find(c.identity);
-                            prior != impl->previous_winners.end() && prior->second != c.assembly.version) {
-                            // Without an inherited registry declaration, the registered
-                            // predecessor's own declaration of the value decides.
-                            auto id = c.assembly;
-                            id.version = prior->second;
-                            const auto stem = id.store_name();
-                            verify_registered_components(impl->state("COMPONENTS").edit,
-                                                         [&](const S &p) { return impl->disk.read(p, 256U << 20); },
-                                                         {stem}, dictionary);
-                            auto manifest = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
-                            if (manifest.size() >= 4 && !memcmp(manifest.data(), "DCM\1", 4))
-                                manifest = decode_manifest(dictionary, manifest);
-                            if (auto was = declared_registry_value(manifest, a.name, v.name))
-                                unconfigured = *old == registry_data(*was, impl->runtime);
-                        }
+                        if (auto was = lookup_predecessor_value(a.name, v.name))
+                            unconfigured = *old == registry_data(*was, impl->runtime);
                     need(value.type == registry_override_type(policy.type).value() && unconfigured,
                          "configured override differs from signed registry default");
                 }
@@ -7661,15 +7831,15 @@ size_t RegistryTransaction::uninstall_registry(const CbsComponent &c, std::span<
                                                const std::set<S> &leaving) {
     auto *cache = impl->disk.hive_cache();
     need(cache && !dictionary.empty(), "registry uninstall needs the component store index");
-    if (!cache->declared_keys) {
-        cache->declared_keys = std::make_shared<std::map<S, std::set<S>>>();
-        cache->manifest_keys = std::make_shared<std::map<S, std::vector<S>>>();
-        index_declared_keys(impl->disk, dictionary, *cache->manifest_keys, *cache->declared_keys);
+    if (!cache->declared_index) {
+        cache->declared_index = std::make_shared<DeclaredKeysIndex>();
+        index_declared_keys(impl->disk, dictionary, *cache->declared_index);
     }
-    const auto &declared = *cache->declared_keys;
+    const auto &declared = *cache->declared_index;
     std::set<S> families;
     for (const auto &id : leaving)
         families.insert(store_family(id));
+    const auto leaving_ids = declared.lookup_family_ids(families);
     auto manifest = impl->disk.read("/Windows/WinSxS/Manifests/" + c.identity + ".manifest", 32U << 20);
     if (manifest.size() >= 4 && !memcmp(manifest.data(), "DCM\1", 4))
         manifest = decode_manifest(dictionary, manifest);
@@ -7683,11 +7853,7 @@ size_t RegistryTransaction::uninstall_registry(const CbsComponent &c, std::span<
     size_t removed = 0;
     // HKCR\X and HKLM\Software\Classes\X name the same key.
     const S cr = "hkey_classes_root\\", classes = "hkey_local_machine\\software\\classes\\";
-    auto shared = [&](const S &key) {
-        auto other = declared.find(key);
-        return other != declared.end() && std::any_of(other->second.begin(), other->second.end(),
-                                                      [&](const S &f) { return !families.contains(f); });
-    };
+    auto shared = [&](const S &key) { return declared.has_family_outside(key, leaving_ids); };
     for (const auto &[key, names] : keys) {
         if ((!key.starts_with("hkey_local_machine\\") && !key.starts_with(cr)) || key.find("$(") != S::npos)
             continue;
@@ -8212,6 +8378,8 @@ Json::Value RegistryTransaction::commit() {
         impl->pending_mofs = std::move(kept);
     }
     if (!impl->pending_mofs.empty()) {
+        // Release open live hives before loading the WMI repository (~100+ MiB).
+        suspend_live_hives();
         // The mof installer's work: compile the projected sources' classes, in
         // order, into one new generation of the native repository.
         const S root = "/Windows/System32/wbem/Repository/";
@@ -8428,7 +8596,7 @@ Json::Value RegistryTransaction::commit() {
     r["changed_hives"] = Json::Value(Json::arrayValue);
     // Verify every serialized buffer before the first write. The outer
     // unpublished disk transaction also covers failures during NTFS readback.
-    std::map<S, Bytes> edits;
+    std::map<S, std::shared_ptr<const wt_spill::SpillBlob>> edits;
     std::vector<S> live;
     for (auto &[name, state] : impl->states)
         if (state->edit.changed()) {
@@ -8437,18 +8605,52 @@ Json::Value RegistryTransaction::commit() {
                 state->edit.verify_open();
                 live.push_back(name);
             } else
-                edits.emplace(name, state->edit.finish());
+                edits.emplace(name, state->edit.finish_to_blob());
         }
+    // Release non-live hivex handles BEFORE writing back to NTFS so we never
+    // hold hivex buffers + NTFS write/readback buffers simultaneously.
+    std::map<S, std::shared_ptr<const wt_spill::SpillBlob>> originals;
+    if (!edits.empty()) {
+        for (const auto &[name, _] : edits)
+            originals.emplace(name, std::move(impl->states.at(name)->original));
+        for (auto it = impl->states.begin(); it != impl->states.end();) {
+            if (!it->second->live)
+                it = impl->states.erase(it);
+            else
+                ++it;
+        }
+        wt_spill::trim_heap();
+    }
     for (auto &[name, image] : edits) {
-        impl->disk.replace_hive(name, impl->states.at(name)->original, image);
+        impl->disk.replace_hive_blob(name, *originals.at(name), *image);
         r["changed_hives"].append(name);
     }
     for (const auto &name : live) {
         impl->disk.live_hive_committed(name);
-        r["changed_hives"].append(name);
+        impl->suspended_changed.insert(name);
     }
+    for (const auto &name : impl->suspended_changed)
+        r["changed_hives"].append(name);
     impl->committed = true;
     return r;
+}
+void RegistryTransaction::suspend_live_hives() {
+    for (auto it = impl->states.begin(); it != impl->states.end();) {
+        auto &name = it->first;
+        auto &state = it->second;
+        if (state && state->live) {
+            if (state->edit.changed()) {
+                state->edit.verify_open();
+                impl->disk.live_hive_committed(name);
+                impl->suspended_changed.insert(name);
+            }
+            it = impl->states.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    impl->disk.release_live_hives();
+    wt_spill::trim_heap();
 }
 void RegistryTransaction::package_modules(const std::vector<CbsComponent> &components) {
     impl->package_modules.clear();

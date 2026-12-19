@@ -49,8 +49,16 @@ int wt_remove_appx_dir(const char *name);
 int wt_remove_appx_custom_data(const char *package);
 int wt_replace_start_menu(const char *relative, const void *before, size_t old_size, const void *after,
                           size_t new_size);
+typedef int (*wt_read_cb)(void *ctx, uint64_t off, void *dst, size_t n);
+typedef int (*wt_write_cb)(void *ctx, const void *src, size_t n);
 int wt_replace_hive(const char *name, const void *before, size_t old_size, const void *after,
                     size_t new_size);
+int wt_replace_hive_cb(const char *name, wt_read_cb before_cb, void *before_ctx, size_t old_size,
+                       wt_read_cb after_cb, void *after_ctx, size_t new_size);
+int wt_replace_hive_checked_cb(const char *name, size_t old_size, wt_write_cb verify_cb, void *verify_ctx,
+                               int (*verify_done)(void *), wt_read_cb after_cb, void *after_ctx,
+                               size_t new_size);
+int wt_verify_ntfs_file_cb(const char *path, wt_read_cb expected_cb, void *expected_ctx, size_t expected_size);
 /* One file of the native WMI repository (INDEX.BTR, OBJECTS.DATA, MAPPING1-3.MAP). */
 int wt_replace_wmi(const char *leaf, const void *before, size_t old_size, const void *after,
                    size_t new_size);
@@ -92,6 +100,28 @@ extern "C" {
 #endif
 int wt_readonly(void);
 int wt_fat_get(const char *name, void **data, size_t *size, size_t limit);
+typedef int (*wt_fs_entry_cb)(const char *name, int is_dir, uint64_t size, uint64_t mtime, void *ctx);
+int wt_fat_fs_ls(const char *path, wt_fs_entry_cb cb, void *ctx);
+int wt_fat_fs_get(const char *path, int out_fd, uint64_t *bytes_out);
+int wt_fat_fs_put(const char *path, int in_fd, int overwrite, int *overwritten_out, uint64_t *bytes_out);
+int wt_fat_fs_mkdir(const char *path, int parents, int *created_out);
+int wt_fat_fs_rm(const char *path, int recursive, uint64_t *removed_out);
+int wt_fat_fs_mv(const char *src, const char *dst);
+int wt_ntfs_fs_ls(const char *path, wt_fs_entry_cb cb, void *ctx);
+int wt_ntfs_fs_get(const char *path, int out_fd, uint64_t *bytes_out);
+int wt_ntfs_fs_get_cb(const char *path, wt_write_cb cb, void *ctx, uint64_t *bytes_out);
+int wt_ntfs_fs_put(const char *path, int in_fd, int overwrite, int *overwritten_out, uint64_t *bytes_out);
+int wt_ntfs_fs_mkdir(const char *path, int parents, int *created_out);
+int wt_ntfs_fs_rm(const char *path, int recursive, uint64_t *removed_out);
+int wt_ntfs_fs_mv(const char *src, const char *dst);
+int wt_verify_ntfs_file_range(const char *path, int expected_fd, uint64_t expected_off, size_t expected_size);
+int wt_verify_ntfs_file_mem(const char *path, const void *expected, size_t expected_size);
+int wt_store_metadata_fd(const char *dir, const char *name, int src_fd, uint64_t src_off, size_t size);
+int wt_store_metadata_cb_sec(const char *dir, const char *name, wt_read_cb src_cb, void *src_ctx, size_t size,
+                             int create_parents, const void *security, size_t security_size);
+int wt_project_file_cb(const char *store_dir, const char *file, const char *dest_dir, const char *dest_name,
+                       wt_read_cb src_cb, void *src_ctx, size_t size, const void *security, size_t security_size,
+                       const char **step);
 #ifdef __cplusplus
 }
 #endif

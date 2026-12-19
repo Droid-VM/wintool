@@ -184,13 +184,52 @@ void write_all(int fd, const void *p, size_t n) {
     }
 }
 void publish(int dir, const S &name, std::string_view bytes) {
-    Fd fd(openat(dir, ".", O_TMPFILE | O_WRONLY | O_CLOEXEC, 0600));
+    S tmp_name;
+    int raw_fd = -1;
+#ifndef __ANDROID__
+    raw_fd = openat(dir, ".", O_TMPFILE | O_WRONLY | O_CLOEXEC, 0600);
+#endif
+    if (raw_fd < 0) {
+        static std::atomic<uint64_t> seq{0};
+        for (unsigned attempt = 0; attempt < 64 && raw_fd < 0; ++attempt) {
+            S cand = ".wintool-uup-" + std::to_string(getpid()) + "-" + std::to_string(++seq) + ".tmp";
+            int cfd = openat(dir, cand.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+            if (cfd >= 0) {
+                raw_fd = cfd;
+                tmp_name = std::move(cand);
+                break;
+            }
+            if (errno != EEXIST)
+                break;
+        }
+        if (raw_fd < 0)
+            throw std::system_error(errno, std::generic_category(), "create temporary UUP file");
+    }
+    struct TmpGuard {
+        int dir;
+        S *tmp;
+        ~TmpGuard() {
+            if (tmp && !tmp->empty())
+                unlinkat(dir, tmp->c_str(), 0);
+        }
+    } guard{dir, &tmp_name};
+    Fd fd(raw_fd);
     write_all(fd.n, bytes.data(), bytes.size());
     require(fsync(fd.n) == 0, "cannot sync UUP file");
-    auto src = "/proc/self/fd/" + std::to_string(fd.n);
-    if (linkat(AT_FDCWD, src.c_str(), dir, name.c_str(), AT_SYMLINK_FOLLOW) < 0)
-        throw std::system_error(errno, std::generic_category(), "publish UUP file");
-    require(fsync(dir) == 0, "cannot sync UUP directory");
+    if (!tmp_name.empty()) {
+        struct stat st{};
+        if (fstatat(dir, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0)
+            throw std::system_error(EEXIST, std::generic_category(), "publish UUP file");
+        if (renameat(dir, tmp_name.c_str(), dir, name.c_str()) < 0)
+            throw std::system_error(errno, std::generic_category(), "publish UUP file");
+        tmp_name.clear();
+    } else {
+        auto src = "/proc/self/fd/" + std::to_string(fd.n);
+        if (linkat(AT_FDCWD, src.c_str(), dir, name.c_str(), AT_SYMLINK_FOLLOW) < 0)
+            throw std::system_error(errno, std::generic_category(), "publish UUP file");
+    }
+    if (fsync(dir) < 0 && errno != EINVAL && errno != EROFS)
+        throw std::system_error(errno, std::generic_category(), "cannot sync UUP directory");
 }
 S read_small(const S &path, bool private_ticket = false) {
     Fd f(open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | (private_ticket ? O_NOFOLLOW : 0)));
@@ -1075,14 +1114,153 @@ struct PatchRange {
     uint64_t offset{}, stored{}, expanded{};
     S type, source_hash, file_hash;
 };
-std::map<S, PatchRange> find_patch_ranges(const ExpressPayload &pkg, const std::set<S> &labels,
-                                          bool full = false) {
+// Compact disk-backed index for express.psf.cix.xml (~7 MiB RAM vs ~250 MiB std::map).
+// Keys are 128-bit SHA-256 digests sorted in memory; fixed-size records live in an
+// unlinked SpillFile and are read thread-safely via pread.
+struct PatchIndex {
+    struct KeyEntry {
+        uint64_t a = 0, b = 0;
+        uint32_t rec_idx = 0;
+    };
+    struct DiskRec {
+        uint64_t offset = 0;
+        uint64_t stored = 0;
+        uint64_t expanded = 0;
+        uint8_t is_pa30 = 0;
+        uint8_t pad[7]{};
+        uint8_t source_sha[32]{};
+        uint8_t file_sha[32]{};
+    };
+    static_assert(sizeof(DiskRec) == 96);
+
+    wt_spill::SpillFile spill{"wt-pidx"};
+    std::vector<KeyEntry> keys;
+
+    static std::pair<uint64_t, uint64_t> digest_name(std::string_view name) {
+        uint8_t h[32];
+        unsigned n = 0;
+        require(EVP_Digest(name.data(), name.size(), h, &n, EVP_sha256(), nullptr) && n == 32,
+                "cannot hash express member name");
+        uint64_t a = 0, b = 0;
+        memcpy(&a, h, 8);
+        memcpy(&b, h + 8, 8);
+        return {a, b};
+    }
+
+    static bool decode_hex32(const S &h, uint8_t out[32]) {
+        if (h.size() != 64)
+            return false;
+        auto nib = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+            if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+            return -1;
+        };
+        for (size_t i = 0; i < 32; ++i) {
+            int hi = nib(h[2 * i]), lo = nib(h[2 * i + 1]);
+            if (hi < 0 || lo < 0)
+                return false;
+            out[i] = uint8_t((hi << 4) | lo);
+        }
+        return true;
+    }
+
+    void add(const S &name, const PatchRange &r) {
+        DiskRec rec{};
+        rec.offset = r.offset;
+        rec.stored = r.stored;
+        rec.expanded = r.expanded;
+        rec.is_pa30 = (r.type == "PA30") ? 1 : 0;
+        require(decode_hex32(r.source_hash, rec.source_sha) && decode_hex32(r.file_hash, rec.file_sha),
+                "invalid express SHA-256");
+        uint32_t idx = uint32_t(keys.size());
+        (void)spill.append(std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(&rec), sizeof rec));
+        auto [a, b] = digest_name(name);
+        keys.push_back({a, b, idx});
+    }
+
+    void finalize() {
+        std::sort(keys.begin(), keys.end(), [](const KeyEntry &x, const KeyEntry &y) {
+            return x.a != y.a ? x.a < y.a : x.b < y.b;
+        });
+        for (size_t i = 1; i < keys.size(); ++i)
+            require(keys[i - 1].a != keys[i].a || keys[i - 1].b != keys[i].b,
+                    "ambiguous forward component");
+        keys.shrink_to_fit();
+    }
+
+    bool contains(const S &name) const {
+        if (keys.empty())
+            return false;
+        auto [a, b] = digest_name(name);
+        auto it = std::lower_bound(keys.begin(), keys.end(), std::make_pair(a, b),
+                                   [](const KeyEntry &e, const std::pair<uint64_t, uint64_t> &k) {
+                                       return e.a != k.first ? e.a < k.first : e.b < k.second;
+                                   });
+        return it != keys.end() && it->a == a && it->b == b;
+    }
+
+    std::optional<PatchRange> lookup(const S &name) const {
+        if (keys.empty())
+            return std::nullopt;
+        auto [a, b] = digest_name(name);
+        auto it = std::lower_bound(keys.begin(), keys.end(), std::make_pair(a, b),
+                                   [](const KeyEntry &e, const std::pair<uint64_t, uint64_t> &k) {
+                                       return e.a != k.first ? e.a < k.first : e.b < k.second;
+                                   });
+        if (it == keys.end() || it->a != a || it->b != b)
+            return std::nullopt;
+        DiskRec rec{};
+        spill.pread_exact(uint64_t(it->rec_idx) * sizeof(DiskRec), &rec, sizeof rec);
+        PatchRange r;
+        r.offset = rec.offset;
+        r.stored = rec.stored;
+        r.expanded = rec.expanded;
+        r.type = rec.is_pa30 ? "PA30" : "RAW";
+        r.source_hash = hex(rec.source_sha, 32);
+        r.file_hash = hex(rec.file_sha, 32);
+        return r;
+    }
+
+    PatchRange at(const S &name) const {
+        auto v = lookup(name);
+        require(v.has_value(), "component not present in express index");
+        return std::move(*v);
+    }
+};
+
+PatchIndex build_patch_index(const ExpressPayload &pkg, const std::set<S> &labels, bool full = false) {
     constexpr auto ns = "urn:ContainerIndex";
-    const S &xml = pkg.index;
-    require(xml.find("<!DOCTYPE") == S::npos, "DTD in express index");
+    require(pkg.index_spill && pkg.index_spill->open(), "missing express index spill");
+    // Stream XML directly from SpillFile via pread (0 RAM copy of the ~100 MiB XML)
+    // while checking for forbidden <!DOCTYPE on the fly.
+    struct SpillXmlCtx {
+        const wt_spill::SpillFile *spill;
+        uint64_t pos = 0;
+        std::string tail;
+        bool saw_doctype = false;
+    } io_ctx{pkg.index_spill.get(), 0, {}, false};
+    auto read_cb = +[](void *raw, char *buf, int len) -> int {
+        auto *c = static_cast<SpillXmlCtx *>(raw);
+        if (c->pos >= c->spill->size())
+            return 0;
+        size_t want = size_t(std::min<uint64_t>(uint64_t(len), c->spill->size() - c->pos));
+        try {
+            c->spill->pread_exact(c->pos, buf, want);
+        } catch (...) {
+            return -1;
+        }
+        c->pos += want;
+        std::string check = c->tail;
+        check.append(buf, want);
+        if (check.find("<!DOCTYPE") != std::string::npos)
+            c->saw_doctype = true;
+        c->tail = check.size() > 16 ? check.substr(check.size() - 16) : check;
+        return int(want);
+    };
     using Reader = std::unique_ptr<xmlTextReader, decltype(&xmlFreeTextReader)>;
-    Reader r(xmlReaderForMemory(xml.data(), int(xml.size()), nullptr, "UTF-8",
-                                XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING),
+    Reader r(xmlReaderForIO(read_cb, nullptr, &io_ctx, nullptr, "UTF-8",
+                            XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING),
              xmlFreeTextReader);
     require(bool(r), "cannot open express index");
     auto tag = [&](const char *n) {
@@ -1092,10 +1270,11 @@ std::map<S, PatchRange> find_patch_ranges(const ExpressPayload &pkg, const std::
     auto property = [&](const char *n) { return take(xmlTextReaderGetAttribute(r.get(), BAD_CAST n)); };
     bool root = false, files = false, in_files = false;
     uint64_t limit = 0;
-    std::map<S, PatchRange> selected;
+    PatchIndex selected;
     size_t name_bytes = 0;
     int rc = 0;
     while ((rc = xmlTextReaderRead(r.get())) == 1) {
+        require(!io_ctx.saw_doctype, "DTD in express index");
         auto depth = xmlTextReaderDepth(r.get()), type = xmlTextReaderNodeType(r.get());
         if (depth == 1 && type == XML_READER_TYPE_END_ELEMENT && tag("Files"))
             in_files = false;
@@ -1117,12 +1296,9 @@ std::map<S, PatchRange> find_patch_ranges(const ExpressPayload &pkg, const std::
             if (!full && !labels.contains(name))
                 continue;
             name_bytes += name.size();
-            require(!name.empty() && name.size() <= 2048 && selected.size() < 350000 &&
+            require(!name.empty() && name.size() <= 2048 && selected.keys.size() < 350000 &&
                         name_bytes <= 64U << 20,
                     "excessive express payload index");
-            auto [it, fresh] = selected.try_emplace(name);
-            require(fresh, "ambiguous forward component");
-            auto &out = it->second;
             auto file = xmlTextReaderExpand(r.get());
             require(file, "invalid express file");
             auto only = [&](xmlNode *parent, const char *n) {
@@ -1141,6 +1317,7 @@ std::map<S, PatchRange> find_patch_ranges(const ExpressPayload &pkg, const std::
                 require(attr(h, "alg") == "SHA256" && digest_id(d), "invalid express SHA-256");
                 return d;
             };
+            PatchRange out;
             auto src = only(only(file, "Delta"), "Source");
             out.type = attr(src, "type");
             require(out.type == "RAW" || out.type == "PA30", "unknown express container transform");
@@ -1152,9 +1329,12 @@ std::map<S, PatchRange> find_patch_ranges(const ExpressPayload &pkg, const std::
             require(out.offset <= limit && out.stored <= limit - out.offset &&
                         out.expanded <= psfx::max_file && out.stored <= psfx::max_file,
                     "invalid component byte range");
+            selected.add(name, out);
         }
     }
+    require(!io_ctx.saw_doctype, "DTD in express index");
     require(rc == 0 && root && files, "invalid express index XML");
+    selected.finalize();
     return selected;
 }
 std::vector<uint8_t> express_bytes(int msu, const ExpressPayload &package, const PatchRange &entry) {
@@ -1172,6 +1352,45 @@ std::vector<uint8_t> express_bytes(int msu, const ExpressPayload &package, const
     require(expected == entry.file_hash && delta.size() == entry.expanded,
             "express component SHA-256 or length mismatch");
     return delta;
+}
+std::string sha256_blob(const wt_spill::SpillBlob &blob) {
+    Sha sha;
+    std::vector<uint8_t> buf(std::min<size_t>(blob.size(), 262144));
+    for (size_t off = 0; off < blob.size();) {
+        size_t take = std::min(buf.size(), blob.size() - off);
+        blob.pread_exact(off, buf.data(), take);
+        sha.add(buf.data(), take);
+        off += take;
+    }
+    return sha.finish();
+}
+std::shared_ptr<const wt_spill::SpillBlob> express_to_blob(int msu, const ExpressPayload &package,
+                                                           const PatchRange &entry) {
+    if (entry.type == "PA30") {
+        auto bytes = express_bytes(msu, package, entry);
+        return std::make_shared<wt_spill::SpillBlob>(bytes, "wt-exp");
+    }
+    Sha h;
+    std::vector<uint8_t> buf(std::min<size_t>(size_t(entry.stored), 262144));
+    for (uint64_t off = 0; off < entry.stored;) {
+        size_t step = size_t(std::min<uint64_t>(buf.size(), entry.stored - off));
+        size_t got = 0;
+        while (got < step) {
+            ssize_t r = pread(msu, buf.data() + got, step - got,
+                              off_t(package.offset + entry.offset + off + got));
+            if (r < 0 && errno == EINTR)
+                continue;
+            require(r > 0, "truncated express payload");
+            got += size_t(r);
+        }
+        h.add(buf.data(), step);
+        off += step;
+    }
+    auto expected = h.finish();
+    require(expected == entry.source_hash, "express source SHA-256 mismatch");
+    require(expected == entry.file_hash && entry.stored == entry.expanded,
+            "express component SHA-256 or length mismatch");
+    return wt_spill::SpillBlob::from_input_slice(msu, package.offset + entry.offset, entry.stored);
 }
 J apply_component(const std::vector<S> &a, UupProgress progress) {
     const bool store_basis = a.size() == 6 && a[3] == "--from-disk";
@@ -1213,7 +1432,7 @@ J apply_component(const std::vector<S> &a, UupProgress progress) {
         alternatives.push_back(family + "/n/" + name);
         alternatives.push_back(family + "/f/" + name);
     }
-    auto ranges = find_patch_ranges(package, {alternatives.begin(), alternatives.end()});
+    auto ranges = build_patch_index(package, {alternatives.begin(), alternatives.end()});
     auto hit = std::find_if(alternatives.begin(), alternatives.end(),
                             [&](auto &n) { return ranges.contains(n); });
     require(hit != alternatives.end(), "component not present in express index");
@@ -1271,6 +1490,7 @@ struct LcuSource {
     MsuParts parts{};
     std::vector<uint8_t> dictionary;
     ExpressPayload express{};
+    std::optional<PatchIndex> index;
     std::unique_ptr<PackageMetadata> owned;
     PackageMetadata &metadata;
     // A source holding every file whole under its store name (a package
@@ -1282,16 +1502,27 @@ struct LcuSource {
     // records the version, and the newer winner stays.
     bool superseded_components = false;
     std::vector<S> migration_manifests; // installed manifests that declare <migration>
-    std::optional<std::map<S, PatchRange>> index;
     void index_payloads() {
         if (!index) {
-            index = cabinet ? std::map<S, PatchRange>{} : find_patch_ranges(express, {}, true);
-            S{}.swap(express.index);
+            index.emplace(cabinet ? PatchIndex{} : build_patch_index(express, {}, true));
+            express.index_spill.reset();
+            wt_spill::trim_heap();
         }
     }
     explicit LcuSource(int f)
         : fd(f), parts(locate_msu(f)), dictionary(manifest_dictionary(f, parts.deployment)),
-          express(open_express_payload(f)), owned(std::make_unique<UpdateMetadata>(f, parts.metadata, parts.mumx)),
+          express(open_express_payload(f)),
+          index([&] {
+              // Build PatchIndex and immediately release express.index_spill (~87 MiB)
+              // BEFORE opening UpdateMetadata so the two never coexist in RAM.
+              auto idx = build_patch_index(express, {}, true);
+              idx.spill.finalize_chunks();
+              express.index_spill.reset();
+              wt_spill::trim_heap();
+              wt_spill::log_rss("after_PatchIndex");
+              return idx;
+          }()),
+          owned(std::make_unique<UpdateMetadata>(f, parts.metadata, parts.mumx)),
           metadata(*owned) {}
     LcuSource(std::unique_ptr<PackageMetadata> whole, std::vector<uint8_t> dict)
         : dictionary(std::move(dict)), owned(std::move(whole)), metadata(*owned), cabinet(owned.get()) {}
@@ -1299,10 +1530,14 @@ struct LcuSource {
 struct RestoredLcuFile {
     unsigned kind;
     std::vector<uint8_t> data, sidecar;
+    std::shared_ptr<const wt_spill::SpillBlob> data_blob, sidecar_blob;
+    size_t data_size() const noexcept { return data_blob ? data_blob->size() : data.size(); }
+    size_t sidecar_size() const noexcept { return sidecar_blob ? sidecar_blob->size() : sidecar.size(); }
+    bool has_sidecar() const noexcept { return sidecar_size() > 0; }
 };
 using BasisReader = std::function<std::vector<uint8_t>(const S &, std::span<const uint8_t>)>;
 RestoredLcuFile restore_lcu_file(LcuSource &source, const BasisReader &basis,
-                                 const std::map<S, PatchRange> &ranges, const S &component,
+                                 const PatchIndex &ranges, const S &component,
                                  const S &name, const ComponentFile &file) {
     if (source.cabinet) {
         // A complete package cabinet (or the store) holds each file whole under its store name.
@@ -1316,7 +1551,7 @@ RestoredLcuFile restore_lcu_file(LcuSource &source, const BasisReader &basis,
         sha.add(data.data(), data.size());
         require(sha.finish() == hex(file.digest.data(), file.digest.size()),
                 "file does not match owning CBS manifest: " + name);
-        return {0, std::move(data), {}};
+        return {0, std::move(data), {}, {}, {}};
     }
     S label;
     unsigned kind = 0;
@@ -1327,42 +1562,55 @@ RestoredLcuFile restore_lcu_file(LcuSource &source, const BasisReader &basis,
         ++kind;
     }
     std::vector<uint8_t> data, sidecar;
+    std::shared_ptr<const wt_spill::SpillBlob> data_blob, sidecar_blob;
     try {
         if (kind == 3)
             data = basis(component + "/f/" + name, file.digest);
         else {
-            auto delta = express_bytes(source.fd, source.express, ranges.at(label));
-            if (!kind)
-                data = std::move(delta);
-            else if (kind == 1) {
-                data = psfx::apply_delta({}, delta, true);
-                sidecar = std::move(delta);
+            const auto entry = ranges.at(label);
+            if (!kind && entry.expanded > (16ULL << 20) && entry.type != "PA30") {
+                data_blob = express_to_blob(source.fd, source.express, entry);
+            } else if (kind == 1 && (entry.expanded > (8ULL << 20) || entry.stored > (8ULL << 20)) &&
+                       entry.type != "PA30") {
+                sidecar_blob = express_to_blob(source.fd, source.express, entry);
+                data_blob = psfx::apply_baseless_delta_to_blob(*sidecar_blob);
             } else {
-                std::vector<uint8_t> basis_hash;
-                data = psfx::apply_from_store(
-                    delta,
-                    [&](auto hash) {
-                        basis_hash.assign(hash.begin(), hash.end());
-                        return basis(label, hash);
-                    },
-                    &sidecar);
-                // A forward delta onto identical bytes: CBS keeps no reverse delta
-                // and records the file as unchanged (1742's WindowsShell.Manifest
-                // and DefaultQuestions.json, equal to their 26100.1 versions).
-                if (std::ranges::equal(basis_hash, file.digest)) {
-                    kind = 4; // identical to its basis: plain, without recovery data
-                    sidecar.clear();
+                auto delta = express_bytes(source.fd, source.express, entry);
+                if (!kind)
+                    data = std::move(delta);
+                else if (kind == 1) {
+                    data = psfx::apply_delta({}, delta, true);
+                    sidecar = std::move(delta);
+                } else {
+                    std::vector<uint8_t> basis_hash;
+                    data = psfx::apply_from_store_move(
+                        std::move(delta),
+                        [&](auto hash) {
+                            basis_hash.assign(hash.begin(), hash.end());
+                            return basis(label, hash);
+                        },
+                        &sidecar);
+                    // A forward delta onto identical bytes: CBS keeps no reverse delta
+                    // and records the file as unchanged (1742's WindowsShell.Manifest
+                    // and DefaultQuestions.json, equal to their 26100.1 versions).
+                    if (std::ranges::equal(basis_hash, file.digest)) {
+                        kind = 4; // identical to its basis: plain, without recovery data
+                        sidecar.clear();
+                    }
                 }
             }
         }
     } catch (const std::exception &e) {
         throw std::runtime_error("restore " + component + "/" + name + ": " + e.what());
     }
-    Sha sha;
-    sha.add(data.data(), data.size());
-    require(sha.finish() == hex(file.digest.data(), file.digest.size()),
+    const S got_hash = data_blob ? sha256_blob(*data_blob) : [&] {
+        Sha sha;
+        sha.add(data.data(), data.size());
+        return sha.finish();
+    }();
+    require(got_hash == hex(file.digest.data(), file.digest.size()),
             "file does not match owning CBS manifest: " + name);
-    return {kind, std::move(data), std::move(sidecar)};
+    return {kind, std::move(data), std::move(sidecar), std::move(data_blob), std::move(sidecar_blob)};
 }
 // Restores a package's payload files ahead of their projection on several
 // threads. Decoding PA30/PA31 deltas and building reverse deltas is pure
@@ -1378,24 +1626,39 @@ class RestorePipeline {
     };
     LcuSource &source;
     ServicingDisk &trial;
-    const std::map<S, PatchRange> &ranges;
+    const PatchIndex &ranges;
     std::vector<Item> items;
     std::unordered_map<const ComponentFile *, size_t> position;
     size_t ready = 0;
     void fill(size_t from) {
-        const unsigned threads = std::clamp(std::thread::hardware_concurrency(), 1U, 8U);
-        // A wide window (product run to package 693: 162 s with 4 files per
-        // thread, 150 s with 64): the slowest file of a window keeps the
-        // other threads idle until it is joined. Bound the delta bytes too.
+        unsigned threads = std::clamp(std::thread::hardware_concurrency(), 1U, 2U);
+        if (const char *env = std::getenv("WINTOOL_THREADS"); env && *env) {
+            unsigned req = unsigned(std::strtoul(env, nullptr, 10));
+            if (req >= 1 && req <= 8)
+                threads = req;
+        }
+        // Bound the parallel restore window to keep peak RAM low even on low-memory devices.
+        // Forward (/f/) and null (/n/) deltas expand far beyond their patch size, so weight
+        // them conservatively when batching.
+        auto item_size = [&](size_t idx) -> uint64_t {
+            if (auto r = ranges.lookup(*items[idx].component + "/" + *items[idx].name); r.has_value())
+                return r->expanded;
+            for (auto variant : {"/n/", "/f/"})
+                if (auto r = ranges.lookup(*items[idx].component + variant + *items[idx].name); r.has_value())
+                    return std::max<uint64_t>(r->expanded * 6, 512ULL << 10);
+            return 512ULL << 10;
+        };
         size_t end = from;
-        for (uint64_t bytes = 0; end < items.size() && end - from < size_t(threads) * 64 &&
-                                 (end == from || bytes < (512ULL << 20));
-             ++end)
-            for (auto variant : {"/", "/n/", "/f/"})
-                if (auto r = ranges.find(*items[end].component + variant + *items[end].name); r != ranges.end()) {
-                    bytes += r->second.expanded;
-                    break;
-                }
+        uint64_t max_item = 0;
+        for (uint64_t bytes = 0; end < items.size() && end - from < size_t(threads) * 4; ++end) {
+            uint64_t sz = item_size(end);
+            if (end > from && (bytes + sz > (4ULL << 20) || sz > (2ULL << 20) || max_item > (2ULL << 20)))
+                break;
+            bytes += sz;
+            max_item = std::max(max_item, sz);
+        }
+        if (max_item > (2ULL << 20))
+            threads = 1;
         std::mutex disk;
         std::atomic<size_t> next{from};
         const BasisReader locked = [&](const S &label, std::span<const uint8_t> hash) {
@@ -1422,11 +1685,23 @@ class RestorePipeline {
     }
 
   public:
-    RestorePipeline(LcuSource &s, ServicingDisk &t, const std::map<S, PatchRange> &r)
+    RestorePipeline(LcuSource &s, ServicingDisk &t, const PatchIndex &r)
         : source(s), trial(t), ranges(r) {}
     void add(const S &component, const S &name, const ComponentFile &file) {
         position.emplace(&file, items.size());
         items.push_back({&component, &name, &file, {}});
+    }
+    uint64_t estimated_size(const ComponentFile &file) const {
+        auto it = position.find(&file);
+        if (it == position.end())
+            return 0;
+        const auto &item = items[it->second];
+        if (auto r = ranges.lookup(*item.component + "/" + *item.name); r.has_value())
+            return r->expanded;
+        for (auto variant : {"/n/", "/f/"})
+            if (auto r = ranges.lookup(*item.component + variant + *item.name); r.has_value())
+                return std::max<uint64_t>(r->expanded * 6, 512ULL << 10);
+        return 0;
     }
     RestoredLcuFile take(const ComponentFile &file) {
         auto it = position.find(&file);
@@ -1450,15 +1725,18 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
     const auto &dict = source.dictionary;
     auto payload = resolve_payload(source.metadata, dict, owner, false,
                                    action ? &action->component_updates : nullptr);
+    wt_spill::log_hwm_jump("resolve:" + owner);
     // Recheck every dependency against this NTFS transaction, including those
     // produced by preceding packages. A remembered name is not proof of content.
     // With live hives the open COMPONENTS is checked in place; reading its
     // bytes would serialize it for every package.
     const auto read = [&](const S &p) { return trial.read(p, 256U << 20); };
-    const auto live_components = trial.live_hive("COMPONENTS");
-    auto external = live_components
-                        ? verify_registered_components(*live_components, read, payload.external_dependencies, dict)
-                        : verify_registered_components(read, payload.external_dependencies, dict);
+    auto external = [&] {
+        auto live_components = trial.live_hive("COMPONENTS");
+        return live_components
+                   ? verify_registered_components(*live_components, read, payload.external_dependencies, dict)
+                   : verify_registered_components(read, payload.external_dependencies, dict);
+    }();
     J previous(Json::arrayValue);
     for (const auto &[prefix, identity] : external) {
         if (auto known = prior.find(prefix); known != prior.end()) {
@@ -1477,7 +1755,7 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
     std::set<S> active, superseded;
     std::map<S, std::map<S, bool>> nested_driver_files;
     std::set<S> labels;
-    size_t total = 0;
+    size_t total = 0, comp_idx = 0;
     registry.package_modules(payload.components);
     for (auto &c : payload.components) {
         // Advanced installers run only when a component is installed (becomes
@@ -1654,6 +1932,8 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                 labels.insert(c.identity + variant + name);
             ++total;
         }
+        if ((++comp_idx & 7) == 0 && wt_spill::current_rss_mib() >= 375)
+            registry.suspend_live_hives();
     }
     require(!payload.deployment_roots.empty() && total <= 16384,
             "unsupported number of files for a package projection");
@@ -1677,16 +1957,20 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
     for (const auto &c : payload.components)
         if (backup && c.boot_recovery && registry.stored_component(c))
             already_stored.insert(c.identity);
-    for (const auto &c : payload.components) {
+    for (auto &c : payload.components) {
         trial.metadata("/Windows/WinSxS/Manifests", c.identity + ".manifest", c.stored_manifest);
         if (backup && c.boot_recovery && !already_stored.contains(c.identity)) {
             trial.store_file(backup_dir, c.identity + ".manifest", c.stored_manifest, backup_sd);
             backups.push_back(c.identity + ".manifest");
         }
+        c.stored_manifest.clear();
+        c.stored_manifest.shrink_to_fit();
+        c.registry.clear();
+        c.registry.shrink_to_fit();
     }
-    std::map<S, PatchRange> local;
+    PatchIndex local;
     if (!source.index && !source.cabinet && !labels.empty())
-        local = find_patch_ranges(package, labels);
+        local = build_patch_index(package, labels);
     const auto &ranges = source.index ? *source.index : local;
     J out;
     size_t files = 0, reverse_files = 0, null_files = 0;
@@ -1708,6 +1992,7 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
         source.metadata.prefetch_members(members);
     }
     RestorePipeline pipeline(source, trial, ranges);
+    wt_spill::log_hwm_jump("pre_restore:" + owner);
     for (auto &c : payload.components)
         for (auto &[name, file] : c.files)
             pipeline.add(c.identity, name, file);
@@ -1720,41 +2005,57 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
             const bool new_attributed =
                 file.dos_attributes &&
                 !trial.file_attributes(c.identity, file.name, file.dos_attributes, false);
-            auto [kind, data, sidecar] = pipeline.take(file);
+            if (pipeline.estimated_size(file) > (2ULL << 20) || wt_spill::current_rss_mib() >= 355)
+                registry.suspend_live_hives();
+            auto restored = pipeline.take(file);
+            const unsigned kind = restored.kind;
+            auto &data = restored.data;
+            auto &sidecar = restored.sidecar;
+            const auto &data_blob = restored.data_blob;
+            const auto &sidecar_blob = restored.sidecar_blob;
+            const size_t data_sz = restored.data_size();
+            const size_t sidecar_sz = restored.sidecar_size();
+            auto materialize_data = [&]() -> const std::vector<uint8_t> & {
+                if (data_blob && data.empty())
+                    data = data_blob->read_all();
+                return data;
+            };
             if (c.inherited_xml.contains("mvid") && c.assembly.arch == "arm64" &&
                 lowercase(name).ends_with(".dll") && lowercase(file.destination) == "$(runtime.system32)\\")
-                verify_native_arm64_dll(data);
+                verify_native_arm64_dll(materialize_data());
             // A WOW copy's task runs the native program; its own files are x86.
             if (c.assembly.arch == "arm64" && std::ranges::any_of(c.tasks, [&](const auto &t) {
                     return t.canonical_task && t.com_class.empty() && t.module == name;
                 }))
-                verify_native_arm64_executable(data);
+                verify_native_arm64_executable(materialize_data());
             try {
-                registry.verify_event_module(c.identity, file.name, data);
+                if (!data_blob || registry.needs_event_module(c.identity, file.name))
+                    registry.verify_event_module(c.identity, file.name, materialize_data());
                 if (!c.timezone_resources.empty() && lowercase(file.name) == c.timezone_resources)
-                    registry.refresh_timezone_names(data);
+                    registry.refresh_timezone_names(materialize_data());
             } catch (const std::runtime_error &e) {
                 throw std::runtime_error("compiled registration " + c.identity + "/" + file.name + ": " +
                                          e.what());
             }
             if (file.pe_trust != PeCatalogTrust::none) {
+                const auto &mdata = materialize_data();
                 // An unchanged boot file carried from its predecessor (no PSF
                 // record) is proven byte-identical to the signed predecessor
                 // below; this package's catalog need not list its pages.
-                const bool carried = c.boot_recovery && kind == 3 && sidecar.empty();
+                const bool carried = c.boot_recovery && kind == 3 && !restored.has_sidecar();
                 // A win32 Fusion assembly's catalog entry (Common-Controls'
                 // comctl32.dll) carries its image digest but no page hash
                 // table; the image digest is still required.
                 const bool fusion = c.assembly.token == "6595b64144ccf1df";
                 try {
-                    if (data.size() >= 2 && data[0] == 'M' && data[1] == 'Z')
-                        (void)verify_pe_catalog_pages(payload.catalog, data,
+                    if (mdata.size() >= 2 && mdata[0] == 'M' && mdata[1] == 'Z')
+                        (void)verify_pe_catalog_pages(payload.catalog, mdata,
                                                       file.pe_trust == PeCatalogTrust::image_and_pages && !fusion,
                                                       file.drm_level);
                     else {
                         // A signed file that is not an image (DirectXApps_FOD.sdb):
                         // the catalog lists its flat SHA-256.
-                        const auto want = bytes_sha256(data);
+                        const auto want = bytes_sha256(mdata);
                         const auto subjects = catalog_subjects(payload.catalog);
                         require(std::any_of(subjects.begin(), subjects.end(),
                                             [&](const auto &s) {
@@ -1787,9 +2088,9 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
             // An INF-staged driver keeps its flat files in its repository, as a
             // declared driver's destination would; nested ones are aliased below.
             if (c.inf_staged_driver && active.contains(c.identity)) {
-                staged_bytes += data.size();
+                staged_bytes += data_sz;
                 if (file.inf_file)
-                    staged_inf = data;
+                    staged_inf = materialize_data();
                 if (!nested)
                     dest = "/Windows/System32/DriverStore/FileRepository/" + c.driver_repository;
             }
@@ -1839,6 +2140,7 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                                            registry.stored_component(c)) ||
                                           reinstalled_template);
             if (file.mutable_system_data && !staged_template && !fresh_template && !stored_template) {
+                const auto &mdata = materialize_data();
                 // Unchanged (kind 3), or a changed template with its PSFX
                 // recovery delta (kind 1/2): only the store copy changes.
                 // A lodctr template (INF\PERFLIB\0000\perfc.dat) changes only in the
@@ -1848,15 +2150,15 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                     file.lodctr_dat && (kind == 1 || kind == 2) &&
                     std::ranges::equal(trial.read(trial.destination(file.destination, c.assembly.arch) + "/" + file.name,
                                                   256U << 20),
-                                       data);
-                require((((kind == 3 || kind == 4) && sidecar.empty()) ||
-                         ((!file.lodctr_dat || live_current) && (kind == 1 || kind == 2) && !sidecar.empty())) &&
+                                       mdata);
+                require((((kind == 3 || kind == 4) && !restored.has_sidecar()) ||
+                         ((!file.lodctr_dat || live_current) && (kind == 1 || kind == 2) && restored.has_sidecar())) &&
                             file.links.empty() && c.driver_inf.empty(),
                         "changed mutable system template requires an explicit update policy: " + c.identity +
                             "/" + file.name + " (payload kind " + std::to_string(kind) + ", sidecar " +
-                            std::to_string(sidecar.size()) + ", links " + std::to_string(file.links.size()) +
+                            std::to_string(sidecar_sz) + ", links " + std::to_string(file.links.size()) +
                             (c.driver_inf.empty() ? S{} : ", driver " + c.driver_inf) + ")");
-                sd = registry.mutable_template_security(c, file, data, dict, kind != 3 && kind != 4);
+                sd = registry.mutable_template_security(c, file, mdata, dict, kind != 3 && kind != 4);
             } else if (!file.descriptor.empty()) {
                 auto def = c.file_sddl.find(file.descriptor);
                 require(def != c.file_sddl.end() && !def->second.empty(),
@@ -1880,6 +2182,18 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                         sd = inherited_file_security_descriptor(def->second, trial.directory_security(parent));
                 }
             }
+            auto put_any = [&](const S &target_dir, const S &target_alias = {}) {
+                if (data_blob)
+                    trial.put_blob(c.identity, file.name, target_dir, *data_blob, sd, target_alias);
+                else
+                    trial.put(c.identity, file.name, target_dir, data, sd, target_alias);
+            };
+            auto versioned_any = [&] {
+                if (data_blob)
+                    trial.versioned_file_blob(c.identity, file.name, *data_blob, sd);
+                else
+                    trial.versioned_file(c.identity, file.name, data, sd);
+            };
             if ((!active.contains(c.identity) || source.superseded_components || reinstalled_template) &&
                 (!file.mutable_system_data || stored_template) &&
                 !nested && c.driver_inf.empty() &&
@@ -1890,23 +2204,23 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                 throw std::runtime_error("stored mutable template differs from the store: " + c.identity + "/" +
                                          file.name);
             } else if (staged_template) {
-                trial.versioned_file(c.identity, file.name, data, sd);
+                versioned_any();
             } else if (file.mutable_system_data) {
-                trial.versioned_file(c.identity, file.name, data, sd);
+                versioned_any();
                 if (fresh_template)
                     trial.working_copy(trial.destination(file.destination, c.assembly.arch),
-                                       file.live_name.empty() ? file.name : file.live_name, data, sd);
+                                       file.live_name.empty() ? file.name : file.live_name, materialize_data(), sd);
                 trial.check_mutable_template(c.identity, lowercase(file.name), sd,
                                              trial.destination(file.destination, c.assembly.arch), file.live_name);
             } else if (nested) {
                 if (!dest.empty())
-                    trial.put(c.identity, file.name, dest, data, sd);
+                    put_any(dest);
                 else if (c.driver_inf.empty()) // staged: only the WinSxS copy
-                    trial.versioned_file(c.identity, file.name, data, sd);
+                    versioned_any();
             } else if (dest.empty() || !active.contains(c.identity)) {
-                trial.versioned_file(c.identity, file.name, data, sd);
+                versioned_any();
             } else
-                trial.put(c.identity, file.name, dest, data, sd);
+                put_any(dest);
             if (active.contains(c.identity)) {
                 for (const auto &path : file.links) {
                     auto target = trial.destination(path, c.assembly.arch);
@@ -1917,8 +2231,7 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                         continue;
                     require(projected.insert(lowercase(target)).second,
                             "conflicting component hardlink: " + target + " (" + file.name + ")");
-                    trial.put(c.identity, file.name, target.substr(0, slash), data, sd,
-                              target.substr(slash + 1));
+                    put_any(target.substr(0, slash), target.substr(slash + 1));
                 }
             }
             if (!c.driver_inf.empty() && active.contains(c.identity)) {
@@ -1931,22 +2244,25 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                 if (lowercase(alias) != lowercase(dest)) {
                     require(projected.insert(lowercase(alias + "/" + leaf)).second,
                             "conflicting inbox driver projection");
-                    trial.put(c.identity, file.name, alias, data, sd);
+                    put_any(alias);
                 }
             }
             if (file.dos_attributes)
                 (void)trial.file_attributes(c.identity, file.name, file.dos_attributes, new_attributed);
             if(active.contains(c.identity) && c.efi_transports.contains(name))
-                registry.project_efi_transport(c.identity,name,data);
+                registry.project_efi_transport(c.identity, name, materialize_data());
             uint32_t flags = 1;
             if (kind == 1 || kind == 2) {
-                require(!sidecar.empty(), "missing PSFX recovery data");
+                require(restored.has_sidecar(), "missing PSFX recovery data");
                 // On an uncompacted BootRecovery installation the null delta
                 // is represented by the full, verified unnamed DATA stream.
                 // The factory index still records 0x201, without an n/ copy.
                 if (!(c.boot_recovery && kind == 1)) {
-                    trial.delta_resource(c.identity, file.name, kind == 1 ? 'n' : 'r', sidecar);
-                    sidecar_bytes += sidecar.size();
+                    if (sidecar_blob)
+                        trial.delta_resource_blob(c.identity, file.name, kind == 1 ? 'n' : 'r', *sidecar_blob);
+                    else
+                        trial.delta_resource(c.identity, file.name, kind == 1 ? 'n' : 'r', sidecar);
+                    sidecar_bytes += sidecar_sz;
                 }
                 if (kind == 1) {
                     flags |= 0x200;
@@ -1957,19 +2273,19 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                 }
             }
             if (c.boot_recovery) {
-                if (kind == 3 && sidecar.empty()) {
+                if (kind == 3 && !restored.has_sidecar()) {
                     // No PSF record exists for an unchanged versioned file.
                     // A complete verified plain predecessor supplies recovery;
                     // the CSI record stays 1 and no n/ or r/ file is created.
-                    registry.verify_carried_recovery_file(c, file, data, dict);
+                    registry.verify_carried_recovery_file(c, file, materialize_data(), dict);
                 } else if (kind == 0 || kind == 4) {
                     // A complete (non-delta) payload, or one identical to its delta
                     // basis (DeviceGuard.admx 9444), verified against the
                     // manifest digest above, is stored plain: the factory
                     // records it as 1 with no n/ or r/ recovery file.
-                    require(sidecar.empty() && flags == 1, "unexpected recovery data for a full payload");
+                    require(!restored.has_sidecar() && flags == 1, "unexpected recovery data for a full payload");
                 } else {
-                    require((kind == 1 || kind == 2) && !sidecar.empty(),
+                    require((kind == 1 || kind == 2) && restored.has_sidecar(),
                             "unsupported BootRecovery payload without a verified delta: " + name);
                 }
                 if (backup && already_stored.contains(c.identity)) {
@@ -1986,15 +2302,31 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                     require(leaf.find_first_of("/\\") == S::npos, "unsupported nested BootRecovery backup: " + name);
                     char tag[9];
                     std::snprintf(tag, sizeof tag, "%08x", unsigned(csi_string_hash(leaf) & 0xffffffffU));
-                    trial.store_file(backup_dir, c.identity + "_" + leaf + "_" + tag,
-                                     source.cabinet || data.size() < 4096 ? data : psfx::pack_dcs(data),
-                                     backup_sd);
+                    if (data_blob) {
+                        if (source.cabinet || data_sz < 4096)
+                            trial.store_file_blob(backup_dir, c.identity + "_" + leaf + "_" + tag, *data_blob, backup_sd);
+                        else {
+                            auto packed = psfx::pack_dcs_blob(*data_blob);
+                            trial.store_file_blob(backup_dir, c.identity + "_" + leaf + "_" + tag, *packed, backup_sd);
+                        }
+                    } else {
+                        trial.store_file(backup_dir, c.identity + "_" + leaf + "_" + tag,
+                                         source.cabinet || data.size() < 4096 ? data : psfx::pack_dcs(data),
+                                         backup_sd);
+                    }
                     backups.push_back(c.identity + "_" + leaf + "_" + tag);
                 } else
-                    trial.check_recovery_stream(c.identity, file.name, data.size());
+                    trial.check_recovery_stream(c.identity, file.name, data_sz);
             }
             file_flags.emplace(name, flags);
-            bytes += data.size();
+            bytes += data_sz;
+            if (data_sz > (32U << 20)) {
+                data.clear();
+                data.shrink_to_fit();
+                sidecar.clear();
+                sidecar.shrink_to_fit();
+                wt_spill::trim_heap();
+            }
             progress("verify_ntfs_projection", ++files, total);
         }
         if (c.inf_staged_driver && active.contains(c.identity)) {
@@ -2414,7 +2746,7 @@ J desktop_servicing_plan(Cabinet &aggregate, const S &arch, const S &base, const
     return plan;
 }
 struct ComposeOptions {
-    S cache, output, language, edition, architecture = "arm64", catalog_build, disk;
+    S cache, output, language, edition, architecture = "arm64", catalog_build, disk, format = "qcow2";
     bool automatic = false;
     unsigned size_mib = 40960, sector_size = 512;
     bool offline = false, allow_http = false, base_only = false;
@@ -2433,7 +2765,7 @@ struct ComposeOptions {
             auto k = a[i];
             require(!listing || k == "--offline" || k == "--allow-http" || k == "--cache-dir",
                     "invalid cached variants option");
-            require(!planning || (k != "--output" && k != "--base-only" && k != "--size-mib"),
+            require(!planning || (k != "--output" && k != "--base-only" && k != "--size-mib" && k != "--format"),
                     "invalid servicing plan option");
             require(seen.insert(k).second, "repeated UUP build option: " + k);
             if (k == "--offline")
@@ -2463,7 +2795,12 @@ struct ComposeOptions {
                     cache = v;
                 else if (k == "--output")
                     output = v;
-                else if (k == "--language")
+                else if (k == "--format") {
+                    format = lowercase(v);
+                    require(format == "qcow2" || format == "raw" || format == "wim" || format == "esd" ||
+                                format == "iso",
+                            "expected --format qcow2, raw, wim, esd, or iso");
+                } else if (k == "--language")
                     language = lowercase(v);
                 else if (k == "--edition")
                     edition = lowercase(v);
@@ -2596,21 +2933,41 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
         require(step["servicing_stack"].size() == 1 &&
                     range.length == step["servicing_stack"][0]["bytes"].asUInt64(),
                 "unexpected servicing stack extent");
-        StackContents stack(fd, range, step["servicing_stack"][0]["sha256"].asString());
-        auto plan = select_stack_packages(stack, installed, arch, step["stack_version"].asString());
-        receipt["stack"] = stage_stack(disk, stack, plan, progress, true);
+        {
+            HiveCache stack_hives;
+            stack_hives.live_edits = true;
+            disk.use_hive_cache(&stack_hives);
+            struct DetachStack {
+                ServicingDisk &d;
+                ~DetachStack() { d.use_hive_cache(nullptr); }
+            } detach_stack{disk};
+            {
+                StackContents stack(fd, range, step["servicing_stack"][0]["sha256"].asString());
+                auto plan = select_stack_packages(stack, installed, arch, step["stack_version"].asString());
+                receipt["stack"] = stage_stack(disk, stack, plan, progress, true);
+            }
+            wt_spill::trim_heap();
+            wt_spill::log_rss("after_stage_stack");
+            disk.flush_hives();
+        }
+        wt_spill::trim_heap();
         installed.clear();
         features.clear();
         owners.clear();
         checkpoint_state(disk, arch, edition, language, step["from"].asString(), &installed, &features,
                          &owners);
+        wt_spill::trim_heap();
     }
     progress("resolve_cbs_transaction", 0, 0);
+    wt_spill::log_rss("before_LcuSource");
     LcuSource source(fd);
+    wt_spill::log_rss("after_LcuSource");
     CbsExecution execution;
     auto selection = select_cbs_roots(
         source.metadata, installed, kb, target, arch, features, owners,
         [&](const S &p) { return disk.read(p, 256U << 20); }, edition, &required, &execution);
+    source.metadata.clear_cache();
+    wt_spill::log_rss("after_select_cbs_roots");
     auto &graph = selection["payload_graph"];
     // A wrapper whose parent is only staged is staged with its payload subtree
     // (applicable_wrappers state 64); one in any other parent state is not handled.
@@ -2626,24 +2983,33 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
         throw std::runtime_error("unresolved rollup conditions on the applied disk: " + detail);
     }
     source.index_payloads();
+    wt_spill::log_rss("after_index_payloads");
     const auto root = selection["rollup"].asString();
     verify_rollup_container(source.metadata, root, true, arch);
+    wt_spill::log_rss("after_verify_rollup");
+    // Hives stay cached (backed by SpillBlobs) across the MumX registration and
+    // payload packages, and are written to NTFS once before the catalogs.
+    HiveCache hive_cache;
+    hive_cache.live_edits = true; // bounded live HiveEdit cache across the packages
+    disk.use_hive_cache(&hive_cache);
+    struct DetachHives {
+        ServicingDisk &d;
+        ~DetachHives() { d.use_hive_cache(nullptr); }
+    } detach_hives{disk};
     if (source.parts.mumx.length) {
         // A MumX v2 update (26100/26200 9974 and later): CBS stores its metadata
         // container whole and registers it. Its packages get no loose .mum, and
         // a .cat only where a package has its own; ServicingDisk reads through.
         require(source.parts.mumx.length <= (1U << 30), "oversized MumX container");
-        std::vector<uint8_t> esd(source.parts.mumx.length);
-        for (size_t off = 0; off < esd.size();) {
-            auto n = pread(fd, esd.data() + off, esd.size() - off, off_t(source.parts.mumx.offset + off));
-            require(n > 0, "cannot read the MumX container");
-            off += size_t(n);
-        }
-        auto container = disk.store_mumx_container(root, esd);
+        auto container = disk.store_mumx_container_fd(
+            root, fd, source.parts.mumx.offset, source.parts.mumx.length,
+            source.owned ? source.owned->mumx_shared() : nullptr);
+        wt_spill::trim_heap();
         RegistryTransaction reg(disk);
         reg.register_mumx_container(container);
         (void)reg.commit();
         receipt["mumx_container"] = container;
+        wt_spill::log_rss("after_store_mumx");
     }
     std::vector<S> wrappers;
     std::map<S, S> prior;
@@ -2690,15 +3056,6 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
     }
     check_required_states(installed, unchanged);
     progress("install_rollup_payloads", 0, execution.order.size());
-    // Hives stay in memory across the payload packages (HiveCache) and are
-    // written to NTFS once, before the catalogs.
-    HiveCache hive_cache;
-    hive_cache.live_edits = true; // one open HiveEdit per hive across the packages
-    disk.use_hive_cache(&hive_cache);
-    struct DetachHives {
-        ServicingDisk &d;
-        ~DetachHives() { d.use_hive_cache(nullptr); }
-    } detach_hives{disk};
     for (const auto &name : execution.order) {
         try {
             (void)execute_selected(source, name, execution.packages.at(name), disk, prior, progress, arch);
@@ -2706,6 +3063,16 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
             throw std::runtime_error(name + ": " + e.what());
         }
         done.insert(name);
+        wt_spill::log_hwm_jump("after_pkg:" + name);
+        if ((done.size() % 40) == 0 || wt_spill::current_rss_mib() >= 380) {
+            disk.flush_hives();
+            hive_cache.current.clear();
+            hive_cache.compacted.clear();
+            hive_cache.on_disk_digest.clear();
+            source.metadata.clear_cache();
+        } else {
+            disk.trim_live_hives(128U << 20);
+        }
         trim_heap(); // return the package's freed buffers before the next one
         progress("install_rollup_payloads", done.size(), execution.order.size());
     }
@@ -2759,7 +3126,14 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
     if (args[0] == "build") {
         auto parent = fs::path(o.output).parent_path();
         Fd target_dir(open(parent.empty() ? "." : parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-        Fd probe(openat(target_dir.n, ".", O_RDWR | O_TMPFILE | O_CLOEXEC, 0600));
+#ifndef __ANDROID__
+        // Probe writability early; Android/FUSE may not support O_TMPFILE, which Output handles via staging files.
+        int probe = openat(target_dir.n, ".", O_RDWR | O_TMPFILE | O_CLOEXEC, 0600);
+        if (probe >= 0)
+            close(probe);
+        else if (errno != EOPNOTSUPP && errno != EINVAL && errno != EACCES)
+            throw std::system_error(errno, std::generic_category(), "probe output directory");
+#endif
     }
     if (!fs::is_directory(o.cache)) {
         require(!o.offline, "offline cache directory does not exist");
@@ -2896,7 +3270,17 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
     auto version = info["OSVersion"].asString(), build = u["build"].asString();
     require(version.starts_with("10.0.") && !build.empty(), "missing catalog or base OS version");
     auto pin_revision = [&] {
-        if (!pin.empty() && (linkat(dir.n, key.c_str(), dir.n, pin.c_str(), 0) < 0 || fsync(dir.n) < 0))
+        if (pin.empty())
+            return;
+        if (linkat(dir.n, key.c_str(), dir.n, pin.c_str(), 0) < 0) {
+            if (errno == EACCES || errno == EPERM || errno == EOPNOTSUPP || errno == EXDEV) {
+                auto data = read_small(o.cache + "/" + key);
+                publish(dir.n, pin, data);
+                return;
+            }
+            throw std::system_error(errno, std::generic_category(), "pin automatic UUP selection");
+        }
+        if (fsync(dir.n) < 0 && errno != EINVAL && errno != EROFS)
             throw std::system_error(errno, std::generic_category(), "pin automatic UUP selection");
     };
     J required_servicing;
@@ -3158,9 +3542,10 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
         report["image_version"] = "10.0." + build;
         report["scope"] = "native_offline_servicing";
         return write_uup_disk(image.handle(), index, o.output, o.size_mib, o.sector_size,
-                              std::move(report), &servicing);
+                              std::move(report), &servicing, o.format);
     }
-    return write_uup_disk(image.handle(), index, o.output, o.size_mib, o.sector_size, std::move(report));
+    return write_uup_disk(image.handle(), index, o.output, o.size_mib, o.sector_size, std::move(report),
+                          nullptr, o.format);
 }
 } // namespace
 std::vector<uint8_t> installed_manifest_dictionary(ServicingDisk &disk);
@@ -7711,7 +8096,7 @@ J image_add_package(const std::vector<S> &a) {
         ServicingDisk image(layout);
         // A task the update leaves unchanged (containers-client-manager-cleanup
         // 8115: CmCleanup) keeps the registration the image had before.
-        TaskBaseline tasks([software = image.hive("SOFTWARE")] { return software; });
+        TaskBaseline tasks(image.hive_blob("SOFTWARE"));
         image.use_task_baseline(tasks);
         auto out = install_psfx_msu(cab.n, image);
         raw->sync();

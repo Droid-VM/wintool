@@ -1,5 +1,7 @@
 #pragma once
+#include "spill_store.hpp"
 #include "wmi_repository.hpp"
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -24,8 +26,15 @@ struct RegisteredTask;
 // reads them back. Every ServicingDisk over the same volume may share it, and
 // a caller with rollback (the QA batch) snapshots it with the disk.
 class HiveEdit;
+class MumxCollection;
+struct DeclaredKeysIndex;
+struct HiveDigest {
+    uint64_t size = 0;
+    std::array<uint8_t, 32> sha256{};
+};
 struct HiveCache {
-    std::map<std::string, std::shared_ptr<const std::vector<uint8_t>>> current, on_disk;
+    std::map<std::string, std::shared_ptr<const wt_spill::SpillBlob>> current;
+    std::map<std::string, HiveDigest> on_disk_digest;
     std::map<std::string, size_t> compacted; // size after the last compaction
     // install_checkpoint: one HiveEdit per hive stays open across registry
     // transactions. A commit only marks the hive dirty; its bytes are
@@ -33,14 +42,13 @@ struct HiveCache {
     // changed a live hive poisons the cache (the whole checkpoint fails).
     bool live_edits = false, poisoned = false;
     std::map<std::string, std::shared_ptr<HiveEdit>> live;
+    std::map<std::string, uint64_t> live_tick;
+    uint64_t live_clock = 0;
     std::set<std::string> dirty;
-    // HKLM registry keys declared by the store manifests: lowercase key name to
-    // the component families declaring it (RegistryTransaction builds it on
-    // first use and adds the components it applies).
-    std::shared_ptr<std::map<std::string, std::set<std::string>>> declared_keys;
-    // The same keys by manifest (lowercase store name), so an upgrade finds
-    // the keys its predecessor declared without decoding it again.
-    std::shared_ptr<std::map<std::string, std::vector<std::string>>> manifest_keys;
+    // Compact index of HKLM/HKCR registry keys declared by the store manifests
+    // (128-bit key digest -> interned component family IDs) plus spilled
+    // per-manifest key lists, replacing hundreds of MiB of std::map<string,...>.
+    std::shared_ptr<DeclaredKeysIndex> declared_index;
 };
 class ServicingDisk {
     struct Impl;
@@ -57,6 +65,9 @@ class ServicingDisk {
     void put(const std::string &component, const std::string &name, const std::string &destination,
              std::span<const uint8_t> bytes, std::span<const uint8_t> security = {},
              const std::string &target_name = {});
+    void put_blob(const std::string &component, const std::string &name, const std::string &destination,
+                  const wt_spill::SpillBlob &blob, std::span<const uint8_t> security = {},
+                  const std::string &target_name = {});
     // Unlink a live name of a component's store file (a link its update no
     // longer declares); nothing when the name is already gone.
     void remove_projection(const std::string &component, const std::string &member, const std::string &dir,
@@ -66,8 +77,12 @@ class ServicingDisk {
     std::vector<uint8_t> basis(const std::string &label, std::span<const uint8_t> hash) const;
     void delta_resource(const std::string &component, const std::string &file, char kind,
                         std::span<const uint8_t> data);
+    void delta_resource_blob(const std::string &component, const std::string &file, char kind,
+                             const wt_spill::SpillBlob &blob);
     void versioned_file(const std::string &component, const std::string &file,
                         std::span<const uint8_t> data, std::span<const uint8_t> security = {});
+    void versioned_file_blob(const std::string &component, const std::string &file,
+                             const wt_spill::SpillBlob &blob, std::span<const uint8_t> security = {});
     void check_recovery_stream(const std::string &component, const std::string &file, size_t size) const;
     void directory(const std::string &dir, std::span<const uint8_t> security, bool owned = true,
                    bool uncompressed = false, uint32_t attributes = 0);
@@ -154,6 +169,8 @@ class ServicingDisk {
     // Store a MumX v2 update's metadata container (<update>.mumx.esd) under the
     // rollup package's name as the container spells it; returns that name.
     std::string store_mumx_container(const std::string &package, std::span<const uint8_t> esd);
+    std::string store_mumx_container_fd(const std::string &package, int fd, uint64_t offset, uint64_t length,
+                                        std::shared_ptr<const MumxCollection> existing = nullptr);
     std::vector<uint8_t> catalog(const std::string &thumbprint) const;
     std::vector<uint8_t> read(const std::string &guest_path, size_t limit) const;
     bool member_projects_to(const std::string &component, const std::string &file,
@@ -165,6 +182,8 @@ class ServicingDisk {
     // explicit descriptor, read back. Up to 1 GiB.
     void store_file(const std::string &dir, const std::string &file, std::span<const uint8_t> data,
                     std::span<const uint8_t> security);
+    void store_file_blob(const std::string &dir, const std::string &file, const wt_spill::SpillBlob &blob,
+                         std::span<const uint8_t> security);
     void working_copy(const std::string &dir, const std::string &file, std::span<const uint8_t> data,
                       std::span<const uint8_t> security);
     void check_mutable_template(const std::string &component, const std::string &file,
@@ -172,6 +191,7 @@ class ServicingDisk {
                                 const std::string &working_dir, const std::string &working_name = {}) const;
     std::vector<uint8_t> store_file_security(const std::string &component, const std::string &file) const;
     std::vector<uint8_t> hive(const std::string &name) const;
+    std::shared_ptr<const wt_spill::SpillBlob> hive_blob(const std::string &name) const;
     std::vector<uint8_t> default_user_hive() const;
     std::vector<std::vector<uint8_t>> wmi_mappings() const;
     void use_task_baseline(TaskBaseline &baseline);
@@ -187,6 +207,10 @@ class ServicingDisk {
     HiveCache *hive_cache() const;
     // Write hives changed in the attached cache to NTFS and read them back.
     void flush_hives();
+    // Serialize any dirty live HiveEdit handles to SpillBlobs and drop all open live handles.
+    void release_live_hives();
+    // Evict cold idle live hives beyond max_bytes (keeps hot hives open for speed).
+    void trim_live_hives(size_t max_bytes = 210U << 20);
     // The live HiveEdit of a machine hive, or nullptr without live_edits.
     std::shared_ptr<HiveEdit> live_hive(const std::string &name);
     void live_hive_committed(const std::string &name);
@@ -195,6 +219,8 @@ class ServicingDisk {
     WmiPage wmi_page(WmiFile file,uint32_t physical,uint32_t minimum_pages) const;
     void replace_hive(const std::string &name, std::span<const uint8_t> before,
                       std::span<const uint8_t> after);
+    void replace_hive_blob(const std::string &name, const wt_spill::SpillBlob &before,
+                           const wt_spill::SpillBlob &after);
     // Rewrite one native WMI repository file (checked against `before`, read back).
     void replace_wmi_file(const std::string &leaf, std::span<const uint8_t> before,
                           std::span<const uint8_t> after);

@@ -1,4 +1,5 @@
 #pragma once
+#include "spill_store.hpp"
 #include <cstdint>
 #include <memory>
 #include <map>
@@ -30,6 +31,7 @@ class HiveEdit {
 
   public:
     explicit HiveEdit(std::span<const uint8_t> clean_image);
+    explicit HiveEdit(const wt_spill::SpillBlob &clean_blob);
     // A deep copy of this open hive, outside a registry transaction: a savepoint
     // the caller keeps while it changes this one.
     std::unique_ptr<HiveEdit> clone() const;
@@ -86,8 +88,10 @@ class HiveEdit {
     // Delete a key that has neither values nor subkeys; returns whether it did.
     bool delete_empty_key(const std::string &path);
     size_t changed() const;
+    size_t total_changed() const;
     // Reopen the serialized hive and check every requested key and typed value.
     std::vector<uint8_t> finish() const;
+    std::shared_ptr<const wt_spill::SpillBlob> finish_to_blob() const;
     // Live use across transactions (install_checkpoint keeps one HiveEdit per
     // hive open): begin_transaction() starts a new set of requested keys and
     // values, verify_open() checks them on the open hive at commit, and
@@ -99,6 +103,7 @@ class HiveEdit {
 // The same hive with only the cells reachable from its root (hivex never reuses
 // freed cells).
 std::vector<uint8_t> compact_hive(std::span<const uint8_t> image);
+std::shared_ptr<const wt_spill::SpillBlob> compact_hive_blob(const wt_spill::SpillBlob &blob);
 std::vector<uint8_t> reg_utf16(const std::string &s);
 HiveValue reg_dword(uint32_t n);
 std::string reg_text(const HiveValue &value);

@@ -1,0 +1,25 @@
+diff --git a/src/resource.c b/src/resource.c
+--- a/src/resource.c
++++ b/src/resource.c
+@@ -876,6 +876,21 @@ read_blob_into_alloc_buf(const struct blob_descriptor *blob, void **buf_ret)
+ 	return 0;
+ }
+ 
++int
++wt_wim_stream_blob(WIMStruct *wim, const u8 *hash, u64 size, u64 prefix_size,
++		   int (*consume)(const void *chunk, size_t len, void *ctx),
++		   void *ctx)
++{
++	const struct blob_descriptor *blob = lookup_blob(wim->blob_table, hash);
++	if (!blob || blob->size != size || prefix_size > blob->size)
++		return WIMLIB_ERR_RESOURCE_NOT_FOUND;
++	struct consume_chunk_callback cb = {
++		.func	= consume,
++		.ctx	= ctx,
++	};
++	return read_blob_prefix(blob, prefix_size ? prefix_size : blob->size, &cb, false);
++}
++
+ /* Retrieve the full uncompressed data of a WIM resource specified as a raw
+  * `wim_reshdr' and the corresponding WIM file.  A buffer large enough hold the
+  * data is allocated and returned in @buf_ret.  */

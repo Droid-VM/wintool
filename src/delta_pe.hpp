@@ -28,4 +28,5 @@ struct PreparedPE {
     OffsetMap target_to_source;
 };
 PreparedPE prepare_pe(View source, View instructions, uint64_t type, uint64_t flags, size_t target_size);
+PreparedPE prepare_pe_inplace(Bytes &&source, View instructions, uint64_t type, uint64_t flags, size_t target_size);
 } // namespace psfx::detail

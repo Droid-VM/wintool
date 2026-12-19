@@ -151,4 +151,113 @@ Bytes pseudo_lzx(View src, View patch, size_t size, const OffsetMap *mapping) {
     b.finish();
     return out;
 }
+Bytes pseudo_lzx_paged(const wt_spill::SpillFile &src_file, size_t src_size, View patch, size_t size,
+                       const OffsetMap *mapping) {
+    if (!size && patch.empty())
+        return {};
+    Bits b(patch);
+    need(!b.bits(1), "pseudo-LZX basis rift tables not supported");
+    auto blocks = tables(b);
+    need(blocks.front().start <= src_size, "missing initial pseudo-LZX tables");
+    Bytes out(size);
+    // 4 MiB 2-way page cache over src_file for fast low-RAM basis reads.
+    constexpr size_t kPageShift = 21; // 2 MiB
+    constexpr size_t kPageSize = size_t(1) << kPageShift;
+    std::array<std::vector<uint8_t>, 2> pages;
+    std::array<uint64_t, 2> page_ids{UINT64_MAX, UINT64_MAX};
+    uint8_t lru = 0;
+    auto src_byte = [&](size_t off) -> uint8_t {
+        uint64_t pid = off >> kPageShift;
+        size_t slot = (page_ids[0] == pid) ? 0 : (page_ids[1] == pid) ? 1 : size_t(lru ^ 1);
+        if (page_ids[slot] != pid) {
+            if (pages[slot].size() != kPageSize)
+                pages[slot].resize(kPageSize);
+            size_t base = size_t(pid << kPageShift);
+            size_t want = std::min(kPageSize, src_size - base);
+            src_file.pread_exact(base, pages[slot].data(), want);
+            page_ids[slot] = pid;
+        }
+        lru = uint8_t(slot);
+        return pages[slot][off & (kPageSize - 1)];
+    };
+    size_t pos = 0, block = 0;
+    std::array<uint64_t, 3> recent{};
+    while (pos < size) {
+        while (block + 1 < blocks.size() && blocks[block + 1].start <= src_size + pos)
+            ++block;
+        View lens = blocks[block].lens;
+        Tree main(lens.first(600)), lengths(lens.subspan(600, 256)), aligned(lens.last(16));
+        auto limit = block + 1 < blocks.size() ? blocks[block + 1].start : UINT64_MAX;
+        while (pos < size && src_size + pos < limit) {
+            unsigned sym = main.read(b);
+            if (sym < 256) {
+                out[pos++] = sym;
+                continue;
+            }
+            unsigned slot = (sym - 256) >> 3;
+            uint64_t distance;
+            if (slot < 3) {
+                unsigned width = 14 + 2 * slot;
+                int64_t delta = int64_t(b.bits(width)) - (1LL << (width - 1));
+                auto base = slot == 2 ? 0xa000 : slot == 1 ? 0x2000 : 0;
+                delta += delta < 0 ? -base : base;
+                distance = uint64_t(int64_t(src_size) - (mapping ? mapping->delta(pos) : 0) + delta);
+            } else if (slot == 3)
+                distance = uint64_t(int64_t(src_size) - (mapping ? mapping->delta(pos) : 0));
+            else if (slot <= 6)
+                distance = recent[slot - 4];
+            else {
+                if (slot == 7)
+                    slot = !b.bits(1) ? 43 + b.bits(2) : !b.bits(1) ? 47 + b.bits(3) : 55 + b.bits(4);
+                if (slot <= 10)
+                    distance = slot - 7;
+                else {
+                    unsigned width = (slot - 9) / 2;
+                    uint64_t top = 2 + ((slot - 11) % 2);
+                    distance = top << width;
+                    if (width < 4)
+                        distance |= b.bits(width);
+                    else {
+                        distance |= b.bits(width - 4) << 4;
+                        distance |= aligned.read(b);
+                    }
+                }
+            }
+            uint64_t len = ((sym - 256) & 7) + 1;
+            if (len == 1) {
+                len = lengths.read(b);
+                if (!len) {
+                    unsigned width = 8;
+                    while (!b.bits(1))
+                        need(++width < 32, "invalid pseudo-LZX match length");
+                    len = (1ULL << width) + b.bits(width);
+                }
+                len += 8;
+            }
+            need(distance && distance <= src_size + pos && len <= size - pos,
+                 "pseudo-LZX match out of bounds");
+            if (distance != recent[0]) {
+                if (distance != recent[1])
+                    recent[2] = recent[1];
+                recent[1] = recent[0];
+                recent[0] = distance;
+            }
+            while (len) {
+                auto count = len;
+                if (slot == 3 && mapping) {
+                    count = std::min<uint64_t>(count, mapping->next(pos) - int64_t(pos));
+                    distance = uint64_t(int64_t(src_size) - mapping->delta(pos));
+                    need(distance && distance <= src_size + pos,
+                         "pseudo-LZX mapped range out of bounds");
+                }
+                auto from = src_size + pos - distance;
+                for (size_t j = 0; j < count; ++j, ++from, ++pos)
+                    out[pos] = from < src_size ? src_byte(from) : out[from - src_size];
+                len -= count;
+            }
+        }
+    }
+    b.finish();
+    return out;
+}
 } // namespace psfx::detail

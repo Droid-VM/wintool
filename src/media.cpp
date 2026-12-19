@@ -223,6 +223,7 @@ Source::Source(int parent_fd, uint64_t offset, uint64_t length) {
     view->fd = fd;
     image = std::move(view);
 }
+Source::Source(std::unique_ptr<Reader> custom) : fd(-1), image(std::move(custom)) {}
 Source::~Source() {
     image.reset();
     if (fd >= 0)

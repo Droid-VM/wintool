@@ -13,6 +13,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <unordered_map>
 
 enum class PeCatalogTrust { none, image, image_and_pages };
 struct ComponentFile {
@@ -321,6 +322,8 @@ bool manifest_declares_file(std::span<const uint8_t> manifest, const std::string
 std::optional<SysprepRegistryActions> declared_sysprep_registry(std::span<const uint8_t> manifest);
 std::optional<RegistryEntry> declared_registry_value(std::span<const uint8_t> manifest, const std::string &key,
                                                     const std::string &name);
+std::unordered_map<std::string, std::optional<RegistryEntry>>
+all_declared_registry_values(std::span<const uint8_t> manifest);
 // Declared registry keys (lowercase keyName) and their value names (lowercase).
 using ManifestRegistry = std::map<std::string, std::set<std::string>>;
 ManifestRegistry manifest_registry(std::span<const uint8_t> manifest);

@@ -2,6 +2,7 @@
 #include "delta_cli.hpp"
 #include "delta_huffman.hpp"
 #include <algorithm>
+#include <memory>
 #include <optional>
 #include <bit>
 #include <array>
@@ -342,8 +343,102 @@ X64Insn x64_decode(const uint8_t *code, size_t n) {
     bool rel32 = (map == 0 && (op == 0xe8 || op == 0xe9)) || (map == 1 && op >= 0x80 && op <= 0x8f);
     return {p, rip, rel32};
 }
+// Sparse 4-bit-per-byte disassembly hint array (2 KiB per non-zero 4 KiB page).
+// Saves ~250+ MiB over a flat 1-byte/byte vector on large DLLs such as msedge.dll.
+class SparseHint {
+    static constexpr size_t kPageShift = 12; // 4096 source bytes per page
+    static constexpr size_t kPageMask = (size_t(1) << kPageShift) - 1;
+    static constexpr size_t kPageBytes = size_t(1) << (kPageShift - 1); // 2048 bytes (4 bits each)
+    size_t len_ = 0;
+    std::vector<std::unique_ptr<uint8_t[]>> pages_;
+
+    uint8_t *ensure_page(size_t pg) {
+        auto &p = pages_[pg];
+        if (!p)
+            p = std::make_unique<uint8_t[]>(kPageBytes);
+        return p.get();
+    }
+
+  public:
+    explicit SparseHint(size_t n) : len_(n), pages_((n + kPageMask) >> kPageShift) {}
+    size_t size() const noexcept { return len_; }
+    uint8_t get(size_t i) const noexcept {
+        const auto &p = pages_[i >> kPageShift];
+        if (!p)
+            return 0;
+        size_t off = i & kPageMask;
+        uint8_t byte = p[off >> 1];
+        return (off & 1) ? (byte >> 4) : (byte & 0x0f);
+    }
+    void set(size_t i, uint8_t v) {
+        v &= 0x0f;
+        size_t pg = i >> kPageShift;
+        if (!v && !pages_[pg])
+            return;
+        uint8_t *p = ensure_page(pg);
+        size_t off = i & kPageMask;
+        uint8_t &byte = p[off >> 1];
+        if (off & 1)
+            byte = uint8_t((byte & 0x0f) | (v << 4));
+        else
+            byte = uint8_t((byte & 0xf0) | v);
+    }
+    void or_at(size_t i, uint8_t bits) {
+        bits &= 0x0f;
+        if (!bits)
+            return;
+        uint8_t *p = ensure_page(i >> kPageShift);
+        size_t off = i & kPageMask;
+        p[off >> 1] |= uint8_t((off & 1) ? (bits << 4) : bits);
+    }
+    void fill(size_t pos, size_t count, uint8_t v) {
+        v &= 0x0f;
+        const uint8_t packed = uint8_t(v | (v << 4));
+        size_t end = pos + count;
+        while (pos < end) {
+            size_t pg = pos >> kPageShift;
+            size_t off = pos & kPageMask;
+            size_t take = std::min(end - pos, (size_t(1) << kPageShift) - off);
+            if (!v && !pages_[pg]) {
+                pos += take;
+                continue;
+            }
+            if (!v && off == 0 && take == (size_t(1) << kPageShift)) {
+                pages_[pg].reset();
+                pos += take;
+                continue;
+            }
+            uint8_t *p = ensure_page(pg);
+            if ((off & 1) && take) {
+                p[off >> 1] = uint8_t((p[off >> 1] & 0x0f) | (v << 4));
+                ++off;
+                ++pos;
+                --take;
+            }
+            size_t pairs = take >> 1;
+            if (pairs) {
+                memset(p + (off >> 1), packed, pairs);
+                off += pairs * 2;
+                pos += pairs * 2;
+                take -= pairs * 2;
+            }
+            if (take) {
+                p[off >> 1] = uint8_t((p[off >> 1] & 0xf0) | v);
+                ++pos;
+            }
+        }
+    }
+    bool any_mask(size_t pos, size_t count, uint8_t mask) const noexcept {
+        for (size_t i = 0; i < count; ++i)
+            if (get(pos + i) & mask)
+                return true;
+        return false;
+    }
+};
+
 struct PE {
-    Bytes b, hint;
+    Bytes b;
+    SparseHint hint;
     size_t nt, opt, dirs;
     bool wide;
     struct Section {
@@ -364,7 +459,9 @@ struct PE {
         for (unsigned i = 0; i < n; ++i)
             b[off + i] = v >> (8 * i);
     }
-    explicit PE(View src) : b(src.begin(), src.end()), hint(src.size()) {
+    explicit PE(Bytes &&src) : b(std::move(src)), hint(b.size()) { init(); }
+    explicit PE(View src) : b(src.begin(), src.end()), hint(src.size()) { init(); }
+    void init() {
         need(get(0, 2) == 0x5a4d, "invalid PE DOS image");
         nt = get(60, 4);
         need(get(nt, 4) == 0x4550, "invalid PE signature");
@@ -465,7 +562,7 @@ struct PE {
     }
     void mark(size_t pos, size_t len, uint8_t value) {
         need(pos <= hint.size() && len <= hint.size() - pos, "PE hint range outside file");
-        std::fill_n(hint.begin() + pos, len, value);
+        hint.fill(pos, len, value);
     }
     // The file span of each data directory as MSDelta reads it. These are
     // MSDelta disassembly hints, not PE loader mappings. It tries an RVA
@@ -676,14 +773,14 @@ struct PE {
                 if (b[p] != 0xe8 || !amd64_at(here) ||
                     std::any_of(functions.begin(), functions.end(),
                                 [&](const auto &f) { return here >= f.first && here < f.second; }) ||
-                    std::any_of(hint.begin() + p, hint.begin() + p + 5, [](uint8_t x) { return x & 1; })) {
+                    hint.any_mask(p, 5, 1)) {
                     ++p;
                     continue;
                 }
                 int32_t old = std::bit_cast<int32_t>(uint32_t(get(p + 1, 4)));
                 uint32_t next = s.rva + uint32_t(p - s.off) + 5, target = next + uint32_t(old);
                 auto [pos, remain] = extent(target);
-                if (target >= image_size || !remain || hint[pos] & 1) {
+                if (target >= image_size || !remain || (hint.get(pos) & 1)) {
                     ++p;
                     continue;
                 }
@@ -724,11 +821,10 @@ struct PE {
                         ++p;
                         continue;
                     }
-                    if (jcc && hint[p++] & 1)
+                    if (jcc && (hint.get(p++) & 1))
                         continue;
                     const uint8_t mask = position_mask | (calls ? call_mask : 0);
-                    if (std::any_of(hint.begin() + p, hint.begin() + p + 5,
-                                    [mask](uint8_t x) { return x & mask; })) {
+                    if (hint.any_mask(p, 5, mask)) {
                         ++p;
                         continue;
                     }
@@ -739,7 +835,7 @@ struct PE {
                     }
                     uint32_t next = s.rva + uint32_t(p - s.off) + 5, target = next + uint32_t(old);
                     auto [pos, remain] = extent(target);
-                    if (target >= image_size || !remain || hint[pos] & 1) {
+                    if (target >= image_size || !remain || (hint.get(pos) & 1)) {
                         ++p;
                         continue;
                     }
@@ -883,13 +979,13 @@ struct PE {
         std::array<bool, 32> paired{};
         for (size_t i = 0; i + 4 <= length;) {
             auto at = p + i;
-            if (hint[at] & 3) {
+            if (hint.get(at) & 3) {
                 i += 2;
                 continue;
             }
             uint32_t pc = start + i;
             i += 4;
-            if ((hint[at + 1] | hint[at + 2] | hint[at + 3]) & 2)
+            if ((hint.get(at + 1) | hint.get(at + 2) | hint.get(at + 3)) & 2)
                 continue;
             uint32_t w = get(at, 4), rd = w & 31, rn = (w >> 5) & 31;
             unsigned width = 0, shift = 5;
@@ -1014,8 +1110,7 @@ struct PE {
     }
 };
 } // namespace
-PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size_t target_size) {
-    PE pe(source);
+static PreparedPE prepare_pe_impl(PE &pe, View pre, uint64_t type, uint64_t flags, size_t target_size) {
     Bits b(pre);
     auto base = b.bits(64), gp = b.bits(32), timestamp = b.bits(32);
     auto to = OffsetMap::read(b);
@@ -1209,7 +1304,7 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
         // A catch clause's class token (8) keeps out only a CALL.
         for (auto [pos, n, bits] : il_data)
             for (size_t i = pos; i < std::min(pe.b.size(), pos + n); ++i)
-                pe.hint[i] |= bits;
+                pe.hint.or_at(i, bits);
         pe.x86_code(changes, false, 1 | 4, 8);
     } else if (x86)
         pe.x86_code(changes);
@@ -1311,5 +1406,13 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
         window = std::move(merged);
     }
     return {std::move(pe.b), std::move(window)};
+}
+PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size_t target_size) {
+    PE pe(source);
+    return prepare_pe_impl(pe, pre, type, flags, target_size);
+}
+PreparedPE prepare_pe_inplace(Bytes &&source, View pre, uint64_t type, uint64_t flags, size_t target_size) {
+    PE pe(std::move(source));
+    return prepare_pe_impl(pe, pre, type, flags, target_size);
 }
 } // namespace psfx::detail

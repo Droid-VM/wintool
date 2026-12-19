@@ -17,6 +17,8 @@
 #include <ntfs-3g/attrib.h>
 #include <ntfs-3g/security.h>
 #include <ntfs-3g/logfile.h>
+#include <ntfs-3g/ntfstime.h>
+#include <time.h>
 
 struct cursor {
     s64 pos;
@@ -1376,6 +1378,174 @@ done:
         errno = saved ? saved : EIO;
     return rc;
 }
+int wt_project_file_cb(const char *store_dir, const char *file, const char *dest_dir, const char *dest_name,
+                       wt_read_cb src_cb, void *src_ctx, size_t size, const void *security, size_t security_size,
+                       const char **step) {
+    *step = "validate";
+    if (wt_readonly() || !file || !*file || strchr(file, '/') || strchr(file, '\\') ||
+        !strcmp(file, ".") || !strcmp(file, "..") || !dest_name || !*dest_name ||
+        strchr(dest_name, '/') || strchr(dest_name, '\\') || !strcmp(dest_name, ".") ||
+        !strcmp(dest_name, "..") || !src_cb) {
+        errno = EINVAL;
+        return -1;
+    }
+    int rc = -1, l, dl;
+    *step = "mount";
+    int saved = 0;
+    ntfs_volume *v = wt_mount_windows();
+    ntfs_inode *dir = NULL, *dest = NULL, *old = NULL, *fresh = NULL;
+    ntfs_attr *attr = NULL;
+    ntfschar *u = NULL, *du = NULL;
+    const size_t chunk = 262144;
+    char *buf1 = malloc(chunk), *buf2 = malloc(chunk);
+    if (!v || !buf1 || !buf2) {
+        if (!v) {
+            free(buf1);
+            free(buf2);
+            return -1;
+        }
+        errno = ENOMEM;
+        goto done;
+    }
+    l = ntfs_mbstoucs(file, &u);
+    dl = ntfs_mbstoucs(dest_name, &du);
+    if (l <= 0 || l > 255 || dl <= 0 || dl > 255)
+        goto done;
+    *step = "store directory";
+    dir = projection_dir(v, store_dir, 1);
+    if (!dir)
+        goto done;
+    *step = "projection directory";
+    dest = projection_dir(v, dest_dir, 1);
+    if (!dest)
+        goto done;
+    *step = "previous inode";
+    u64 ref = ntfs_inode_lookup_by_mbsname(dest, dest_name);
+    if (ref != (u64)-1) {
+        old = ntfs_inode_open(v, ref);
+        if (!old || (old->mrec->flags & MFT_RECORD_IS_DIRECTORY) ||
+            (old->flags & FILE_ATTR_REPARSE_POINT))
+            goto done;
+    } else if (errno != ENOENT)
+        goto done;
+    *step = "open versioned inode";
+    u64 stored_ref = ntfs_inode_lookup_by_mbsname(dir, file);
+    int stored = stored_ref != (u64)-1;
+    if (stored) {
+        fresh = ntfs_inode_open(v, stored_ref);
+        if (!fresh || (fresh->mrec->flags & MFT_RECORD_IS_DIRECTORY) ||
+            (fresh->flags & FILE_ATTR_REPARSE_POINT)) {
+            errno = EINVAL;
+            goto done;
+        }
+    } else if (errno == ENOENT) {
+        fresh = ntfs_create(dir, old ? old->security_id : dest->security_id, u, (u8)l, S_IFREG);
+    }
+    if (!fresh)
+        goto done;
+    *step = "verify immutable component stream";
+    if (stored) {
+        attr = ntfs_attr_open(fresh, AT_DATA, AT_UNNAMED, 0);
+        if (!attr || attr->data_size != (s64)size) {
+            errno = EEXIST;
+            goto done;
+        }
+        for (size_t pos = 0; pos < size;) {
+            size_t n = size - pos < chunk ? size - pos : chunk;
+            if (src_cb(src_ctx, pos, buf1, n) ||
+                ntfs_attr_pread(attr, (s64)pos, (s64)n, buf2) != (s64)n ||
+                memcmp(buf1, buf2, n)) {
+                errno = EEXIST;
+                goto done;
+            }
+            pos += n;
+        }
+        ntfs_attr_close(attr);
+        attr = NULL;
+    }
+    if (!stored && security_size) {
+        *step = "set manifest file security";
+        struct SECURITY_CONTEXT ctx = {.vol = v};
+        if (!security || security_size > 65536 ||
+            ntfs_set_ntfs_acl(&ctx, fresh, security, security_size, 0))
+            goto done;
+    }
+    if (!stored) {
+        *step = "allocate data";
+        attr = ntfs_attr_open(fresh, AT_DATA, AT_UNNAMED, 0);
+        if (!attr || ntfs_attr_truncate(attr, (s64)size))
+            goto done;
+        *step = "write data";
+        for (size_t pos = 0; pos < size;) {
+            size_t n = size - pos < chunk ? size - pos : chunk;
+            if (src_cb(src_ctx, pos, buf1, n))
+                goto done;
+            for (size_t written = 0; written < n;) {
+                s64 w = ntfs_attr_pwrite(attr, (s64)(pos + written), (s64)(n - written), buf1 + written);
+                if (w <= 0)
+                    goto done;
+                written += (size_t)w;
+            }
+            pos += n;
+        }
+        ntfs_attr_close(attr);
+        attr = NULL;
+    }
+    if (old) {
+        *step = "unlink old projection";
+        int err = ntfs_delete(v, NULL, old, dest, du, (u8)dl);
+        old = dest = NULL;
+        if (err)
+            goto done;
+        *step = "projection directory";
+        dest = projection_dir(v, dest_dir, 0);
+        if (!dest)
+            goto done;
+    }
+    *step = "create hardlink";
+    if (ntfs_link(fresh, dest, du, (u8)dl))
+        goto done;
+    rc = 0;
+done:
+    if (rc)
+        saved = errno;
+    else
+        *step = "close volume";
+    free(buf1);
+    free(buf2);
+    if (attr)
+        ntfs_attr_close(attr);
+    if (dest && ntfs_inode_close(dest) && !rc) {
+        *step = "close destination directory";
+        rc = -1;
+        saved = errno;
+    }
+    if (dir && ntfs_inode_close(dir) && !rc) {
+        *step = "close WinSxS directory";
+        rc = -1;
+        saved = errno;
+    }
+    if (fresh && ntfs_inode_close(fresh) && !rc) {
+        *step = "close file";
+        rc = -1;
+        saved = errno;
+    }
+    if (old && ntfs_inode_close(old) && !rc) {
+        *step = "close previous inode";
+        rc = -1;
+        saved = errno;
+    }
+    free(du);
+    free(u);
+    if (ntfs_umount(v, FALSE) && !rc) {
+        *step = "unmount";
+        rc = -1;
+        saved = errno;
+    }
+    if (rc)
+        errno = saved ? saved : EIO;
+    return rc;
+}
 int wt_check_csi_dir(const char *path, int uncompressed, uint32_t attributes) {
     if (!wt_readonly() || !path || (attributes & ~0x2007u)) {
         errno = EINVAL;
@@ -2107,6 +2277,355 @@ int wt_replace_hive(const char *name, const void *before, size_t old_size, const
     else snprintf(path, sizeof path, "/Windows/System32/config/%s", name);
     return wt_replace_checked_file(path, before, old_size, after, new_size);
 }
+static int pread_exact_fd(int fd, off_t off, void *buf, size_t n) {
+    char *p = (char *)buf;
+    while (n) {
+        ssize_t r = pread(fd, p, n, off);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r <= 0)
+            return -1;
+        p += (size_t)r;
+        off += (off_t)r;
+        n -= (size_t)r;
+    }
+    return 0;
+}
+struct wt_fd_slice_ctx {
+    int fd;
+    uint64_t off;
+};
+static int wt_fd_slice_read_cb(void *ctx, uint64_t off, void *dst, size_t n) {
+    struct wt_fd_slice_ctx *s = ctx;
+    return pread_exact_fd(s->fd, (off_t)(s->off + off), dst, n);
+}
+int wt_replace_hive_cb(const char *name, wt_read_cb before_cb, void *before_ctx, size_t old_size,
+                       wt_read_cb after_cb, void *after_ctx, size_t new_size) {
+    if (wt_readonly() || !name ||
+        (strcmp(name, "COMPONENTS") && strcmp(name, "SOFTWARE") && strcmp(name, "SYSTEM") &&
+         strcmp(name, "DRIVERS") && strcmp(name, "SCHEMA") && strcmp(name, "DEFAULT") &&
+         strcmp(name, "NTUSER")) ||
+        !before_cb || !after_cb || old_size < 4096 || new_size < 4096 || old_size > (256U << 20) ||
+        new_size > (256U << 20)) {
+        errno = EINVAL;
+        return -1;
+    }
+    char path[80];
+    if (!strcmp(name, "SCHEMA"))
+        strcpy(path, "/Windows/System32/SMI/Store/Machine/SCHEMA.DAT");
+    else if (!strcmp(name, "NTUSER"))
+        strcpy(path, "/Users/Default/NTUSER.DAT");
+    else
+        snprintf(path, sizeof path, "/Windows/System32/config/%s", name);
+
+    ntfs_volume *v = wt_mount_windows();
+    if (!v)
+        return -1;
+    ntfs_inode *i = ntfs_pathname_to_inode(v, NULL, path);
+    ntfs_attr *a = NULL;
+    int rc = -1, saved = 0;
+    const size_t chunk = 65536;
+    char *disk_buf = malloc(chunk);
+    char *before_buf = malloc(chunk);
+    char *after_buf = malloc(chunk);
+    if (!disk_buf || !before_buf || !after_buf) {
+        errno = ENOMEM;
+        goto done;
+    }
+    if (!i)
+        goto done;
+    if ((i->flags & FILE_ATTR_REPARSE_POINT) || (i->mrec->flags & MFT_RECORD_IS_DIRECTORY)) {
+        errno = EINVAL;
+        goto done;
+    }
+    int names = ntfs_dir_link_cnt(i);
+    if (names != 1) {
+        if (names > 1)
+            errno = EMLINK;
+        goto done;
+    }
+    a = ntfs_attr_open(i, AT_DATA, AT_UNNAMED, 0);
+    if (!a || a->data_size != (s64)old_size) {
+        errno = ESTALE;
+        goto done;
+    }
+    for (size_t pos = 0; pos < old_size;) {
+        size_t n = old_size - pos < chunk ? old_size - pos : chunk;
+        if (before_cb(before_ctx, pos, before_buf, n) ||
+            ntfs_attr_pread(a, (s64)pos, (s64)n, disk_buf) != (s64)n ||
+            memcmp(disk_buf, before_buf, n)) {
+            errno = ESTALE;
+            goto done;
+        }
+        pos += n;
+    }
+    if (new_size > old_size && ntfs_attr_truncate(a, (s64)new_size))
+        goto done;
+    for (size_t pos = 0; pos < new_size;) {
+        size_t n = new_size - pos < chunk ? new_size - pos : chunk;
+        if (after_cb(after_ctx, pos, after_buf, n)) {
+            errno = EIO;
+            goto done;
+        }
+        int need_write = 1;
+        if (pos + n <= old_size && !before_cb(before_ctx, pos, before_buf, n) &&
+            !memcmp(before_buf, after_buf, n)) {
+            need_write = 0;
+        }
+        if (need_write && ntfs_attr_pwrite(a, (s64)pos, (s64)n, after_buf) != (s64)n)
+            goto done;
+        pos += n;
+    }
+    if (new_size < old_size && ntfs_attr_truncate(a, (s64)new_size))
+        goto done;
+    rc = 0;
+done:
+    if (rc)
+        saved = errno;
+    free(disk_buf);
+    free(before_buf);
+    free(after_buf);
+    if (a)
+        ntfs_attr_close(a);
+    if (i && ntfs_inode_close(i) && !rc) {
+        rc = -1;
+        saved = errno;
+    }
+    if (ntfs_umount(v, FALSE) && !rc) {
+        rc = -1;
+        saved = errno;
+    }
+    if (rc)
+        errno = saved ? saved : EIO;
+    return rc;
+}
+int wt_replace_hive_checked_cb(const char *name, size_t old_size, wt_write_cb verify_cb, void *verify_ctx,
+                               int (*verify_done)(void *), wt_read_cb after_cb, void *after_ctx,
+                               size_t new_size) {
+    if (wt_readonly() || !name ||
+        (strcmp(name, "COMPONENTS") && strcmp(name, "SOFTWARE") && strcmp(name, "SYSTEM") &&
+         strcmp(name, "DRIVERS") && strcmp(name, "SCHEMA") && strcmp(name, "DEFAULT") &&
+         strcmp(name, "NTUSER")) ||
+        !verify_cb || !verify_done || !after_cb || old_size < 4096 || new_size < 4096 ||
+        old_size > (256U << 20) || new_size > (256U << 20)) {
+        errno = EINVAL;
+        return -1;
+    }
+    char path[80];
+    if (!strcmp(name, "SCHEMA"))
+        strcpy(path, "/Windows/System32/SMI/Store/Machine/SCHEMA.DAT");
+    else if (!strcmp(name, "NTUSER"))
+        strcpy(path, "/Users/Default/NTUSER.DAT");
+    else
+        snprintf(path, sizeof path, "/Windows/System32/config/%s", name);
+
+    ntfs_volume *v = wt_mount_windows();
+    if (!v)
+        return -1;
+    ntfs_inode *i = ntfs_pathname_to_inode(v, NULL, path);
+    ntfs_attr *a = NULL;
+    int rc = -1, saved = 0;
+    const size_t chunk = 65536;
+    char *disk_buf = malloc(chunk);
+    char *after_buf = malloc(chunk);
+    if (!disk_buf || !after_buf) {
+        errno = ENOMEM;
+        goto done;
+    }
+    if (!i)
+        goto done;
+    if ((i->flags & FILE_ATTR_REPARSE_POINT) || (i->mrec->flags & MFT_RECORD_IS_DIRECTORY)) {
+        errno = EINVAL;
+        goto done;
+    }
+    int names = ntfs_dir_link_cnt(i);
+    if (names != 1) {
+        if (names > 1)
+            errno = EMLINK;
+        goto done;
+    }
+    a = ntfs_attr_open(i, AT_DATA, AT_UNNAMED, 0);
+    if (!a || a->data_size != (s64)old_size) {
+        errno = ESTALE;
+        goto done;
+    }
+    for (size_t pos = 0; pos < old_size;) {
+        size_t n = old_size - pos < chunk ? old_size - pos : chunk;
+        if (ntfs_attr_pread(a, (s64)pos, (s64)n, disk_buf) != (s64)n ||
+            verify_cb(verify_ctx, disk_buf, n)) {
+            errno = ESTALE;
+            goto done;
+        }
+        pos += n;
+    }
+    if (verify_done(verify_ctx)) {
+        errno = ESTALE;
+        goto done;
+    }
+    if (new_size > old_size && ntfs_attr_truncate(a, (s64)new_size))
+        goto done;
+    for (size_t pos = 0; pos < new_size;) {
+        size_t n = new_size - pos < chunk ? new_size - pos : chunk;
+        if (after_cb(after_ctx, pos, after_buf, n)) {
+            errno = EIO;
+            goto done;
+        }
+        int need_write = 1;
+        if (pos + n <= old_size && ntfs_attr_pread(a, (s64)pos, (s64)n, disk_buf) == (s64)n &&
+            !memcmp(disk_buf, after_buf, n)) {
+            need_write = 0;
+        }
+        if (need_write && ntfs_attr_pwrite(a, (s64)pos, (s64)n, after_buf) != (s64)n)
+            goto done;
+        pos += n;
+    }
+    if (new_size < old_size && ntfs_attr_truncate(a, (s64)new_size))
+        goto done;
+    rc = 0;
+done:
+    if (rc)
+        saved = errno;
+    free(disk_buf);
+    free(after_buf);
+    if (a)
+        ntfs_attr_close(a);
+    if (i && ntfs_inode_close(i) && !rc) {
+        rc = -1;
+        saved = errno;
+    }
+    if (ntfs_umount(v, FALSE) && !rc) {
+        rc = -1;
+        saved = errno;
+    }
+    if (rc)
+        errno = saved ? saved : EIO;
+    return rc;
+}
+int wt_verify_ntfs_file_cb(const char *path, wt_read_cb expected_cb, void *expected_ctx, size_t expected_size) {
+    if (!path || !expected_cb || expected_size > (1U << 30)) {
+        errno = EINVAL;
+        return -1;
+    }
+    ntfs_volume *v = wt_mount_windows();
+    if (!v)
+        return -1;
+    ntfs_inode *i = ntfs_pathname_to_inode(v, NULL, path);
+    ntfs_attr *a = NULL;
+    int rc = -1, saved = 0;
+    const size_t chunk = 65536;
+    char *disk_buf = malloc(chunk);
+    char *exp_buf = malloc(chunk);
+    if (!disk_buf || !exp_buf) {
+        errno = ENOMEM;
+        goto done;
+    }
+    if (!i || (i->flags & FILE_ATTR_REPARSE_POINT) || (i->mrec->flags & MFT_RECORD_IS_DIRECTORY)) {
+        errno = EINVAL;
+        goto done;
+    }
+    a = ntfs_attr_open(i, AT_DATA, AT_UNNAMED, 0);
+    if (!a || a->data_size != (s64)expected_size) {
+        errno = EIO;
+        goto done;
+    }
+    for (size_t pos = 0; pos < expected_size;) {
+        size_t n = expected_size - pos < chunk ? expected_size - pos : chunk;
+        if (expected_cb(expected_ctx, pos, exp_buf, n) ||
+            ntfs_attr_pread(a, (s64)pos, (s64)n, disk_buf) != (s64)n ||
+            memcmp(disk_buf, exp_buf, n)) {
+            errno = EIO;
+            goto done;
+        }
+        pos += n;
+    }
+    rc = 0;
+done:
+    if (rc)
+        saved = errno;
+    free(disk_buf);
+    free(exp_buf);
+    if (a)
+        ntfs_attr_close(a);
+    if (i && ntfs_inode_close(i) && !rc) {
+        rc = -1;
+        saved = errno;
+    }
+    if (ntfs_umount(v, FALSE) && !rc) {
+        rc = -1;
+        saved = errno;
+    }
+    if (rc)
+        errno = saved ? saved : EIO;
+    return rc;
+}
+int wt_verify_ntfs_file_range(const char *path, int expected_fd, uint64_t expected_off, size_t expected_size) {
+    if (expected_fd < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    struct wt_fd_slice_ctx ctx = {.fd = expected_fd, .off = expected_off};
+    return wt_verify_ntfs_file_cb(path, wt_fd_slice_read_cb, &ctx, expected_size);
+}
+int wt_verify_ntfs_file_mem(const char *path, const void *expected, size_t expected_size) {
+    if (!path || (!expected && expected_size) || expected_size > (1U << 30)) {
+        errno = EINVAL;
+        return -1;
+    }
+    ntfs_volume *v = wt_mount_windows();
+    if (!v)
+        return -1;
+    ntfs_inode *i = ntfs_pathname_to_inode(v, NULL, path);
+    ntfs_attr *a = NULL;
+    int rc = -1, saved = 0;
+    const size_t chunk = 262144;
+    char *disk_buf = expected_size ? malloc(chunk) : NULL;
+    if (expected_size && !disk_buf) {
+        errno = ENOMEM;
+        goto done;
+    }
+    if (!i) {
+        saved = errno ? errno : ENOENT;
+        errno = saved;
+        goto done;
+    }
+    if ((i->flags & FILE_ATTR_REPARSE_POINT) || (i->mrec->flags & MFT_RECORD_IS_DIRECTORY)) {
+        errno = EINVAL;
+        goto done;
+    }
+    a = ntfs_attr_open(i, AT_DATA, AT_UNNAMED, 0);
+    if (!a || a->data_size != (s64)expected_size) {
+        errno = EIO;
+        goto done;
+    }
+    const char *exp = (const char *)expected;
+    for (size_t pos = 0; pos < expected_size;) {
+        size_t n = expected_size - pos < chunk ? expected_size - pos : chunk;
+        if (ntfs_attr_pread(a, (s64)pos, (s64)n, disk_buf) != (s64)n ||
+            memcmp(disk_buf, exp + pos, n)) {
+            errno = EIO;
+            goto done;
+        }
+        pos += n;
+    }
+    rc = 0;
+done:
+    if (rc)
+        saved = errno;
+    free(disk_buf);
+    if (a)
+        ntfs_attr_close(a);
+    if (i && ntfs_inode_close(i) && !rc) {
+        rc = -1;
+        saved = errno;
+    }
+    if (ntfs_umount(v, FALSE) && !rc) {
+        rc = -1;
+        saved = errno;
+    }
+    if (rc)
+        errno = saved ? saved : EIO;
+    return rc;
+}
 int wt_replace_wmi(const char *leaf, const void *before, size_t old_size, const void *after,
                    size_t new_size) {
     if (wt_readonly() || !leaf ||
@@ -2277,6 +2796,882 @@ done:
     if (ntfs_umount(v, FALSE) && !rc) {
         rc = -1;
         saved = errno;
+    }
+    if (rc)
+        errno = saved ? saved : EIO;
+    return rc;
+}
+
+int wt_store_metadata_cb_sec(const char *dir, const char *name, wt_read_cb src_cb, void *src_ctx, size_t size,
+                             int create_parents, const void *security, size_t security_size) {
+    if (wt_readonly() || !dir || !name || !*name || strchr(name, '/') || strchr(name, '\\') ||
+        !src_cb || size > (1U << 30) || (security_size && (!security || security_size > 65536))) {
+        errno = EINVAL;
+        return -1;
+    }
+    ntfs_volume *v = wt_mount_windows();
+    if (!v)
+        return -1;
+    ntfs_inode *parent = projection_dir(v, dir, create_parents), *file = NULL;
+    ntfs_attr *a = NULL;
+    ntfschar *u = NULL;
+    const size_t chunk = 262144;
+    char *buf1 = malloc(chunk), *buf2 = malloc(chunk);
+    int rc = -1, saved = 0;
+    if (!buf1 || !buf2) {
+        errno = ENOMEM;
+        goto done;
+    }
+    if (!parent)
+        goto done;
+    u64 ref = ntfs_inode_lookup_by_mbsname(parent, name);
+    int existing = ref != (u64)-1;
+    if (existing)
+        file = ntfs_inode_open(v, ref);
+    else if (errno == ENOENT) {
+        int len = ntfs_mbstoucs(name, &u);
+        if (len > 0 && len <= 255)
+            file = ntfs_create(parent, parent->security_id, u, (u8)len, S_IFREG);
+    }
+    if (!file || (file->mrec->flags & MFT_RECORD_IS_DIRECTORY) ||
+        (file->flags & FILE_ATTR_REPARSE_POINT))
+        goto done;
+    a = ntfs_attr_open(file, AT_DATA, AT_UNNAMED, 0);
+    if (!a)
+        goto done;
+    if (existing) {
+        if (a->data_size != (s64)size) {
+            errno = EEXIST;
+            goto done;
+        }
+        for (size_t off = 0; off < size;) {
+            size_t n = size - off < chunk ? size - off : chunk;
+            if (src_cb(src_ctx, off, buf1, n) ||
+                ntfs_attr_pread(a, (s64)off, (s64)n, buf2) != (s64)n ||
+                memcmp(buf1, buf2, n)) {
+                errno = EEXIST;
+                goto done;
+            }
+            off += n;
+        }
+    } else {
+        if (security_size) {
+            struct SECURITY_CONTEXT ctx = {.vol = v};
+            if (ntfs_set_ntfs_acl(&ctx, file, security, security_size, 0))
+                goto done;
+        }
+        if (ntfs_attr_truncate(a, (s64)size))
+            goto done;
+        for (size_t off = 0; off < size;) {
+            size_t n = size - off < chunk ? size - off : chunk;
+            if (src_cb(src_ctx, off, buf1, n))
+                goto done;
+            for (size_t written = 0; written < n;) {
+                s64 w = ntfs_attr_pwrite(a, (s64)(off + written), (s64)(n - written), buf1 + written);
+                if (w <= 0)
+                    goto done;
+                written += (size_t)w;
+            }
+            off += n;
+        }
+    }
+    rc = 0;
+done:
+    if (rc)
+        saved = errno;
+    free(buf1);
+    free(buf2);
+    if (a)
+        ntfs_attr_close(a);
+    if (file && ntfs_inode_close_in_dir(file, parent) && !rc) {
+        rc = -1;
+        saved = errno;
+    }
+    if (parent && ntfs_inode_close(parent) && !rc) {
+        rc = -1;
+        saved = errno;
+    }
+    free(u);
+    if (ntfs_umount(v, FALSE) && !rc) {
+        rc = -1;
+        saved = errno;
+    }
+    if (rc)
+        errno = saved ? saved : EIO;
+    return rc;
+}
+
+int wt_store_metadata_fd(const char *dir, const char *name, int src_fd, uint64_t src_off, size_t size) {
+    if (!dir || src_fd < 0 || !size || size > (strcmp(dir, "/Windows/servicing/MumX") ? (64U << 20) : (1U << 30))) {
+        errno = EINVAL;
+        return -1;
+    }
+    struct wt_fd_slice_ctx ctx = {.fd = src_fd, .off = src_off};
+    return wt_store_metadata_cb_sec(dir, name, wt_fd_slice_read_cb, &ctx, size, 0, NULL, 0);
+}
+
+static int ntfs_write_all_fd(int fd, const void *buf, size_t n) {
+    const uint8_t *p = buf;
+    while (n) {
+        ssize_t w = write(fd, p, n);
+        if (w < 0 && errno == EINTR)
+            continue;
+        if (w <= 0)
+            return errno ? errno : EIO;
+        p += (size_t)w;
+        n -= (size_t)w;
+    }
+    return 0;
+}
+
+static int ntfs_split_parent_leaf(const char *path, char *parent_out, size_t parent_sz,
+                                  const char **leaf_out) {
+    if (!path || path[0] != '/' || !path[1])
+        return EINVAL;
+    const char *slash = strrchr(path, '/');
+    if (!slash || !slash[1])
+        return EINVAL;
+    size_t plen = (slash == path) ? 1 : (size_t)(slash - path);
+    if (plen >= parent_sz)
+        return ENAMETOOLONG;
+    memcpy(parent_out, path, plen);
+    parent_out[plen] = 0;
+    *leaf_out = slash + 1;
+    return 0;
+}
+
+struct ntfs_fs_ls_ctx {
+    ntfs_volume *v;
+    wt_fs_entry_cb cb;
+    void *ctx;
+    int err;
+};
+
+static int ntfs_fs_ls_visit(void *opaque, const ntfschar *name, const int len, const int name_type,
+                            const s64 pos, const MFT_REF ref, const unsigned type) {
+    (void)pos;
+    struct ntfs_fs_ls_ctx *c = opaque;
+    if (name_type == FILE_NAME_DOS || len <= 0 || len > 255)
+        return 0;
+    if (MREF(ref) < FILE_first_user)
+        return 0;
+    char *mbs = NULL;
+    if (ntfs_ucstombs(name, len, &mbs, 0) < 0 || !mbs) {
+        free(mbs);
+        return 0;
+    }
+    if (!strcmp(mbs, ".") || !strcmp(mbs, "..")) {
+        free(mbs);
+        return 0;
+    }
+    int is_dir = (type == NTFS_DT_DIR) ? 1 : 0;
+    uint64_t sz = 0, mt = 0;
+    ntfs_inode *ni = ntfs_inode_open(c->v, ref);
+    if (ni) {
+        is_dir = (ni->mrec->flags & MFT_RECORD_IS_DIRECTORY) ? 1 : 0;
+        if (!is_dir && ni->data_size > 0)
+            sz = (uint64_t)ni->data_size;
+        struct timespec ts = ntfs2timespec(ni->last_data_change_time);
+        if (ts.tv_sec > 0)
+            mt = (uint64_t)ts.tv_sec;
+        ntfs_inode_close(ni);
+    }
+    int rc = c->cb ? c->cb(mbs, is_dir, sz, mt, c->ctx) : 0;
+    free(mbs);
+    if (rc) {
+        c->err = errno ? errno : EINTR;
+        return -1;
+    }
+    return 0;
+}
+
+int wt_ntfs_fs_ls(const char *path, wt_fs_entry_cb cb, void *ctx) {
+    ntfs_volume *v = wt_mount_windows();
+    if (!v)
+        return -1;
+    ntfs_inode *d = ntfs_pathname_to_inode(v, NULL, (path && *path) ? path : "/");
+    int rc = -1, saved = 0;
+    if (!d) {
+        saved = errno ? errno : ENOENT;
+    } else if (!(d->mrec->flags & MFT_RECORD_IS_DIRECTORY)) {
+        saved = ENOTDIR;
+    } else {
+        struct ntfs_fs_ls_ctx c = {v, cb, ctx, 0};
+        s64 pos = 0;
+        NVolSetCaseSensitive(v);
+        rc = ntfs_readdir(d, &pos, &c, ntfs_fs_ls_visit);
+        NVolClearCaseSensitive(v);
+        if (rc)
+            saved = c.err ? c.err : (errno ? errno : EIO);
+    }
+    if (d && ntfs_inode_close(d) && !rc) {
+        rc = -1;
+        saved = errno ? errno : EIO;
+    }
+    if (ntfs_umount(v, FALSE) && !rc) {
+        rc = -1;
+        saved = errno ? errno : EIO;
+    }
+    if (rc)
+        errno = saved ? saved : EIO;
+    return rc;
+}
+
+static int wt_ntfs_write_fd_cb(void *ctx, const void *src, size_t n) {
+    int out_fd = *(const int *)ctx;
+    int werr = ntfs_write_all_fd(out_fd, src, n);
+    if (werr) {
+        errno = werr;
+        return -1;
+    }
+    return 0;
+}
+
+int wt_ntfs_fs_get_cb(const char *path, wt_write_cb cb, void *ctx, uint64_t *bytes_out) {
+    if (!path || path[0] != '/' || !cb) {
+        errno = EINVAL;
+        return -1;
+    }
+    ntfs_volume *v = wt_mount_windows();
+    if (!v)
+        return -1;
+    ntfs_inode *ni = ntfs_pathname_to_inode(v, NULL, path);
+    ntfs_attr *a = NULL;
+    uint8_t *buf = NULL;
+    int rc = -1, saved = 0;
+    uint64_t total = 0;
+    if (!ni) {
+        saved = errno ? errno : ENOENT;
+        goto done;
+    }
+    if (ni->mrec->flags & MFT_RECORD_IS_DIRECTORY) {
+        saved = EISDIR;
+        goto done;
+    }
+    a = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
+    if (!a) {
+        saved = errno ? errno : EIO;
+        goto done;
+    }
+    const size_t chunk = 262144;
+    buf = malloc(chunk);
+    if (!buf) {
+        saved = ENOMEM;
+        goto done;
+    }
+    for (s64 off = 0; off < a->data_size;) {
+        s64 want = a->data_size - off < (s64)chunk ? a->data_size - off : (s64)chunk;
+        s64 got = ntfs_attr_pread(a, off, want, buf);
+        if (got <= 0) {
+            saved = errno ? errno : EIO;
+            goto done;
+        }
+        if (cb(ctx, buf, (size_t)got)) {
+            saved = errno ? errno : EIO;
+            goto done;
+        }
+        off += got;
+        total += (uint64_t)got;
+    }
+    rc = 0;
+done:
+    free(buf);
+    if (a)
+        ntfs_attr_close(a);
+    if (ni && ntfs_inode_close(ni) && !rc) {
+        rc = -1;
+        saved = errno ? errno : EIO;
+    }
+    if (ntfs_umount(v, FALSE) && !rc) {
+        rc = -1;
+        saved = errno ? errno : EIO;
+    }
+    if (!rc && bytes_out)
+        *bytes_out = total;
+    if (rc)
+        errno = saved ? saved : EIO;
+    return rc;
+}
+
+int wt_ntfs_fs_get(const char *path, int out_fd, uint64_t *bytes_out) {
+    return wt_ntfs_fs_get_cb(path, wt_ntfs_write_fd_cb, &out_fd, bytes_out);
+}
+
+int wt_ntfs_fs_put(const char *path, int in_fd, int overwrite, int *overwritten_out, uint64_t *bytes_out) {
+    if (wt_readonly()) {
+        errno = EROFS;
+        return -1;
+    }
+    char parent_path[2048];
+    const char *leaf = NULL;
+    int err = ntfs_split_parent_leaf(path, parent_path, sizeof parent_path, &leaf);
+    if (err) {
+        errno = err;
+        return -1;
+    }
+    ntfs_volume *v = wt_mount_windows();
+    if (!v)
+        return -1;
+    ntfs_inode *parent = ntfs_pathname_to_inode(v, NULL, parent_path);
+    ntfs_inode *file = NULL;
+    ntfs_attr *a = NULL;
+    ntfschar *u = NULL;
+    uint8_t *buf = NULL;
+    int rc = -1, saved = 0, existed = 0;
+    uint64_t total = 0;
+    if (!parent) {
+        saved = errno ? errno : ENOENT;
+        goto done;
+    }
+    if (!(parent->mrec->flags & MFT_RECORD_IS_DIRECTORY)) {
+        saved = ENOTDIR;
+        goto done;
+    }
+    u64 ref = ntfs_inode_lookup_by_mbsname(parent, leaf);
+    if (ref != (u64)-1) {
+        if (!overwrite) {
+            saved = EEXIST;
+            goto done;
+        }
+        file = ntfs_inode_open(v, ref);
+        if (!file) {
+            saved = errno ? errno : EIO;
+            goto done;
+        }
+        if (file->mrec->flags & MFT_RECORD_IS_DIRECTORY) {
+            saved = EISDIR;
+            goto done;
+        }
+        existed = 1;
+    } else if (errno == ENOENT) {
+        int ulen = ntfs_mbstoucs(leaf, &u);
+        if (ulen <= 0 || ulen > 255) {
+            saved = EINVAL;
+            goto done;
+        }
+        file = ntfs_create(parent, parent->security_id, u, (u8)ulen, S_IFREG);
+        if (!file) {
+            saved = errno ? errno : EIO;
+            goto done;
+        }
+    } else {
+        saved = errno ? errno : EIO;
+        goto done;
+    }
+    a = ntfs_attr_open(file, AT_DATA, AT_UNNAMED, 0);
+    if (!a) {
+        saved = errno ? errno : EIO;
+        goto done;
+    }
+    if (existed && ntfs_attr_truncate(a, 0)) {
+        saved = errno ? errno : EIO;
+        goto done;
+    }
+    const size_t chunk = 262144;
+    buf = malloc(chunk);
+    if (!buf) {
+        saved = ENOMEM;
+        goto done;
+    }
+    for (;;) {
+        ssize_t n = read(in_fd, buf, chunk);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0) {
+            saved = errno ? errno : EIO;
+            goto done;
+        }
+        if (n == 0)
+            break;
+        size_t off = 0;
+        while (off < (size_t)n) {
+            s64 w = ntfs_attr_pwrite(a, (s64)total, (s64)((size_t)n - off), buf + off);
+            if (w <= 0) {
+                saved = errno ? errno : EIO;
+                goto done;
+            }
+            off += (size_t)w;
+            total += (uint64_t)w;
+        }
+    }
+    rc = 0;
+done:
+    free(buf);
+    free(u);
+    if (a)
+        ntfs_attr_close(a);
+    if (file && ntfs_inode_close_in_dir(file, parent) && !rc) {
+        rc = -1;
+        saved = errno ? errno : EIO;
+    }
+    if (parent && ntfs_inode_close(parent) && !rc) {
+        rc = -1;
+        saved = errno ? errno : EIO;
+    }
+    if (ntfs_umount(v, FALSE) && !rc) {
+        rc = -1;
+        saved = errno ? errno : EIO;
+    }
+    if (!rc && wt_sync()) {
+        rc = -1;
+        saved = EIO;
+    }
+    if (!rc) {
+        if (overwritten_out)
+            *overwritten_out = existed;
+        if (bytes_out)
+            *bytes_out = total;
+    } else
+        errno = saved ? saved : EIO;
+    return rc;
+}
+
+int wt_ntfs_fs_mkdir(const char *path, int parents, int *created_out) {
+    if (wt_readonly()) {
+        errno = EROFS;
+        return -1;
+    }
+    if (!path || path[0] != '/') {
+        errno = EINVAL;
+        return -1;
+    }
+    if (!path[1]) {
+        if (parents) {
+            if (created_out)
+                *created_out = 0;
+            return 0;
+        }
+        errno = EEXIST;
+        return -1;
+    }
+    ntfs_volume *v = wt_mount_windows();
+    if (!v)
+        return -1;
+    int rc = -1, saved = 0, created = 0;
+    if (!parents) {
+        char parent_path[2048];
+        const char *leaf = NULL;
+        int err = ntfs_split_parent_leaf(path, parent_path, sizeof parent_path, &leaf);
+        if (err) {
+            saved = err;
+        } else {
+            ntfs_inode *parent = ntfs_pathname_to_inode(v, NULL, parent_path);
+            if (!parent) {
+                saved = errno ? errno : ENOENT;
+            } else if (!(parent->mrec->flags & MFT_RECORD_IS_DIRECTORY)) {
+                saved = ENOTDIR;
+                ntfs_inode_close(parent);
+            } else {
+                u64 ref = ntfs_inode_lookup_by_mbsname(parent, leaf);
+                if (ref != (u64)-1) {
+                    saved = EEXIST;
+                } else if (errno != ENOENT) {
+                    saved = errno ? errno : EIO;
+                } else {
+                    ntfschar *u = NULL;
+                    int ulen = ntfs_mbstoucs(leaf, &u);
+                    if (ulen <= 0 || ulen > 255) {
+                        saved = EINVAL;
+                    } else {
+                        ntfs_inode *dir = ntfs_create(parent, parent->security_id, u, (u8)ulen, S_IFDIR);
+                        if (!dir) {
+                            saved = errno ? errno : EIO;
+                        } else {
+                            if (ntfs_inode_close_in_dir(dir, parent))
+                                saved = errno ? errno : EIO;
+                            else {
+                                created = 1;
+                                rc = 0;
+                            }
+                        }
+                    }
+                    free(u);
+                }
+                if (ntfs_inode_close(parent) && !rc) {
+                    rc = -1;
+                    saved = errno ? errno : EIO;
+                }
+            }
+        }
+    } else {
+        ntfs_inode *cur = ntfs_inode_open(v, FILE_root);
+        if (!cur) {
+            saved = errno ? errno : EIO;
+        } else {
+            const char *p = path + 1;
+            rc = 0;
+            while (*p && !rc) {
+                const char *slash = strchr(p, '/');
+                size_t len = slash ? (size_t)(slash - p) : strlen(p);
+                char part[512];
+                if (!len || len >= sizeof part) {
+                    saved = len ? ENAMETOOLONG : EINVAL;
+                    rc = -1;
+                    break;
+                }
+                memcpy(part, p, len);
+                part[len] = 0;
+                u64 ref = ntfs_inode_lookup_by_mbsname(cur, part);
+                ntfs_inode *next = NULL;
+                if (ref != (u64)-1) {
+                    next = ntfs_inode_open(v, ref);
+                    if (!next) {
+                        saved = errno ? errno : EIO;
+                        rc = -1;
+                        break;
+                    }
+                    if (!(next->mrec->flags & MFT_RECORD_IS_DIRECTORY)) {
+                        ntfs_inode_close(next);
+                        saved = ENOTDIR;
+                        rc = -1;
+                        break;
+                    }
+                    if (ntfs_inode_close(cur)) {
+                        ntfs_inode_close(next);
+                        saved = errno ? errno : EIO;
+                        rc = -1;
+                        break;
+                    }
+                    cur = next;
+                } else if (errno == ENOENT) {
+                    ntfschar *u = NULL;
+                    int ulen = ntfs_mbstoucs(part, &u);
+                    if (ulen <= 0 || ulen > 255) {
+                        free(u);
+                        saved = EINVAL;
+                        rc = -1;
+                        break;
+                    }
+                    next = ntfs_create(cur, cur->security_id, u, (u8)ulen, S_IFDIR);
+                    free(u);
+                    if (!next) {
+                        saved = errno ? errno : EIO;
+                        rc = -1;
+                        break;
+                    }
+                    created = 1;
+                    if (ntfs_inode_close(cur)) {
+                        ntfs_inode_close(next);
+                        saved = errno ? errno : EIO;
+                        rc = -1;
+                        break;
+                    }
+                    cur = next;
+                } else {
+                    saved = errno ? errno : EIO;
+                    rc = -1;
+                    break;
+                }
+                p = slash ? slash + 1 : p + len;
+            }
+            if (cur && ntfs_inode_close(cur) && !rc) {
+                rc = -1;
+                saved = errno ? errno : EIO;
+            }
+        }
+    }
+    if (ntfs_umount(v, FALSE) && !rc) {
+        rc = -1;
+        saved = errno ? errno : EIO;
+    }
+    if (!rc && created && wt_sync()) {
+        rc = -1;
+        saved = EIO;
+    }
+    if (!rc && created_out)
+        *created_out = created;
+    if (rc)
+        errno = saved ? saved : EIO;
+    return rc;
+}
+
+struct ntfs_fs_names {
+    char **names;
+    int *is_dir;
+    size_t count, cap;
+    int err;
+};
+
+static int ntfs_fs_collect_child(void *opaque, const ntfschar *name, const int len, const int name_type,
+                                 const s64 pos, const MFT_REF ref, const unsigned type) {
+    (void)pos;
+    (void)ref;
+    struct ntfs_fs_names *l = opaque;
+    if (name_type == FILE_NAME_DOS || len <= 0 || len > 255)
+        return 0;
+    char *mbs = NULL;
+    if (ntfs_ucstombs(name, len, &mbs, 0) < 0 || !mbs) {
+        free(mbs);
+        l->err = EILSEQ;
+        return -1;
+    }
+    if (!strcmp(mbs, ".") || !strcmp(mbs, "..")) {
+        free(mbs);
+        return 0;
+    }
+    if (l->count == l->cap) {
+        size_t ncap = l->cap ? l->cap * 2 : 32;
+        char **nn = realloc(l->names, ncap * sizeof *nn);
+        int *nd = realloc(l->is_dir, ncap * sizeof *nd);
+        if (!nn || !nd) {
+            if (nn) l->names = nn;
+            if (nd) l->is_dir = nd;
+            free(mbs);
+            l->err = ENOMEM;
+            return -1;
+        }
+        l->names = nn;
+        l->is_dir = nd;
+        l->cap = ncap;
+    }
+    l->names[l->count] = mbs;
+    l->is_dir[l->count] = (type == NTFS_DT_DIR) ? 1 : 0;
+    ++l->count;
+    return 0;
+}
+
+static int ntfs_fs_delete_entry(ntfs_volume *v, const char *parent_path, const char *leaf) {
+    ntfs_inode *parent = ntfs_pathname_to_inode(v, NULL, parent_path);
+    if (!parent)
+        return -1;
+    u64 ref = ntfs_inode_lookup_by_mbsname(parent, leaf);
+    ntfs_inode *ni = (ref == (u64)-1) ? NULL : ntfs_inode_open(v, ref);
+    ntfschar *u = NULL;
+    int ulen = ni ? ntfs_mbstoucs(leaf, &u) : -1;
+    if (!ni || ulen <= 0 || ulen > 255) {
+        int saved = ni ? EINVAL : (errno ? errno : ENOENT);
+        if (ni)
+            ntfs_inode_close(ni);
+        ntfs_inode_close(parent);
+        free(u);
+        errno = saved;
+        return -1;
+    }
+    int rc = ntfs_delete(v, NULL, ni, parent, u, (u8)ulen);
+    free(u);
+    return rc;
+}
+
+static int ntfs_fs_rm_tree(ntfs_volume *v, const char *path, int depth, uint64_t *removed) {
+    if (depth > 64) {
+        errno = ELOOP;
+        return -1;
+    }
+    ntfs_inode *ni = ntfs_pathname_to_inode(v, NULL, path);
+    if (!ni)
+        return -1;
+    int is_dir = (ni->mrec->flags & MFT_RECORD_IS_DIRECTORY) ? 1 : 0;
+    int is_reparse = (ni->flags & FILE_ATTR_REPARSE_POINT) ? 1 : 0;
+    if (is_dir && !is_reparse) {
+        struct ntfs_fs_names l = {0};
+        s64 pos = 0;
+        int rc = ntfs_readdir(ni, &pos, &l, ntfs_fs_collect_child);
+        int saved = l.err ? l.err : errno;
+        if (ntfs_inode_close(ni) && !rc) {
+            rc = -1;
+            saved = errno;
+        }
+        for (size_t i = 0; !rc && i < l.count; ++i) {
+            char child[4096];
+            if (snprintf(child, sizeof child, "%s/%s", path, l.names[i]) >= (int)sizeof child) {
+                saved = ENAMETOOLONG;
+                rc = -1;
+            } else if (l.is_dir[i]) {
+                rc = ntfs_fs_rm_tree(v, child, depth + 1, removed);
+                if (rc)
+                    saved = errno;
+            } else {
+                rc = ntfs_fs_delete_entry(v, path, l.names[i]);
+                if (rc)
+                    saved = errno;
+                else
+                    ++(*removed);
+            }
+        }
+        for (size_t i = 0; i < l.count; ++i)
+            free(l.names[i]);
+        free(l.names);
+        free(l.is_dir);
+        if (rc) {
+            errno = saved ? saved : EIO;
+            return -1;
+        }
+    } else {
+        if (ntfs_inode_close(ni))
+            return -1;
+    }
+    char parent_path[2048];
+    const char *leaf = NULL;
+    int err = ntfs_split_parent_leaf(path, parent_path, sizeof parent_path, &leaf);
+    if (err) {
+        errno = err;
+        return -1;
+    }
+    if (ntfs_fs_delete_entry(v, parent_path, leaf))
+        return -1;
+    ++(*removed);
+    return 0;
+}
+
+int wt_ntfs_fs_rm(const char *path, int recursive, uint64_t *removed_out) {
+    if (wt_readonly()) {
+        errno = EROFS;
+        return -1;
+    }
+    if (!path || path[0] != '/' || !path[1]) {
+        errno = EBUSY;
+        return -1;
+    }
+    ntfs_volume *v = wt_mount_windows();
+    if (!v)
+        return -1;
+    uint64_t removed = 0;
+    int rc = 0, saved = 0;
+    if (recursive) {
+        rc = ntfs_fs_rm_tree(v, path, 0, &removed);
+        if (rc)
+            saved = errno;
+    } else {
+        char parent_path[2048];
+        const char *leaf = NULL;
+        int err = ntfs_split_parent_leaf(path, parent_path, sizeof parent_path, &leaf);
+        if (err) {
+            rc = -1;
+            saved = err;
+        } else {
+            rc = ntfs_fs_delete_entry(v, parent_path, leaf);
+            if (rc)
+                saved = errno;
+            else
+                removed = 1;
+        }
+    }
+    if (ntfs_umount(v, FALSE) && !rc) {
+        rc = -1;
+        saved = errno ? errno : EIO;
+    }
+    if (!rc && wt_sync()) {
+        rc = -1;
+        saved = EIO;
+    }
+    if (!rc && removed_out)
+        *removed_out = removed;
+    if (rc)
+        errno = saved ? saved : EIO;
+    return rc;
+}
+
+static int ntfs_fs_link_and_unlink(ntfs_volume *v, const char *src_parent_path, const char *src_leaf,
+                                   const char *dst_parent_path, const char *dst_leaf) {
+    ntfs_inode *src_parent = ntfs_pathname_to_inode(v, NULL, src_parent_path);
+    if (!src_parent)
+        return -1;
+    u64 src_ref = ntfs_inode_lookup_by_mbsname(src_parent, src_leaf);
+    if (src_ref == (u64)-1) {
+        int saved = errno ? errno : ENOENT;
+        ntfs_inode_close(src_parent);
+        errno = saved;
+        return -1;
+    }
+    ntfs_inode_close(src_parent);
+
+    ntfs_inode *dst_parent = ntfs_pathname_to_inode(v, NULL, dst_parent_path);
+    if (!dst_parent)
+        return -1;
+    if (!(dst_parent->mrec->flags & MFT_RECORD_IS_DIRECTORY)) {
+        ntfs_inode_close(dst_parent);
+        errno = ENOTDIR;
+        return -1;
+    }
+    u64 existing = ntfs_inode_lookup_by_mbsname(dst_parent, dst_leaf);
+    if (existing != (u64)-1) {
+        ntfs_inode_close(dst_parent);
+        errno = EEXIST;
+        return -1;
+    }
+    ntfs_inode *ni = ntfs_inode_open(v, src_ref);
+    ntfschar *du = NULL;
+    int dlen = ni ? ntfs_mbstoucs(dst_leaf, &du) : -1;
+    if (!ni || dlen <= 0 || dlen > 255) {
+        int saved = ni ? EINVAL : (errno ? errno : EIO);
+        if (ni)
+            ntfs_inode_close(ni);
+        ntfs_inode_close(dst_parent);
+        free(du);
+        errno = saved;
+        return -1;
+    }
+    int rc = ntfs_link(ni, dst_parent, du, (u8)dlen);
+    int saved = errno;
+    free(du);
+    if (!rc)
+        ntfs_inode_update_mbsname(dst_parent, dst_leaf, ni->mft_no);
+    if (ntfs_inode_close_in_dir(ni, dst_parent) && !rc) {
+        rc = -1;
+        saved = errno;
+    }
+    if (ntfs_inode_close(dst_parent) && !rc) {
+        rc = -1;
+        saved = errno;
+    }
+    if (rc) {
+        errno = saved ? saved : EIO;
+        return -1;
+    }
+    if (ntfs_fs_delete_entry(v, src_parent_path, src_leaf)) {
+        saved = errno;
+        (void)ntfs_fs_delete_entry(v, dst_parent_path, dst_leaf);
+        errno = saved ? saved : EIO;
+        return -1;
+    }
+    return 0;
+}
+
+int wt_ntfs_fs_mv(const char *src, const char *dst) {
+    if (wt_readonly()) {
+        errno = EROFS;
+        return -1;
+    }
+    char sp[2048], dp[2048];
+    const char *sl = NULL, *dl = NULL;
+    int err = ntfs_split_parent_leaf(src, sp, sizeof sp, &sl);
+    if (!err)
+        err = ntfs_split_parent_leaf(dst, dp, sizeof dp, &dl);
+    if (err) {
+        errno = err;
+        return -1;
+    }
+    if (!strcmp(src, dst))
+        return 0;
+    ntfs_volume *v = wt_mount_windows();
+    if (!v)
+        return -1;
+    int rc = 0, saved = 0;
+    if (!strcasecmp(sp, dp) && !strcasecmp(sl, dl)) {
+        char tmp_leaf[128];
+        snprintf(tmp_leaf, sizeof tmp_leaf, ".wt-mv-%lx-%lx", (unsigned long)getpid(), (unsigned long)time(NULL));
+        rc = ntfs_fs_link_and_unlink(v, sp, sl, sp, tmp_leaf);
+        if (!rc) {
+            rc = ntfs_fs_link_and_unlink(v, sp, tmp_leaf, dp, dl);
+            if (rc) {
+                saved = errno;
+                (void)ntfs_fs_link_and_unlink(v, sp, tmp_leaf, sp, sl);
+            }
+        } else {
+            saved = errno;
+        }
+    } else {
+        rc = ntfs_fs_link_and_unlink(v, sp, sl, dp, dl);
+        if (rc)
+            saved = errno;
+    }
+    if (ntfs_umount(v, FALSE) && !rc) {
+        rc = -1;
+        saved = errno ? errno : EIO;
+    }
+    if (!rc && wt_sync()) {
+        rc = -1;
+        saved = EIO;
     }
     if (rc)
         errno = saved ? saved : EIO;

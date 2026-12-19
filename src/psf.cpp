@@ -120,6 +120,6 @@ UpdateRange msu_member(int fd, const std::string &name) {
 }
 ExpressPayload open_express_payload(int fd) {
     auto parts = locate_msu(fd);
-    return {read_express_index(fd, parts.metadata.offset, parts.metadata.length), parts.psf.offset,
+    return {read_express_index_spill(fd, parts.metadata.offset, parts.metadata.length), parts.psf.offset,
             parts.psf.length};
 }

@@ -4243,6 +4243,28 @@ std::optional<RegistryEntry> declared_registry_value(std::span<const uint8_t> ma
                 }
     return found;
 }
+std::unordered_map<S, std::optional<RegistryEntry>> all_declared_registry_values(std::span<const uint8_t> manifest) {
+    auto doc = document(manifest, true);
+    auto root = xmlDocGetRootElement(doc.get());
+    std::unordered_map<S, std::optional<RegistryEntry>> out;
+    for (auto k = xmlFirstElementChild(unique(root, asm3, "registryKeys", false)); k; k = xmlNextElementSibling(k)) {
+        if (!is(k, asm3, "registryKey"))
+            continue;
+        auto kn = lower(attr(k, "keyName"));
+        for (auto v = xmlFirstElementChild(k); v; v = xmlNextElementSibling(v)) {
+            if (!is(v, asm3, "registryValue"))
+                continue;
+            S full = kn;
+            full.push_back('\0');
+            full += lower(attr(v, "name"));
+            auto [it, inserted] = out.try_emplace(
+                std::move(full), RegistryEntry{attr(v, "name"), attr(v, "valueType"), attr(v, "value"), {}});
+            if (!inserted)
+                it->second.reset();
+        }
+    }
+    return out;
+}
 bool manifest_declares_override(std::span<const uint8_t> manifest, const RegistryPolicy &p) {
     auto doc = document(manifest, true);
     auto root = xmlDocGetRootElement(doc.get());
@@ -6521,15 +6543,27 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                     // SYSTEM\CurrentControlSet\Policies carries the flags too (base, reference).
                     (lower(attr(k, "keyName")).starts_with("hkey_local_machine\\software\\") ||
                      lower(attr(k, "keyName")).starts_with("hkey_local_machine\\system\\"));
-                // An owned key: its security, then values the component writes into
-                // it (directory-services-sam 9974: SAM\ComponentUpdates\BuiltIn).
+                // An owned key (`owner="true"`, CSI's default): optional single
+                // <securityDescriptor> (in any child position) plus <registryValue>s.
+                // SAM keys still require an existing owner on disk; HKLM/HKCR keys
+                // create normally with their declared security descriptor (e.g.
+                // AppUpdateCSP in KB5143899).
+                const auto folded_key = lower(attr(k, "keyName"));
                 bool owned = only_attrs(k, {"keyName", "owner"}) && attr(k, "owner") == "true" &&
-                             lower(attr(k, "keyName")).starts_with("hkey_local_machine\\") &&
-                             xmlChildElementCount(k) >= 1 &&
-                             is(xmlFirstElementChild(k), asm3, "securityDescriptor");
-                for (auto c = owned ? xmlNextElementSibling(xmlFirstElementChild(k)) : nullptr; c;
-                     c = xmlNextElementSibling(c))
-                    owned = owned && is(c, asm3, "registryValue");
+                             (folded_key.starts_with("hkey_local_machine\\") ||
+                              folded_key.starts_with("hkey_classes_root\\")) &&
+                             xmlChildElementCount(k) >= 1;
+                if (owned) {
+                    size_t sd_count = 0;
+                    for (auto c = xmlFirstElementChild(k); c; c = xmlNextElementSibling(c)) {
+                        if (is(c, asm3, "securityDescriptor"))
+                            ++sd_count;
+                        else if (!is(c, asm3, "registryValue"))
+                            owned = false;
+                    }
+                    owned = owned && sd_count <= 1;
+                }
+                const bool owned_sam = owned && folded_key.starts_with("hkey_local_machine\\sam\\");
                 const bool shared_order =
                     only_attrs(k, {"keyName", "owner"}) && attr(k, "owner") == "false" &&
                     lower(attr(k, "keyName")) ==
@@ -6562,7 +6596,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                             attr(v, "valueType") == "REG_MULTI_SZ")
                             out.inherited_xml["registryKeys"] = alias_hash(f, out.assembly);
                 }
-                if (owned || shared_order) {
+                if (owned_sam || shared_order) {
                     action.require_existing_owner = true;
                     action.shared_provider_order = shared_order;
                     out.inherited_xml["registryKeys"] = alias_hash(f, out.assembly);

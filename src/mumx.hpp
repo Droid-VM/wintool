@@ -1,4 +1,5 @@
 #pragma once
+#include "spill_store.hpp"
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -17,6 +18,8 @@ class MumxCollection {
 
   public:
     explicit MumxCollection(std::vector<uint8_t> collection);
+    explicit MumxCollection(wt_spill::SpillFile collection);
+    explicit MumxCollection(std::shared_ptr<const wt_spill::SpillBlob> collection);
     ~MumxCollection();
     // .mum and .cat members, case-insensitive.
     bool contains(const std::string &name) const;

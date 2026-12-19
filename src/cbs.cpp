@@ -1,6 +1,7 @@
 #include "cbs.hpp"
 #include "hive_edit.hpp"
 #include "psf.hpp"
+#include "spill_store.hpp"
 #include "update_metadata.hpp"
 #include <openssl/evp.h>
 #include <array>
@@ -26,22 +27,10 @@ Hive hive_from(const std::vector<uint8_t> &raw) {
     need(raw.size() >= 4096 && !memcmp(raw.data(), "regf", 4) &&
              !memcmp(raw.data() + 4, raw.data() + 8, 4),
          "dirty or invalid offline registry hive");
-    struct Temp {
-        int fd;
-        ~Temp() {
-            if (fd >= 0)
-                close(fd);
-        }
-    } tmp{memfd_create("wintool-cbs-hive", MFD_CLOEXEC)};
-    need(tmp.fd >= 0, "cannot create in-memory registry view");
-    for (size_t pos = 0; pos < raw.size();) {
-        auto n = write(tmp.fd, raw.data() + pos, raw.size() - pos);
-        if (n < 0 && errno == EINTR)
-            continue;
-        need(n > 0, "cannot populate in-memory registry view");
-        pos += n;
-    }
-    Hive h(hivex_open(("/proc/self/fd/" + std::to_string(tmp.fd)).c_str(), 0), hivex_close);
+    // Copy via HIVEX_OPEN_WRITE=0 is borrowed, so allocate owned copy inside hivex
+    // only if caller drops `raw` while `Hive` lives; here `hive()` returns `Hive`
+    // after `raw` temporary dies, so open via HIVEX_OPEN_WRITE (in-memory copy).
+    Hive h(hivex_open_mem(raw.data(), raw.size(), HIVEX_OPEN_WRITE), hivex_close);
     need(bool(h), "invalid offline registry hive");
     return h;
 }
@@ -223,16 +212,25 @@ namespace {
 // dominated large packages. Components whose S256H was already checked
 // against their manifest under this snapshot are not hashed again.
 struct ParsedComponents {
-    std::vector<uint8_t> bytes;
+    std::array<uint8_t, 32> sha256{};
+    size_t byte_size = 0;
     Hive h{nullptr, hivex_close};
     Key deployments = 0;
     std::map<std::string, Key> by_name; // folded store name; 0 when ambiguous
     std::set<std::string> verified;
 };
-ParsedComponents &parsed_components(const CbsReader &read) {
+ParsedComponents &parsed_components_slot() {
     static ParsedComponents cache;
+    return cache;
+}
+ParsedComponents &parsed_components(const CbsReader &read) {
+    auto &cache = parsed_components_slot();
     auto raw = read("/Windows/System32/config/COMPONENTS");
-    if (cache.h && raw == cache.bytes)
+    std::array<uint8_t, 32> digest{};
+    unsigned dlen = 0;
+    need(EVP_Digest(raw.data(), raw.size(), digest.data(), &dlen, EVP_sha256(), nullptr) && dlen == 32,
+         "cannot hash COMPONENTS hive");
+    if (cache.h && cache.byte_size == raw.size() && cache.sha256 == digest)
         return cache;
     cache = ParsedComponents{};
     auto h = hive_from(raw);
@@ -256,7 +254,8 @@ ParsedComponents &parsed_components(const CbsReader &read) {
             it->second = 0;
     }
     cache.h = std::move(h);
-    cache.bytes = std::move(raw);
+    cache.sha256 = digest;
+    cache.byte_size = raw.size();
     return cache;
 }
 } // namespace
@@ -322,6 +321,10 @@ std::map<std::string, std::string> verify_registered_components(const HiveEdit &
                                                                 const CbsReader &read,
                                                                 const std::set<std::string> &identities,
                                                                 std::span<const uint8_t> dictionary) {
+    if (auto &pc = parsed_components_slot(); pc.h) {
+        pc = ParsedComponents{};
+        wt_spill::trim_heap();
+    }
     static std::set<std::string> verified;
     std::map<std::string, std::string> result;
     for (const auto &key : identities) {

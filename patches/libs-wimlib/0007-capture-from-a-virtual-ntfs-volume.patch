@@ -1,0 +1,14 @@
+diff --git a/src/ntfs-3g_capture.c b/src/ntfs-3g_capture.c
+index 8e31c4c..a4c7a9d 100644
+--- a/src/ntfs-3g_capture.c
++++ b/src/ntfs-3g_capture.c
+@@ -892,7 +892,8 @@ ntfs_3g_build_dentry_tree(struct wim_dentry **root_ret,
+ 	if (!volume)
+ 		return WIMLIB_ERR_NOMEM;
+ 
+-	vol = ntfs_mount(device, NTFS_MNT_RDONLY);
++	extern ntfs_volume *wt_mount_target(void);
++	vol = !strcmp(device, "wintool:windows") ? wt_mount_target() : ntfs_mount(device, NTFS_MNT_RDONLY);
+ 	if (!vol) {
+ 		ERROR_WITH_ERRNO("Failed to mount NTFS volume \"%s\" read-only",
+ 				 device);

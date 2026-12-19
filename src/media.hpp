@@ -14,6 +14,7 @@ struct Source {
     std::unique_ptr<Reader> image;
     explicit Source(const std::string &path);
     Source(int parent_fd, uint64_t offset, uint64_t length);
+    explicit Source(std::unique_ptr<Reader> custom);
     ~Source();
     Source(const Source &) = delete;
 };

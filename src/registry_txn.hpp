@@ -145,6 +145,7 @@ class RegistryTransaction {
     // timezoneresourceAI: refresh the cached Time Zones names from a tzres.dll.mui when
     // its language is the image's default UI language.
     void refresh_timezone_names(std::span<const uint8_t> mui);
+    bool needs_event_module(const std::string &component, const std::string &filename) const;
     void verify_event_module(const std::string &component, const std::string &filename,
                              std::span<const uint8_t> image);
     void project_efi_transport(const std::string &component, const std::string &name,
@@ -159,5 +160,8 @@ class RegistryTransaction {
     // Fusion's record of an installed component: its GAC assemblies, and a
     // StoreContent member's isolated-assembly entry.
     void register_fusion(const CbsComponent &component);
+    // Flush any live hive changes into the disk's spilled HiveCache and release
+    // all open libhivex handles to reclaim RAM before giant file operations.
+    void suspend_live_hives();
     Json::Value commit();
 };

@@ -4,6 +4,7 @@
 #include "file_security.hpp"
 #include "registry_txn.hpp"
 #include "pe_version.hpp"
+#include "spill_store.hpp"
 #include "sysprep.hpp"
 #include <chrono>
 #include <cstdio>
@@ -63,7 +64,7 @@ Json::Value stage_stack(ServicingDisk &disk, StackContents &archive, const Stack
     std::set<S> specialize;
     std::map<S, uint32_t> indexed;
     if (install) {
-        HiveEdit initial(disk.hive("COMPONENTS"));
+        HiveEdit initial(*disk.hive_blob("COMPONENTS"));
         before_version =
             version_string(initial.read("ServicingStackVersions", "LastWCPVersionToAccessStore"));
         need(initial.has_key("DerivedData\\VersionedIndex\\" + before_version + "\\ComponentFamilies"),
@@ -190,56 +191,77 @@ Json::Value stage_stack(ServicingDisk &disk, StackContents &archive, const Stack
     for (const auto &wrapper : plan.wrappers)
         container(wrapper, wrapper);
     container(plan.root, "update");
-    // Reopen SOFTWARE from NTFS; the stack selected by each registry view
+    // Drop open live libhivex handles before opening individual hives for
+    // verification and version-index migration so only one hive lives in RAM.
+    disk.release_live_hives();
+    // Reopen SOFTWARE; the stack selected by each registry view
     // must point at the component whose WCP bytes came from this verified CAB.
-    HiveEdit software(disk.hive("SOFTWARE"));
     need(active_stacks.contains(plan.root.find("~arm64~") != S::npos ? "arm64" : "amd64"),
          "missing active native servicing-stack assembly");
-    for (const auto &[arch, identity] : active_stacks) {
-        auto key = machine_key_view(
-            "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Component Based "
-            "Servicing\\Version",
-            0, arch);
-        auto selected = software.read(key.key, plan.version);
-        need(selected == HiveValue{2, reg_utf16("%SystemRoot%\\winsxs\\" + identity)},
-             "offline SSU version points to another assembly");
-        auto name = identity + "/wcp.dll";
-        auto expected = archive.read(name, 32U << 20);
-        if (install) {
-            auto stamp = stack_engine_version(expected, plan.version);
-            need(engine.empty() || engine == stamp, "servicing stack architecture version disagreement");
-            engine = stamp;
+    {
+        HiveEdit software(*disk.hive_blob("SOFTWARE"));
+        for (const auto &[arch, identity] : active_stacks) {
+            auto key = machine_key_view(
+                "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Component Based "
+                "Servicing\\Version",
+                0, arch);
+            auto selected = software.read(key.key, plan.version);
+            need(selected == HiveValue{2, reg_utf16("%SystemRoot%\\winsxs\\" + identity)},
+                 "offline SSU version points to another assembly");
+            auto name = identity + "/wcp.dll";
+            auto expected = archive.read(name, 32U << 20);
+            if (install) {
+                auto stamp = stack_engine_version(expected, plan.version);
+                need(engine.empty() || engine == stamp, "servicing stack architecture version disagreement");
+                engine = stamp;
+            }
+            need(disk.read("/Windows/WinSxS/" + name, 32U << 20) == expected,
+                 "offline SSU engine does not match CAB");
         }
-        need(disk.read("/Windows/WinSxS/" + name, 32U << 20) == expected,
-             "offline SSU engine does not match CAB");
     }
+    wt_spill::trim_heap();
     if (install) {
-        auto bytes = disk.hive("COMPONENTS");
-        HiveEdit current(bytes);
-        need(!engine.empty() &&
-                 version_string(current.read("ServicingStackVersions", "LastWCPVersionToAccessStore")) ==
-                     before_version,
-             "concurrent WCP index change");
-        auto key = "DerivedData\\VersionedIndex\\" + before_version + "\\ComponentFamilies\\";
-        for (const auto &[member, flags] : indexed)
-            need(current.read(key + member, "") == reg_dword(flags),
-                 "SSU component flags differ from the parsed manifest: " + member);
+        auto before_blob = disk.hive_blob("COMPONENTS");
+        {
+            HiveEdit current(*before_blob);
+            need(!engine.empty() &&
+                     version_string(current.read("ServicingStackVersions", "LastWCPVersionToAccessStore")) ==
+                         before_version,
+                 "concurrent WCP index change");
+            auto key = "DerivedData\\VersionedIndex\\" + before_version + "\\ComponentFamilies\\";
+            for (const auto &[member, flags] : indexed)
+                need(current.read(key + member, "") == reg_dword(flags),
+                     "SSU component flags differ from the parsed manifest: " + member);
+        }
+        wt_spill::trim_heap();
         rebind_stack_specialize(disk, specialize, before_version.substr(0, before_version.find(' ')),
                                 plan.version);
+        disk.release_live_hives();
         if (engine != before_version) {
-            current.move_version_index(before_version, engine);
-            current.set("ServicingStackVersions", engine, reg_string(access_date(engine)));
-            current.set("ServicingStackVersions", "LastWCPVersionToAccessStore", reg_string(engine));
-            disk.replace_hive("COMPONENTS", bytes, current.finish());
+            std::shared_ptr<const wt_spill::SpillBlob> after_blob;
+            {
+                HiveEdit current(*before_blob);
+                current.move_version_index(before_version, engine);
+                current.set("ServicingStackVersions", engine, reg_string(access_date(engine)));
+                current.set("ServicingStackVersions", "LastWCPVersionToAccessStore", reg_string(engine));
+                after_blob = current.finish_to_blob();
+            }
+            wt_spill::trim_heap();
+            disk.replace_hive_blob("COMPONENTS", *before_blob, *after_blob);
         }
-        HiveEdit confirmed(disk.hive("COMPONENTS"));
-        need(version_string(confirmed.read("ServicingStackVersions", "LastWCPVersionToAccessStore")) ==
-                 engine,
-             "WCP index engine readback mismatch");
-        key = "DerivedData\\VersionedIndex\\" + engine + "\\ComponentFamilies\\";
-        for (const auto &[member, flags] : indexed)
-            need(confirmed.read(key + member, "") == reg_dword(flags),
-                 "WCP family registration not persisted");
+        before_blob.reset();
+        wt_spill::trim_heap();
+        {
+            HiveEdit confirmed(*disk.hive_blob("COMPONENTS"));
+            need(version_string(confirmed.read("ServicingStackVersions", "LastWCPVersionToAccessStore")) ==
+                     engine,
+                 "WCP index engine readback mismatch");
+            auto key = "DerivedData\\VersionedIndex\\" + engine + "\\ComponentFamilies\\";
+            for (const auto &[member, flags] : indexed)
+                need(confirmed.read(key + member, "") == reg_dword(flags),
+                     "WCP family registration not persisted");
+        }
+        wt_spill::trim_heap();
         report["component_index_version"] = engine;
         report["verified_index_entries"] = Json::UInt64(indexed.size());
         report["specialize_providers"] = Json::UInt64(specialize.size());

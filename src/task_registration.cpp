@@ -2045,11 +2045,20 @@ S check_canonical_task(const HiveEdit &h, const HiveEdit &base, const Registered
 }
 } // namespace
 TaskBaseline::TaskBaseline(std::function<std::vector<uint8_t>()> read) : source(std::move(read)) {}
-std::string TaskBaseline::verify(const HiveEdit &installed, const RegisteredTask &t) {
-    if (!original) {
+TaskBaseline::TaskBaseline(std::shared_ptr<const wt_spill::SpillBlob> b) : blob(std::move(b)) {}
+const wt_spill::SpillBlob &TaskBaseline::ensure_blob() {
+    if (!blob) {
         need(bool(source), "canonical task hive unavailable");
-        original = std::make_shared<HiveEdit>(source());
+        auto bytes = source();
+        source = nullptr;
+        blob = std::make_shared<const wt_spill::SpillBlob>(bytes, "wt-task-base");
+        bytes.clear();
+        bytes.shrink_to_fit();
+        wt_spill::trim_heap();
     }
+    return *blob;
+}
+std::string TaskBaseline::verify_with(const HiveEdit &installed, const RegisteredTask &t, const HiveEdit &orig) {
     if (auto prior = modified.find(t.uri); prior != modified.end()) {
         need(prior->second.task.digest == t.digest, "changed a task that was previously registered");
         return verify_update(installed, prior->second);
@@ -2061,7 +2070,7 @@ std::string TaskBaseline::verify(const HiveEdit &installed, const RegisteredTask
         const S tree = "Microsoft\\Windows NT\\CurrentVersion\\Schedule\\TaskCache\\Tree" + t.uri;
         auto now = installed.read(tree, "Id");
         // Or new to this image and registered by an earlier component (AccountHealth 9457).
-        if (now && (!original->has_key(tree) || original->read(tree, "Id") != now)) {
+        if (now && (!orig.has_key(tree) || orig.read(tree, "Id") != now)) {
             t.cache ? verify_cached_registration(installed, t) : verify_registered_task(installed, t);
             auto [it, fresh] = retained.emplace(t.uri, t);
             if (!fresh && it->second.digest != t.digest)
@@ -2069,28 +2078,41 @@ std::string TaskBaseline::verify(const HiveEdit &installed, const RegisteredTask
             return t.module;
         }
     }
-    auto module = check_canonical_task(installed, *original, t, true);
+    auto module = check_canonical_task(installed, orig, t, true);
     auto [it, fresh] = retained.emplace(t.uri, t);
     if (!fresh && it->second.digest != t.digest)
         throw std::runtime_error("retained task changed within servicing chain: " + t.uri);
     return module;
+}
+std::string TaskBaseline::verify(const HiveEdit &installed, const RegisteredTask &t) {
+    if (auto prior = modified.find(t.uri); prior != modified.end()) {
+        need(prior->second.task.digest == t.digest, "changed a task that was previously registered");
+        return verify_update(installed, prior->second);
+    }
+    HiveEdit orig(ensure_blob());
+    return verify_with(installed, t, orig);
 }
 void TaskBaseline::rewritten(const std::string &uri) {
     rewritten_uris.insert(uri);
     retained.erase(uri);
 }
 void TaskBaseline::verify_reopened(const HiveEdit &installed) {
+    if (retained.empty() && modified.empty())
+        return;
+    std::optional<HiveEdit> orig;
+    if (!retained.empty())
+        orig.emplace(ensure_blob());
     for (const auto &[uri, t] : retained) {
         // Updated later in the chain: verified as modified.
         if (modified.contains(uri))
             continue;
         else if (auto tree = "Microsoft\\Windows NT\\CurrentVersion\\Schedule\\TaskCache\\Tree" + uri;
-            installed.read(tree, "Id") && (!original->has_key(tree) ||
-                                           original->read(tree, "Id") != installed.read(tree, "Id")))
+            installed.read(tree, "Id") && (!orig->has_key(tree) ||
+                                           orig->read(tree, "Id") != installed.read(tree, "Id")))
             t.cache ? verify_cached_registration(installed, t)
                     : verify_registered_task(installed, t); // registered anew earlier (see verify)
         else
-            (void)check_canonical_task(installed, *original, t, true);
+            (void)check_canonical_task(installed, *orig, t, true);
     }
     for (const auto &[uri, e] : modified)
         (void)verify_update(installed, e);
@@ -2239,10 +2261,6 @@ S TaskBaseline::verify_update(const HiveEdit &h, const Update &e) {
 void TaskBaseline::update_feature_tasks(HiveEdit &h, const std::vector<RegisteredTask> &previous,
                                         const std::vector<RegisteredTask> &incoming) {
     using Mode = RegisteredTask::FeatureSchedule;
-    if (!original) {
-        need(bool(source), "canonical task hive unavailable");
-        original = std::make_shared<HiveEdit>(source());
-    }
     std::map<S, const RegisteredTask *> prior;
     for (const auto &t : previous)
         need(t.canonical_task && t.uri.starts_with(feature_folder) && prior.emplace(t.uri, &t).second,
@@ -2266,7 +2284,8 @@ void TaskBaseline::update_feature_tasks(HiveEdit &h, const std::vector<Registere
     auto pi = prior.find(prototype_uri);
     need(pi != prior.end() && pi->second->feature == Mode::prototype, "missing feature task prototype");
     const auto &proto = *pi->second;
-    need(check_canonical_task(h, *original, proto) == "fcon.dll", "invalid task prototype");
+    HiveEdit orig(ensure_blob());
+    need(check_canonical_task(h, orig, proto) == "fcon.dll", "invalid task prototype");
     auto tree0 = task_root + "Tree" + proto.uri, id0 = cache_guid(h, tree0),
          task0 = task_root + "Tasks\\" + id0;
     auto model = binary(h, task0, "Triggers");
@@ -2279,7 +2298,7 @@ void TaskBaseline::update_feature_tasks(HiveEdit &h, const std::vector<Registere
              "unexpected incoming task");
         auto old = prior.find(t.uri);
         if (old != prior.end() && old->second->digest == t.digest) {
-            need(verify(h, t) == "fcon.dll", "wrong retained feature provider");
+            need(verify_with(h, t, orig) == "fcon.dll", "wrong retained feature provider");
             continue;
         }
         auto tree = task_root + "Tree" + t.uri;
@@ -2287,9 +2306,9 @@ void TaskBaseline::update_feature_tasks(HiveEdit &h, const std::vector<Registere
         next.task = t;
         next.sd = sd;
         next.actions = feature_action(t);
-        next.tree_security = original->security(tree0);
-        next.record_security = original->security(task0);
-        next.index_security = original->security(task_root + "Plain\\" + id0);
+        next.tree_security = orig.security(tree0);
+        next.record_security = orig.security(task0);
+        next.index_security = orig.security(task_root + "Plain\\" + id0);
         need(t.sddl == proto.sddl && t.principal == proto.principal &&
                  t.schema_version == proto.schema_version &&
                  task_server(h, "Classes\\CLSID\\" + t.com_class + "\\InprocServer32") == "fcon.dll",
@@ -2304,7 +2323,7 @@ void TaskBaseline::update_feature_tasks(HiveEdit &h, const std::vector<Registere
             // a subscription to ReconcileFeatures before 8521 changes it again).
             bool canonical = false;
             try {
-                canonical = check_canonical_task(h, *original, *old->second) == "fcon.dll";
+                canonical = check_canonical_task(h, orig, *old->second) == "fcon.dll";
             } catch (const std::runtime_error &) {
             }
             need(binary(h, tree, "SD") == sd &&
@@ -2335,7 +2354,7 @@ void TaskBaseline::update_feature_tasks(HiveEdit &h, const std::vector<Registere
             h.set(task, "Triggers", {3, next.triggers});
             h.set(task, "Hash", {3, {t.digest.begin(), t.digest.end()}});
         } else {
-            need(t.feature == Mode::bootstrap_time && old == prior.end() && !original->has_key(tree) &&
+            need(t.feature == Mode::bootstrap_time && old == prior.end() && !orig.has_key(tree) &&
                      !h.has_key(tree),
                  "unexpected existing bootstrap registration");
             next.id = fresh_task_id(h);

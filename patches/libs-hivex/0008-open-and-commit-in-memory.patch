@@ -1,0 +1,204 @@
+--- a/include/hivex.h
++++ b/include/hivex.h
+@@ -151,6 +151,10 @@
+ extern int32_t hivex_value_dword (hive_h *h, hive_value_h val);
+ extern int64_t hivex_value_qword (hive_h *h, hive_value_h val);
+ extern int hivex_commit (hive_h *h, const char *filename, int flags);
++extern hive_h *hivex_open_mem (const void *buf, size_t size, int flags);
++extern hive_h *hivex_open_mem_owned (void *buf, size_t size, int flags);
++extern const void *hivex_commit_mem (hive_h *h, size_t *size_out);
++extern size_t hivex_raw_size (const hive_h *h);
+ extern hive_node_h hivex_node_add_child (hive_h *h, hive_node_h parent, const char *name);
+ extern hive_node_h hivex_node_add_new_child (hive_h *h, hive_node_h parent, const char *name);
+ extern int hivex_node_delete_child (hive_h *h, hive_node_h node);
+--- a/lib/hivex-internal.h
++++ b/lib/hivex-internal.h
+@@ -53,6 +53,7 @@
+   int msglvl;                   /* 1 = verbose, 2 or 3 = debug */
+   int writable;
+   int unsafe;
++  int borrowed;
+ 
+   /* Registry file, memory mapped if read-only, or malloc'd if writing. */
+   union {
+--- a/lib/handle.c
++++ b/lib/handle.c
+@@ -98,6 +98,8 @@
+   pthread_mutex_unlock (&h->iconv_cache[t].mutex);
+ }
+ 
++static hive_h *hivex_init_loaded (hive_h *h);
++
+ hive_h *
+ hivex_open (const char *filename, int flags)
+ {
+@@ -109,6 +111,7 @@
+   h = calloc (1, sizeof *h);
+   if (h == NULL)
+     goto error;
++  h->fd = -1;
+ 
+   h->msglvl = flags & HIVEX_OPEN_MSGLVL_MASK;
+ 
+@@ -170,6 +173,31 @@
+     h->fd = -1;
+   }
+ 
++  return hivex_init_loaded (h);
++
++ error:;
++  int err = errno;
++  if (h) {
++    if (h->addr && h->size && h->addr != MAP_FAILED) {
++      if (!h->writable && !h->borrowed)
++        munmap (h->addr, h->size);
++      else if (h->writable)
++        free (h->addr);
++    }
++    if (h->fd >= 0)
++      close (h->fd);
++    free (h->filename);
++    free (h);
++  }
++  errno = err;
++  return NULL;
++}
++
++static hive_h *
++hivex_init_loaded (hive_h *h)
++{
++  const char *filename = h->filename ? h->filename : "<memory>";
++
+   /* Check header. */
+   if (h->hdr->magic[0] != 'r' ||
+       h->hdr->magic[1] != 'e' ||
+@@ -443,9 +471,9 @@
+   if (h) {
+     free (h->bitmap);
+     if (h->addr && h->size && h->addr != MAP_FAILED) {
+-      if (!h->writable)
++      if (!h->writable && !h->borrowed)
+         munmap (h->addr, h->size);
+-      else
++      else if (h->writable)
+         free (h->addr);
+     }
+     if (h->fd >= 0)
+@@ -501,9 +529,9 @@
+   DEBUG (1, "hivex_close");
+ 
+   free (h->bitmap);
+-  if (!h->writable)
++  if (!h->writable && !h->borrowed)
+     munmap (h->addr, h->size);
+-  else
++  else if (h->writable)
+     free (h->addr);
+   if (h->fd >= 0)
+     r = close (h->fd);
+@@ -572,3 +600,105 @@
+ 
+   return 0;
+ }
++
++static hive_h *
++hivex_alloc_mem_handle (size_t size, int flags)
++{
++  assert (sizeof (struct ntreg_header) == 0x1000);
++  assert (offsetof (struct ntreg_header, csum) == 0x1fc);
++
++  hive_h *h = calloc (1, sizeof *h);
++  if (h == NULL)
++    return NULL;
++  h->fd = -1;
++  h->msglvl = flags & HIVEX_OPEN_MSGLVL_MASK;
++  const char *debug = getenv ("HIVEX_DEBUG");
++  if (debug && STREQ (debug, "1"))
++    h->msglvl = 2;
++  h->writable = !!(flags & HIVEX_OPEN_WRITE);
++  h->unsafe = !!(flags & HIVEX_OPEN_UNSAFE);
++  h->filename = strdup ("<memory>");
++  if (h->filename == NULL) {
++    free (h);
++    return NULL;
++  }
++  h->size = size;
++  if (h->size < 0x2000) {
++    free (h->filename);
++    free (h);
++    errno = EINVAL;
++    return NULL;
++  }
++  return h;
++}
++
++hive_h *
++hivex_open_mem (const void *buf, size_t size, int flags)
++{
++  if (buf == NULL) {
++    errno = EINVAL;
++    return NULL;
++  }
++  hive_h *h = hivex_alloc_mem_handle (size, flags);
++  if (h == NULL)
++    return NULL;
++  if (!h->writable) {
++    h->addr = (void *) buf;
++    h->borrowed = 1;
++  } else {
++    h->addr = malloc (size);
++    if (h->addr == NULL) {
++      free (h->filename);
++      free (h);
++      return NULL;
++    }
++    memcpy (h->addr, buf, size);
++  }
++  return hivex_init_loaded (h);
++}
++
++hive_h *
++hivex_open_mem_owned (void *buf, size_t size, int flags)
++{
++  if (buf == NULL || !(flags & HIVEX_OPEN_WRITE)) {
++    free (buf);
++    errno = EINVAL;
++    return NULL;
++  }
++  hive_h *h = hivex_alloc_mem_handle (size, flags);
++  if (h == NULL) {
++    int err = errno;
++    free (buf);
++    errno = err;
++    return NULL;
++  }
++  h->addr = buf;
++  return hivex_init_loaded (h);
++}
++
++size_t
++hivex_raw_size (const hive_h *h)
++{
++  return h ? h->size : 0;
++}
++
++const void *
++hivex_commit_mem (hive_h *h, size_t *size_out)
++{
++  CHECK_WRITABLE (NULL);
++
++  uint32_t sequence = le32toh (h->hdr->sequence1);
++  sequence++;
++  h->hdr->sequence1 = htole32 (sequence);
++  h->hdr->sequence2 = htole32 (sequence);
++  h->hdr->blocks = htole32 (h->endpages - 0x1000);
++
++  uint32_t sum = header_checksum (h);
++  h->hdr->csum = htole32 (sum);
++
++  DEBUG (2, "hivex_commit_mem: new header checksum: 0x%x", sum);
++
++  if (size_out)
++    *size_out = h->size;
++  return h->addr;
++}

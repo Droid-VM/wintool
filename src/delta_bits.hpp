@@ -1,5 +1,6 @@
 #pragma once
 #include "delta.hpp"
+#include "spill_store.hpp"
 #include <stdexcept>
 namespace psfx::detail {
 using View = std::span<const uint8_t>;
@@ -49,4 +50,6 @@ class Bits {
 };
 class OffsetMap;
 Bytes pseudo_lzx(View source, View patch, size_t size, const OffsetMap *mapping = nullptr);
+Bytes pseudo_lzx_paged(const wt_spill::SpillFile &src_file, size_t src_size, View patch, size_t size,
+                       const OffsetMap *mapping = nullptr);
 } // namespace psfx::detail

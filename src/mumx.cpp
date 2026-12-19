@@ -1,6 +1,9 @@
 #include "mumx.hpp"
 #include "delta.hpp"
+#include "spill_store.hpp"
 #include <openssl/evp.h>
+#include <algorithm>
+#include <array>
 #include <cstring>
 #include <map>
 #include <stdexcept>
@@ -96,55 +99,185 @@ struct Pool {
     u64 type = 0, payload = 0;
     uint32_t alg = 0;
     u64 usize = 0, index_size = 0;
-    size_t data = 0; // payload offset
+    uint64_t data = 0; // payload offset
 };
-Pool pool_header(const Bytes &b, size_t o) {
+uint32_t blob_be32(const wt_spill::SpillBlob &f, uint64_t o) {
+    need(o <= f.size() && f.size() - o >= 4, "truncated field");
+    uint8_t b[4];
+    f.pread_exact(o, b, 4);
+    return uint32_t(b[0]) << 24 | uint32_t(b[1]) << 16 | uint32_t(b[2]) << 8 | b[3];
+}
+u64 blob_be64(const wt_spill::SpillBlob &f, uint64_t o) {
+    return u64(blob_be32(f, o)) << 32 | blob_be32(f, o + 4);
+}
+Pool pool_header_blob(const wt_spill::SpillBlob &f, uint64_t o) {
     Pool p;
-    auto version = be32(b, o);
+    auto version = blob_be32(f, o);
     need(version == 1 || version == 2, "section header version");
-    p.type = be64(b, o + 4);
-    p.payload = be64(b, o + 12);
-    size_t header = version >= 2 ? 52 : 28;
+    p.type = blob_be64(f, o + 4);
+    p.payload = blob_be64(f, o + 12);
+    uint64_t header = version >= 2 ? 52 : 28;
     if (version >= 2) {
-        p.alg = be32(b, o + 28);
-        p.usize = be64(b, o + 36);
-        p.index_size = be64(b, o + 44);
+        p.alg = blob_be32(f, o + 28);
+        p.usize = blob_be64(f, o + 36);
+        p.index_size = blob_be64(f, o + 44);
     }
-    need(o <= b.size() && b.size() - o >= header && p.payload <= b.size() - o - header,
+    need(o <= f.size() && f.size() - o >= header && p.payload <= f.size() - o - header,
          "section out of range");
     p.data = o + header;
     return p;
 }
-Bytes expand(const Bytes &b, const Pool &p) {
-    const uint8_t *s = b.data() + p.data;
-    if (!p.alg)
-        return Bytes(s, s + p.payload);
-    need(p.alg == 2, "unsupported section compression");
-    need(p.index_size >= 28 && p.index_size <= p.payload && p.usize <= (1U << 30), "block index");
-    Bytes idx(s + p.payload - p.index_size, s + p.payload);
-    need(be32(idx, 0) == 1, "block index version");
-    u64 count = be64(idx, 8), last_u = be32(idx, 16), last_c = be32(idx, 20);
-    size_t q = 28;
-    std::vector<std::pair<u64, u64>> blocks;
-    for (u64 i = 0; i < count; i++) {
-        u64 u = leb(idx, q), c = leb(idx, q);
-        need(blocks.empty() || (u >= blocks.back().first && c >= blocks.back().second), "block order");
-        blocks.emplace_back(u, c);
+// On-demand random-access reader over a MumX section (alg=0 uncompressed or
+// alg=2 block-indexed LZ77). Keeps only the tiny block index + a 4-slot LRU
+// cache of decompressed blocks in RAM instead of expanding 220+ MiB upfront!
+class MumxSectionReader {
+    static constexpr size_t kSlots = 2;
+    struct Slot {
+        size_t block_idx = SIZE_MAX;
+        uint64_t tick = 0;
+        Bytes data;
+    };
+    const wt_spill::SpillBlob *backing_ = nullptr;
+    uint64_t data_off_ = 0;
+    uint64_t len_ = 0;
+    uint32_t alg_ = 0;
+    uint64_t stream_len_ = 0;
+    uint64_t last_u_ = 0;
+    uint64_t last_c_ = 0;
+    std::vector<std::pair<u64, u64>> blocks_; // (uncompressed_off, compressed_off)
+    mutable std::array<Slot, kSlots> slots_{};
+    mutable uint64_t clock_ = 0;
+
+    const Bytes &load_block(size_t bi) const {
+        for (auto &s : slots_) {
+            if (s.block_idx == bi) {
+                s.tick = ++clock_;
+                return s.data;
+            }
+        }
+        size_t victim = 0;
+        uint64_t oldest = UINT64_MAX;
+        for (size_t i = 0; i < kSlots; ++i) {
+            if (slots_[i].block_idx == SIZE_MAX) {
+                victim = i;
+                break;
+            }
+            if (slots_[i].tick < oldest) {
+                oldest = slots_[i].tick;
+                victim = i;
+            }
+        }
+        Slot &s = slots_[victim];
+        auto [uo, co] = blocks_[bi];
+        u64 us = bi + 1 < blocks_.size() ? blocks_[bi + 1].first - uo : last_u_;
+        u64 cs = bi + 1 < blocks_.size() ? blocks_[bi + 1].second - co : last_c_;
+        s.data.resize(size_t(us));
+        if (cs >= us) {
+            if (us)
+                backing_->pread_exact(data_off_ + co, s.data.data(), size_t(us));
+        } else {
+            Bytes cbuf(static_cast<size_t>(cs));
+            if (cs)
+                backing_->pread_exact(data_off_ + co, cbuf.data(), size_t(cs));
+            lz77(cbuf.data(), size_t(cs), s.data.data(), size_t(us));
+        }
+        s.block_idx = bi;
+        s.tick = ++clock_;
+        return s.data;
     }
-    const u64 stream = p.payload - p.index_size;
-    Bytes out(p.usize);
-    for (size_t i = 0; i < blocks.size(); i++) {
-        auto [uo, co] = blocks[i];
-        u64 us = i + 1 < blocks.size() ? blocks[i + 1].first - uo : last_u;
-        u64 cs = i + 1 < blocks.size() ? blocks[i + 1].second - co : last_c;
-        need(uo <= out.size() && us <= out.size() - uo && co <= stream && cs <= stream - co,
-             "block out of range");
-        if (cs >= us)
-            memcpy(out.data() + uo, s + co, us);
-        else
-            lz77(s + co, cs, out.data() + uo, us);
+
+  public:
+    MumxSectionReader() = default;
+    void reset(const wt_spill::SpillBlob *backing, const Pool &p) {
+        backing_ = backing;
+        data_off_ = p.data;
+        alg_ = p.alg;
+        blocks_.clear();
+        for (auto &s : slots_) {
+            s.block_idx = SIZE_MAX;
+            s.tick = 0;
+            s.data.clear();
+        }
+        if (!p.alg) {
+            len_ = p.payload;
+            return;
+        }
+        need(p.alg == 2, "unsupported section compression");
+        need(p.index_size >= 28 && p.index_size <= p.payload && p.usize <= (1U << 30), "block index");
+        Bytes idx(static_cast<size_t>(p.index_size));
+        backing_->pread_exact(p.data + p.payload - p.index_size, idx.data(), idx.size());
+        need(be32(idx, 0) == 1, "block index version");
+        u64 count = be64(idx, 8);
+        last_u_ = be32(idx, 16);
+        last_c_ = be32(idx, 20);
+        size_t q = 28;
+        blocks_.reserve(size_t(count));
+        for (u64 i = 0; i < count; i++) {
+            u64 u = leb(idx, q), c = leb(idx, q);
+            need(blocks_.empty() || (u >= blocks_.back().first && c >= blocks_.back().second), "block order");
+            blocks_.emplace_back(u, c);
+        }
+        stream_len_ = p.payload - p.index_size;
+        u64 total_u = 0;
+        for (size_t i = 0; i < blocks_.size(); ++i) {
+            auto [uo, co] = blocks_[i];
+            u64 us = i + 1 < blocks_.size() ? blocks_[i + 1].first - uo : last_u_;
+            u64 cs = i + 1 < blocks_.size() ? blocks_[i + 1].second - co : last_c_;
+            need(uo == total_u && uo <= p.usize && us <= p.usize - uo && co <= stream_len_ &&
+                     cs <= stream_len_ - co,
+                 "block out of range");
+            total_u += us;
+        }
+        need(total_u == p.usize, "expanded section size mismatch");
+        len_ = p.usize;
     }
+    uint64_t size() const noexcept { return len_; }
+    void read(uint64_t off, void *dst, size_t n) const {
+        need(off <= len_ && n <= len_ - off, "section read out of range");
+        if (!n)
+            return;
+        if (!alg_) {
+            backing_->pread_exact(data_off_ + off, dst, n);
+            return;
+        }
+        auto *out = static_cast<uint8_t *>(dst);
+        while (n) {
+            auto it = std::upper_bound(blocks_.begin(), blocks_.end(), off,
+                                       [](uint64_t o, const std::pair<u64, u64> &b) { return o < b.first; });
+            need(it != blocks_.begin(), "block lookup failed");
+            size_t bi = size_t((it - blocks_.begin()) - 1);
+            const auto &blk = load_block(bi);
+            size_t in_blk = size_t(off - blocks_[bi].first);
+            size_t take = std::min(n, blk.size() - in_blk);
+            memcpy(out, blk.data() + in_blk, take);
+            out += take;
+            off += take;
+            n -= take;
+        }
+    }
+    uint8_t at(uint64_t off) const {
+        uint8_t b = 0;
+        read(off, &b, 1);
+        return b;
+    }
+};
+Bytes expand_small(const wt_spill::SpillBlob &src, const Pool &p) {
+    MumxSectionReader r;
+    r.reset(&src, p);
+    Bytes out(static_cast<size_t>(r.size()));
+    if (!out.empty())
+        r.read(0, out.data(), out.size());
     return out;
+}
+u64 leb_paged(const MumxSectionReader &r, uint64_t &p) {
+    u64 v = 0;
+    for (int s = 0;; s += 7) {
+        need(p < r.size() && s <= 63, "LEB128 value");
+        uint8_t x = r.at(p++);
+        v |= u64(x & 0x7f) << s;
+        if (!(x & 0x80))
+            return v;
+    }
 }
 struct Node {
     std::string tag;
@@ -161,85 +294,118 @@ struct Asn {
 } // namespace
 
 struct MumxCollection::Impl {
-    Bytes strings;
+    std::shared_ptr<const wt_spill::SpillBlob> backing;
+    MumxSectionReader strings;
     struct Section {
         bool asn1;
-        Bytes trees;
+        std::unique_ptr<MumxSectionReader> trees;
     };
     std::vector<Section> sections;
     struct Entry {
-        size_t section;
-        u64 offset;
-        std::string spelled;
+        uint32_t name_off = 0;
+        uint16_t name_len = 0;
+        uint16_t section = 0;
+        u64 offset = 0;
     };
-    std::map<std::string, Entry> entries; // lowercase .mum/.cat name
+    std::string name_arena; // original-case names packed contiguously
+    std::vector<Entry> entries; // sorted by lowercase name
+
+    std::string_view entry_name(const Entry &e) const {
+        return std::string_view(name_arena.data() + e.name_off, e.name_len);
+    }
+    static int cmp_ci(std::string_view a, std::string_view b) {
+        size_t n = std::min(a.size(), b.size());
+        for (size_t i = 0; i < n; ++i) {
+            unsigned char ca = static_cast<unsigned char>(a[i]);
+            unsigned char cb = static_cast<unsigned char>(b[i]);
+            if (ca >= 'A' && ca <= 'Z') ca += 32;
+            if (cb >= 'A' && cb <= 'Z') cb += 32;
+            if (ca != cb)
+                return ca < cb ? -1 : 1;
+        }
+        return a.size() < b.size() ? -1 : (a.size() > b.size() ? 1 : 0);
+    }
+    const Entry *find_entry(std::string_view key) const {
+        auto it = std::lower_bound(entries.begin(), entries.end(), key, [&](const Entry &e, std::string_view k) {
+            return cmp_ci(entry_name(e), k) < 0;
+        });
+        if (it == entries.end() || cmp_ci(entry_name(*it), key) != 0)
+            return nullptr;
+        return &*it;
+    }
 
     std::string str(u64 off) const {
-        size_t p = off;
-        u64 n = leb(strings, p);
+        uint64_t p = off;
+        u64 n = leb_paged(strings, p);
         need(p <= strings.size() && n <= strings.size() - p, "string out of range");
-        return std::string(strings.begin() + p, strings.begin() + p + n);
+        std::string s(size_t(n), '\0');
+        if (n)
+            strings.read(p, s.data(), size_t(n));
+        return s;
     }
-    Node node(const Bytes &t, size_t &c, int depth = 0) const {
+    Node node(const MumxSectionReader &t, uint64_t &c, int depth = 0) const {
         need(depth < 512, "element depth");
-        if (u64 ref = leb(t, c)) {
-            size_t r = ref;
+        if (u64 ref = leb_paged(t, c)) {
+            uint64_t r = ref;
             return node(t, r, depth + 1);
         }
         Node n;
-        n.flags = leb(t, c);
+        n.flags = leb_paged(t, c);
         if (n.flags & 2) {
-            n.decl = leb(t, c);
-            u64 h = leb(t, c);
+            n.decl = leb_paged(t, c);
+            u64 h = leb_paged(t, c);
             need(c <= t.size() && h <= t.size() - c, "element hash");
-            n.hash.assign(t.begin() + c, t.begin() + c + h);
+            n.hash.resize(size_t(h));
+            if (h)
+                t.read(c, n.hash.data(), size_t(h));
             c += h;
-            (void)leb(t, c);
-            n.size = leb(t, c);
+            (void)leb_paged(t, c);
+            n.size = leb_paged(t, c);
             if (n.flags & 0x40) {
-                // A bare PA30 delta (SHA-1 target hash) from the canonical
-                // rendering to the real file: KB5143899's IsolatedUserMode-
-                // merged 10253 .mum, the only one in its MumX, has LF line ends.
-                u64 h2 = leb(t, c);
+                u64 h2 = leb_paged(t, c);
                 need(c <= t.size() && h2 <= t.size() - c, "element patch");
-                n.patch.assign(t.begin() + c, t.begin() + c + h2);
+                n.patch.resize(size_t(h2));
+                if (h2)
+                    t.read(c, n.patch.data(), size_t(h2));
                 c += h2;
             }
         }
-        n.tag = str(leb(t, c));
-        u64 ac = leb(t, c);
+        n.tag = str(leb_paged(t, c));
+        u64 ac = leb_paged(t, c);
         need(ac < 4096, "attribute count");
         for (u64 i = 0; i < ac; i++) {
-            auto k = str(leb(t, c));
-            n.attrs.emplace_back(std::move(k), str(leb(t, c)));
+            auto k = str(leb_paged(t, c));
+            n.attrs.emplace_back(std::move(k), str(leb_paged(t, c)));
         }
-        u64 cc = leb(t, c);
+        u64 cc = leb_paged(t, c);
         need(cc < 4000000, "child count");
         for (u64 i = 0; i < cc; i++)
             n.kids.push_back(node(t, c, depth + 1));
         return n;
     }
-    Asn asn(const Bytes &t, size_t &c, int depth = 0) const {
+    Asn asn(const MumxSectionReader &t, uint64_t &c, int depth = 0) const {
         need(depth < 512, "DER depth");
-        if (u64 ref = leb(t, c)) {
-            size_t r = ref;
+        if (u64 ref = leb_paged(t, c)) {
+            uint64_t r = ref;
             return asn(t, r, depth + 1);
         }
         Asn a;
-        a.flags = leb(t, c);
+        a.flags = leb_paged(t, c);
         if (a.flags & 2) {
-            (void)leb(t, c);
-            u64 h = leb(t, c);
+            (void)leb_paged(t, c);
+            u64 h = leb_paged(t, c);
             need(h <= 64 && c <= t.size() && h <= t.size() - c, "DER hash");
-            a.hash.assign(t.begin() + c, t.begin() + c + h);
+            a.hash.resize(size_t(h));
+            if (h)
+                t.read(c, a.hash.data(), size_t(h));
             c += h;
-            (void)leb(t, c);
-            a.size2 = leb(t, c);
+            (void)leb_paged(t, c);
+            a.size2 = leb_paged(t, c);
         }
-        a.buffer = leb(t, c);
-        a.size = leb(t, c);
+        a.buffer = leb_paged(t, c);
+        a.size = leb_paged(t, c);
         if (a.flags & 8) {
-            u64 cc = leb(t, c);
+            u64 cc = leb_paged(t, c);
             need(cc < 4000000, "DER child count");
             for (u64 i = 0; i < cc; i++)
                 a.kids.push_back(asn(t, c, depth + 1));
@@ -322,23 +488,25 @@ struct MumxCollection::Impl {
     void der(const Asn &a, Bytes &o) const {
         if (a.size) {
             need(a.buffer <= strings.size() && a.size <= strings.size() - a.buffer, "DER buffer");
-            o.insert(o.end(), strings.begin() + a.buffer, strings.begin() + a.buffer + a.size);
+            size_t base = o.size();
+            o.resize(base + size_t(a.size));
+            strings.read(a.buffer, o.data() + base, size_t(a.size));
         }
         for (auto &k : a.kids)
             der(k, o);
     }
     Bytes get(const Entry &e, Bytes &hash, u64 &size) const {
         const auto &s = sections[e.section];
-        size_t c = e.offset;
+        uint64_t c = e.offset;
         if (s.asn1) {
-            auto a = asn(s.trees, c);
+            auto a = asn(*s.trees, c);
             Bytes o;
             der(a, o);
             hash = a.hash;
             size = a.size2;
             return o;
         }
-        auto n = node(s.trees, c);
+        auto n = node(*s.trees, c);
         hash = n.hash;
         size = n.size;
         if (n.decl)
@@ -364,48 +532,68 @@ struct MumxCollection::Impl {
     }
 };
 
-MumxCollection::MumxCollection(Bytes file) : impl(std::make_unique<Impl>()) {
-    need(file.size() >= 12 && !memcmp(file.data(), "MUMX", 4), "signature");
-    auto version = be32(file, 4);
+MumxCollection::MumxCollection(Bytes file)
+    : MumxCollection(std::make_shared<const wt_spill::SpillBlob>(file, "wt-mumx-in")) {}
+MumxCollection::MumxCollection(wt_spill::SpillFile file)
+    : MumxCollection(wt_spill::SpillBlob::from_file(std::move(file))) {}
+MumxCollection::MumxCollection(std::shared_ptr<const wt_spill::SpillBlob> backing)
+    : impl(std::make_unique<Impl>()) {
+    need(backing && backing->size() >= 12, "signature");
+    impl->backing = std::move(backing);
+    const auto &file = *impl->backing;
+    uint8_t sig[4];
+    file.pread_exact(0, sig, 4);
+    need(!memcmp(sig, "MUMX", 4), "signature");
+    auto version = blob_be32(file, 4);
     need(version == 1 || version == 2, "version");
-    u64 count = be32(file, 8);
+    u64 count = blob_be32(file, 8);
     need(count < 4096, "section count");
-    size_t cur = 12;
+    uint64_t cur = 12;
     if (version >= 2) {
-        auto extra = be32(file, 16);
+        auto extra = blob_be32(file, 16);
         need(extra <= file.size(), "header extension");
-        cur += 8 + size_t(extra) + 8;
+        cur += 8 + uint64_t(extra) + 8;
     }
     std::vector<Pool> pools;
     for (u64 i = 0; i < count; i++) {
-        auto p = pool_header(file, cur);
+        auto p = pool_header_blob(file, cur);
         pools.push_back(p);
         cur = p.data + p.payload;
     }
     need(cur == file.size(), "trailing data");
     for (auto &p : pools)
-        if (p.type == 0 && impl->strings.empty())
-            impl->strings = expand(file, p);
-    std::map<u64, std::pair<size_t, u64>> by_id;
+        if (p.type == 0 && !impl->strings.size())
+            impl->strings.reset(impl->backing.get(), p);
+    struct IdMap {
+        u64 id;
+        uint16_t section;
+        u64 off;
+    };
+    std::vector<IdMap> by_id;
     for (auto &p : pools) {
         if (p.type != 1 && p.type != 2)
             continue;
-        auto trees = pool_header(file, p.data);
+        auto trees = pool_header_blob(file, p.data);
         need(trees.data + trees.payload <= p.data + p.payload, "tree section");
-        Impl::Section s{p.type == 2, expand(file, trees)};
-        auto ids = pool_header(file, trees.data + trees.payload);
+        {
+            auto r = std::make_unique<MumxSectionReader>();
+            r->reset(impl->backing.get(), trees);
+            impl->sections.push_back({p.type == 2, std::move(r)});
+        }
+        uint16_t sec_idx = uint16_t(impl->sections.size() - 1);
+        auto ids = pool_header_blob(file, trees.data + trees.payload);
         need(ids.data + ids.payload <= p.data + p.payload, "identifier section");
-        Bytes table = expand(file, ids);
+        Bytes table = expand_small(file, ids);
         for (size_t q = 0; q < table.size();) {
             u64 id = leb(table, q), off = leb(table, q);
-            by_id.emplace(id, std::make_pair(impl->sections.size(), off));
+            by_id.push_back({id, sec_idx, off});
         }
-        impl->sections.push_back(std::move(s));
     }
+    std::sort(by_id.begin(), by_id.end(), [](const IdMap &a, const IdMap &b) { return a.id < b.id; });
     for (auto &p : pools) {
         if (p.type != 3 && p.type != 4)
             continue;
-        Bytes names = expand(file, p);
+        Bytes names = expand_small(file, p);
         for (size_t q = 0; q < names.size();) {
             size_t record = q;
             u64 n = leb(names, q);
@@ -416,28 +604,45 @@ MumxCollection::MumxCollection(Bytes file) : impl(std::make_unique<Impl>()) {
             auto key = fold(name);
             if (!key.ends_with(".mum") && !key.ends_with(".cat"))
                 continue;
-            if (auto it = by_id.find(record); it != by_id.end())
-                need(impl->entries.emplace(key, Impl::Entry{it->second.first, it->second.second, name}).second,
-                     "duplicate member");
+            auto it = std::lower_bound(by_id.begin(), by_id.end(), u64(record),
+                                       [](const IdMap &m, u64 r) { return m.id < r; });
+            if (it != by_id.end() && it->id == u64(record)) {
+                need(name.size() <= UINT16_MAX && impl->name_arena.size() <= UINT32_MAX - name.size(),
+                     "MumX name table overflow");
+                uint32_t noff = uint32_t(impl->name_arena.size());
+                impl->name_arena.append(name);
+                impl->entries.push_back({noff, uint16_t(name.size()), it->section, it->off});
+            }
         }
     }
+    by_id.clear();
+    by_id.shrink_to_fit();
+    std::sort(impl->entries.begin(), impl->entries.end(), [&](const Impl::Entry &a, const Impl::Entry &b) {
+        return Impl::cmp_ci(impl->entry_name(a), impl->entry_name(b)) < 0;
+    });
+    for (size_t i = 1; i < impl->entries.size(); ++i)
+        need(Impl::cmp_ci(impl->entry_name(impl->entries[i - 1]), impl->entry_name(impl->entries[i])) != 0,
+             "duplicate member");
+    impl->entries.shrink_to_fit();
+    impl->name_arena.shrink_to_fit();
     need(!impl->entries.empty(), "no package metadata");
+    wt_spill::trim_heap();
 }
 MumxCollection::~MumxCollection() = default;
 bool MumxCollection::contains(const std::string &name) const {
-    return impl->entries.contains(fold(name));
+    return impl->find_entry(name) != nullptr;
 }
 std::string MumxCollection::spelled(const std::string &name) const {
-    auto it = impl->entries.find(fold(name));
-    return it == impl->entries.end() ? std::string() : it->second.spelled;
+    const auto *e = impl->find_entry(name);
+    return e ? std::string(impl->entry_name(*e)) : std::string();
 }
 std::vector<uint8_t> MumxCollection::read(const std::string &name, size_t limit) const {
-    auto it = impl->entries.find(fold(name));
-    if (it == impl->entries.end())
+    const auto *e = impl->find_entry(name);
+    if (!e)
         throw std::runtime_error("missing MumX metadata: " + name);
     Bytes hash;
     u64 size = 0;
-    auto bytes = impl->get(it->second, hash, size);
+    auto bytes = impl->get(*e, hash, size);
     if (bytes.size() > limit)
         throw std::runtime_error("oversized MumX metadata: " + name);
     uint8_t digest[EVP_MAX_MD_SIZE];
@@ -449,8 +654,10 @@ std::vector<uint8_t> MumxCollection::read(const std::string &name, size_t limit)
 }
 std::vector<std::string> MumxCollection::names(const std::string &suffix) const {
     std::vector<std::string> out;
-    for (const auto &[name, _] : impl->entries)
-        if (name.ends_with(suffix))
-            out.push_back(name);
+    for (const auto &e : impl->entries) {
+        auto folded = fold(std::string(impl->entry_name(e)));
+        if (folded.ends_with(suffix))
+            out.push_back(std::move(folded));
+    }
     return out;
 }
