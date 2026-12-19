@@ -1916,8 +1916,11 @@ int wt_check_mutable_template(const char *source, const char *working) {
     ntfs_inode *x = ntfs_pathname_to_inode(v, NULL, source);
     if (x) {
         u64 ino = x->mft_no;
+        /* Official WIMs can single-instance identical amd64/wow64 WinSxS store
+         * copies (e.g. PackageManagementDscUtilities.strings.psd1 on 25H2 zh-CN),
+         * so link count may exceed 1 as long as the working copy is a separate inode. */
         int valid = !(x->mrec->flags & MFT_RECORD_IS_DIRECTORY) &&
-                    !(x->flags & FILE_ATTR_REPARSE_POINT) && ntfs_dir_link_cnt(x) == 1;
+                    !(x->flags & FILE_ATTR_REPARSE_POINT) && ntfs_dir_link_cnt(x) >= 1;
         if (!ntfs_inode_close(x) && valid) {
             errno = 0;
             ntfs_inode *y = ntfs_pathname_to_inode(v, NULL, working);

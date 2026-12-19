@@ -1920,8 +1920,10 @@ bool ServicingDisk::member_projects_to(const std::string &component, const std::
                      (destination == "/Windows/SysWOW64" ||
                       (destination == "/Windows/SysWOW64/wbem" && file.ends_with(".mof")));
     // Windows Defender's task programs (MpCmdRun.exe) live in Program Files.
-    const bool defender = component.starts_with("arm64_") && impl->paths &&
-                          destination == impl->paths->destination("$(runtime.programFiles)\\Windows Defender", "arm64");
+    // (KB5143899's Package03 references windows-defender-service amd64 8972's.)
+    const bool defender = native && impl->paths &&
+                          destination == impl->paths->destination("$(runtime.programFiles)\\Windows Defender",
+                                                                  component.starts_with("amd64_") ? "amd64" : "arm64");
     if (!simple(component) || !simple(file) ||
         (destination != "/Windows/System32" && destination != "/Windows/System32/drivers" &&
          !localized && !inf && !wow && !perf_inf && !defender))
@@ -2461,12 +2463,23 @@ void ServicingDisk::put(const std::string &component, const std::string &member,
     if (!EVP_Digest(data.data(), data.size(), digest.data(), &n, EVP_sha256(), nullptr) ||
         n != digest.size())
         throw std::runtime_error("cannot index a verified projection");
-    auto verify_security = [&] {
+    auto verify_security = [&](bool existing = false) {
         if (security.empty())
             return;
         std::vector<uint8_t> actual(65536);
         int n = wt_file_descriptor(a.c_str(), actual.data(), actual.size());
-        if (n < 0 || !same_file_security(std::span(actual).first(n), security)) {
+        bool ok = n >= 0 && same_file_security(std::span(actual).first(n), security);
+        // Base WIM files with an unprotected inherited DACL (SHORTCUT_FILE_DEFAULT_SDDL:
+        // Networking-MPSSVC-Shortcut 7019 in KB5143899 Package0410) carry
+        // SE_DACL_AUTO_INHERITED (0x0400, control 0x8404), whereas CSI writes 0x8004
+        // for newly projected files; DISM leaves the existing file untouched.
+        if (!ok && existing && n >= 20 && security.size() >= 20 &&
+            !(security[3] & 0x10) && !(security[3] & 0x04) && (actual[3] & 0x04)) {
+            std::vector<uint8_t> norm(actual.begin(), actual.begin() + n);
+            norm[3] &= uint8_t(~0x04);
+            ok = same_file_security(norm, security);
+        }
+        if (!ok) {
             auto hex = [](std::span<const uint8_t> v) {
                 std::string s;
                 for (auto c : v.first(std::min<size_t>(v.size(), 160))) {
@@ -2504,7 +2517,7 @@ void ServicingDisk::put(const std::string &component, const std::string &member,
         if (!std::ranges::equal(file_from_windows(a.c_str(), psfx::max_file), data))
             throw std::runtime_error("conflicting file in existing component: " + a);
         if (!driver_installed())
-            verify_security();
+            verify_security(true);
         impl->staged.try_emplace(digest, a);
         return;
     }

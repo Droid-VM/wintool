@@ -85,7 +85,7 @@ std::string CsiIdentity::app_id() const {
         if (!v.empty())
             s += ", " + std::string(k) + "=" + v;
     };
-    add("Culture", language);
+    add("Culture", language.empty() ? "neutral" : language);
     add("Type", type);
     add("Version", version);
     add("PublicKeyToken", token);

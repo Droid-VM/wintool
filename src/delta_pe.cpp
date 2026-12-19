@@ -291,7 +291,10 @@ X64Insn x64_decode(const uint8_t *code, size_t n) {
             op == 0x30 || op == 0x31 || op == 0x32 || op == 0x33 || op == 0x34 || op == 0x35 || op == 0x37 || op == 0x38 ||
             op == 0x3a ||
             op == 0x77 || op == 0xa0 || op == 0xa1 || op == 0xa2 || op == 0xa8 || op == 0xa9 || op == 0xaa ||
+            op == 0xb8 ||
             (op >= 0xc8 && op <= 0xcf))
+            // 0F B8 (POPCNT under F3) predates SSE4.2 in ApplyDeltaB's table and
+            // takes no ModRM (mpssvc.dll 26100.10248: f3 0f b8 c2 ... 0f 85).
             ;
         else if (op >= 0x80 && op <= 0x8f)
             imm = 4;
@@ -1064,8 +1067,11 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
                          pe.read_arm64ec_code_map();
     // A plain AMD64 image (azureattestmanager_x64.dll beside its ARM64 build): every
     // executable section is AMD64 code (checked against ApplyDeltaB on Windows).
+    // An AMD64 image without code (apisetschema.dll 10068: .rdata, .data, .apiset,
+    // .rsrc and an export table) takes the same table transforms; there is no
+    // code for the AMD64 transform to visit.
     const bool plain_x64 = type == 32 && pe.wide && pe.get(pe.nt + 4, 2) == 0x8664 && !identity_x64 && !arm64ec &&
-                           pe.mark_all_amd64();
+                           (pe.mark_all_amd64() || !has_code);
     // A 32-bit ARM (Thumb-2) image whose RVAs all map to themselves
     // (sendtoonenotefilter.dll 9457, unchanged from its basis: ApplyDeltaB on Windows
     // returns the basis bytes) needs no ARM_DISASM or ARM_PDATA rewriting. The PE
@@ -1231,9 +1237,11 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
         for (auto [rva, d] : to.entries())
             section_starts.insert(rva + d);
         OffsetMap merged;
-        std::optional<int64_t> previous;
+        std::optional<int64_t> previous, raw_previous;
         bool in_window = true;
         for (auto [pos, d] : window.entries()) {
+            const auto prev_raw = raw_previous;
+            raw_previous = d;
             // After the metadata the CLR window's last shift is in force, not the last
             // kept section rift: the next section rift is kept when it differs from it
             // (the mixed ARM64 assemblies msmq.runtime.interop, wms.controls, napcrypt and
@@ -1256,22 +1264,25 @@ PreparedPE prepare_pe(View source, View pre, uint64_t type, uint64_t flags, size
             // is no rift either (microsoft.appv.appvclientpowershell.dll 26200.10253, an
             // IL-only AMD64 image: the tail of the source .text maps across the target
             // .rsrc start with the last section shift, and ApplyDeltaB keeps the CLR
-            // window's last shift there up to the .rsrc rift itself).
+            // window's last shift there up to the .rsrc rift itself; and
+            // microsoft.windows.appx.packagemanager.commands.dll 26100.10248, an IL-only
+            // i386 assembly whose shift changed inside the dropped metadata span and then
+            // repeats identically at the debug directory after the metadata).
             if ((pos >= first && pos < last && !in_gap) ||
-                (previous == d && (!arm || !section_starts.contains(pos))))
+                ((previous == d || (!arm && prev_raw == d)) && (!arm || !section_starts.contains(pos))))
                 continue;
             merged.add(pos, d);
             previous = d;
         }
         for (auto [pos, d] : cli_window.entries()) // metadata and IL method body anchors
             merged.add(pos, d);
-        // A mixed i386 image (KeyDistributionService.Cmdlets 9818, C++/CLI) keeps the
-        // CLR window's last shift past the metadata up to the next RVA rift, where
-        // its section's own shift resumes (the SafeSEH and volatile metadata tables
-        // that follow stay in place; checked against ApplyDeltaB on Windows). That
-        // shift may repeat the one before the metadata, so the combined rift has
-        // no boundary of its own there.
-        if (x86 && !il_only && !cli_window.entries().empty()) {
+        // A mixed i386 or AMD64 C++/CLI image (KeyDistributionService.Cmdlets 9818,
+        // dnscmmc.dll 9818) keeps the CLR window's last shift past the metadata up to
+        // the next RVA rift, where its section's own shift resumes (the SafeSEH and
+        // volatile metadata tables that follow stay in place; checked against
+        // ApplyDeltaB on Windows). That shift may repeat the one before the metadata,
+        // so the combined rift has no boundary of its own there.
+        if (!arm && !il_only && !cli_window.entries().empty()) {
             // The shift resumes at the RVA rift itself: the source file offset of
             // its RVA against the target one. The combined window can show a few
             // bytes of another shift there (CertificateServices.PKIClient.Cmdlets

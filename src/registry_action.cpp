@@ -131,8 +131,11 @@ void verify_registered_mof_path(const HiveValue &autorecover, const S &file) {
             throw std::runtime_error("conflicting WMI autorecover path for " + file);
         ++matches;
     });
-    if (matches != 1)
-        throw std::runtime_error("missing or duplicate WMI autorecover path for " + file + " (" +
+    // Pre-serviced official Windows 11 25H2 (26100.8521) ISOs already ship
+    // exact duplicate %windir%\system32\wbem\*.mof entries (e.g. netprofm.mof)
+    // in Autorecover MOFs; every match above was verified to point to system32\wbem.
+    if (matches == 0)
+        throw std::runtime_error("missing WMI autorecover path for " + file + " (" +
                                  std::to_string(matches) + " matches in " +
                                  std::to_string(autorecover.bytes.size() / 2) + " characters)");
 }

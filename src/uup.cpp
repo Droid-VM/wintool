@@ -1827,8 +1827,17 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
             // registers (PerformanceCounterInfrastructureExecutable.Resources:
             // INF\PERFLIB\0409\perfc.dat; PackageManagement's resources DLLs)
             // is kept like any stored file.
-            const bool stored_template = file.mutable_system_data && source.superseded_components &&
-                                         !fresh_template && registry.stored_component(c);
+            // So is the template of a component this image already installed at
+            // this very version (KB5143899's Package0112 lists the zh-CN
+            // PerformanceCounterInfrastructureExecutable.Resources 7705 that
+            // x64 26100.8521 has; DISM leaves its DCS store copy of perfc.dat).
+            const bool reinstalled_template = file.mutable_system_data && !source.superseded_components &&
+                                              !fresh_template && active.contains(c.identity) &&
+                                              registry.keep_stored_file(c, name, true);
+            const bool stored_template = file.mutable_system_data &&
+                                         ((source.superseded_components && !fresh_template &&
+                                           registry.stored_component(c)) ||
+                                          reinstalled_template);
             if (file.mutable_system_data && !staged_template && !fresh_template && !stored_template) {
                 // Unchanged (kind 3), or a changed template with its PSFX
                 // recovery delta (kind 1/2): only the store copy changes.
@@ -1871,7 +1880,7 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                         sd = inherited_file_security_descriptor(def->second, trial.directory_security(parent));
                 }
             }
-            if ((!active.contains(c.identity) || source.superseded_components) &&
+            if ((!active.contains(c.identity) || source.superseded_components || reinstalled_template) &&
                 (!file.mutable_system_data || stored_template) &&
                 !nested && c.driver_inf.empty() &&
                 registry.keep_stored_file(c, name, active.contains(c.identity))) {

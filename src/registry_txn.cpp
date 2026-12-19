@@ -1,6 +1,7 @@
 #include "registry_txn.hpp"
 #include "cbs.hpp"
 #include "catalog.hpp"
+#include "delta.hpp"
 #include "pe_version.hpp"
 #include "csi_paths.hpp"
 #include "csi_mark.hpp"
@@ -1486,6 +1487,19 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                     later.insert(folded(name));
                     continue;
                 }
+                // A driver module only a device install projects (usbcciddrv 3323,
+                // listed again by KB5143899's Package041020, names
+                // drivers\UMDF\UsbccidDriver.dll; the image has no CCID reader, so
+                // only the DriverStore holds it). This very version is installed
+                // already, and DISM leaves the component as it is.
+                if (S(e.what()).starts_with("external resource has no installed native projection") &&
+                    (dest == "$(runtime.system32)\\drivers\\umdf\\" || dest == "$(runtime.drivers)\\umdf\\" ||
+                     dest == "$(runtime.system32)\\drivers\\" || dest == "$(runtime.drivers)\\") &&
+                    !c.external_setup_exports.contains(name) && [&] {
+                        auto w = impl->previous_winners.find(c.identity);
+                        return w != impl->previous_winners.end() && w->second == c.assembly.version;
+                    }())
+                    continue;
                 throw;
             }
             external.emplace(name, registered_module(name, dest, false));
@@ -2210,13 +2224,13 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             for (const auto &mof : c.registered_mofs) {
                 // Only native sources are autorecovered: the WOW wmp.mof is
                 // absent from the list in the base and the reference.
-                if (c.assembly.arch == "arm64")
+                if (c.assembly.arch == "arm64" || c.assembly.arch == "amd64")
                     verify_registered_mof_path(*list, mof);
                 // A WOW MOF named by neither autorecover list was never
                 // compiled (wmp.mof in the base and the reference): there are
                 // no classes to retain.
                 bool never_compiled = false;
-                if (c.assembly.arch != "arm64") {
+                if (c.assembly.arch != "arm64" && c.assembly.arch != "amd64") {
                     auto listed = [&](const HiveValue &l) {
                         try {
                             verify_inactive_mofs(l, {mof});
@@ -2287,7 +2301,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 };
                 if (mof == "win32_tpm.mof" &&
                     folded(c.assembly.name) == "microsoft-windows-tpm-driver-wmi" &&
-                    c.assembly.arch == "arm64") {
+                    (c.assembly.arch == "arm64" || c.assembly.arch == "amd64")) {
                     // This is a provider, not an ETW event class. Verify its methods,
                     // namespace and registrations, then prove that we are retaining
                     // the complete canonical repository (including namespace ACLs).
@@ -2430,7 +2444,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                         impl->disk.task_rewritten(p.uri);
                     }
             } else if (!unchanged) {
-                need(feature_predecessor && c.assembly.arch == "arm64" &&
+                need(feature_predecessor && (c.assembly.arch == "arm64" || c.assembly.arch == "amd64") &&
                          c.assembly.language == "neutral" && c.assembly.token == "31bf3856ad364e35" &&
                          c.assembly.scope == "nonSxS" &&
                          folded(c.assembly.name) ==
@@ -2758,7 +2772,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             // be registered exactly like a kept row of the same SDDL; it goes,
             // and every kept row stays as registered.
             if (auto it = std::find(differences.begin(), differences.end(), "HTTPAI");
-                install && it != differences.end() && c.assembly.arch == "arm64") {
+                install && it != differences.end() && (c.assembly.arch == "arm64" || c.assembly.arch == "amd64")) {
                 auto before = http_reservations(xml), after = http_reservations(current);
                 if (before && after && !after->empty() && after->size() < before->size() &&
                     std::ranges::all_of(*after, [&](const auto &r) {
@@ -3695,6 +3709,11 @@ RegistryTransaction::mutable_template_security(const CbsComponent &c, const Comp
     if (xml.size() >= 4 && !memcmp(xml.data(), "DCM\1", 4))
         xml = decode_manifest(dictionary, xml);
     auto before = impl->disk.read("/Windows/WinSxS/" + stem + "/" + name, 16U << 20);
+    // A staged predecessor keeps its store copy DCS-compressed (the zh-CN
+    // PerformanceCounterInfrastructureExecutable.Resources 7705 perfc.dat of
+    // x64 26100.8521): its content is the expanded file.
+    if (psfx::is_dcs(before))
+        before = psfx::unpack_dcs(before);
     // A changed template (mmc.exe.config, the COM+ catalog) only replaces the
     // store copy: CSI leaves the working copy alone (the Microsoft-serviced
     // image keeps the base working copies). The predecessor must be intact.
@@ -3705,12 +3724,13 @@ RegistryTransaction::mutable_template_security(const CbsComponent &c, const Comp
     };
     // A same-version predecessor was staged earlier in this update and may
     // carry recovery data (0x101, 0x201). A serviced one is plain (1), or keeps
-    // its reverse delta (0x101; PSReadLine 1591 and SmartCardPlugins 1150 record
-    // 0x121): the store copy itself is checked below.
+    // its reverse/null delta (0x101/0x201; PSReadLine 1591 and SmartCardPlugins
+    // 1150 record 0x121, SmartCardPlugins 8037 on 25H2 records 0x221): the
+    // store copy itself is checked below (expanded if DCS-compressed).
     const auto reference = inv.read("DerivedData\\Components\\" + stem, csi_file_reference(file.name));
     require(reference == reg_dword(1) || reference == reg_dword(0x21) || reference == reg_dword(0x101) ||
-                reference == reg_dword(0x121) ||
-                (old.version == c.assembly.version && reference == reg_dword(0x201)),
+                reference == reg_dword(0x121) || reference == reg_dword(0x201) ||
+                reference == reg_dword(0x221),
             "no store file reference");
     require(same_mutable_file(xml, old, file, changed), "declaration differs");
     require(changed || std::ranges::equal(before, bytes), "store copy differs");
@@ -5541,7 +5561,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
     };
     std::optional<CarriedSelection> carried;
     if (!c.driver_inf.empty() && !c.driver_repository.empty() && !retained_configuration &&
-        (c.assembly.arch == "arm64" || c.assembly.arch == "x86")) {
+        (c.assembly.arch == "arm64" || c.assembly.arch == "amd64" || c.assembly.arch == "x86")) {
         auto &drv = impl->state(driver_db).edit;
         const S inf_key = "DriverDatabase\\DriverInfFiles\\" + c.driver_inf,
                 prefix = c.driver_inf + "_" + c.assembly.arch + "_";
@@ -6344,8 +6364,10 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 folded(v.name) == "order" && v.type == "REG_MULTI_SZ") {
                 // Internet Print Provider (no hint), LanMan Print Services
                 // (prepend): each names one provider that must already be listed.
-                // The x86 build repeats it (SYSTEM has no WOW view; Spooler-NetworkClient x86).
-                need((c.assembly.arch == "arm64" || c.assembly.arch == "arm64.x86") &&
+                // The x86 build repeats it (SYSTEM has no WOW view; Spooler-NetworkClient x86),
+                // on arm64 and amd64 (KB5143899's Package02 10248) alike.
+                need((c.assembly.arch == "arm64" || c.assembly.arch == "arm64.x86" || c.assembly.arch == "amd64" ||
+                      c.assembly.arch == "wow64" || c.assembly.arch == "x86") &&
                          (v.hint.empty() || v.hint == "prepend") &&
                          !v.value.empty() && v.value.find('"') == S::npos &&
                          registry_multi_items(registry_data(
@@ -6456,11 +6478,22 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
         // bootstrap one (8521: ReconcileConfigs, GovernedFeatureUsageProcessing,
         // SafeguardsReconciliation, all WNF-triggered COM tasks) is registered
         // like any modelled task; the five known ones keep their dedicated update.
+        // Such a task an image already carries (x64 26100.8521 -> 10253) is
+        // registered again, like any changed modelled task, when its XML changed.
         auto &software = impl->state("SOFTWARE").edit;
-        std::vector<RegisteredTask> known;
+        std::vector<RegisteredTask> known, prior;
+        std::set<S> rewritten;
         for (const auto &t : c.tasks) {
-            const bool existed = std::ranges::any_of(
+            const auto old = std::ranges::find_if(
                 feature_predecessor, [&](const auto &p) { return folded(p.uri) == folded(t.uri); });
+            const bool existed = old != feature_predecessor.end();
+            if (existed && t.feature == RegisteredTask::FeatureSchedule::none &&
+                old->feature == RegisteredTask::FeatureSchedule::none && old->digest != t.digest && t.cache) {
+                (void)write_task_registration(software, t);
+                impl->disk.task_rewritten(t.uri);
+                rewritten.insert(folded(t.uri));
+                continue;
+            }
             if (existed || t.feature == RegisteredTask::FeatureSchedule::bootstrap_time) {
                 known.push_back(t);
                 continue;
@@ -6470,7 +6503,10 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             (void)write_task_registration(software, t);
             impl->disk.task_rewritten(t.uri);
         }
-        impl->disk.update_feature_tasks(software, feature_predecessor, known);
+        for (const auto &p : feature_predecessor)
+            if (!rewritten.contains(folded(p.uri)))
+                prior.push_back(p);
+        impl->disk.update_feature_tasks(software, prior, known);
     }
     if (c.appx_inbox) {
         // Replace the predecessor's versioned InboxApplications entry with ours.
@@ -6536,8 +6572,15 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 auto family = inbox_package_family(old_leaf, old.version);
                 if (!family && before.size() == 1 && after.size() == 1) {
                     auto own = inbox_own_family(old_leaf), next_own = inbox_own_family(after.begin()->first);
-                    if (own && next_own && own->second < next_own->second)
-                        family = own->first;
+                    if (own && next_own) {
+                        if (own->first == next_own->first && own->second < next_own->second)
+                            family = own->first;
+                        else if (own->first.starts_with("Microsoft.WindowsAppRuntime.CBS.") &&
+                                 next_own->first.starts_with("Microsoft.WindowsAppRuntime.CBS.") &&
+                                 own->first.substr(own->first.find("_*_")) ==
+                                     next_own->first.substr(next_own->first.find("_*_")))
+                            family = next_own->first;
+                    }
                 }
                 auto next = family ? successors.find(*family) : successors.end();
                 need(next != successors.end() && next->second.second == old_values && next->second.first != old_leaf,
@@ -8410,7 +8453,7 @@ Json::Value RegistryTransaction::commit() {
 void RegistryTransaction::package_modules(const std::vector<CbsComponent> &components) {
     impl->package_modules.clear();
     for (const auto &c : components) {
-        if (c.assembly.arch != "arm64")
+        if (c.assembly.arch != "arm64" && c.assembly.arch != "amd64")
             continue;
         for (const auto &[name, file] : c.files)
             if (folded(file.destination) == "$(runtime.system32)\\" && name.find('/') == S::npos)

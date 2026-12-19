@@ -810,7 +810,8 @@ RegisteredTask canonical_task(xmlNode *n) {
             for (auto &c : path)
                 if (c >= 'A' && c <= 'Z')
                     c = char(c + 32);
-            for (std::string_view prefix : {"%windir%\\system32\\", "%systemroot%\\system32\\"})
+            for (std::string_view prefix :
+                 {"%windir%\\system32\\", "%systemroot%\\system32\\", "c:\\windows\\system32\\"})
                 if (path.starts_with(prefix)) {
                     a.module = path.substr(prefix.size());
                     // One System32 subdirectory (Wat\WatAdminSvc.exe).
@@ -869,6 +870,8 @@ RegisteredTask canonical_task(xmlNode *n) {
                         c = char(c + 32);
                 if (command.starts_with("%systemroot%\\"))
                     command.replace(0, 12, "%windir%");
+                else if (command.starts_with("c:\\windows\\"))
+                    command.replace(0, 10, "%windir%");
                 return command.substr(0, command.rfind('\\') + 1);
             };
             need(a.module == t.module && folder(a.command) == folder(t.command),
@@ -2244,8 +2247,13 @@ void TaskBaseline::update_feature_tasks(HiveEdit &h, const std::vector<Registere
     for (const auto &t : previous)
         need(t.canonical_task && t.uri.starts_with(feature_folder) && prior.emplace(t.uri, &t).second,
              "unrecognized previous FeatureConfig task");
-    // base -> 1742 adds the bootstrap task (4 -> 5); later updates keep all five.
-    if (!((prior.size() == 4 || prior.size() == 5) && incoming.size() == 5)) {
+    // base -> 1742 adds the bootstrap task (4 -> 5); later updates keep every
+    // task. Tasks a later update adds that are not the bootstrap one (8521:
+    // ReconcileConfigs, GovernedFeatureUsageProcessing) are registered by the
+    // caller, as is such a task an image already carries when it changes; an
+    // unchanged one comes back here (x64 26100.8521 -> 10253). Only the
+    // bootstrap task is ever new here (see below), and none goes away.
+    if (!(incoming.size() == prior.size() || incoming.size() == prior.size() + 1)) {
         S names;
         for (const auto &[uri, _] : prior)
             names += " -" + uri.substr(std::string_view(feature_folder).size());
