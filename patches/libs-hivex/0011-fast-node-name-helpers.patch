@@ -1,0 +1,71 @@
+--- a/lib/node.c
++++ b/lib/node.c
+@@ -108,6 +108,67 @@ hivex_node_name (hive_h *h, hive_node_h node)
+   } else {
+     return _hivex_recode (h, utf16le_to_utf8, nk->name, len, NULL);
+   }
+ }
++
++int
++wt_hive_node_name_hash_ci (hive_h *h, hive_node_h node, uint64_t *out_hash)
++{
++  if (!IS_VALID_BLOCK (h, node) || !block_id_eq (h, node, "nk"))
++    return 0;
++  struct ntreg_nk_record *nk =
++    (struct ntreg_nk_record *) ((char *) h->addr + node);
++  size_t len = le16toh (nk->name_len);
++  size_t seg_len = block_len (h, node, NULL);
++  if (sizeof (struct ntreg_nk_record) + len - 1 > seg_len)
++    return 0;
++  if (!(le16toh (nk->flags) & 0x20))
++    return 0;
++  uint64_t v = 14695981039346656037ULL;
++  for (size_t i = 0; i < len; ++i) {
++    unsigned char c = (unsigned char) nk->name[i];
++    if (c >= 0x80)
++      return 0;
++    if (c >= 'A' && c <= 'Z')
++      c = (unsigned char) (c - 'A' + 'a');
++    v ^= c;
++    v *= 1099511628211ULL;
++  }
++  *out_hash = v;
++  return 1;
++}
++
++int
++wt_hive_node_name_eq_ci (hive_h *h, hive_node_h node, const char *want, size_t want_len)
++{
++  if (!IS_VALID_BLOCK (h, node) || !block_id_eq (h, node, "nk"))
++    return -1;
++  struct ntreg_nk_record *nk =
++    (struct ntreg_nk_record *) ((char *) h->addr + node);
++  size_t len = le16toh (nk->name_len);
++  size_t seg_len = block_len (h, node, NULL);
++  if (sizeof (struct ntreg_nk_record) + len - 1 > seg_len)
++    return -1;
++  if (!(le16toh (nk->flags) & 0x20))
++    return -1;
++  if (len != want_len) {
++    for (size_t i = 0; i < len; ++i)
++      if ((unsigned char) nk->name[i] >= 0x80)
++        return -1;
++    return 0;
++  }
++  for (size_t i = 0; i < len; ++i) {
++    unsigned char ca = (unsigned char) nk->name[i];
++    if (ca >= 0x80)
++      return -1;
++    unsigned char cb = (unsigned char) want[i];
++    if (ca >= 'A' && ca <= 'Z')
++      ca = (unsigned char) (ca - 'A' + 'a');
++    if (cb >= 'A' && cb <= 'Z')
++      cb = (unsigned char) (cb - 'A' + 'a');
++    if (ca != cb)
++      return 0;
++  }
++  return 1;
++}
+ 
+ size_t
+ hivex_node_name_len (hive_h *h, hive_node_h node)

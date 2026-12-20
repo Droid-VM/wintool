@@ -1643,8 +1643,9 @@ struct LcuSource {
 };
 struct RestoredLcuFile {
     unsigned kind;
-    std::vector<uint8_t> data, sidecar;
+    std::vector<uint8_t> data, sidecar, dcs_backup;
     std::shared_ptr<const wt_spill::SpillBlob> data_blob, sidecar_blob;
+    bool pe_verified = false;
     size_t data_size() const noexcept { return data_blob ? data_blob->size() : data.size(); }
     size_t sidecar_size() const noexcept { return sidecar_blob ? sidecar_blob->size() : sidecar.size(); }
     bool has_sidecar() const noexcept { return sidecar_size() > 0; }
@@ -1665,7 +1666,7 @@ RestoredLcuFile restore_lcu_file(LcuSource &source, const BasisReader &basis,
         sha.add(data.data(), data.size());
         require(sha.finish() == hex(file.digest.data(), file.digest.size()),
                 "file does not match owning CBS manifest: " + name);
-        return {0, std::move(data), {}, {}, {}};
+        return {0, std::move(data), {}, {}, {}, {}};
     }
     S label;
     unsigned kind = 0;
@@ -1677,6 +1678,8 @@ RestoredLcuFile restore_lcu_file(LcuSource &source, const BasisReader &basis,
     }
     std::vector<uint8_t> data, sidecar;
     std::shared_ptr<const wt_spill::SpillBlob> data_blob, sidecar_blob;
+    std::array<uint8_t, 32> verified_sha{};
+    bool has_verified_sha = false;
     try {
         if (kind == 3)
             data = basis(component + "/f/" + name, file.digest);
@@ -1693,7 +1696,8 @@ RestoredLcuFile restore_lcu_file(LcuSource &source, const BasisReader &basis,
                 if (!kind)
                     data = std::move(delta);
                 else if (kind == 1) {
-                    data = psfx::apply_delta({}, delta, true);
+                    data = psfx::apply_delta({}, delta, true, &verified_sha);
+                    has_verified_sha = true;
                     sidecar = std::move(delta);
                 } else {
                     std::vector<uint8_t> basis_hash;
@@ -1703,7 +1707,8 @@ RestoredLcuFile restore_lcu_file(LcuSource &source, const BasisReader &basis,
                             basis_hash.assign(hash.begin(), hash.end());
                             return basis(label, hash);
                         },
-                        &sidecar);
+                        &sidecar, &verified_sha);
+                    has_verified_sha = true;
                     // A forward delta onto identical bytes: CBS keeps no reverse delta
                     // and records the file as unchanged (1742's WindowsShell.Manifest
                     // and DefaultQuestions.json, equal to their 26100.1 versions).
@@ -1717,93 +1722,352 @@ RestoredLcuFile restore_lcu_file(LcuSource &source, const BasisReader &basis,
     } catch (const std::exception &e) {
         throw std::runtime_error("restore " + component + "/" + name + ": " + e.what());
     }
-    const S got_hash = data_blob ? sha256_blob(*data_blob) : [&] {
-        Sha sha;
-        sha.add(data.data(), data.size());
-        return sha.finish();
-    }();
-    require(got_hash == hex(file.digest.data(), file.digest.size()),
-            "file does not match owning CBS manifest: " + name);
-    return {kind, std::move(data), std::move(sidecar), std::move(data_blob), std::move(sidecar_blob)};
+    if (has_verified_sha && file.digest.size() == 32) {
+        require(std::memcmp(verified_sha.data(), file.digest.data(), 32) == 0,
+                "file does not match owning CBS manifest: " + name);
+    } else {
+        const S got_hash = data_blob ? sha256_blob(*data_blob) : [&] {
+            Sha sha;
+            sha.add(data.data(), data.size());
+            return sha.finish();
+        }();
+        require(got_hash == hex(file.digest.data(), file.digest.size()),
+                "file does not match owning CBS manifest: " + name);
+    }
+    return {kind, std::move(data), std::move(sidecar), {}, std::move(data_blob), std::move(sidecar_blob)};
 }
 // Restores a package's payload files ahead of their projection on several
 // threads. Decoding PA30/PA31 deltas and building reverse deltas is pure
 // computation and was the largest share of an install. Basis lookups touch the
-// disk and are serialized. A file that could not be restored ahead, because its
-// basis is written earlier in this package, is restored again in order, so
-// results and errors are those of the sequential path.
+// disk on the main thread before dispatching the pure-CPU decode batch
+// asynchronously so batch B+1 decodes while the main thread writes batch B
+// to NTFS. A file that could not be restored ahead (e.g. intra-package basis)
+// is restored again in order, so results and errors match the sequential path.
 class RestorePipeline {
     struct Item {
         const S *component, *name;
         const ComponentFile *file;
+        bool fusion = false;
+        bool dcs_backup = false;
+        // Pre-fetched on main thread for async worker (zero ntfs-3g access in workers).
+        unsigned pre_kind = 99;
+        std::vector<uint8_t> pre_delta;
+        std::vector<uint8_t> pre_basis;
+        std::array<uint8_t, 32> pre_basis_hash{};
         std::optional<RestoredLcuFile> result;
     };
     LcuSource &source;
     ServicingDisk &trial;
     const PatchIndex &ranges;
+    const std::vector<uint8_t> *catalog = nullptr;
     std::vector<Item> items;
     std::unordered_map<const ComponentFile *, size_t> position;
     size_t ready = 0;
-    void fill(size_t from) {
-        unsigned threads = std::clamp(std::thread::hardware_concurrency(), 1U, 2U);
+    size_t inflight_from = 0;
+    size_t inflight_end = 0;
+    std::vector<size_t> inflight_order;
+
+    static wt_spill::ParallelPool &async_pool() {
+        static wt_spill::ParallelPool pool;
+        return pool;
+    }
+
+    uint64_t item_size(size_t idx) const {
+        if (auto r = ranges.lookup(*items[idx].component + "/" + *items[idx].name); r.has_value())
+            return r->expanded;
+        for (auto variant : {"/n/", "/f/"})
+            if (auto r = ranges.lookup(*items[idx].component + variant + *items[idx].name); r.has_value())
+                return std::max<uint64_t>(r->expanded * 6, 512ULL << 10);
+        return 512ULL << 10;
+    }
+
+    void wait_inflight() {
+        if (inflight_end <= inflight_from)
+            return;
+        async_pool().wait_async();
+        ready = inflight_end;
+        inflight_from = inflight_end = 0;
+        inflight_order.clear();
+    }
+
+    void post_process_item(Item &it, RestoredLcuFile &r) const {
+        if (catalog && it.file->pe_trust != PeCatalogTrust::none && !r.data_blob &&
+            r.data.size() >= 2 && r.data[0] == 'M' && r.data[1] == 'Z') {
+            try {
+                (void)verify_pe_catalog_pages(
+                    *catalog, r.data,
+                    it.file->pe_trust == PeCatalogTrust::image_and_pages && !it.fusion,
+                    it.file->drm_level);
+                r.pe_verified = true;
+            } catch (const std::runtime_error &) {
+                // Defer to main thread (handles carried boot_recovery fallback & error reporting).
+            }
+        }
+        if (it.dcs_backup && !r.data_blob && r.data.size() >= 4096) {
+            try {
+                r.dcs_backup = psfx::pack_dcs(r.data);
+            } catch (const std::runtime_error &) {
+                // Defer error reporting to main thread.
+            }
+        }
+    }
+
+    // Start decoding batch `[from, end)` asynchronously on worker threads.
+    // All NTFS `trial.basis()` lookups are pre-fetched on the main thread here
+    // so workers perform 100% pure CPU + read-only `pread(source.fd)` work.
+    void start_batch(size_t from, bool allow_async, bool is_prefetch = false) {
+        size_t rss = wt_spill::current_rss_mib();
+        const uint64_t first_sz = item_size(from);
+        if (first_sz > (32ULL << 20) ||
+            (first_sz > (16ULL << 20) && rss + (first_sz >> 20) * 2 + 64 >= 475)) {
+            // Large/giant file (e.g. Defender mpasbase.vdm 127 MiB or 16-45 MiB DLL):
+            // reclaim caches & cold hives first; full hive flush only if still tight.
+            wt_spill::reclaim_caches();
+            psfx::clear_dcs_cache();
+            if (!trial.fast_build())
+                trial.flush_catalogs();
+            trial.trim_live_hives(160U << 20);
+            wt_spill::trim_heap_deep();
+            rss = wt_spill::current_rss_mib();
+            if (first_sz > (32ULL << 20) || rss + (first_sz >> 20) * 2 + 64 >= 475) {
+                wt_spill::reclaim_hives();
+                trial.flush_hives_and_clear(false);
+                wt_spill::trim_heap_deep();
+                rss = wt_spill::current_rss_mib();
+            }
+            allow_async = false;
+        } else if (rss >= 385) {
+            wt_spill::reclaim_caches();
+            psfx::clear_dcs_cache();
+            if (!trial.fast_build())
+                trial.flush_catalogs();
+            wt_spill::trim_heap_deep();
+            rss = wt_spill::current_rss_mib();
+        }
+        unsigned threads = std::clamp(std::thread::hardware_concurrency(), 1U,
+                                      rss >= 425 ? 1U : (rss >= 400 ? 3U : (rss >= 375 ? 5U : (rss >= 335 ? 6U : 7U))));
         if (const char *env = std::getenv("WINTOOL_THREADS"); env && *env) {
             unsigned req = unsigned(std::strtoul(env, nullptr, 10));
             if (req >= 1 && req <= 8)
                 threads = req;
         }
-        // Bound the parallel restore window to keep peak RAM low even on low-memory devices.
-        // Forward (/f/) and null (/n/) deltas expand far beyond their patch size, so weight
-        // them conservatively when batching.
-        auto item_size = [&](size_t idx) -> uint64_t {
-            if (auto r = ranges.lookup(*items[idx].component + "/" + *items[idx].name); r.has_value())
-                return r->expanded;
-            for (auto variant : {"/n/", "/f/"})
-                if (auto r = ranges.lookup(*items[idx].component + variant + *items[idx].name); r.has_value())
-                    return std::max<uint64_t>(r->expanded * 6, 512ULL << 10);
-            return 512ULL << 10;
-        };
+        const uint64_t batch_cap =
+            rss >= 425 ? (4ULL << 20) : (rss >= 400 ? (8ULL << 20) : (rss >= 375 ? (14ULL << 20) : (rss >= 335 ? (18ULL << 20) : (22ULL << 20))));
+        const uint64_t item_cap =
+            rss >= 425 ? (2ULL << 20) : (rss >= 400 ? (4ULL << 20) : (rss >= 375 ? (8ULL << 20) : (rss >= 335 ? (10ULL << 20) : (12ULL << 20))));
         size_t end = from;
         uint64_t max_item = 0;
         for (uint64_t bytes = 0; end < items.size() && end - from < size_t(threads) * 4; ++end) {
-            uint64_t sz = item_size(end);
-            if (end > from && (bytes + sz > (4ULL << 20) || sz > (2ULL << 20) || max_item > (2ULL << 20)))
+            uint64_t sz = (end == from) ? first_sz : item_size(end);
+            if (end > from && (bytes + sz > batch_cap || sz > item_cap || max_item > item_cap))
                 break;
             bytes += sz;
             max_item = std::max(max_item, sz);
         }
-        if (max_item > (2ULL << 20))
+        if (max_item > (16ULL << 20)) {
             threads = 1;
-        std::mutex disk;
-        std::atomic<size_t> next{from};
-        const BasisReader locked = [&](const S &label, std::span<const uint8_t> hash) {
-            std::lock_guard guard(disk);
-            return trial.basis(label, hash);
-        };
-        auto work = [&] {
-            for (size_t i; (i = next.fetch_add(1)) < end;) {
+            allow_async = false;
+        }
+        const size_t count = end - from;
+        if (!allow_async || source.cabinet || count == 1 && first_sz > (16ULL << 20)) {
+            // Synchronous fallback (giant files or cabinet packages).
+            std::mutex disk;
+            const BasisReader locked = [&](const S &label, std::span<const uint8_t> hash) {
+                std::lock_guard guard(disk);
+                return trial.basis(label, hash);
+            };
+            std::vector<size_t> order(count);
+            for (size_t k = 0; k < count; ++k)
+                order[k] = from + k;
+            std::sort(order.begin(), order.end(),
+                      [&](size_t a, size_t b) { return item_size(a) > item_size(b); });
+            wt_spill::parallel_for(count, threads, [&](size_t off) {
+                const size_t i = order[off];
                 try {
-                    items[i].result =
-                        restore_lcu_file(source, locked, ranges, *items[i].component, *items[i].name, *items[i].file);
+                    auto r = restore_lcu_file(source, locked, ranges, *items[i].component, *items[i].name, *items[i].file);
+                    post_process_item(items[i], r);
+                    items[i].result = std::move(r);
                 } catch (...) {
                     items[i].result.reset();
                 }
+            });
+            ready = end;
+            return;
+        }
+
+        // Main-thread NTFS basis pre-fetch: zero ntfs-3g access in background workers.
+        // Also enforces a real-basis-size memory cap because compressed delta size * 6
+        // can underestimate large DLLs (preventing 6x25 MiB simultaneous RAM spikes).
+        uint64_t real_basis_bytes = 0;
+        for (size_t i = from; i < end; ++i) {
+            auto &it = items[i];
+            it.pre_kind = 99;
+            S label;
+            unsigned kind = 0;
+            for (auto variant : {"/", "/n/", "/f/"}) {
+                label = *it.component + variant + *it.name;
+                if (ranges.contains(label))
+                    break;
+                ++kind;
             }
-        };
-        std::vector<std::thread> pool;
-        for (unsigned t = 1; t < threads && from + t < end; ++t)
-            pool.emplace_back(work);
-        work();
-        for (auto &t : pool)
-            t.join();
-        ready = end;
+            try {
+                if (kind == 0 || kind == 1) {
+                    it.pre_kind = kind;
+                } else if (kind == 2) {
+                    const auto entry = ranges.at(label);
+                    auto delta = express_bytes(source.fd, source.express, entry);
+                    if (auto bh = psfx::pa31_basis_hash(delta); bh.has_value()) {
+                        auto b = trial.basis(label, *bh);
+                        const uint64_t bsz = b.size();
+                        if (i > from && (bsz > item_cap || real_basis_bytes + bsz > batch_cap)) {
+                            end = i;
+                            break;
+                        }
+                        if (i == from && bsz > (16ULL << 20)) {
+                            if (is_prefetch)
+                                return;
+                            // Large DLL whose delta was small: isolate to single-item batch
+                            // and reclaim CatRoot2 (and hives only if still needed) so flat decode stays under 512 MiB.
+                            end = from + 1;
+                            if (wt_spill::current_rss_mib() + (bsz >> 20) * 2 + 64 >= 475) {
+                                b.clear();
+                                b.shrink_to_fit();
+                                delta.clear();
+                                delta.shrink_to_fit();
+                                wt_spill::reclaim_caches();
+                                psfx::clear_dcs_cache();
+                                if (!trial.fast_build())
+                                    trial.flush_catalogs();
+                                trial.trim_live_hives(160U << 20);
+                                wt_spill::trim_heap_deep();
+                                if (wt_spill::current_rss_mib() + (bsz >> 20) * 2 + 64 >= 475) {
+                                    wt_spill::reclaim_hives();
+                                    trial.flush_hives_and_clear(false);
+                                    wt_spill::trim_heap_deep();
+                                }
+                                delta = express_bytes(source.fd, source.express, entry);
+                                b = trial.basis(label, *bh);
+                            }
+                        }
+                        real_basis_bytes += bsz;
+                        it.pre_basis = std::move(b);
+                        it.pre_basis_hash = *bh;
+                        it.pre_delta = std::move(delta);
+                        it.pre_kind = 2;
+                    }
+                } else if (kind == 3) {
+                    auto b = trial.basis(*it.component + "/f/" + *it.name, it.file->digest);
+                    const uint64_t bsz = b.size();
+                    if (i > from && (bsz > item_cap || real_basis_bytes + bsz > batch_cap)) {
+                        end = i;
+                        break;
+                    }
+                    real_basis_bytes += bsz;
+                    it.pre_basis = std::move(b);
+                    it.pre_kind = 3;
+                }
+            } catch (...) {
+                // Defer to sequential fallback in take() (e.g. intra-package basis).
+                it.pre_kind = 99;
+                it.pre_delta.clear();
+                it.pre_basis.clear();
+            }
+        }
+        const size_t actual_count = end - from;
+
+        // Schedule largest items first (LPT) to avoid straggler tails.
+        inflight_order.resize(actual_count);
+        for (size_t k = 0; k < actual_count; ++k)
+            inflight_order[k] = from + k;
+        std::sort(inflight_order.begin(), inflight_order.end(),
+                  [&](size_t a, size_t b) {
+                      uint64_t sa = std::max<uint64_t>(item_size(a), items[a].pre_basis.size());
+                      uint64_t sb = std::max<uint64_t>(item_size(b), items[b].pre_basis.size());
+                      return sa > sb;
+                  });
+        inflight_from = from;
+        inflight_end = end;
+
+        async_pool().start_async(actual_count, threads, [this](size_t off) {
+            const size_t i = inflight_order[off];
+            auto &it = items[i];
+            if (it.pre_kind == 99)
+                return;
+            try {
+                if (it.pre_kind == 0 || it.pre_kind == 1) {
+                    const BasisReader no_disk = [](const S &, std::span<const uint8_t>) -> std::vector<uint8_t> {
+                        throw std::runtime_error("unexpected basis lookup in worker");
+                    };
+                    auto r = restore_lcu_file(source, no_disk, ranges, *it.component, *it.name, *it.file);
+                    post_process_item(it, r);
+                    it.result = std::move(r);
+                } else if (it.pre_kind == 2) {
+                    std::vector<uint8_t> sidecar;
+                    std::array<uint8_t, 32> verified_sha{};
+                    std::vector<uint8_t> pre_b = std::move(it.pre_basis);
+                    const auto pre_h = it.pre_basis_hash;
+                    bool used_pre = false;
+                    auto data = psfx::apply_from_store_move(
+                        std::move(it.pre_delta),
+                        [&](auto hash) -> std::vector<uint8_t> {
+                            if (hash.size() == 32 && std::memcmp(hash.data(), pre_h.data(), 32) == 0) {
+                                if (!used_pre) {
+                                    used_pre = true;
+                                    return std::move(pre_b);
+                                }
+                            }
+                            throw std::runtime_error("unexpected re-read basis in async worker");
+                        },
+                        &sidecar, &verified_sha);
+                    unsigned kind = 2;
+                    if (it.file->digest.size() == 32 &&
+                        std::memcmp(pre_h.data(), it.file->digest.data(), 32) == 0) {
+                        kind = 4;
+                        sidecar.clear();
+                    }
+                    require(it.file->digest.size() == 32 &&
+                                std::memcmp(verified_sha.data(), it.file->digest.data(), 32) == 0,
+                            "file does not match owning CBS manifest: " + *it.name);
+                    RestoredLcuFile r{kind, std::move(data), std::move(sidecar), {}, {}, {}};
+                    post_process_item(it, r);
+                    it.result = std::move(r);
+                } else if (it.pre_kind == 3) {
+                    auto data = std::move(it.pre_basis);
+                    Sha sha;
+                    sha.add(data.data(), data.size());
+                    require(sha.finish() == hex(it.file->digest.data(), it.file->digest.size()),
+                            "file does not match owning CBS manifest: " + *it.name);
+                    RestoredLcuFile r{3, std::move(data), {}, {}, {}, {}};
+                    post_process_item(it, r);
+                    it.result = std::move(r);
+                }
+            } catch (...) {
+                it.result.reset();
+            }
+            it.pre_delta.clear();
+            it.pre_delta.shrink_to_fit();
+            it.pre_basis.clear();
+            it.pre_basis.shrink_to_fit();
+        });
     }
 
   public:
-    RestorePipeline(LcuSource &s, ServicingDisk &t, const PatchIndex &r)
-        : source(s), trial(t), ranges(r) {}
-    void add(const S &component, const S &name, const ComponentFile &file) {
+    RestorePipeline(LcuSource &s, ServicingDisk &t, const PatchIndex &r,
+                    const std::vector<uint8_t> *cat = nullptr)
+        : source(s), trial(t), ranges(r), catalog(cat) {}
+    ~RestorePipeline() { wait_inflight(); }
+    void add(const S &component, const S &name, const ComponentFile &file, bool fusion = false,
+             bool dcs_backup = false) {
         position.emplace(&file, items.size());
-        items.push_back({&component, &name, &file, {}});
+        items.push_back({&component, &name, &file, fusion, dcs_backup, 99, {}, {}, {}, {}});
+    }
+    // Kick off batch 0 asynchronously BEFORE reg_apply + meta_cat so all worker
+    // cores decode PA31/PE/reverse/DCS concurrently with main-thread hive & NTFS work.
+    void prefetch_first() {
+        if (items.empty() || inflight_end > inflight_from || ready > 0 || source.cabinet)
+            return;
+        if (wt_spill::current_rss_mib() < 345 && item_size(0) <= (10ULL << 20))
+            start_batch(0, true, true);
     }
     uint64_t estimated_size(const ComponentFile &file) const {
         auto it = position.find(&file);
@@ -1821,8 +2085,20 @@ class RestorePipeline {
         auto it = position.find(&file);
         require(it != position.end(), "payload file was not queued for restoration");
         auto i = it->second;
-        if (i >= ready)
-            fill(i);
+        if (i >= ready) {
+            if (inflight_end > inflight_from)
+                wait_inflight();
+            if (i >= ready) {
+                start_batch(i, true);
+                wait_inflight();
+            }
+        }
+        // Kick off next batch asynchronously while the main thread projects
+        // the current batch to NTFS (double-buffered CPU/IO overlap).
+        if (ready < items.size() && inflight_end == 0 && !source.cabinet &&
+            wt_spill::current_rss_mib() < 400 && item_size(ready) <= (12ULL << 20)) {
+            start_batch(ready, true, true);
+        }
         if (items[i].result) {
             auto out = std::move(*items[i].result);
             items[i].result.reset();
@@ -1833,9 +2109,24 @@ class RestorePipeline {
             ranges, *items[i].component, *items[i].name, *items[i].file);
     }
 };
+struct LeafProf {
+    long long resolve_ms = 0;
+    long long reg_apply_ms = 0;
+    long long meta_cat_ms = 0;
+    long long restore_ms = 0;
+    long long ntfs_put_ms = 0;
+    long long reg_commit_ms = 0;
+    void reset() { resolve_ms = reg_apply_ms = meta_cat_ms = restore_ms = ntfs_put_ms = reg_commit_ms = 0; }
+};
+static LeafProf g_leaf_prof;
 J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S, S> &prior,
              UupProgress progress, CbsIntent intent, const S &native,
              const CbsPackageAction *action = nullptr, bool feature = false) {
+    auto now_tp = [] { return std::chrono::steady_clock::now(); };
+    auto ms_diff = [](auto a, auto b) {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
+    };
+    auto t_s0 = now_tp();
     const auto &dict = source.dictionary;
     auto payload = resolve_payload(source.metadata, dict, owner, false,
                                    action ? &action->component_updates : nullptr);
@@ -1858,8 +2149,36 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
             previous.append(identity);
         }
     }
+    auto t_s1 = now_tp();
+    g_leaf_prof.resolve_ms += ms_diff(t_s0, t_s1);
     const auto &package = source.express;
+    PatchIndex local;
+    std::optional<RestorePipeline> pipeline_opt;
     RegistryTransaction registry(trial);
+    wt_spill::ScopedHiveReclaim hive_reclaim([&] {
+        registry.suspend_live_hives();
+        if (wt_spill::current_rss_mib() >= 380)
+            trial.flush_hives_and_clear();
+    });
+    const S backup_dir = "/Windows/WinSxS/Backup";
+    const bool backup = trial.has_directory(backup_dir);
+    std::set<S> already_stored;
+    if (backup) {
+        for (const auto &c : payload.components)
+            if (c.boot_recovery && registry.stored_component(c))
+                already_stored.insert(c.identity);
+    }
+    if (source.index && !source.cabinet) {
+        pipeline_opt.emplace(source, trial, *source.index, &payload.catalog);
+        for (auto &c : payload.components) {
+            const bool fusion = c.assembly.token == "6595b64144ccf1df";
+            const bool needs_dcs = backup && c.boot_recovery && !already_stored.contains(c.identity);
+            for (auto &[name, file] : c.files)
+                pipeline_opt->add(c.identity, name, file, fusion, needs_dcs);
+        }
+        pipeline_opt->prefetch_first();
+        wt_spill::log_hwm_jump("after_prefetch:" + owner);
+    }
     if (feature)
         registry.register_feature_install();
     if (source.staged_store)
@@ -2036,19 +2355,29 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                 registry.register_fusion(c);
             } else
                 registry.verify_bindings(c, false, dict);
+            wt_spill::log_hwm_jump("comp_apply:" + owner + "/" + c.identity);
         } catch (const std::system_error &e) {
             throw std::system_error(e.code(), "CSI registry " + owner + " / " + c.identity + ": " + e.what());
         } catch (const std::runtime_error &e) {
             throw std::runtime_error("CSI registry " + owner + " / " + c.identity + ": " + e.what());
         }
-        for (auto &[name, file] : c.files) {
-            for (auto variant : {"/", "/n/", "/f/"})
-                labels.insert(c.identity + variant + name);
-            ++total;
+        if (!source.index && !source.cabinet) {
+            for (auto &[name, file] : c.files)
+                for (auto variant : {"/", "/n/", "/f/"})
+                    labels.insert(c.identity + variant + name);
         }
-        if ((++comp_idx & 7) == 0 && wt_spill::current_rss_mib() >= 420)
-            registry.suspend_live_hives();
+        total += c.files.size();
+        if (((++comp_idx & 7) == 0 && wt_spill::current_rss_mib() >= 420) ||
+            wt_spill::current_rss_mib() >= 445) {
+            source.metadata.clear_cache();
+            trial.trim_live_hives(140U << 20);
+            if (wt_spill::current_rss_mib() >= 460)
+                registry.suspend_live_hives();
+        }
     }
+    wt_spill::log_hwm_jump("post_reg_apply:" + owner);
+    auto t_s2 = now_tp();
+    g_leaf_prof.reg_apply_ms += ms_diff(t_s1, t_s2);
     require(!payload.deployment_roots.empty() && total <= 16384,
             "unsupported number of files for a package projection");
     // Catalog membership of both the MUM and decoded manifests has already
@@ -2060,17 +2389,10 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
     // each file as <store name>_<file>_<low 32 bits of its CSI name hash>,
     // owned by SYSTEM with the folder's inherited DACL (ja-JP language pack,
     // DISM reference: eventlog.resources ..._wevtsvc.dll.mui_f41bf7b7).
-    const S backup_dir = "/Windows/WinSxS/Backup";
-    const bool backup = trial.has_directory(backup_dir);
     std::vector<uint8_t> backup_sd;
     std::vector<S> backups;
     if (backup)
         backup_sd = inherited_security_descriptor(trial.directory_security(backup_dir), false, "SY");
-    // A component the store already holds (and backs up) is not copied again.
-    std::set<S> already_stored;
-    for (const auto &c : payload.components)
-        if (backup && c.boot_recovery && registry.stored_component(c))
-            already_stored.insert(c.identity);
     for (auto &c : payload.components) {
         trial.metadata("/Windows/WinSxS/Manifests", c.identity + ".manifest", c.stored_manifest);
         if (backup && c.boot_recovery && !already_stored.contains(c.identity)) {
@@ -2079,10 +2401,11 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
         }
         c.stored_manifest.clear();
         c.stored_manifest.shrink_to_fit();
-        c.registry.clear();
-        c.registry.shrink_to_fit();
+        if (c.driver_inf != "ks.inf") {
+            c.registry.clear();
+            c.registry.shrink_to_fit();
+        }
     }
-    PatchIndex local;
     if (!source.index && !source.cabinet && !labels.empty())
         local = build_patch_index(package, labels);
     const auto &ranges = source.index ? *source.index : local;
@@ -2105,11 +2428,20 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
         }
         source.metadata.prefetch_members(members);
     }
-    RestorePipeline pipeline(source, trial, ranges);
+    auto t_s3 = now_tp();
+    g_leaf_prof.meta_cat_ms += ms_diff(t_s2, t_s3);
+    long long pkg_restore_ms = 0;
+    if (!pipeline_opt) {
+        pipeline_opt.emplace(source, trial, ranges, &payload.catalog);
+        for (auto &c : payload.components) {
+            const bool fusion = c.assembly.token == "6595b64144ccf1df";
+            const bool needs_dcs = !source.cabinet && backup && c.boot_recovery && !already_stored.contains(c.identity);
+            for (auto &[name, file] : c.files)
+                pipeline_opt->add(c.identity, name, file, fusion, needs_dcs);
+        }
+    }
+    RestorePipeline &pipeline = *pipeline_opt;
     wt_spill::log_hwm_jump("pre_restore:" + owner);
-    for (auto &c : payload.components)
-        for (auto &[name, file] : c.files)
-            pipeline.add(c.identity, name, file);
     for (auto &c : payload.components) {
         try {
         std::map<S, uint32_t> file_flags;
@@ -2119,9 +2451,19 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
             const bool new_attributed =
                 file.dos_attributes &&
                 !trial.file_attributes(c.identity, file.name, file.dos_attributes, false);
-            if (pipeline.estimated_size(file) > (16ULL << 20) || wt_spill::current_rss_mib() >= 420)
+            const uint64_t est = pipeline.estimated_size(file);
+            if (est > (48ULL << 20)) {
+                source.metadata.clear_cache();
                 registry.suspend_live_hives();
+            } else if ((est > (24ULL << 20) && wt_spill::current_rss_mib() >= 415) ||
+                       wt_spill::current_rss_mib() >= 440) {
+                source.metadata.clear_cache();
+                if (wt_spill::current_rss_mib() >= 465)
+                    registry.suspend_live_hives();
+            }
+            auto t_r0 = now_tp();
             auto restored = pipeline.take(file);
+            pkg_restore_ms += ms_diff(t_r0, now_tp());
             const unsigned kind = restored.kind;
             auto &data = restored.data;
             auto &sidecar = restored.sidecar;
@@ -2152,40 +2494,29 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                                          e.what());
             }
             if (file.pe_trust != PeCatalogTrust::none) {
-                const auto &mdata = materialize_data();
-                // An unchanged boot file carried from its predecessor (no PSF
-                // record) is proven byte-identical to the signed predecessor
-                // below; this package's catalog need not list its pages.
-                const bool carried = c.boot_recovery && kind == 3 && !restored.has_sidecar();
-                // A win32 Fusion assembly's catalog entry (Common-Controls'
-                // comctl32.dll) carries its image digest but no page hash
-                // table; the image digest is still required.
-                const bool fusion = c.assembly.token == "6595b64144ccf1df";
-                try {
-                    if (mdata.size() >= 2 && mdata[0] == 'M' && mdata[1] == 'Z')
-                        (void)verify_pe_catalog_pages(payload.catalog, mdata,
-                                                      file.pe_trust == PeCatalogTrust::image_and_pages && !fusion,
-                                                      file.drm_level);
-                    else {
-                        // A signed file that is not an image (DirectXApps_FOD.sdb):
-                        // the catalog lists its flat SHA-256.
-                        const auto want = bytes_sha256(mdata);
-                        const auto subjects = catalog_subjects(payload.catalog);
-                        require(std::any_of(subjects.begin(), subjects.end(),
-                                            [&](const auto &s) {
-                                                S hex;
-                                                for (auto b : s) {
-                                                    hex += "0123456789abcdef"[b >> 4];
-                                                    hex += "0123456789abcdef"[b & 15];
-                                                }
-                                                return hex == want;
-                                            }),
-                                "package catalog does not list the signed file: " + c.identity + "/" + file.name);
-                    }
+                if (restored.pe_verified) {
                     trial.verify_package_catalog(payload.package_identity, payload.catalog);
-                } catch (const std::runtime_error &) {
-                    if (!carried)
-                        throw;
+                } else {
+                    const auto &mdata = materialize_data();
+                    const bool carried = c.boot_recovery && kind == 3 && !restored.has_sidecar();
+                    const bool fusion = c.assembly.token == "6595b64144ccf1df";
+                    try {
+                        if (mdata.size() >= 2 && mdata[0] == 'M' && mdata[1] == 'Z')
+                            (void)verify_pe_catalog_pages(payload.catalog, mdata,
+                                                          file.pe_trust == PeCatalogTrust::image_and_pages && !fusion,
+                                                          file.drm_level);
+                        else {
+                            std::array<uint8_t, 32> want_raw{};
+                            unsigned n = 0;
+                            require(EVP_Digest(mdata.data(), mdata.size(), want_raw.data(), &n, EVP_sha256(), nullptr) == 1 &&
+                                    n == 32 && catalog_contains_subject(payload.catalog, want_raw),
+                                    "package catalog does not list the signed file: " + c.identity + "/" + file.name);
+                        }
+                        trial.verify_package_catalog(payload.package_identity, payload.catalog);
+                    } catch (const std::runtime_error &) {
+                        if (!carried)
+                            throw;
+                    }
                 }
             }
             // An x86 driver staged for x86 clients lives only in the DriverStore
@@ -2298,9 +2629,9 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
             }
             auto put_any = [&](const S &target_dir, const S &target_alias = {}) {
                 if (data_blob)
-                    trial.put_blob(c.identity, file.name, target_dir, *data_blob, sd, target_alias);
+                    trial.put_blob(c.identity, file.name, target_dir, *data_blob, sd, target_alias, file.digest);
                 else
-                    trial.put(c.identity, file.name, target_dir, data, sd, target_alias);
+                    trial.put(c.identity, file.name, target_dir, data, sd, target_alias, file.digest);
             };
             auto versioned_any = [&] {
                 if (data_blob)
@@ -2423,6 +2754,9 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                             auto packed = psfx::pack_dcs_blob(*data_blob);
                             trial.store_file_blob(backup_dir, c.identity + "_" + leaf + "_" + tag, *packed, backup_sd);
                         }
+                    } else if (!restored.dcs_backup.empty()) {
+                        trial.store_file(backup_dir, c.identity + "_" + leaf + "_" + tag,
+                                         restored.dcs_backup, backup_sd);
                     } else {
                         trial.store_file(backup_dir, c.identity + "_" + leaf + "_" + tag,
                                          source.cabinet || data.size() < 4096 ? data : psfx::pack_dcs(data),
@@ -2462,6 +2796,9 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
             throw;
         }
     }
+    auto t_s4 = now_tp();
+    g_leaf_prof.restore_ms += pkg_restore_ms;
+    g_leaf_prof.ntfs_put_ms += std::max<long long>(0, ms_diff(t_s3, t_s4) - pkg_restore_ms);
     for (const auto &c : payload.components) {
         auto [it, fresh] = prior.emplace(c.identity, c.identity);
         require(fresh || it->second == c.identity, "conflicting assembly identity across packages");
@@ -2502,6 +2839,7 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
     for (const auto &[_, dep] : external)
         out["external_dependencies"].append(dep);
     out["servicing_applied"] = false;
+    g_leaf_prof.reg_commit_ms += ms_diff(t_s4, now_tp());
     return out;
 }
 // feature: DISM /Add-Package of a Feature on Demand (image add-package). Each
@@ -3042,10 +3380,22 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
     CbsPackages installed;
     CbsFeatures features;
     CbsOwners owners;
+    const bool prof = [] {
+        const char *e = std::getenv("WINTOOL_PROFILE");
+        return e && *e && *e != '0';
+    }();
+    auto prof_now = [] { return std::chrono::steady_clock::now(); };
+    auto prof_ms = [](auto a, auto b) {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
+    };
+    auto t_chk0 = prof_now();
     checkpoint_state(disk, arch, edition, language, step["from"].asString(), &installed, &features,
                      &owners);
+    if (prof)
+        fprintf(stderr, "[prof] init_checkpoint_state=%lldms\n", (long long)prof_ms(t_chk0, prof_now()));
     J receipt;
     if (!step["servicing_stack"].empty()) {
+        auto t_ssu0 = prof_now();
         auto range = locate_msu(fd).stack;
         require(step["servicing_stack"].size() == 1 &&
                     range.length == step["servicing_stack"][0]["bytes"].asUInt64(),
@@ -3063,27 +3413,41 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
                 auto plan = select_stack_packages(stack, installed, arch, step["stack_version"].asString());
                 receipt["stack"] = stage_stack(disk, stack, plan, progress, true);
             }
+            auto t_ssu1 = prof_now();
             wt_spill::trim_heap();
             wt_spill::log_rss("after_stage_stack");
             disk.flush_hives();
+            if (prof)
+                fprintf(stderr, "[prof] stage_stack=%lldms flush_stack_hives=%lldms\n",
+                        (long long)prof_ms(t_ssu0, t_ssu1), (long long)prof_ms(t_ssu1, prof_now()));
         }
         wt_spill::trim_heap();
         installed.clear();
         features.clear();
         owners.clear();
+        auto t_chk1 = prof_now();
         checkpoint_state(disk, arch, edition, language, step["from"].asString(), &installed, &features,
                          &owners);
+        if (prof)
+            fprintf(stderr, "[prof] post_ssu_checkpoint_state=%lldms\n", (long long)prof_ms(t_chk1, prof_now()));
         wt_spill::trim_heap();
     }
     progress("resolve_cbs_transaction", 0, 0);
+    auto tp0 = prof_now();
     wt_spill::log_rss("before_LcuSource");
     LcuSource source(fd);
+    auto tp1 = prof_now();
+    if (prof)
+        fprintf(stderr, "[prof] LcuSource=%lldms\n", (long long)prof_ms(tp0, tp1));
     wt_spill::log_rss("after_LcuSource");
     CbsExecution execution;
     auto selection = select_cbs_roots(
         source.metadata, installed, kb, target, arch, features, owners,
         [&](const S &p) { return disk.read(p, 256U << 20); }, edition, &required, &execution);
     source.metadata.clear_cache();
+    auto tp2 = prof_now();
+    if (prof)
+        fprintf(stderr, "[prof] select_cbs_roots=%lldms\n", (long long)prof_ms(tp1, tp2));
     wt_spill::log_rss("after_select_cbs_roots");
     auto &graph = selection["payload_graph"];
     // A wrapper whose parent is only staged is staged with its payload subtree
@@ -3100,6 +3464,11 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
         throw std::runtime_error("unresolved rollup conditions on the applied disk: " + detail);
     }
     source.index_payloads();
+    wt_spill::ScopedCacheReclaim cache_reclaim([&] {
+        source.metadata.clear_cache();
+        clear_catalog_cache();
+        psfx::clear_dcs_cache();
+    });
     wt_spill::log_rss("after_index_payloads");
     const auto root = selection["rollup"].asString();
     verify_rollup_container(source.metadata, root, true, arch);
@@ -3163,37 +3532,106 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
     // Already-present dependencies can satisfy either staged or installed
     // edges. Validate their own catalog before trusting the inventory state.
     CbsPackages unchanged;
+    struct UnchangedItem {
+        S name;
+        std::vector<uint8_t> mum, cat;
+    };
+    std::vector<UnchangedItem> to_verify;
     for (const auto &[name, wanted] : required) {
         if (execution.packages.contains(name))
             continue;
         unchanged.emplace(name, wanted);
-        auto mum = disk.package_mum(name);
-        auto cat = disk.read("/Windows/servicing/Packages/" + name + ".cat", 64U << 20);
-        (void)verify_cbs_package_metadata(name, mum, cat);
+        to_verify.push_back({name, disk.package_mum(name),
+                             disk.read("/Windows/servicing/Packages/" + name + ".cat", 64U << 20)});
+    }
+    if (!to_verify.empty()) {
+        std::exception_ptr first_err;
+        std::mutex err_mu;
+        const unsigned vthreads = std::clamp(std::thread::hardware_concurrency(), 1U, 6U);
+        wt_spill::parallel_for(to_verify.size(), vthreads, [&](size_t i) {
+            try {
+                (void)verify_cbs_package_metadata(to_verify[i].name, to_verify[i].mum, to_verify[i].cat);
+            } catch (...) {
+                std::lock_guard g(err_mu);
+                if (!first_err)
+                    first_err = std::current_exception();
+            }
+        });
+        to_verify.clear();
+        to_verify.shrink_to_fit();
+        if (first_err)
+            std::rethrow_exception(first_err);
     }
     check_required_states(installed, unchanged);
     progress("install_rollup_payloads", 0, execution.order.size());
-    for (const auto &name : execution.order) {
+    {
+        std::vector<S> extra_pkgs;
+        for (const auto &wrap : selection["applicable_wrappers"]) {
+            extra_pkgs.push_back(wrap["package"].asString());
+            extra_pkgs.push_back(wrap["payload"].asString());
+        }
+        preload_execution_metadata(source.metadata, source.dictionary, execution.order, extra_pkgs);
+    }
+    g_leaf_prof.reset();
+    auto tp_loop0 = prof_now();
+    if (prof)
+        fprintf(stderr, "[prof] pre_loop_setup=%lldms\n", (long long)prof_ms(tp2, tp_loop0));
+    long long prof_prefetch_ms = 0, prof_exec_ms = 0, prof_flush_ms = 0;
+    for (size_t pi = 0; pi < execution.order.size(); ++pi) {
+        auto p0 = prof_now();
+        if ((pi % 120) == 0) {
+            std::vector<S> batch;
+            const size_t end = std::min(execution.order.size(), pi + 120);
+            batch.reserve((end - pi) * 2);
+            for (size_t j = pi; j < end; ++j) {
+                batch.push_back(execution.order[j] + ".mum");
+                batch.push_back(execution.order[j] + ".cat");
+            }
+            source.metadata.prefetch_members(batch);
+        }
+        auto p1 = prof_now();
+        prof_prefetch_ms += prof_ms(p0, p1);
+        const auto &name = execution.order[pi];
         try {
             (void)execute_selected(source, name, execution.packages.at(name), disk, prior, nullptr, arch);
         } catch (const std::exception &e) {
             throw std::runtime_error(name + ": " + e.what());
         }
+        auto p2 = prof_now();
+        long long pkg_ms = prof_ms(p1, p2);
+        prof_exec_ms += pkg_ms;
+        if (prof && pkg_ms >= 2000)
+            fprintf(stderr, "[prof] slow_pkg #%zu %s: %lldms\n", pi, name.c_str(), pkg_ms);
         done.insert(name);
         execution.packages.erase(name);
         wt_spill::log_hwm_jump("after_pkg:" + name);
-        if ((done.size() % 120) == 0 || wt_spill::current_rss_mib() >= 435) {
-            disk.flush_hives();
-            hive_cache.current.clear();
-            hive_cache.compacted.clear();
-            hive_cache.on_disk_digest.clear();
+        size_t rss = wt_spill::current_rss_mib();
+        if (rss >= 370) {
             source.metadata.clear_cache();
+            psfx::clear_dcs_cache();
+            disk.trim_live_hives(160U << 20);
+            rss = wt_spill::current_rss_mib();
         } else {
-            disk.trim_live_hives(200U << 20);
+            disk.trim_live_hives(280U << 20);
         }
-        trim_heap(); // return the package's freed buffers before the next one
+        if (rss >= 395 && !disk.fast_build()) {
+            disk.flush_catalogs();
+            wt_spill::trim_heap_deep();
+            rss = wt_spill::current_rss_mib();
+        }
+        if (rss >= 420) {
+            disk.flush_hives_and_clear(false);
+            wt_spill::trim_heap_deep();
+        }
+        auto p3 = prof_now();
+        prof_flush_ms += prof_ms(p2, p3);
         progress("install_rollup_payloads", done.size(), execution.order.size());
     }
+    if (prof)
+        fprintf(stderr, "[prof] loop_total=%lldms prefetch=%lldms exec=%lldms flush_trim=%lldms | resolve=%lldms reg_apply=%lldms meta_cat=%lldms restore=%lldms ntfs_put=%lldms reg_commit=%lldms\n",
+                (long long)prof_ms(tp_loop0, prof_now()), prof_prefetch_ms, prof_exec_ms, prof_flush_ms,
+                g_leaf_prof.resolve_ms, g_leaf_prof.reg_apply_ms, g_leaf_prof.meta_cat_ms,
+                g_leaf_prof.restore_ms, g_leaf_prof.ntfs_put_ms, g_leaf_prof.reg_commit_ms);
     std::map<S, uint32_t> wrapper_state;
     for (const auto &wrap : selection["applicable_wrappers"]) {
         auto name = wrap["package"].asString(), payload = wrap["payload"].asString();
@@ -3217,8 +3655,11 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
         receipt["superseded_packages"] = superseded.supersede_installed_packages();
         (void)superseded.commit();
     }
-    disk.flush_hives();
-    disk.flush_catalogs();
+    source.metadata.finish_preload();
+    disk.flush_hives_and_clear(true);
+    disk.flush_retained_mofs();
+    if (!disk.fast_build())
+        disk.flush_catalogs();
     // Never write UBR as a shortcut. The versioned payload, component
     // actions and package state must agree before the next checkpoint starts.
     installed.clear();
@@ -3597,29 +4038,6 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
             progress("select_servicing_stack", stack.payloads.size(), stack.payloads.size());
             checkpoint_stack.reset();
         }
-        auto parts = locate_msu(update_bundles.front()->n);
-        UpdateMetadata metadata(update_bundles.front()->n, parts.metadata, parts.mumx);
-        progress("resolve_cbs_transaction", 0, 0);
-        auto selection = select_cbs_roots(
-            metadata, packages, first["kb"].asString(), first["to"].asString(), arch, features, owners,
-            [&](const S &p) { return image->read(index, p, 64U << 20); }, o.edition);
-        auto &graph = selection["payload_graph"];
-        auto rules = graph["unresolved_rules"].getMemberNames();
-        if (!rules.empty()) {
-            auto &blocked = graph["unresolved_rules"][rules.front()];
-            throw UupBuildError("needs_servicing", first["kb"].asString() + " on " + version +
-                                                       ": CBS rule " + rules.front() +
-                                                       " still needs an installer decision for " +
-                                                       blocked["example"].asString() + " (" +
-                                                       std::to_string(blocked["count"].asUInt64()) +
-                                                       " affected packages); no disk published");
-        }
-        if (selection["other_parent_states"].asUInt())
-            throw UupBuildError("needs_servicing",
-                                "unresolved outer rollup wrapper state: " +
-                                    std::to_string(selection["other_parent_states"].asUInt()) +
-                                    " other parent states");
-        verify_rollup_container(metadata, selection["rollup"].asString(), true, arch);
     }
     report.removeMember("deployable");
     report.removeMember("deployment_status");
@@ -3649,7 +4067,6 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
         CbsPackages required;
         J installed_steps(Json::arrayValue);
         const auto &steps = required_servicing["steps"];
-        std::shared_ptr<const wt_spill::SpillBlob> base_sw_blob;
         WmiBaseline baseline([&](const S &path, size_t limit) {
             if (image)
                 return image->read_wbem_source(index, path, limit);
@@ -3658,8 +4075,6 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
             return tmp.read_wbem_source(index, path, limit);
         });
         TaskBaseline tasks([&] {
-            if (base_sw_blob)
-                return base_sw_blob->read_all();
             if (image)
                 return image->read(index, "/Windows/System32/config/SOFTWARE", 256U << 20);
             UupImage tmp(wims);
@@ -3669,7 +4084,12 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
         servicing.release_source = [&] {
             if (image) {
                 auto sw = image->read(index, "/Windows/System32/config/SOFTWARE", 256U << 20);
-                base_sw_blob = std::make_shared<wt_spill::SpillBlob>(sw, "base-sw");
+                tasks.preload(sw);
+                sw.clear();
+                sw.shrink_to_fit();
+                image->read_wbem_all(index, [&](const S &path, std::span<const uint8_t> bytes) {
+                    baseline.preload(path, bytes);
+                });
                 image.reset();
                 trim_heap();
             }
@@ -3683,6 +4103,7 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
                     installed_steps.append(install_checkpoint(update_bundles.at(i)->n, steps[i], disk,
                                                               arch, o.edition, o.language, progress,
                                                               required));
+                    disk.clear_checkpoint_caches();
                 } catch (const std::exception &e) {
                     throw UupBuildError("needs_servicing", steps[i]["kb"].asString() + ": " + e.what());
                 }
@@ -8092,8 +8513,11 @@ static J install_language_pack(std::unique_ptr<PackageCabinet> contents, const S
         reg.register_language_pack(name, packages);
         out["registry"] = reg.commit();
     }
-    disk.flush_hives();
-    disk.flush_catalogs();
+    source.metadata.finish_preload();
+    disk.flush_hives_and_clear(true);
+    disk.flush_retained_mofs();
+    if (!disk.fast_build())
+        disk.flush_catalogs();
     J states(Json::objectValue);
     for (const auto &[n, action] : execution.packages)
         states[std::to_string(action.state)] = states.get(std::to_string(action.state), 0).asUInt() + 1;

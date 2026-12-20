@@ -14,7 +14,15 @@ class CatalogDatabase {
     CatalogDatabase(Bytes db, Bytes flush_map);
     ~CatalogDatabase();
     void enroll(const std::string &filename, std::span<const uint8_t> cat, uint64_t creation_time,
-                uint64_t write_time);
+                uint64_t write_time, bool verify_after = true);
+    struct BatchItem {
+        std::string filename;
+        Bytes cat;
+        uint64_t creation_time = 0;
+        uint64_t write_time = 0;
+    };
+    void enroll_batch(std::span<const BatchItem> items, bool final_checkpoint = true);
+    void finalize_batch();
     void verify(const std::string &filename, std::span<const uint8_t> cat, uint64_t creation_time,
                 uint64_t write_time) const;
     const Bytes &database() const;

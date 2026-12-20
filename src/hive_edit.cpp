@@ -25,6 +25,8 @@ extern "C" int wt_hive_get_security(hive_h *, hive_node_h, void *, size_t);
 extern "C" int wt_hive_set_security(hive_h *, hive_node_h, const void *, size_t);
 extern "C" int wt_hive_virtualization_flags(hive_h *, hive_node_h);
 extern "C" int wt_hive_set_virtualization_flags(hive_h *, hive_node_h, int);
+extern "C" int wt_hive_node_name_hash_ci(hive_h *, hive_node_h, uint64_t *);
+extern "C" int wt_hive_node_name_eq_ci(hive_h *, hive_node_h, const char *, size_t);
 namespace {
 void need(bool ok, const char *why) {
     if (!ok)
@@ -36,29 +38,83 @@ void sys(bool ok, const char *why) {
 }
 // hivex_node_get_child scans and recodes every child name on each lookup;
 // with tens of thousands of subkeys (COMPONENTS, CLSID) that dominated whole
-// installs. Each hive handle keeps a lazily built per-node index (ASCII
-// case-insensitive, first match wins, like hivex), bounded in entry count so
-// large hives cannot grow RAM without bound.
+// installs. Store a compact 16-byte/entry (64-bit ASCII-ci hash, node) index
+// per parent (~560 KiB for 35k subkeys) with LRU eviction by parent so hot keys
+// like COMPONENTS\DerivedData\Components stay cached for the hive's lifetime.
 class NodeIndex {
-    static constexpr size_t kMaxCachedEntries = 32768;
+    static constexpr size_t kMaxCachedEntries = 262144; // ~4 MiB max
+    struct ChildEntry {
+        uint64_t hash;
+        hive_node_h node;
+    };
+    struct ParentCache {
+        std::vector<ChildEntry> sorted;
+        std::vector<ChildEntry> recent;
+        uint64_t tick = 0;
+        size_t size() const noexcept { return sorted.size() + recent.size(); }
+    };
     hive_h *h;
-    std::unordered_map<hive_node_h, std::unordered_map<std::string, hive_node_h>> kids;
+    std::unordered_map<hive_node_h, ParentCache> kids;
     size_t total_entries = 0;
-    static std::string fold(std::string s) {
-        for (auto &c : s)
+    uint64_t clock = 0;
+
+    static uint64_t hash_ascii_ci(const char *s) noexcept {
+        uint64_t v = 14695981039346656037ULL;
+        for (const unsigned char *p = reinterpret_cast<const unsigned char *>(s); *p; ++p) {
+            unsigned char c = *p;
             if (c >= 'A' && c <= 'Z')
-                c = char(c - 'A' + 'a');
-        return s;
-    }
-    std::unordered_map<std::string, hive_node_h> &children(hive_node_h k) {
-        auto existing = kids.find(k);
-        if (existing != kids.end())
-            return existing->second;
-        if (total_entries >= kMaxCachedEntries) {
-            kids.clear();
-            total_entries = 0;
+                c = static_cast<unsigned char>(c - 'A' + 'a');
+            v ^= c;
+            v *= 1099511628211ULL;
         }
+        return v;
+    }
+    static bool eq_ascii_ci(const char *a, const std::string &b) noexcept {
+        size_t i = 0;
+        for (; a[i] && i < b.size(); ++i) {
+            unsigned char ca = static_cast<unsigned char>(a[i]);
+            unsigned char cb = static_cast<unsigned char>(b[i]);
+            if (ca >= 'A' && ca <= 'Z')
+                ca = static_cast<unsigned char>(ca - 'A' + 'a');
+            if (cb >= 'A' && cb <= 'Z')
+                cb = static_cast<unsigned char>(cb - 'A' + 'a');
+            if (ca != cb)
+                return false;
+        }
+        return a[i] == '\0' && i == b.size();
+    }
+    bool node_matches(hive_node_h node, const std::string &name) const {
+        int fast = wt_hive_node_name_eq_ci(h, node, name.data(), name.size());
+        if (fast >= 0)
+            return fast != 0;
+        std::unique_ptr<char, decltype(&free)> actual(hivex_node_name(h, node), free);
+        return actual && eq_ascii_ci(actual.get(), name);
+    }
+    void evict_until(size_t target_entries, hive_node_h keep) {
+        while (total_entries > target_entries && !kids.empty()) {
+            auto victim = kids.end();
+            for (auto it = kids.begin(); it != kids.end(); ++it) {
+                if (it->first == keep)
+                    continue;
+                if (victim == kids.end() || it->second.tick < victim->second.tick)
+                    victim = it;
+            }
+            if (victim == kids.end())
+                break;
+            total_entries -= victim->second.size();
+            kids.erase(victim);
+        }
+    }
+    ParentCache &children(hive_node_h k) {
+        auto existing = kids.find(k);
+        if (existing != kids.end()) {
+            existing->second.tick = ++clock;
+            return existing->second;
+        }
+        if (total_entries >= kMaxCachedEntries)
+            evict_until(kMaxCachedEntries / 2, k);
         auto [it, fresh] = kids.try_emplace(k);
+        it->second.tick = ++clock;
         if (fresh) {
             errno = 0;
             std::unique_ptr<hive_node_h, decltype(&free)> list(hivex_node_children(h, k), free);
@@ -66,15 +122,27 @@ class NodeIndex {
                 kids.erase(it);
                 sys(false, "list registry subkeys");
             }
+            size_t count = 0;
+            for (auto p = list.get(); *p; ++p)
+                ++count;
+            auto &vec = it->second.sorted;
+            vec.reserve(count);
             for (auto p = list.get(); *p; ++p) {
+                uint64_t h64 = 0;
+                if (wt_hive_node_name_hash_ci(h, *p, &h64)) {
+                    vec.push_back({h64, *p});
+                    continue;
+                }
                 std::unique_ptr<char, decltype(&free)> name(hivex_node_name(h, *p), free);
                 if (!name) {
                     kids.erase(k);
                     sys(false, "read registry subkey name");
                 }
-                if (it->second.try_emplace(fold(name.get()), *p).second)
-                    ++total_entries;
+                vec.push_back({hash_ascii_ci(name.get()), *p});
             }
+            std::stable_sort(vec.begin(), vec.end(),
+                             [](const ChildEntry &a, const ChildEntry &b) { return a.hash < b.hash; });
+            total_entries += vec.size();
         }
         return it->second;
     }
@@ -82,16 +150,27 @@ class NodeIndex {
   public:
     explicit NodeIndex(hive_h *hive) : h(hive) {}
     hive_node_h child(hive_node_h parent, const std::string &name) {
-        auto &map = children(parent);
-        auto hit = map.find(fold(name));
-        return hit == map.end() ? 0 : hit->second;
+        auto &cache = children(parent);
+        const uint64_t h64 = hash_ascii_ci(name.c_str());
+        auto it = std::lower_bound(cache.sorted.begin(), cache.sorted.end(), h64,
+                                   [](const ChildEntry &e, uint64_t v) { return e.hash < v; });
+        for (; it != cache.sorted.end() && it->hash == h64; ++it) {
+            if (node_matches(it->node, name))
+                return it->node;
+        }
+        for (const auto &e : cache.recent) {
+            if (e.hash == h64 && node_matches(e.node, name))
+                return e.node;
+        }
+        return 0;
     }
     // A deleted key: its parent forgets it, and every node of its subtree forgets
     // its own children (hivex may reuse their cells).
     void removed(hive_node_h parent, hive_node_h node, const std::vector<hive_node_h> &subtree) {
         if (auto it = kids.find(parent); it != kids.end()) {
             size_t before = it->second.size();
-            std::erase_if(it->second, [&](const auto &e) { return e.second == node; });
+            std::erase_if(it->second.sorted, [&](const ChildEntry &e) { return e.node == node; });
+            std::erase_if(it->second.recent, [&](const ChildEntry &e) { return e.node == node; });
             total_entries -= (before - it->second.size());
         }
         for (auto n : subtree) {
@@ -103,8 +182,16 @@ class NodeIndex {
     }
     void added(hive_node_h parent, const std::string &name, hive_node_h node) {
         if (auto it = kids.find(parent); it != kids.end()) {
-            if (it->second.try_emplace(fold(name), node).second)
-                ++total_entries;
+            it->second.tick = ++clock;
+            it->second.recent.push_back({hash_ascii_ci(name.c_str()), node});
+            ++total_entries;
+            if (it->second.recent.size() >= 64) {
+                auto &s = it->second.sorted;
+                s.insert(s.end(), it->second.recent.begin(), it->second.recent.end());
+                it->second.recent.clear();
+                std::stable_sort(s.begin(), s.end(),
+                                 [](const ChildEntry &a, const ChildEntry &b) { return a.hash < b.hash; });
+            }
         }
     }
 };
@@ -195,8 +282,19 @@ std::optional<HiveValue> get(hive_h *h, hive_node_h k, const std::string &name) 
     errno = 0;
     auto v = hivex_node_get_value(h, k, name.c_str());
     if (!v) {
-        sys(!errno || errno == ENOENT, "look up registry value");
-        return {};
+        // Android Scudo's free() inside hivex_node_get_value can invoke madvise
+        // and leave errno=EAGAIN on a clean not-found return; hivex itself never
+        // sets EAGAIN.
+        if (errno == EAGAIN) {
+            errno = 0;
+            v = hivex_node_get_value(h, k, name.c_str());
+            if (!v && errno == EAGAIN)
+                return {};
+        }
+        if (!v) {
+            sys(!errno || errno == ENOENT, "look up registry value");
+            return {};
+        }
     }
     hive_type type;
     size_t n = 0;
@@ -262,15 +360,34 @@ struct HiveEdit::Impl {
         h.reset(hivex_open_mem_owned(blob.read_all_malloc(), blob.size(), HIVEX_OPEN_WRITE));
         sys(bool(h), "open writable hive copy");
     }
+    explicit Impl(void *owned_malloc_buf, size_t len) : base_size(len) {
+        if (!owned_malloc_buf || len < 4096 || len > working_hive_limit) {
+            free(owned_malloc_buf);
+            throw std::runtime_error("invalid registry hive or pending log replay");
+        }
+        try {
+            header(std::span<const uint8_t>(static_cast<const uint8_t *>(owned_malloc_buf), len));
+        } catch (...) {
+            free(owned_malloc_buf);
+            throw;
+        }
+        h.reset(hivex_open_mem_owned(owned_malloc_buf, len, HIVEX_OPEN_WRITE));
+        sys(bool(h), "open writable hive copy");
+    }
     void maybe_compact(size_t observed_offset, bool force_check = false) {
         if (!h)
             return;
         const size_t cur_size = hivex_raw_size(h.get());
-        const bool offset_high = observed_offset > base_size + (16U << 20) || cur_size > base_size + (16U << 20);
+        const bool offset_high = observed_offset > base_size + (12U << 20) || cur_size > base_size + (12U << 20);
         const bool rss_high = force_check && since_check >= 256 && wt_spill::current_rss_mib() >= 330;
         if (!offset_high && !rss_high)
             return;
         if (cur_size <= base_size + (8U << 20)) {
+            since_check = 0;
+            return;
+        }
+        // Never overlap compact_bytes + raw hive if RSS would approach 512 MiB.
+        if (wt_spill::current_rss_mib() + (cur_size >> 20) > 425) {
             since_check = 0;
             return;
         }
@@ -306,6 +423,7 @@ struct HiveEdit::Impl {
 };
 HiveEdit::HiveEdit(std::span<const uint8_t> image) : impl(std::make_unique<Impl>(image)) {}
 HiveEdit::HiveEdit(const wt_spill::SpillBlob &blob) : impl(std::make_unique<Impl>(blob)) {}
+HiveEdit::HiveEdit(void *owned_malloc_buf, size_t len) : impl(std::make_unique<Impl>(owned_malloc_buf, len)) {}
 HiveEdit::HiveEdit(std::unique_ptr<Impl> copy) : impl(std::move(copy)) {}
 std::unique_ptr<HiveEdit> HiveEdit::clone() const {
     need(!impl->open_transaction, "cannot copy a hive inside a registry transaction");
@@ -336,6 +454,47 @@ std::vector<std::string> HiveEdit::children(const std::string &path,
         std::unique_ptr<char, decltype(&free)> s(hivex_node_name(h, *p), free);
         sys(bool(s), "read registry key name");
         names.emplace_back(s.get());
+    }
+    return names;
+}
+std::vector<std::string> HiveEdit::children_with_dword_mask(const std::string &path,
+                                                            const std::string &value_prefix,
+                                                            uint32_t mask) const {
+    auto h = impl->h.get();
+    auto k = find(h, path);
+    if (!k)
+        return {};
+    need(hivex_node_nr_children(h, k) <= 250000, "excessive registry key count");
+    std::unique_ptr<hive_node_h, decltype(&free)> nodes(hivex_node_children(h, k), free);
+    sys(bool(nodes), "enumerate registry keys");
+    std::vector<std::string> names;
+    for (auto p = nodes.get(); *p; ++p) {
+        std::unique_ptr<hive_value_h, decltype(&free)> vals(hivex_node_values(h, *p), free);
+        if (!vals)
+            continue;
+        bool matched = false;
+        for (auto vp = vals.get(); *vp; ++vp) {
+            hive_type type{};
+            size_t len = 0;
+            if (hivex_value_type(h, *vp, &type, &len) != 0 || type != 4 || len != 4)
+                continue;
+            errno = 0;
+            int32_t dw = hivex_value_dword(h, *vp);
+            if (errno || (static_cast<uint32_t>(dw) & mask) == 0)
+                continue;
+            if (!value_prefix.empty()) {
+                std::unique_ptr<char, decltype(&free)> vn(hivex_value_key(h, *vp), free);
+                if (!vn || std::string_view(vn.get()).substr(0, value_prefix.size()) != value_prefix)
+                    continue;
+            }
+            matched = true;
+            break;
+        }
+        if (matched) {
+            std::unique_ptr<char, decltype(&free)> s(hivex_node_name(h, *p), free);
+            sys(bool(s), "read registry key name");
+            names.emplace_back(s.get());
+        }
     }
     return names;
 }
@@ -849,6 +1008,17 @@ size_t HiveEdit::changed() const {
 size_t HiveEdit::total_changed() const {
     return impl->total_changes + impl->changes;
 }
+size_t HiveEdit::raw_size() const {
+    return impl && impl->h ? hivex_raw_size(impl->h.get()) : 0;
+}
+std::span<const uint8_t> HiveEdit::commit_raw_span() const {
+    size_t sz = 0;
+    const void *ptr = hivex_commit_mem(impl->h.get(), &sz);
+    sys(ptr != nullptr, "serialize registry transaction");
+    if (sz < 4096 || sz > working_hive_limit)
+        throw std::runtime_error("invalid serialized registry size: " + std::to_string(sz));
+    return {static_cast<const uint8_t *>(ptr), sz};
+}
 // Read-only path lookup for a hive that no longer changes (the readback in
 // finish()). hivex_node_get_child scans and recodes every child name per
 // lookup; on keys with tens of thousands of children (COMPONENTS, CLSID) the
@@ -958,7 +1128,7 @@ void HiveEdit::verify_open() const {
         if (!same_file_security(key_security(h, path), sd))
             throw std::runtime_error("registry security readback mismatch: " + path);
 }
-std::shared_ptr<const wt_spill::SpillBlob> HiveEdit::finish_to_blob() const {
+std::shared_ptr<const wt_spill::SpillBlob> HiveEdit::finish_to_blob(bool verify_readback) const {
     size_t raw_size = 0;
     const void *raw_ptr = hivex_commit_mem(impl->h.get(), &raw_size);
     sys(raw_ptr != nullptr, "serialize registry transaction");
@@ -966,9 +1136,10 @@ std::shared_ptr<const wt_spill::SpillBlob> HiveEdit::finish_to_blob() const {
         throw std::runtime_error("invalid serialized registry size: " + std::to_string(raw_size));
     std::span<const uint8_t> raw(static_cast<const uint8_t *>(raw_ptr), raw_size);
     header(raw);
-    if (!impl->moved.empty() || !impl->removed.empty() || !impl->removed_values.empty() ||
-        !impl->keys.empty() || !impl->disable_recurse.empty() || !impl->disable_virtualization.empty() ||
-        !impl->wanted.empty() || !impl->descriptors.empty()) {
+    if (verify_readback &&
+        (!impl->moved.empty() || !impl->removed.empty() || !impl->removed_values.empty() ||
+         !impl->keys.empty() || !impl->disable_recurse.empty() || !impl->disable_virtualization.empty() ||
+         !impl->wanted.empty() || !impl->descriptors.empty())) {
         Hive verify(hivex_open_mem(raw_ptr, raw_size, 0), close_hive);
         sys(bool(verify), "reopen registry transaction");
         ChildIndex index(verify.get());
@@ -1471,5 +1642,12 @@ std::vector<uint8_t> compact_hive(std::span<const uint8_t> image) {
     return HiveCompactor(image).run();
 }
 std::shared_ptr<const wt_spill::SpillBlob> compact_hive_blob(const wt_spill::SpillBlob &blob) {
+    // Materializing the input hive once into flat RAM avoids tens of thousands
+    // of random SpillBlob zlib chunk decompressions during DFS compaction.
+    if (blob.size() <= (96U << 20) &&
+        wt_spill::current_rss_mib() + (blob.size() >> 20) + 16 < 460) {
+        auto raw = blob.read_all();
+        return HiveCompactor(raw).run_to_blob();
+    }
     return HiveCompactor(blob).run_to_blob();
 }

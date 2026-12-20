@@ -466,6 +466,11 @@ struct CbsPayload {
 CbsPayload resolve_payload(const PackageMetadata &meta, std::span<const uint8_t> dictionary,
                            const std::string &owner, bool servicing_stack = false,
                            const std::map<std::string, uint32_t> *selection = nullptr);
+// Preload only the .mum, .cat, and transitive .manifest blobs referenced by
+// `packages` into the metadata spill store in sequential WIM order.
+void preload_execution_metadata(const PackageMetadata &meta, std::span<const uint8_t> dictionary,
+                                const std::vector<std::string> &packages,
+                                const std::vector<std::string> &extra_packages = {});
 bool mum_names_deployment(std::span<const uint8_t> mum, const std::string &package,
                           const std::string &update, const std::string &deployment);
 std::string component_destination(const std::string &path, const std::string &arch);

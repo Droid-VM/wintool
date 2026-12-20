@@ -88,6 +88,8 @@ class TaskBaseline {
   public:
     explicit TaskBaseline(std::function<std::vector<uint8_t>()> source);
     explicit TaskBaseline(std::shared_ptr<const wt_spill::SpillBlob> blob);
+    ~TaskBaseline();
+    void preload(std::span<const uint8_t> software_hive);
     std::string verify(const HiveEdit &installed, const RegisteredTask &task);
     void verify_reopened(const HiveEdit &installed);
     // A later component registered this task anew: its earlier retention no
@@ -109,10 +111,13 @@ class TaskBaseline {
     }
 
   private:
+    struct Snapshot;
     std::function<std::vector<uint8_t>()> source;
     std::shared_ptr<const wt_spill::SpillBlob> blob;
+    std::unique_ptr<Snapshot> snapshot;
     const wt_spill::SpillBlob &ensure_blob();
-    std::string verify_with(const HiveEdit &installed, const RegisteredTask &task, const HiveEdit &orig);
+    Snapshot &ensure_snapshot(const std::string &need_clsid = {});
+    std::string verify_with(const HiveEdit &installed, const RegisteredTask &task, const Snapshot &orig);
     std::map<std::string, RegisteredTask> retained;
     std::set<std::string> rewritten_uris;
     struct Update {

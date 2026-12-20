@@ -142,8 +142,28 @@ Bytes pseudo_lzx(View src, View patch, size_t size, const OffsetMap *mapping) {
                          "pseudo-LZX mapped range out of bounds");
                 }
                 auto from = src.size() + pos - distance;
-                for (size_t j = 0; j < count; ++j, ++from, ++pos)
-                    out[pos] = from < src.size() ? src[from] : out[from - src.size()];
+                size_t rem = size_t(count);
+                if (from < src.size()) {
+                    size_t take = std::min(rem, src.size() - size_t(from));
+                    std::memcpy(out.data() + pos, src.data() + from, take);
+                    from += take;
+                    pos += take;
+                    rem -= take;
+                }
+                if (rem) {
+                    size_t ofrom = size_t(from - src.size());
+                    size_t dist = pos - ofrom;
+                    if (dist >= rem) {
+                        std::memcpy(out.data() + pos, out.data() + ofrom, rem);
+                        pos += rem;
+                    } else if (dist == 1) {
+                        std::memset(out.data() + pos, out[ofrom], rem);
+                        pos += rem;
+                    } else {
+                        for (size_t j = 0; j < rem; ++j, ++ofrom, ++pos)
+                            out[pos] = out[ofrom];
+                    }
+                }
                 len -= count;
             }
         }
@@ -160,25 +180,38 @@ Bytes pseudo_lzx_paged(const wt_spill::SpillFile &src_file, size_t src_size, Vie
     auto blocks = tables(b);
     need(blocks.front().start <= src_size, "missing initial pseudo-LZX tables");
     Bytes out(size);
-    // 4 MiB 2-way page cache over src_file for fast low-RAM basis reads.
-    constexpr size_t kPageShift = 21; // 2 MiB
+    // 4 MiB 2-way set-associative 64 KiB page cache (exact 1:1 match with
+    // SpillFile::kChunkShift = 16 so every miss inflates only 1 chunk, not 32).
+    constexpr size_t kPageShift = 16; // 64 KiB
     constexpr size_t kPageSize = size_t(1) << kPageShift;
-    std::array<std::vector<uint8_t>, 2> pages;
-    std::array<uint64_t, 2> page_ids{UINT64_MAX, UINT64_MAX};
-    uint8_t lru = 0;
-    auto src_byte = [&](size_t off) -> uint8_t {
-        uint64_t pid = off >> kPageShift;
-        size_t slot = (page_ids[0] == pid) ? 0 : (page_ids[1] == pid) ? 1 : size_t(lru ^ 1);
-        if (page_ids[slot] != pid) {
-            if (pages[slot].size() != kPageSize)
-                pages[slot].resize(kPageSize);
-            size_t base = size_t(pid << kPageShift);
-            size_t want = std::min(kPageSize, src_size - base);
-            src_file.pread_exact(base, pages[slot].data(), want);
-            page_ids[slot] = pid;
+    constexpr size_t kSets = 32;
+    constexpr size_t kSlots = kSets * 2; // 64 slots = 4 MiB
+    std::array<std::vector<uint8_t>, kSlots> pages;
+    std::array<uint64_t, kSlots> page_ids;
+    page_ids.fill(UINT64_MAX);
+    std::array<uint8_t, kSets> set_lru{};
+    auto fetch_page = [&](uint64_t pid) -> const uint8_t * {
+        const size_t set = size_t(pid & (kSets - 1));
+        const size_t s0 = set * 2;
+        const size_t s1 = s0 + 1;
+        size_t slot;
+        if (page_ids[s0] == pid) {
+            set_lru[set] = 0;
+            return pages[s0].data();
         }
-        lru = uint8_t(slot);
-        return pages[slot][off & (kPageSize - 1)];
+        if (page_ids[s1] == pid) {
+            set_lru[set] = 1;
+            return pages[s1].data();
+        }
+        slot = set_lru[set] ? s0 : s1;
+        if (pages[slot].size() != kPageSize)
+            pages[slot].resize(kPageSize);
+        const size_t base = size_t(pid << kPageShift);
+        const size_t want = std::min(kPageSize, src_size - base);
+        src_file.pread_exact(base, pages[slot].data(), want);
+        page_ids[slot] = pid;
+        set_lru[set] = uint8_t(slot & 1);
+        return pages[slot].data();
     };
     size_t pos = 0, block = 0;
     std::array<uint64_t, 3> recent{};
@@ -251,8 +284,31 @@ Bytes pseudo_lzx_paged(const wt_spill::SpillFile &src_file, size_t src_size, Vie
                          "pseudo-LZX mapped range out of bounds");
                 }
                 auto from = src_size + pos - distance;
-                for (size_t j = 0; j < count; ++j, ++from, ++pos)
-                    out[pos] = from < src_size ? src_byte(from) : out[from - src_size];
+                size_t rem = size_t(count);
+                while (rem && from < src_size) {
+                    const uint64_t pid = uint64_t(from) >> kPageShift;
+                    const size_t in_page = size_t(from & (kPageSize - 1));
+                    const size_t take = std::min({rem, src_size - size_t(from), kPageSize - in_page});
+                    const uint8_t *pg = fetch_page(pid);
+                    std::memcpy(out.data() + pos, pg + in_page, take);
+                    from += take;
+                    pos += take;
+                    rem -= take;
+                }
+                if (rem) {
+                    size_t ofrom = size_t(from - src_size);
+                    size_t dist = pos - ofrom;
+                    if (dist >= rem) {
+                        std::memcpy(out.data() + pos, out.data() + ofrom, rem);
+                        pos += rem;
+                    } else if (dist == 1) {
+                        std::memset(out.data() + pos, out[ofrom], rem);
+                        pos += rem;
+                    } else {
+                        for (size_t j = 0; j < rem; ++j, ++ofrom, ++pos)
+                            out[pos] = out[ofrom];
+                    }
+                }
                 len -= count;
             }
         }

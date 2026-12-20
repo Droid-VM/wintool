@@ -1,0 +1,64 @@
+--- a/lib/hivex-internal.h
++++ b/lib/hivex-internal.h
+@@ -50,6 +50,8 @@
+   char *filename;
+   int fd;
+   size_t size;
++  size_t addr_cap;
++  size_t bitmap_cap;
+   int msglvl;                   /* 1 = verbose, 2 or 3 = debug */
+   int writable;
+   int unsafe;
+--- a/lib/write.c
++++ b/lib/write.c
+@@ -84,21 +84,41 @@
+   if (extend > 0) {
+     size_t oldsize = h->size;
+     size_t newsize = h->size + extend;
+-    char *newaddr = realloc (h->addr, newsize);
+-    if (newaddr == NULL)
+-      return 0;
++    size_t cur_cap = h->addr_cap ? h->addr_cap : oldsize;
++    if (newsize > cur_cap) {
++      size_t grow = cur_cap / 4;
++      if (grow < (4U << 20))
++        grow = (4U << 20);
++      size_t target_cap = newsize + grow;
++      target_cap = (target_cap + 4095) & ~(size_t) 4095;
++      char *newaddr = realloc (h->addr, target_cap);
++      if (newaddr == NULL) {
++        target_cap = newsize;
++        newaddr = realloc (h->addr, target_cap);
++        if (newaddr == NULL)
++          return 0;
++      }
++      h->addr = newaddr;
++      h->addr_cap = target_cap;
++    }
+ 
+     size_t oldbitmapsize = 1 + oldsize / 32;
+     size_t newbitmapsize = 1 + newsize / 32;
+-    char *newbitmap = realloc (h->bitmap, newbitmapsize);
+-    if (newbitmap == NULL) {
+-      free (newaddr);
+-      return 0;
++    size_t cur_bcap = h->bitmap_cap ? h->bitmap_cap : oldbitmapsize;
++    if (newbitmapsize > cur_bcap) {
++      size_t target_bcap = newbitmapsize + (256U << 10);
++      char *newbitmap = realloc (h->bitmap, target_bcap);
++      if (newbitmap == NULL) {
++        target_bcap = newbitmapsize;
++        newbitmap = realloc (h->bitmap, target_bcap);
++        if (newbitmap == NULL)
++          return 0;
++      }
++      h->bitmap = newbitmap;
++      h->bitmap_cap = target_bcap;
+     }
+ 
+-    h->addr = newaddr;
+     h->size = newsize;
+-    h->bitmap = newbitmap;
+ 
+     memset ((char *) h->addr + oldsize, 0, newsize - oldsize);
+     memset (h->bitmap + oldbitmapsize, 0, newbitmapsize - oldbitmapsize);

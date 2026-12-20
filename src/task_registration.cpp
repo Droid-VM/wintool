@@ -12,6 +12,7 @@
 #include <iterator>
 #include <memory>
 #include <set>
+#include <unordered_set>
 #include <stdexcept>
 
 namespace {
@@ -1884,7 +1885,14 @@ void verify_registered_task(const HiveEdit &h, const RegisteredTask &t) {
 }
 
 namespace {
-void same_task_subtree(const HiveEdit &base, const HiveEdit &installed, const S &root,
+template <typename Base>
+B binary_from(const Base &h, const S &k, const S &n) {
+    auto v = h.read(k, n);
+    need(v && v->type == 3, "missing binary task value");
+    return v->bytes;
+}
+template <typename Base>
+void same_task_subtree(const Base &base, const HiveEdit &installed, const S &root,
                        const std::set<S> &owned_values = {}) {
     std::vector<S> keys{root};
     size_t bytes = 0;
@@ -1925,7 +1933,8 @@ void same_task_subtree(const HiveEdit &base, const HiveEdit &installed, const S 
             keys.push_back(k + "\\" + sub);
     }
 }
-S task_server(const HiveEdit &h, const S &k) {
+template <typename HiveT>
+S task_server(const HiveT &h, const S &k) {
     auto value = h.read(k, "");
     need(value && (value->type == 1 || value->type == 2), "unsupported task server type");
     auto path = reg_text(*value);
@@ -1951,7 +1960,8 @@ S task_server(const HiveEdit &h, const S &k) {
 // retained: the task XML equals its registered predecessor's, so CBS keeps
 // the canonical registration (whose Hash may come from another build of the
 // XML, as ValidationTaskDeadline's does in both 26100.1 and 26100.1742).
-S check_canonical_task(const HiveEdit &h, const HiveEdit &base, const RegisteredTask &t,
+template <typename Base>
+S check_canonical_task(const HiveEdit &h, const Base &base, const RegisteredTask &t,
                        bool retained = false) {
     const S root = "Microsoft\\Windows NT\\CurrentVersion\\Schedule\\TaskCache\\",
             tree = root + "Tree" + t.uri;
@@ -1975,7 +1985,7 @@ S check_canonical_task(const HiveEdit &h, const HiveEdit &base, const Registered
     auto hash = binary(h, task, "Hash");
     need(h.read(task, "Path") == reg_string(t.uri) &&
              (hash == B(t.digest.begin(), t.digest.end()) ||
-              (retained && hash.size() == 32 && binary(base, task, "Hash") == hash)),
+              (retained && hash.size() == 32 && binary_from(base, task, "Hash") == hash)),
          "signed task XML hash or URI differs from the installed task");
     if (t.schema_version)
         need(h.read(task, "Schema") == reg_dword(t.schema_version), "wrong canonical task schema");
@@ -2044,8 +2054,192 @@ S check_canonical_task(const HiveEdit &h, const HiveEdit &base, const Registered
     return module;
 }
 } // namespace
+struct TaskBaseline::Snapshot {
+    struct KeyNode {
+        std::vector<uint8_t> sd;
+        std::vector<S> children;
+        std::vector<S> value_names;
+        std::map<S, HiveValue> values; // folded value name -> value
+    };
+    std::map<S, KeyNode> keys; // folded path -> KeyNode
+    std::set<S> checked_clsids;
+    std::unordered_set<S> existing_clsids;
+    bool has_clsid_index = false;
+
+    static S fold_str(const S &s) {
+        S out = s;
+        for (char &c : out)
+            if (c >= 'A' && c <= 'Z')
+                c += 32;
+        return out;
+    }
+    bool has_key(const S &path) const {
+        return keys.contains(fold_str(path));
+    }
+    std::vector<uint8_t> security(const S &path) const {
+        auto it = keys.find(fold_str(path));
+        need(it != keys.end(), "missing snapshot task key security");
+        return it->second.sd;
+    }
+    std::vector<S> values(const S &path) const {
+        auto it = keys.find(fold_str(path));
+        if (it == keys.end())
+            return {};
+        return it->second.value_names;
+    }
+    std::vector<S> children(const S &path) const {
+        auto it = keys.find(fold_str(path));
+        if (it == keys.end())
+            return {};
+        return it->second.children;
+    }
+    std::optional<HiveValue> read(const S &path, const S &name) const {
+        auto it = keys.find(fold_str(path));
+        if (it == keys.end())
+            return {};
+        auto vit = it->second.values.find(fold_str(name));
+        if (vit == it->second.values.end())
+            return {};
+        return vit->second;
+    }
+    void capture_subtree(const HiveEdit &h, const S &root) {
+        if (!h.has_key(root))
+            return;
+        std::vector<S> q{root};
+        for (size_t i = 0; i < q.size(); ++i) {
+            const S k = q[i];
+            const S fk = fold_str(k);
+            if (keys.contains(fk))
+                continue;
+            KeyNode node;
+            node.sd = h.security(k);
+            node.children = h.children(k);
+            node.value_names = h.values(k);
+            for (const auto &vn : node.value_names)
+                if (auto v = h.read(k, vn))
+                    node.values.emplace(fold_str(vn), std::move(*v));
+            for (const auto &sub : node.children)
+                q.push_back(k + "\\" + sub);
+            keys.emplace(fk, std::move(node));
+        }
+    }
+    void capture_clsid(const HiveEdit &h, const S &clsid) {
+        const S fc = fold_str(clsid);
+        if (!checked_clsids.insert(fc).second)
+            return;
+        const S path = "Classes\\CLSID\\" + clsid;
+        capture_subtree(h, path);
+        if (auto app = read(path, "AppID"); app && app->type == 1) {
+            try {
+                auto ag = reg_text(*app);
+                if (guid(ag))
+                    capture_subtree(h, "Classes\\AppID\\" + ag);
+            } catch (...) {
+            }
+        }
+    }
+    void populate_from(const HiveEdit &h) {
+        const S root = "Microsoft\\Windows NT\\CurrentVersion\\Schedule\\TaskCache";
+        capture_subtree(h, root);
+        // Extract all COM handler CLSIDs embedded in TaskCache\Tasks\*\Actions
+        // (binary v3 format: u16 ver==3, u32 principal_len + bytes, u16 0x7777,
+        // u32 id_len + bytes, 16-byte raw binary Windows GUID) so every canonical
+        // COM handler CLSID + AppID is captured in this single flat-RAM pass.
+        auto fmt_guid = [](const uint8_t *g) -> S {
+            uint32_t d1 = uint32_t(g[0]) | (uint32_t(g[1]) << 8) | (uint32_t(g[2]) << 16) | (uint32_t(g[3]) << 24);
+            uint16_t d2 = uint16_t(g[4]) | (uint16_t(g[5]) << 8);
+            uint16_t d3 = uint16_t(g[6]) | (uint16_t(g[7]) << 8);
+            char buf[40];
+            snprintf(buf, sizeof buf, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+                     d1, d2, d3, g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]);
+            return S(buf);
+        };
+        auto u16_at = [](const B &b, size_t p) -> uint16_t {
+            return uint16_t(b[p]) | (uint16_t(b[p + 1]) << 8);
+        };
+        auto u32_at = [](const B &b, size_t p) -> uint32_t {
+            return uint32_t(b[p]) | (uint32_t(b[p + 1]) << 8) | (uint32_t(b[p + 2]) << 16) | (uint32_t(b[p + 3]) << 24);
+        };
+        std::vector<S> found_guids;
+        const S tasks_prefix = fold_str(root + "\\Tasks\\");
+        for (const auto &[fk, node] : keys) {
+            if (!fk.starts_with(tasks_prefix))
+                continue;
+            auto vit = node.values.find("actions");
+            if (vit == node.values.end())
+                continue;
+            const auto &b = vit->second.bytes;
+            // Parse v3 binary Actions blob: u16 version (3), u32 principal_len + principal,
+            // then sequence of action records (0x7777 COM handler or 0x6666 Exec).
+            if (b.size() >= 6 && u16_at(b, 0) == 3) {
+                size_t p = 2;
+                uint32_t plen = u32_at(b, p);
+                p += 4;
+                if (plen <= b.size() - p) {
+                    p += plen;
+                    while (p + 2 <= b.size()) {
+                        uint16_t kind = u16_at(b, p);
+                        p += 2;
+                        if (kind == 0x7777) {
+                            if (p + 4 > b.size())
+                                break;
+                            uint32_t idlen = u32_at(b, p);
+                            p += 4;
+                            if (idlen > b.size() - p)
+                                break;
+                            p += idlen;
+                            if (p + 16 > b.size())
+                                break;
+                            found_guids.push_back(fmt_guid(b.data() + p));
+                            p += 16;
+                            if (p + 4 > b.size())
+                                break;
+                            uint32_t dlen = u32_at(b, p);
+                            p += 4;
+                            if (dlen > b.size() - p)
+                                break;
+                            p += dlen;
+                        } else if (kind == 0x6666) {
+                            // 4 length-prefixed strings + u16 flags
+                            bool ok = true;
+                            for (int s = 0; s < 4; ++s) {
+                                if (p + 4 > b.size()) { ok = false; break; }
+                                uint32_t sl = u32_at(b, p);
+                                p += 4;
+                                if (sl > b.size() - p) { ok = false; break; }
+                                p += sl;
+                            }
+                            if (!ok || p + 2 > b.size())
+                                break;
+                            p += 2;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        for (const auto &g : found_guids)
+            capture_clsid(h, g);
+        if (h.has_key("Classes\\CLSID")) {
+            auto all = h.children("Classes\\CLSID");
+            existing_clsids.reserve(all.size());
+            for (const auto &g : all)
+                existing_clsids.insert(fold_str(g));
+            has_clsid_index = true;
+        }
+    }
+};
 TaskBaseline::TaskBaseline(std::function<std::vector<uint8_t>()> read) : source(std::move(read)) {}
 TaskBaseline::TaskBaseline(std::shared_ptr<const wt_spill::SpillBlob> b) : blob(std::move(b)) {}
+TaskBaseline::~TaskBaseline() = default;
+void TaskBaseline::preload(std::span<const uint8_t> software_hive) {
+    if (snapshot)
+        return;
+    HiveEdit orig(software_hive);
+    snapshot = std::make_unique<Snapshot>();
+    snapshot->populate_from(orig);
+}
 const wt_spill::SpillBlob &TaskBaseline::ensure_blob() {
     if (!blob) {
         need(bool(source), "canonical task hive unavailable");
@@ -2058,7 +2252,32 @@ const wt_spill::SpillBlob &TaskBaseline::ensure_blob() {
     }
     return *blob;
 }
-std::string TaskBaseline::verify_with(const HiveEdit &installed, const RegisteredTask &t, const HiveEdit &orig) {
+TaskBaseline::Snapshot &TaskBaseline::ensure_snapshot(const std::string &need_clsid) {
+    if (!snapshot) {
+        HiveEdit orig(ensure_blob());
+        snapshot = std::make_unique<Snapshot>();
+        snapshot->populate_from(orig);
+        if (!need_clsid.empty())
+            snapshot->capture_clsid(orig, need_clsid);
+        wt_spill::trim_heap();
+        return *snapshot;
+    }
+    if (!need_clsid.empty()) {
+        const S fc = Snapshot::fold_str(need_clsid);
+        if (!snapshot->checked_clsids.contains(fc)) {
+            if (snapshot->has_clsid_index && !snapshot->existing_clsids.contains(fc)) {
+                snapshot->checked_clsids.insert(fc);
+            } else {
+                HiveEdit orig(ensure_blob());
+                snapshot->capture_clsid(orig, need_clsid);
+                wt_spill::trim_heap();
+            }
+        }
+    }
+    return *snapshot;
+}
+std::string TaskBaseline::verify_with(const HiveEdit &installed, const RegisteredTask &t,
+                                      const Snapshot &orig) {
     if (auto prior = modified.find(t.uri); prior != modified.end()) {
         need(prior->second.task.digest == t.digest, "changed a task that was previously registered");
         return verify_update(installed, prior->second);
@@ -2089,8 +2308,8 @@ std::string TaskBaseline::verify(const HiveEdit &installed, const RegisteredTask
         need(prior->second.task.digest == t.digest, "changed a task that was previously registered");
         return verify_update(installed, prior->second);
     }
-    HiveEdit orig(ensure_blob());
-    return verify_with(installed, t, orig);
+    const auto &clsid = (!t.canonical_task && t.canonical_form) ? t.canonical_form->com_class : t.com_class;
+    return verify_with(installed, t, ensure_snapshot(clsid));
 }
 void TaskBaseline::rewritten(const std::string &uri) {
     rewritten_uris.insert(uri);
@@ -2099,20 +2318,19 @@ void TaskBaseline::rewritten(const std::string &uri) {
 void TaskBaseline::verify_reopened(const HiveEdit &installed) {
     if (retained.empty() && modified.empty())
         return;
-    std::optional<HiveEdit> orig;
-    if (!retained.empty())
-        orig.emplace(ensure_blob());
     for (const auto &[uri, t] : retained) {
         // Updated later in the chain: verified as modified.
         if (modified.contains(uri))
             continue;
-        else if (auto tree = "Microsoft\\Windows NT\\CurrentVersion\\Schedule\\TaskCache\\Tree" + uri;
-            installed.read(tree, "Id") && (!orig->has_key(tree) ||
-                                           orig->read(tree, "Id") != installed.read(tree, "Id")))
+        const auto &clsid = (!t.canonical_task && t.canonical_form) ? t.canonical_form->com_class : t.com_class;
+        const auto &orig = ensure_snapshot(clsid);
+        if (auto tree = "Microsoft\\Windows NT\\CurrentVersion\\Schedule\\TaskCache\\Tree" + uri;
+            installed.read(tree, "Id") && (!orig.has_key(tree) ||
+                                           orig.read(tree, "Id") != installed.read(tree, "Id")))
             t.cache ? verify_cached_registration(installed, t)
                     : verify_registered_task(installed, t); // registered anew earlier (see verify)
         else
-            (void)check_canonical_task(installed, *orig, t, true);
+            (void)check_canonical_task(installed, orig, t, true);
     }
     for (const auto &[uri, e] : modified)
         (void)verify_update(installed, e);
@@ -2284,7 +2502,7 @@ void TaskBaseline::update_feature_tasks(HiveEdit &h, const std::vector<Registere
     auto pi = prior.find(prototype_uri);
     need(pi != prior.end() && pi->second->feature == Mode::prototype, "missing feature task prototype");
     const auto &proto = *pi->second;
-    HiveEdit orig(ensure_blob());
+    const auto &orig = ensure_snapshot(proto.com_class);
     need(check_canonical_task(h, orig, proto) == "fcon.dll", "invalid task prototype");
     auto tree0 = task_root + "Tree" + proto.uri, id0 = cache_guid(h, tree0),
          task0 = task_root + "Tasks\\" + id0;
@@ -2298,7 +2516,7 @@ void TaskBaseline::update_feature_tasks(HiveEdit &h, const std::vector<Registere
              "unexpected incoming task");
         auto old = prior.find(t.uri);
         if (old != prior.end() && old->second->digest == t.digest) {
-            need(verify_with(h, t, orig) == "fcon.dll", "wrong retained feature provider");
+            need(verify(h, t) == "fcon.dll", "wrong retained feature provider");
             continue;
         }
         auto tree = task_root + "Tree" + t.uri;

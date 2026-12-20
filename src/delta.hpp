@@ -1,8 +1,10 @@
 #pragma once
 #include "spill_store.hpp"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <functional>
 #include <vector>
@@ -13,7 +15,10 @@ constexpr size_t max_file = 512U << 20;
 // Accept a CRC-prefixed PSFX f/ or n/ file. A baseless n/ entry must not
 // declare a source hash. All outputs must pass the target SHA-256.
 std::vector<uint8_t> apply_delta(std::span<const uint8_t> source, std::span<const uint8_t> delta,
-                                 bool baseless);
+                                 bool baseless, std::array<uint8_t, 32> *verified_target_sha = nullptr);
+// Fast header peek: returns the 32-byte PA31 basis SHA-256 of a CRC-prefixed
+// forward delta (or nullopt if baseless / non-PA31 / malformed).
+std::optional<std::array<uint8_t, 32>> pa31_basis_hash(std::span<const uint8_t> delta);
 // Stream a CRC-prefixed baseless PSFX n/ file into a disk-backed SpillBlob
 // (bounds peak RAM to one LZMS chunk for giant files like 355 MB msedge.dll).
 std::shared_ptr<const wt_spill::SpillBlob> apply_baseless_delta_to_blob(const wt_spill::SpillBlob &delta_blob);
@@ -21,9 +26,11 @@ std::shared_ptr<const wt_spill::SpillBlob> apply_baseless_delta_to_blob(const wt
 std::vector<uint8_t> apply_raw_delta(std::span<const uint8_t> source, std::span<const uint8_t> delta);
 using BasisResolver = std::function<std::vector<uint8_t>(std::span<const uint8_t>)>;
 std::vector<uint8_t> apply_from_store(std::span<const uint8_t> delta, const BasisResolver &resolve,
-                                      std::vector<uint8_t> *reversal = nullptr);
+                                      std::vector<uint8_t> *reversal = nullptr,
+                                      std::array<uint8_t, 32> *verified_target_sha = nullptr);
 std::vector<uint8_t> apply_from_store_move(std::vector<uint8_t> &&delta, const BasisResolver &resolve,
-                                           std::vector<uint8_t> *reversal = nullptr);
+                                           std::vector<uint8_t> *reversal = nullptr,
+                                           std::array<uint8_t, 32> *verified_target_sha = nullptr);
 // Unwrap a CIX Source of type PA30 (the envelope may carry a PA31 stream).
 std::vector<uint8_t> unpack_cix(std::span<const uint8_t> delta);
 // A named CAB CIX basis is another verified member of the same cabinet.
@@ -39,4 +46,5 @@ bool is_dcs(std::span<const uint8_t> file);
 // expanding each block again.
 std::vector<uint8_t> pack_dcs(std::span<const uint8_t> file);
 std::shared_ptr<const wt_spill::SpillBlob> pack_dcs_blob(const wt_spill::SpillBlob &file);
+void clear_dcs_cache();
 } // namespace psfx

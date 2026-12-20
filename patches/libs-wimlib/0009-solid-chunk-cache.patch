@@ -1,0 +1,365 @@
+--- a/include/wimlib/wim.h
++++ b/include/wimlib/wim.h
+@@ -156,8 +156,13 @@
+ 	 * no progress function is currently registered for this WIMStruct.  */
+ 	wimlib_progress_func_t progfunc;
+ 	void *progctx;
++
++	/* Optional bounded LRU cache of decompressed solid WIM chunks. */
++	struct wt_chunk_cache *wt_chunk_cache;
+ };
+ 
++extern void wt_wim_free_chunk_cache(WIMStruct *wim);
++
+ /*
+  * Return true if and only if the WIM contains image metadata (actual directory
+  * trees, not just a collection of blobs and their checksums).
+--- a/src/wim.c
++++ b/src/wim.c
+@@ -917,6 +917,7 @@
+ 	if (filedes_valid(&wim->out_fd))
+ 		filedes_close(&wim->out_fd);
+ 	wimlib_free_decompressor(wim->decompressor);
++	wt_wim_free_chunk_cache(wim);
+ 	xml_free_info_struct(wim->xml_info);
+ 	FREE(wim->filename);
+ 	FREE(wim);
+--- a/src/resource.c
++++ b/src/resource.c
+@@ -42,6 +42,181 @@
+ #include "wimlib/wim.h"
+ #include "wimlib/win32.h"
+ 
++#define WT_CHUNK_CACHE_SLOTS 16
++
++struct wt_chunk_slot {
++	u64 res_offset;
++	u64 chunk_idx;
++	u64 tick;
++	u32 size;
++	u8 *data;
++};
++
++struct wt_chunk_cache {
++	size_t budget;
++	size_t used;
++	u64 clock;
++	u64 hits;
++	u64 misses;
++	struct wt_chunk_slot slots[WT_CHUNK_CACHE_SLOTS];
++};
++
++void
++wt_wim_free_chunk_cache(WIMStruct *wim)
++{
++	struct wt_chunk_cache *c;
++	if (!wim || !wim->wt_chunk_cache)
++		return;
++	c = wim->wt_chunk_cache;
++	for (size_t k = 0; k < WT_CHUNK_CACHE_SLOTS; k++)
++		FREE(c->slots[k].data);
++	FREE(c);
++	wim->wt_chunk_cache = NULL;
++}
++
++void
++wt_wim_clear_chunk_cache(WIMStruct *wim)
++{
++	struct wt_chunk_cache *c;
++	if (!wim || !wim->wt_chunk_cache)
++		return;
++	c = wim->wt_chunk_cache;
++	for (size_t k = 0; k < WT_CHUNK_CACHE_SLOTS; k++) {
++		FREE(c->slots[k].data);
++		c->slots[k].data = NULL;
++		c->slots[k].size = 0;
++		c->slots[k].tick = 0;
++	}
++	c->used = 0;
++}
++
++void
++wt_wim_set_chunk_cache_budget(WIMStruct *wim, size_t max_bytes)
++{
++	if (!wim)
++		return;
++	if (!max_bytes) {
++		wt_wim_free_chunk_cache(wim);
++		return;
++	}
++	if (!wim->wt_chunk_cache) {
++		wim->wt_chunk_cache = CALLOC(1, sizeof(*wim->wt_chunk_cache));
++		if (!wim->wt_chunk_cache)
++			return;
++	}
++	wim->wt_chunk_cache->budget = max_bytes;
++	while (wim->wt_chunk_cache->used > max_bytes) {
++		size_t victim = WT_CHUNK_CACHE_SLOTS;
++		for (size_t k = 0; k < WT_CHUNK_CACHE_SLOTS; k++) {
++			if (!wim->wt_chunk_cache->slots[k].data)
++				continue;
++			if (victim == WT_CHUNK_CACHE_SLOTS ||
++			    wim->wt_chunk_cache->slots[k].tick < wim->wt_chunk_cache->slots[victim].tick)
++				victim = k;
++		}
++		if (victim == WT_CHUNK_CACHE_SLOTS)
++			break;
++		wim->wt_chunk_cache->used -= wim->wt_chunk_cache->slots[victim].size;
++		FREE(wim->wt_chunk_cache->slots[victim].data);
++		wim->wt_chunk_cache->slots[victim].data = NULL;
++		wim->wt_chunk_cache->slots[victim].size = 0;
++		wim->wt_chunk_cache->slots[victim].tick = 0;
++	}
++}
++
++static struct wt_chunk_slot *
++wt_chunk_cache_lookup(struct wt_chunk_cache *c, u64 res_offset, u64 chunk_idx)
++{
++	for (size_t k = 0; k < WT_CHUNK_CACHE_SLOTS; k++) {
++		if (c->slots[k].data &&
++		    c->slots[k].res_offset == res_offset &&
++		    c->slots[k].chunk_idx == chunk_idx) {
++			c->slots[k].tick = ++c->clock;
++			c->hits++;
++			return &c->slots[k];
++		}
++	}
++	return NULL;
++}
++
++static struct wt_chunk_slot *
++wt_chunk_cache_acquire(struct wt_chunk_cache *c, u64 res_offset, u64 chunk_idx, u32 size)
++{
++	u8 *reused = NULL;
++	size_t target = WT_CHUNK_CACHE_SLOTS;
++	c->misses++;
++	while (c->used + size > c->budget) {
++		size_t victim = WT_CHUNK_CACHE_SLOTS;
++		for (size_t k = 0; k < WT_CHUNK_CACHE_SLOTS; k++) {
++			if (!c->slots[k].data)
++				continue;
++			if (victim == WT_CHUNK_CACHE_SLOTS ||
++			    c->slots[k].tick < c->slots[victim].tick)
++				victim = k;
++		}
++		if (victim == WT_CHUNK_CACHE_SLOTS)
++			break;
++		c->used -= c->slots[victim].size;
++		if (!reused && c->slots[victim].size == size) {
++			reused = c->slots[victim].data;
++		} else {
++			FREE(c->slots[victim].data);
++		}
++		c->slots[victim].data = NULL;
++		c->slots[victim].size = 0;
++		c->slots[victim].tick = 0;
++	}
++	for (size_t k = 0; k < WT_CHUNK_CACHE_SLOTS; k++) {
++		if (!c->slots[k].data) {
++			target = k;
++			break;
++		}
++	}
++	if (target == WT_CHUNK_CACHE_SLOTS) {
++		size_t victim = 0;
++		for (size_t k = 1; k < WT_CHUNK_CACHE_SLOTS; k++) {
++			if (c->slots[k].tick < c->slots[victim].tick)
++				victim = k;
++		}
++		c->used -= c->slots[victim].size;
++		if (!reused && c->slots[victim].size == size) {
++			reused = c->slots[victim].data;
++		} else {
++			FREE(c->slots[victim].data);
++		}
++		c->slots[victim].data = NULL;
++		c->slots[victim].size = 0;
++		c->slots[victim].tick = 0;
++		target = victim;
++	}
++	if (!reused) {
++		reused = MALLOC(size);
++		if (!reused)
++			return NULL;
++	}
++	c->slots[target].data = reused;
++	c->slots[target].res_offset = res_offset;
++	c->slots[target].chunk_idx = chunk_idx;
++	c->slots[target].size = size;
++	c->slots[target].tick = ++c->clock;
++	c->used += size;
++	return &c->slots[target];
++}
++
++void
++wt_wim_chunk_cache_stats(WIMStruct *wim, u64 *hits, u64 *misses, size_t *used)
++{
++	if (!wim || !wim->wt_chunk_cache) {
++		if (hits) *hits = 0;
++		if (misses) *misses = 0;
++		if (used) *used = 0;
++		return;
++	}
++	if (hits) *hits = wim->wt_chunk_cache->hits;
++	if (misses) *misses = wim->wt_chunk_cache->misses;
++	if (used) *used = wim->wt_chunk_cache->used;
++}
++
+ /*
+  *                         Compressed WIM resources
+  *
+@@ -372,27 +547,33 @@
+ 			cur_read_offset += chunk_table_size;
+ 	}
+ 
+-	/* Allocate buffer for holding the uncompressed data of each chunk.  */
+-	if (chunk_size <= STACK_MAX) {
+-		ubuf = alloca(chunk_size);
+-	} else {
+-		ubuf = MALLOC(chunk_size);
+-		if (unlikely(!ubuf))
+-			goto oom;
+-		ubuf_malloced = true;
+-	}
++	const bool use_chunk_cache =
++		alt_chunk_table && !is_pipe_read &&
++		rdesc->wim->wt_chunk_cache != NULL &&
++		chunk_size <= rdesc->wim->wt_chunk_cache->budget;
++	size_t cbuf_cap = 0;
++
++	/* Allocate buffers for holding uncompressed/compressed data of each chunk.
++	 * When the solid chunk cache is enabled, skip eager chunk_size allocations
++	 * so cache hits incur zero heap allocations or page faults. */
++	if (!use_chunk_cache) {
++		if (chunk_size <= STACK_MAX) {
++			ubuf = alloca(chunk_size);
++		} else {
++			ubuf = MALLOC(chunk_size);
++			if (unlikely(!ubuf))
++				goto oom;
++			ubuf_malloced = true;
++		}
+ 
+-	/* Allocate a temporary buffer for reading compressed chunks, each of
+-	 * which can be at most @chunk_size - 1 bytes.  This excludes compressed
+-	 * chunks that are a full @chunk_size bytes, which are actually stored
+-	 * uncompressed.  */
+-	if (chunk_size - 1 <= STACK_MAX) {
+-		cbuf = alloca(chunk_size - 1);
+-	} else {
+-		cbuf = MALLOC(chunk_size - 1);
+-		if (unlikely(!cbuf))
+-			goto oom;
+-		cbuf_malloced = true;
++		if (chunk_size - 1 <= STACK_MAX) {
++			cbuf = alloca(chunk_size - 1);
++		} else {
++			cbuf = MALLOC(chunk_size - 1);
++			if (unlikely(!cbuf))
++				goto oom;
++			cbuf_malloced = true;
++		}
+ 	}
+ 
+ 	/* Set current data range.  */
+@@ -463,29 +644,72 @@
+ 
+ 			/* Read the chunk and feed data to the callback
+ 			 * function.  */
+-			u8 *read_buf;
++			u8 *chunk_out = ubuf;
++			bool cache_hit = false;
++			if (use_chunk_cache) {
++				struct wt_chunk_cache *cc = rdesc->wim->wt_chunk_cache;
++				struct wt_chunk_slot *slot =
++					wt_chunk_cache_lookup(cc, rdesc->offset_in_wim, i);
++				if (slot && slot->size == chunk_usize) {
++					chunk_out = slot->data;
++					cur_read_offset += chunk_csize;
++					cache_hit = true;
++				} else {
++					slot = wt_chunk_cache_acquire(cc, rdesc->offset_in_wim,
++								      i, chunk_usize);
++					if (unlikely(!slot))
++						goto oom;
++					chunk_out = slot->data;
++					if (chunk_csize < chunk_usize && chunk_csize > cbuf_cap) {
++						if (cbuf_malloced)
++							FREE(cbuf);
++						cbuf = MALLOC(chunk_csize);
++						if (unlikely(!cbuf)) {
++							cbuf_malloced = false;
++							cc->used -= slot->size;
++							FREE(slot->data);
++							slot->data = NULL;
++							slot->size = 0;
++							slot->tick = 0;
++							goto oom;
++						}
++						cbuf_malloced = true;
++						cbuf_cap = chunk_csize;
++					}
++				}
++			}
+ 
+-			if (chunk_csize == chunk_usize)
+-				read_buf = ubuf;
+-			else
+-				read_buf = cbuf;
+-
+-			ret = full_pread(in_fd,
+-					 read_buf,
+-					 chunk_csize,
+-					 cur_read_offset);
+-			if (unlikely(ret))
+-				goto read_error;
++			if (!cache_hit) {
++				u8 *read_buf;
+ 
+-			if (read_buf == cbuf) {
+-				ret = decompress_chunk(cbuf, chunk_csize,
+-						       ubuf, chunk_usize,
+-						       decompressor,
+-						       recover_data);
+-				if (unlikely(ret))
+-					goto out_cleanup;
++				if (chunk_csize == chunk_usize)
++					read_buf = chunk_out;
++				else
++					read_buf = cbuf;
++
++				ret = full_pread(in_fd,
++						 read_buf,
++						 chunk_csize,
++						 cur_read_offset);
++				if (unlikely(ret)) {
++					if (use_chunk_cache)
++						wt_wim_clear_chunk_cache(rdesc->wim);
++					goto read_error;
++				}
++
++				if (read_buf == cbuf) {
++					ret = decompress_chunk(cbuf, chunk_csize,
++							       chunk_out, chunk_usize,
++							       decompressor,
++							       recover_data);
++					if (unlikely(ret)) {
++						if (use_chunk_cache)
++							wt_wim_clear_chunk_cache(rdesc->wim);
++						goto out_cleanup;
++					}
++				}
++				cur_read_offset += chunk_csize;
+ 			}
+-			cur_read_offset += chunk_csize;
+ 
+ 			/* At least one range requires data in this chunk.  */
+ 			do {
+@@ -500,7 +724,7 @@
+ 				end = min(cur_range_end, chunk_end_offset) - chunk_start_offset;
+ 				size = end - start;
+ 
+-				ret = consume_chunk(cb, &ubuf[start], size);
++				ret = consume_chunk(cb, &chunk_out[start], size);
+ 				if (unlikely(ret))
+ 					goto out_cleanup;

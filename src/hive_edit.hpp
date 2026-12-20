@@ -32,6 +32,7 @@ class HiveEdit {
   public:
     explicit HiveEdit(std::span<const uint8_t> clean_image);
     explicit HiveEdit(const wt_spill::SpillBlob &clean_blob);
+    explicit HiveEdit(void *owned_malloc_buf, size_t len);
     // A deep copy of this open hive, outside a registry transaction: a savepoint
     // the caller keeps while it changes this one.
     std::unique_ptr<HiveEdit> clone() const;
@@ -47,6 +48,8 @@ class HiveEdit {
                              const std::set<std::string> &rewritten = {},
                              const std::set<std::string> &skipped = {});
     std::vector<std::string> children(const std::string &path, const std::string &with_value = {}) const;
+    std::vector<std::string> children_with_dword_mask(const std::string &path, const std::string &value_prefix,
+                                                      uint32_t mask) const;
     std::vector<std::string> values(const std::string &path) const;
     std::optional<HiveValue> read(const std::string &path, const std::string &name) const;
     std::vector<uint8_t> security(const std::string &path) const;
@@ -89,9 +92,12 @@ class HiveEdit {
     bool delete_empty_key(const std::string &path);
     size_t changed() const;
     size_t total_changed() const;
+    size_t raw_size() const;
+    // Direct read-only view into hivex's committed raw image (zero copy, valid until next mutation or destroy).
+    std::span<const uint8_t> commit_raw_span() const;
     // Reopen the serialized hive and check every requested key and typed value.
     std::vector<uint8_t> finish() const;
-    std::shared_ptr<const wt_spill::SpillBlob> finish_to_blob() const;
+    std::shared_ptr<const wt_spill::SpillBlob> finish_to_blob(bool verify = true) const;
     // Live use across transactions (install_checkpoint keeps one HiveEdit per
     // hive open): begin_transaction() starts a new set of requested keys and
     // values, verify_open() checks them on the open hive at commit, and

@@ -15,6 +15,9 @@ class WmiBaseline {
   public:
     using Read = std::function<std::vector<uint8_t>(const std::string &, size_t)>;
     explicit WmiBaseline(Read canonical) : source(std::move(canonical)) {}
+    void preload(const std::string &path, std::span<const uint8_t> bytes) {
+        originals.try_emplace(path, digest(bytes));
+    }
     void prove(const std::string &leaf, std::span<const uint8_t> signed_source, const Read &target);
     // The servicing transaction rewrote a repository file (a MOF compilation):
     // the reopened image must hold these bytes instead of the canonical ones.

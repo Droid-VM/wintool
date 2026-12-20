@@ -434,6 +434,16 @@ class SparseHint {
                 return true;
         return false;
     }
+    bool span_empty(size_t pos, size_t count) const noexcept {
+        if (!count)
+            return true;
+        size_t first_pg = pos >> kPageShift;
+        size_t last_pg = (pos + count - 1) >> kPageShift;
+        for (size_t pg = first_pg; pg <= last_pg && pg < pages_.size(); ++pg)
+            if (pages_[pg])
+                return false;
+        return true;
+    }
 };
 
 struct PE {
@@ -977,17 +987,70 @@ struct PE {
         };
         std::array<std::optional<Page>, 32> pending{};
         std::array<bool, 32> paired{};
+        uint8_t *raw = b.data();
+        auto rd32 = [raw](size_t off) noexcept -> uint32_t {
+            uint32_t v;
+            memcpy(&v, raw + off, 4);
+            return v;
+        };
+        auto wr32 = [raw](size_t off, uint32_t v) noexcept { memcpy(raw + off, &v, 4); };
+        const auto &runs = m.entries();
+        const size_t nruns = runs.size();
+        size_t pc_idx = 0;
+        int64_t pc_lo = INT64_MAX, pc_hi = INT64_MIN, pc_d = 0;
+        if (nruns) {
+            auto it = std::upper_bound(runs.begin(), runs.end(), int64_t(start),
+                                       [](int64_t x, const std::pair<int64_t, int64_t> &e) { return x < e.first; });
+            if (it != runs.begin()) {
+                pc_idx = size_t(std::prev(it) - runs.begin());
+                pc_lo = runs[pc_idx].first;
+                pc_hi = (pc_idx + 1 < nruns) ? runs[pc_idx + 1].first : INT64_MAX;
+                pc_d = runs[pc_idx].second;
+            }
+        }
+        auto map_pc = [&](int64_t q) -> int64_t {
+            if (!nruns)
+                return q;
+            if (q >= pc_lo && q < pc_hi)
+                return plus(q, pc_d);
+            if (pc_idx + 1 < nruns && runs[pc_idx + 1].first <= q &&
+                (pc_idx + 2 == nruns || q < runs[pc_idx + 2].first)) {
+                ++pc_idx;
+                pc_lo = runs[pc_idx].first;
+                pc_hi = (pc_idx + 1 < nruns) ? runs[pc_idx + 1].first : INT64_MAX;
+                pc_d = runs[pc_idx].second;
+                return plus(q, pc_d);
+            }
+            auto it = std::upper_bound(runs.begin(), runs.end(), q,
+                                       [](int64_t x, const std::pair<int64_t, int64_t> &e) { return x < e.first; });
+            if (it != runs.begin()) {
+                pc_idx = size_t(std::prev(it) - runs.begin());
+                pc_lo = runs[pc_idx].first;
+                pc_hi = (pc_idx + 1 < nruns) ? runs[pc_idx + 1].first : INT64_MAX;
+                pc_d = runs[pc_idx].second;
+                return plus(q, pc_d);
+            }
+            return plus(q, runs.back().second);
+        };
+        auto map_any = [&](int64_t q) -> int64_t {
+            if (!nruns)
+                return q;
+            if (q >= pc_lo && q < pc_hi)
+                return plus(q, pc_d);
+            return m.map(q);
+        };
+        const bool no_hints = hint.span_empty(p, length);
         for (size_t i = 0; i + 4 <= length;) {
             auto at = p + i;
-            if (hint.get(at) & 3) {
+            if (!no_hints && (hint.get(at) & 3)) {
                 i += 2;
                 continue;
             }
             uint32_t pc = start + i;
             i += 4;
-            if ((hint.get(at + 1) | hint.get(at + 2) | hint.get(at + 3)) & 2)
+            if (!no_hints && ((hint.get(at + 1) | hint.get(at + 2) | hint.get(at + 3)) & 2))
                 continue;
-            uint32_t w = get(at, 4), rd = w & 31, rn = (w >> 5) & 31;
+            uint32_t w = rd32(at), rd = w & 31, rn = (w >> 5) & 31;
             unsigned width = 0, shift = 5;
             if ((w & 0x7c000000) == 0x14000000) {
                 width = 26;
@@ -999,8 +1062,8 @@ struct PE {
             if (width) {
                 uint32_t mask = (1U << width) - 1;
                 int64_t target = pc + 4 + 4 * signed_bits((w >> shift) & mask, width);
-                auto value = (m.map(target) - m.map(pc) - 4) >> 2;
-                put(at, 4, (w & ~(mask << shift)) | ((uint32_t(value) & mask) << shift));
+                auto value = (map_any(target) - map_pc(pc) - 4) >> 2;
+                wr32(at, (w & ~(mask << shift)) | ((uint32_t(value) & mask) << shift));
                 continue;
             }
             if ((w & 0x1f000000) == 0x10000000) {
@@ -1009,7 +1072,7 @@ struct PE {
                 if (w >> 31)
                     pending[rd] = Page{at, pc, w, int64_t(pc & ~4095U) + imm * 4096};
                 else {
-                    put(at, 4, address_word(w, m.map(pc), m.map(int64_t(pc) + imm)));
+                    wr32(at, address_word(w, map_pc(pc), map_any(int64_t(pc) + imm)));
                     pending[rd].reset();
                 }
                 continue;
@@ -1030,21 +1093,21 @@ struct PE {
                 // ADRP. Keep intermediate addresses signed when applying the rift.
                 // The pair transform passes mapped RVAs back to the encoder
                 // as DWORDs. A negative map result wraps before page subtraction.
-                uint32_t target = uint32_t(m.map(page.va + disp));
-                put(page.pos, 4, address_word(page.word, uint32_t(m.map(page.pc)), target));
+                uint32_t target = uint32_t(map_any(page.va + disp));
+                wr32(page.pos, address_word(page.word, uint32_t(map_any(page.pc)), target));
                 uint32_t low = target & 4095;
                 if (add)
-                    put(at, 4, (w & ~((4095U << 10) | (3U << 22))) | (low << 10));
+                    wr32(at, (w & ~((4095U << 10) | (3U << 22))) | (low << 10));
                 else if (scaled)
-                    put(at, 4, (w & ~(4095U << 10)) | ((low >> (w >> 30)) << 10));
+                    wr32(at, (w & ~(4095U << 10)) | ((low >> (w >> 30)) << 10));
                 else
-                    put(at, 4, (w & ~(511U << 12)) | ((low & 511) << 12));
+                    wr32(at, (w & ~(511U << 12)) | ((low & 511) << 12));
                 pending[rn].reset();
                 paired[rn] = true;
             } else if (rn != 31 && paired[rn] && add && mode == 1 && !((w >> 10) & 4095)) {
                 // Reusing an already adjusted base retains the displacement.
                 // ADD #0 has two encodings; MSDelta emits the unshifted one.
-                put(at, 4, w & ~(1U << 22));
+                wr32(at, w & ~(1U << 22));
             }
             const auto clobbered = (add || mode == 1) ? rd : rn;
             pending[clobbered].reset();
@@ -1185,6 +1248,7 @@ static PreparedPE prepare_pe_impl(PE &pe, View pre, uint64_t type, uint64_t flag
     }
     from.order();
     bool il_only = false;
+    bool metadata_only = false;
     OffsetMap cli_window;
     std::vector<std::pair<int64_t, int64_t>> heap_gaps;
     // Data for the E8 transform of an IL-only image: IL bodies, the metadata,
@@ -1243,8 +1307,8 @@ static PreparedPE prepare_pe_impl(PE &pe, View pre, uint64_t type, uint64_t flag
             cli_window.add(at + 1, int64_t(pe.offset(md, size)) - at);
         }
         const auto cli_flags = pe.get(header + 16, 4);
-        bool metadata_only = !has_code && !pe.get(pe.opt + 16, 4) && !(cli_flags & 0x10) &&
-                             !pe.get(header + 20, 4) && !pe.get(header + 64, 8);
+        metadata_only = !has_code && !pe.get(pe.opt + 16, 4) && !(cli_flags & 0x10) &&
+                        !pe.get(header + 20, 4) && !pe.get(header + 64, 8);
         il_only = (x86 || arm) && ((cli_flags & 0x11) == 1 || metadata_only);
         if (il_only) {
             // An IL-only image may carry the native mscoree import thunk.
@@ -1364,7 +1428,8 @@ static PreparedPE prepare_pe_impl(PE &pe, View pre, uint64_t type, uint64_t flag
             // i386 assembly whose shift changed inside the dropped metadata span and then
             // repeats identically at the debug directory after the metadata).
             if ((pos >= first && pos < last && !in_gap) ||
-                ((previous == d || (!arm && prev_raw == d)) && (!arm || !section_starts.contains(pos))))
+                ((previous == d || (x86 && !metadata_only && prev_raw == d)) &&
+                 (!(arm || metadata_only) || !section_starts.contains(pos))))
                 continue;
             merged.add(pos, d);
             previous = d;
@@ -1377,7 +1442,7 @@ static PreparedPE prepare_pe_impl(PE &pe, View pre, uint64_t type, uint64_t flag
         // volatile metadata tables that follow stay in place; checked against
         // ApplyDeltaB on Windows). That shift may repeat the one before the metadata,
         // so the combined rift has no boundary of its own there.
-        if (!arm && !il_only && !cli_window.entries().empty()) {
+        if (x86 && !il_only && !cli_window.entries().empty()) {
             // The shift resumes at the RVA rift itself: the source file offset of
             // its RVA against the target one. The combined window can show a few
             // bytes of another shift there (CertificateServices.PKIClient.Cmdlets

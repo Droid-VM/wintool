@@ -5,7 +5,9 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 #include <algorithm>
+#include <cstring>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string_view>
 #include <string>
@@ -74,26 +76,150 @@ bool equals(View in, std::initializer_list<uint8_t> bytes) {
 }
 using Hash = std::array<uint8_t, 32>;
 Hash digest(std::initializer_list<View> parts) {
-    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
-    need(ctx && EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr));
+    struct CtxHold {
+        EVP_MD_CTX *ctx = nullptr;
+        ~CtxHold() {
+            if (ctx)
+                EVP_MD_CTX_free(ctx);
+        }
+    };
+    static thread_local CtxHold hold;
+    if (!hold.ctx)
+        hold.ctx = EVP_MD_CTX_new();
+    need(hold.ctx && EVP_DigestInit_ex(hold.ctx, EVP_sha256(), nullptr));
     for (auto p : parts)
         if (!p.empty())
-            need(EVP_DigestUpdate(ctx.get(), p.data(), p.size()));
+            need(EVP_DigestUpdate(hold.ctx, p.data(), p.size()));
     Hash h{};
     unsigned n = 0;
-    need(EVP_DigestFinal_ex(ctx.get(), h.data(), &n) && n == h.size());
+    need(EVP_DigestFinal_ex(hold.ctx, h.data(), &n) && n == h.size());
     return h;
 }
-} // namespace
-CatalogSubjects catalog_subjects(View raw) {
-    CatalogSubjects subjects;
-    catalog_entries(raw, [&](View hash, View) {
-        if (hash.size() == 32) {
-            std::array<uint8_t, 32> id;
-            std::copy(hash.begin(), hash.end(), id.begin());
-            subjects.insert(id);
+struct CachedCatalog {
+    size_t raw_size = 0;
+    Hash raw_sha256{};
+    std::vector<uint8_t> seq_bytes;
+    std::vector<Hash> sorted_subjects;
+    struct PropRef {
+        Hash subject;
+        uint32_t prop_off;
+        uint32_t prop_len;
+    };
+    std::vector<PropRef> props;
+};
+struct CatalogLru {
+    static constexpr size_t kSlots = 2;
+    std::mutex mu;
+    struct Slot {
+        std::shared_ptr<const CachedCatalog> cat;
+        uint64_t tick = 0;
+    };
+    std::array<Slot, kSlots> slots{};
+    uint64_t clock = 0;
+};
+CatalogLru &catalog_lru() {
+    static CatalogLru lru;
+    return lru;
+}
+std::shared_ptr<const CachedCatalog> get_cached_catalog(View raw) {
+    const Hash raw_hash = digest({raw});
+    auto &lru = catalog_lru();
+    {
+        std::lock_guard<std::mutex> lk(lru.mu);
+        for (auto &s : lru.slots) {
+            if (s.cat && s.cat->raw_size == raw.size() && s.cat->raw_sha256 == raw_hash) {
+                s.tick = ++lru.clock;
+                return s.cat;
+            }
         }
-    });
+    }
+    auto parsed = std::make_shared<CachedCatalog>();
+    parsed->raw_size = raw.size();
+    parsed->raw_sha256 = raw_hash;
+    auto data = raw.data();
+    std::unique_ptr<PKCS7, decltype(&PKCS7_free)> p7(d2i_PKCS7(nullptr, &data, raw.size()), PKCS7_free);
+    need(p7 && data == raw.data() + raw.size() && PKCS7_type_is_signed(p7.get()) && p7->d.sign);
+    auto ctl = p7->d.sign->contents;
+    char oid[64]{};
+    need(ctl && OBJ_obj2txt(oid, sizeof oid, ctl->type, 1) > 0 &&
+         std::string_view(oid) == "1.3.6.1.4.1.311.10.1" && ctl->d.other &&
+         ASN1_TYPE_get(ctl->d.other) == V_ASN1_SEQUENCE);
+    auto seq = ctl->d.other->value.sequence;
+    auto n = ASN1_STRING_length(seq);
+    need(n > 0);
+    parsed->seq_bytes.assign(ASN1_STRING_get0_data(seq), ASN1_STRING_get0_data(seq) + n);
+    const uint8_t *base = parsed->seq_bytes.data();
+    View v(base, parsed->seq_bytes.size());
+    auto obj = take(v, 0x30);
+    need(v.empty());
+    take(obj, 0x30);
+    take(obj, 0x04);
+    need(!obj.empty() && (obj[0] == 0x17 || obj[0] == 0x18));
+    take(obj, obj[0]);
+    take(obj, 0x30);
+    auto entries = take(obj, 0x30);
+    size_t count = 0;
+    while (!entries.empty()) {
+        need(++count <= 250000);
+        auto entry = take(entries, 0x30);
+        auto hash = take(entry, 0x04);
+        auto properties = take(entry, 0x31);
+        need(entry.empty());
+        if (hash.size() == 32) {
+            Hash id;
+            std::memcpy(id.data(), hash.data(), 32);
+            parsed->sorted_subjects.push_back(id);
+            parsed->props.push_back({id, uint32_t(properties.data() - base), uint32_t(properties.size())});
+        }
+    }
+    std::sort(parsed->sorted_subjects.begin(), parsed->sorted_subjects.end());
+    parsed->sorted_subjects.erase(std::unique(parsed->sorted_subjects.begin(), parsed->sorted_subjects.end()),
+                                  parsed->sorted_subjects.end());
+    std::stable_sort(parsed->props.begin(), parsed->props.end(),
+                     [](const CachedCatalog::PropRef &a, const CachedCatalog::PropRef &b) {
+                         return a.subject < b.subject;
+                     });
+    need(!parsed->sorted_subjects.empty());
+    {
+        std::lock_guard<std::mutex> lk(lru.mu);
+        size_t victim = 0;
+        uint64_t oldest = UINT64_MAX;
+        for (size_t i = 0; i < CatalogLru::kSlots; ++i) {
+            if (!lru.slots[i].cat) {
+                victim = i;
+                break;
+            }
+            if (lru.slots[i].tick < oldest) {
+                oldest = lru.slots[i].tick;
+                victim = i;
+            }
+        }
+        lru.slots[victim].cat = parsed;
+        lru.slots[victim].tick = ++lru.clock;
+    }
+    return parsed;
+}
+} // namespace
+void clear_catalog_cache() {
+    auto &lru = catalog_lru();
+    std::lock_guard<std::mutex> lk(lru.mu);
+    for (auto &s : lru.slots) {
+        s.cat.reset();
+        s.tick = 0;
+    }
+}
+bool catalog_contains_subject(View raw, const std::array<uint8_t, 32> &subject) {
+    auto cat = get_cached_catalog(raw);
+    return std::binary_search(cat->sorted_subjects.begin(), cat->sorted_subjects.end(), subject);
+}
+CatalogLookup::CatalogLookup(View raw) : impl(get_cached_catalog(raw)) {}
+bool CatalogLookup::contains(const std::array<uint8_t, 32> &subject) const {
+    const auto *cat = static_cast<const CachedCatalog *>(impl.get());
+    return cat && std::binary_search(cat->sorted_subjects.begin(), cat->sorted_subjects.end(), subject);
+}
+CatalogSubjects catalog_subjects(View raw) {
+    auto cat = get_cached_catalog(raw);
+    CatalogSubjects subjects(cat->sorted_subjects.begin(), cat->sorted_subjects.end());
     need(!subjects.empty());
     return subjects;
 }
@@ -143,9 +269,11 @@ size_t verify_pe_catalog_pages(View raw, View file, bool require_pages,
     size_t records = 0;
     View verified_table;
     bool matched = false, found = false;
-    catalog_entries(raw, [&](View subject, View properties) {
-        if (!std::ranges::equal(subject, full))
-            return;
+    auto cat = get_cached_catalog(raw);
+    auto range_lo = std::lower_bound(cat->props.begin(), cat->props.end(), full,
+                                     [](const CachedCatalog::PropRef &e, const Hash &k) { return e.subject < k; });
+    for (auto it = range_lo; it != cat->props.end() && it->subject == full; ++it) {
+        View properties(cat->seq_bytes.data() + it->prop_off, it->prop_len);
         if (drm_level)
             need(!found);
         found = true;
@@ -181,9 +309,6 @@ size_t verify_pe_catalog_pages(View raw, View file, bool require_pages,
             need(equals(take(pe, 3), {5, 0xa0}));
             auto link = only(pe, 0xa0);
             if (!link.empty() && link.front() == 0xa2) {
-                // Multiple assemblies can contribute the same image with
-                // different signing policies to the package catalog. Verify
-                // each record; an image digest alone never satisfies pageHash.
                 need(only(only(link, 0xa2), 0x80).empty());
                 matched = true;
                 continue;
@@ -231,7 +356,7 @@ size_t verify_pe_catalog_pages(View raw, View file, bool require_pages,
             matched = true;
         }
         need(!drm_level || level_verified);
-    });
+    }
     if (!matched)
         throw std::runtime_error("PE digest not found in owning catalog");
     // A signed image digest without any page hash record still proves the file:

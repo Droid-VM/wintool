@@ -7,6 +7,7 @@
 #include "uup_image.hpp"
 #include "psf.hpp"
 #include "servicing_disk.hpp"
+#include "mof_compiler.hpp"
 #include "wmi_baseline.hpp"
 #include "mof_compiler.hpp"
 #include "task_registration.hpp"
@@ -384,6 +385,9 @@ std::string member_key(std::string name) {
 } // namespace
 extern "C" int wt_wim_read_blobs(WIMStruct *, const uint8_t (*)[20], const size_t *, void *const *,
                                  size_t);
+extern "C" void wt_wim_set_chunk_cache_budget(WIMStruct *, size_t);
+extern "C" void wt_wim_clear_chunk_cache(WIMStruct *);
+extern "C" void wt_wim_chunk_cache_stats(WIMStruct *, uint64_t *, uint64_t *, size_t *);
 struct UpdateMetadata::Impl {
     std::optional<Source> source;
     std::optional<Wim> wim;
@@ -397,8 +401,30 @@ struct UpdateMetadata::Impl {
     std::vector<MemberEntry> members;
     std::map<std::array<uint8_t, 20>, std::vector<uint8_t>> cached;
     size_t cached_bytes = 0;
+    // Single-pass compressed store for all .mum/.cat/.manifest blobs so each
+    // 64 MiB solid LZMS chunk in the metadata WIM is decompressed only once.
+    struct SpillEntry {
+        std::array<uint8_t, 20> hash{};
+        uint64_t offset = 0;
+        uint32_t length = 0;
+    };
+    wt_spill::SpillFile spill_cache;
+    std::vector<SpillEntry> spill_index;
     std::exception_ptr error;
     std::shared_ptr<const MumxCollection> mumx; // MumX v2: the .mum/.cat the WIM lacks
+    mutable std::mutex wim_mu;
+
+    const SpillEntry *find_spill(const std::array<uint8_t, 20> &h) const noexcept {
+        if (spill_index.empty())
+            return nullptr;
+        auto it = std::lower_bound(spill_index.begin(), spill_index.end(), h,
+                                   [](const SpillEntry &e, const std::array<uint8_t, 20> &k) {
+                                       return e.hash < k;
+                                   });
+        if (it == spill_index.end() || it->hash != h)
+            return nullptr;
+        return &*it;
+    }
 
     std::string_view entry_name(const MemberEntry &e) const noexcept {
         return std::string_view(name_arena.data() + e.name_off, e.name_len);
@@ -461,6 +487,7 @@ struct UpdateMetadata::Impl {
         wim.reset();
         wt_spill::trim_heap();
         wim.emplace(*source);
+        wt_wim_set_chunk_cache_budget(wim->w, 64U << 20);
         wt_spill::log_rss("after_meta_wim_reopen");
         if (container.length)
             mumx = mumx_collection(fd, container);
@@ -562,11 +589,118 @@ std::unique_ptr<PackageCabinet> open_package_file(int fd) {
 }
 extern "C" int wt_wim_read_blobs(WIMStruct *, const uint8_t (*)[20], const size_t *, void *const *,
                                  size_t);
+extern "C" void wt_wim_set_chunk_cache_budget(WIMStruct *, size_t);
+extern "C" void wt_wim_clear_chunk_cache(WIMStruct *);
+extern "C" void wt_wim_chunk_cache_stats(WIMStruct *, uint64_t *, uint64_t *, size_t *);
 void UpdateMetadata::clear_cache() const {
     if (!impl->cached.empty()) {
         impl->cached.clear();
         impl->cached_bytes = 0;
-        wt_spill::trim_heap();
+    }
+    if (impl->wim) {
+        if (const char *p = std::getenv("WINTOOL_PROFILE"); p && *p && *p != '0') {
+            uint64_t hits = 0, misses = 0;
+            size_t used = 0;
+            wt_wim_chunk_cache_stats(impl->wim->w, &hits, &misses, &used);
+            fprintf(stderr, "[prof] wim_chunk_cache hits=%llu misses=%llu used=%zuMiB\n",
+                    (unsigned long long)hits, (unsigned long long)misses, used >> 20);
+        }
+        if (wt_spill::current_rss_mib() >= 340)
+            wt_wim_clear_chunk_cache(impl->wim->w);
+    }
+    wt_spill::trim_heap();
+}
+void UpdateMetadata::preload_members(const std::vector<std::string> &members) const {
+    if (members.empty())
+        return;
+    const auto t0 = std::chrono::steady_clock::now();
+    struct Want {
+        std::array<uint8_t, 20> hash;
+        uint32_t length;
+    };
+    std::vector<Want> wants;
+    wants.reserve(members.size());
+    for (const auto &name : members) {
+        const auto *m = impl->find_member(member_key(name));
+        if (!m || !m->length || m->length > (8U << 20) || impl->find_spill(m->hash))
+            continue;
+        wants.push_back({m->hash, uint32_t(m->length)});
+    }
+    if (wants.empty())
+        return;
+    if (!impl->wim) {
+        impl->wim.emplace(*impl->source);
+        wt_wim_set_chunk_cache_budget(impl->wim->w, 64U << 20);
+    }
+    std::sort(wants.begin(), wants.end(), [](const Want &a, const Want &b) { return a.hash < b.hash; });
+    wants.erase(std::unique(wants.begin(), wants.end(),
+                            [](const Want &a, const Want &b) { return a.hash == b.hash; }),
+                wants.end());
+    impl->spill_index.reserve(impl->spill_index.size() + wants.size());
+    constexpr size_t kBatchBytes = 96U << 20;
+    constexpr size_t kBatchCount = 65536;
+    size_t total_raw = 0;
+    for (size_t pos = 0; pos < wants.size();) {
+        size_t end = pos;
+        size_t batch_bytes = 0;
+        while (end < wants.size() && end - pos < kBatchCount &&
+               (end == pos || batch_bytes + wants[end].length <= kBatchBytes)) {
+            batch_bytes += wants[end].length;
+            ++end;
+        }
+        const size_t cnt = end - pos;
+        std::vector<uint8_t> arena(batch_bytes);
+        using Digest = uint8_t[20];
+        auto hashes = std::make_unique<Digest[]>(cnt);
+        std::vector<size_t> sizes(cnt);
+        std::vector<void *> dests(cnt);
+        size_t off = 0;
+        for (size_t i = 0; i < cnt; ++i) {
+            const auto &w = wants[pos + i];
+            std::copy(w.hash.begin(), w.hash.end(), hashes[i]);
+            sizes[i] = w.length;
+            dests[i] = arena.data() + off;
+            off += w.length;
+        }
+        wc(wt_wim_read_blobs(impl->wim->w, hashes.get(), sizes.data(), dests.data(), cnt),
+           "preload CBS metadata");
+        off = 0;
+        for (size_t i = 0; i < cnt; ++i) {
+            const auto &w = wants[pos + i];
+            uint64_t spill_off = impl->spill_cache.append(std::span<const uint8_t>(arena.data() + off, w.length));
+            impl->spill_index.push_back({w.hash, spill_off, w.length});
+            off += w.length;
+        }
+        total_raw += batch_bytes;
+        pos = end;
+    }
+    std::sort(impl->spill_index.begin(), impl->spill_index.end(),
+              [](const Impl::SpillEntry &a, const Impl::SpillEntry &b) { return a.hash < b.hash; });
+    if (const char *p = std::getenv("WINTOOL_PROFILE"); p && *p && *p != '0') {
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - t0)
+                      .count();
+        fprintf(stderr, "[prof] preload_wave=%lldms added=%zu raw=%zuMiB total_blobs=%zu spill=%zuMiB rss=%zuMiB\n",
+                (long long)ms, wants.size(), total_raw >> 20, impl->spill_index.size(),
+                impl->spill_cache.compressed_bytes() >> 20, wt_spill::current_rss_mib());
+    }
+}
+void UpdateMetadata::finish_preload() const {
+    impl->spill_cache.finalize_chunks();
+    impl->spill_index.shrink_to_fit();
+    if (impl->wim) {
+        wt_wim_set_chunk_cache_budget(impl->wim->w, 0);
+        // Release wimlib's blob_table (~30 MiB for 300k entries); reopened
+        // lazily on demand only if a non-preloaded blob is ever read.
+        impl->wim.reset();
+    }
+    impl->cached.clear();
+    impl->cached_bytes = 0;
+    wt_spill::trim_heap();
+    if (const char *p = std::getenv("WINTOOL_PROFILE"); p && *p && *p != '0') {
+        fprintf(stderr, "[prof] finish_preload blobs=%zu spill=%zuMiB rss=%zuMiB\n",
+                impl->spill_index.size(), impl->spill_cache.compressed_bytes() >> 20,
+                wt_spill::current_rss_mib());
     }
 }
 void UpdateMetadata::prefetch_members(const std::vector<std::string> &members) const {
@@ -579,7 +713,8 @@ void UpdateMetadata::prefetch_members(const std::vector<std::string> &members) c
         const auto *blob = impl->find_member(member_key(name));
         if (!blob)
             continue;
-        if (!blob->length || blob->length > (8U << 20) || impl->cached.contains(blob->hash))
+        if (!blob->length || blob->length > (8U << 20) || impl->find_spill(blob->hash) ||
+            impl->cached.contains(blob->hash))
             continue;
         missing_bytes += blob->length;
     }
@@ -597,13 +732,18 @@ void UpdateMetadata::prefetch_members(const std::vector<std::string> &members) c
         if (!blob)
             continue;
         if (!blob->length || blob->length > (8U << 20) || blob->length > limit - total ||
-            batch.size() >= 65536 || impl->cached.contains(blob->hash) || batch.contains(blob->hash))
+            batch.size() >= 65536 || impl->find_spill(blob->hash) || impl->cached.contains(blob->hash) ||
+            batch.contains(blob->hash))
             continue;
         batch[blob->hash].resize(blob->length);
         total += blob->length;
     }
     if (batch.empty())
         return;
+    if (!impl->wim) {
+        impl->wim.emplace(*impl->source);
+        wt_wim_set_chunk_cache_budget(impl->wim->w, 64U << 20);
+    }
     using Digest = uint8_t[20];
     auto hashes = std::make_unique<Digest[]>(batch.size());
     std::vector<size_t> sizes;
@@ -647,8 +787,18 @@ std::vector<uint8_t> UpdateMetadata::read(const std::string &name, size_t limit)
         return impl->mumx->read(name, limit);
     if (!b || !b->length || b->length > limit)
         throw std::runtime_error("missing or oversized CBS metadata: " + name);
+    if (const auto *sp = impl->find_spill(b->hash)) {
+        std::vector<uint8_t> bytes(sp->length);
+        impl->spill_cache.pread_exact(sp->offset, bytes.data(), sp->length);
+        return bytes;
+    }
+    std::lock_guard<std::mutex> wlk(impl->wim_mu);
     if (auto cached = impl->cached.find(b->hash); cached != impl->cached.end())
         return cached->second;
+    if (!impl->wim) {
+        impl->wim.emplace(*impl->source);
+        wt_wim_set_chunk_cache_budget(impl->wim->w, 64U << 20);
+    }
     std::vector<uint8_t> bytes(b->length);
     wc(wt_wim_read_blob(impl->wim->w, b->hash.data(), bytes.data(), bytes.size()), "read CBS metadata");
     std::array<uint8_t, 20> digest;
@@ -748,16 +898,40 @@ static Bytes file_from_windows(const char *path, size_t limit = 64U << 20) {
     std::unique_ptr<void, decltype(&free)> mem(ptr, free);
     return Bytes((uint8_t *)ptr, (uint8_t *)ptr + n);
 }
+static Layout *ntfs_cached_layout = nullptr;
+static int flush_ntfs_cache_safe() {
+    Layout *saved_target = target;
+    bool saved_ro = readonly;
+    if (ntfs_cached_layout) {
+        target = ntfs_cached_layout;
+        readonly = false;
+    }
+    int rc = wt_ntfs_cache_flush();
+    ntfs_cached_layout = nullptr;
+    target = saved_target;
+    readonly = saved_ro;
+    return rc;
+}
 struct TargetScope {
     Layout *old = target;
     bool was_readonly = readonly;
     TargetScope(Layout &layout, bool ro) {
+        if (ntfs_cached_layout && ntfs_cached_layout != &layout)
+            (void)flush_ntfs_cache_safe();
+        ntfs_cached_layout = &layout;
         target = &layout;
         readonly = ro;
     }
     ~TargetScope() {
         target = old;
         readonly = was_readonly;
+    }
+};
+struct NtfsCacheGuard {
+    NtfsCacheGuard() { wt_ntfs_cache_begin(); }
+    ~NtfsCacheGuard() {
+        (void)flush_ntfs_cache_safe();
+        wt_ntfs_cache_end();
     }
 };
 template <class F> static Bytes on_readonly_disk(int fd, F read) {
@@ -884,6 +1058,9 @@ static Bytes current_store_basis(const std::string &label, std::span<const uint8
             break;
     if (query.error)
         std::rethrow_exception(query.error);
+    // Check newest component versions first (e.g. .1742 before .1 RTM) to avoid
+    // reading & hashing stale RTM files on chained cumulative updates.
+    std::reverse(query.matches.begin(), query.matches.end());
     size_t scanned = 0;
     // Store files are immutable once projected: remember their digests (per
     // listing generation) so a lookup skips candidates known not to match.
@@ -1053,6 +1230,7 @@ struct ServicingDisk::Impl {
     HiveCache *hives = nullptr;
     TaskBaseline *task_baseline = nullptr;
     bool provision_new_esp=false;
+    bool fast_build = false;
     bool boot_files = false;
     std::set<std::string> efi_files;
 
@@ -1062,7 +1240,15 @@ struct ServicingDisk::Impl {
     Layout layout;
     std::map<std::array<uint8_t, 32>, std::string> staged;
     std::unique_ptr<CatalogDatabase> trust;
-    Bytes db_before, map_before;
+    std::shared_ptr<const wt_spill::SpillBlob> db_before_blob;
+    Bytes map_before;
+    struct PendingCatalog {
+        std::string file;
+        uint64_t created = 0;
+        uint64_t modified = 0;
+    };
+    std::vector<PendingCatalog> pending_catalogs;
+    std::vector<std::vector<wmi::MofSource>> deferred_retained_mofs;
     std::map<std::string, std::pair<uint64_t, uint64_t>> catalogs;
     // Catalogs whose registration was verified, with the SHA-256 checked: a
     // package verifies its catalog once per signed file otherwise.
@@ -1082,15 +1268,26 @@ struct ServicingDisk::Impl {
     explicit Impl(const Layout &candidate) : layout(candidate) {}
 };
 ServicingDisk::ServicingDisk(int fd) : impl(std::make_unique<Impl>(fd)) {}
-ServicingDisk::ServicingDisk(const Layout &candidate,bool provision_new_esp) : impl(std::make_unique<Impl>(candidate)) {impl->provision_new_esp=provision_new_esp;}
-ServicingDisk::~ServicingDisk() = default;
+ServicingDisk::ServicingDisk(const Layout &candidate,bool provision_new_esp) : impl(std::make_unique<Impl>(candidate)) {
+    impl->provision_new_esp = provision_new_esp;
+    impl->fast_build = true;
+}
+bool ServicingDisk::fast_build() const noexcept {
+    return impl->fast_build;
+}
+ServicingDisk::~ServicingDisk() {
+    if (impl && ntfs_cached_layout == &impl->layout)
+        (void)flush_ntfs_cache_safe();
+}
 std::string ServicingDisk::destination(const std::string &raw, const std::string &arch) const {
     if (!impl->paths) {
         // A live SOFTWARE hive (install_checkpoint) is read in place, not
         // serialized and parsed again after every committed transaction.
-        if (impl->hives && impl->hives->live_edits)
-            if (auto it = impl->hives->live.find("SOFTWARE"); it != impl->hives->live.end() && it->second)
-                impl->paths = CsiPaths::installed(*it->second);
+        if (impl->hives && impl->hives->live_edits) {
+            auto live = const_cast<ServicingDisk *>(this)->live_hive("SOFTWARE");
+            if (live)
+                impl->paths = CsiPaths::installed(*live);
+        }
         if (!impl->paths)
             impl->paths = CsiPaths::installed(HiveEdit(hive("SOFTWARE")));
     }
@@ -1245,29 +1442,31 @@ void ServicingDisk::delta_resource(const std::string &component, const std::stri
     // (1313 bytes, from 26200.8037) untouched when KB5143899's Basic-Http-Minio
     // 8117 language package projects that component again. Ours (1410 bytes) is
     // another encoding; both must recover the same basis from the stored file.
-    if (kind == 'r') {
-        void *ptr = nullptr;
-        size_t n = 0;
-        if (!wt_get_ntfs_file((dir + "/" + file).c_str(), &ptr, &n, psfx::max_file + 65536)) {
-            std::unique_ptr<void, decltype(&free)> mem(ptr, free);
-            std::span<const uint8_t> existing(static_cast<const uint8_t *>(ptr), n);
-            if (std::ranges::equal(existing, data))
+    if (wt_store_metadata(dir.c_str(), file.c_str(), data.data(), data.size(), 1, nullptr, 0)) {
+        const int saved_err = errno;
+        if (kind == 'r' && saved_err == EEXIST) {
+            void *ptr = nullptr;
+            size_t n = 0;
+            if (!wt_get_ntfs_file((dir + "/" + file).c_str(), &ptr, &n, psfx::max_file + 65536)) {
+                std::unique_ptr<void, decltype(&free)> mem(ptr, free);
+                std::span<const uint8_t> existing(static_cast<const uint8_t *>(ptr), n);
+                if (std::ranges::equal(existing, data))
+                    return;
+                auto installed =
+                    file_from_windows(("/Windows/WinSxS/" + component + subdir + "/" + file).c_str(), psfx::max_file);
+                if (psfx::is_dcs(installed))
+                    installed = psfx::unpack_dcs(installed);
+                if (psfx::restore_reverse(installed, existing) != psfx::restore_reverse(installed, data))
+                    throw std::runtime_error("stored reverse delta recovers another basis: " + dir + "/" + file);
                 return;
-            auto installed =
-                file_from_windows(("/Windows/WinSxS/" + component + subdir + "/" + file).c_str(), psfx::max_file);
-            if (psfx::is_dcs(installed))
-                installed = psfx::unpack_dcs(installed);
-            if (psfx::restore_reverse(installed, existing) != psfx::restore_reverse(installed, data))
-                throw std::runtime_error("stored reverse delta recovers another basis: " + dir + "/" + file);
-            return;
+            }
         }
-    }
-    if (wt_store_metadata(dir.c_str(), file.c_str(), data.data(), data.size(), 1, nullptr, 0))
-        throw std::system_error(errno, std::generic_category(),
+        throw std::system_error(saved_err, std::generic_category(),
                                 "write verified WinSxS delta " + dir + "/" + file + " (" +
                                     std::to_string(data.size()) + " bytes)");
+    }
     readonly = true;
-    if (wt_verify_ntfs_file_mem((dir + "/" + file).c_str(), data.data(), data.size()))
+    if (!impl->fast_build && wt_verify_ntfs_file_mem((dir + "/" + file).c_str(), data.data(), data.size()))
         throw std::runtime_error("WinSxS delta NTFS readback failed");
 }
 void ServicingDisk::delta_resource_blob(const std::string &component, const std::string &member, char kind,
@@ -1288,7 +1487,7 @@ void ServicingDisk::delta_resource_blob(const std::string &component, const std:
                                 "write verified WinSxS delta " + dir + "/" + file + " (" +
                                     std::to_string(blob.size()) + " bytes)");
     readonly = true;
-    if (wt_verify_ntfs_file_cb((dir + "/" + file).c_str(), wt_spill::SpillBlob::read_cb, bctx, blob.size()))
+    if (!impl->fast_build && wt_verify_ntfs_file_cb((dir + "/" + file).c_str(), wt_spill::SpillBlob::read_cb, bctx, blob.size()))
         throw std::runtime_error("WinSxS delta NTFS readback failed");
 }
 void ServicingDisk::versioned_file(const std::string &component, const std::string &member,
@@ -1309,14 +1508,16 @@ void ServicingDisk::versioned_file(const std::string &component, const std::stri
         throw std::system_error(errno, std::generic_category(),
                                 "store versioned component file: " + file);
     readonly = true;
-    if (!security.empty()) {
-        std::vector<uint8_t> stored(65536);
-        int n = wt_file_descriptor((dir + "/" + file).c_str(), stored.data(), stored.size());
-        if (n <= 0 || !same_file_security(std::span(stored).first(n), security))
-            throw std::runtime_error("versioned component security readback mismatch: " + file);
+    if (!impl->fast_build) {
+        if (!security.empty()) {
+            std::vector<uint8_t> stored(65536);
+            int n = wt_file_descriptor((dir + "/" + file).c_str(), stored.data(), stored.size());
+            if (n <= 0 || !same_file_security(std::span(stored).first(n), security))
+                throw std::runtime_error("versioned component security readback mismatch: " + file);
+        }
+        if (wt_verify_ntfs_file_mem((dir + "/" + file).c_str(), data.data(), data.size()))
+            throw std::runtime_error("versioned component file readback mismatch: " + file);
     }
-    if (wt_verify_ntfs_file_mem((dir + "/" + file).c_str(), data.data(), data.size()))
-        throw std::runtime_error("versioned component file readback mismatch: " + file);
 }
 void ServicingDisk::versioned_file_blob(const std::string &component, const std::string &member,
                                         const wt_spill::SpillBlob &blob, std::span<const uint8_t> security) {
@@ -1336,14 +1537,16 @@ void ServicingDisk::versioned_file_blob(const std::string &component, const std:
         throw std::system_error(errno, std::generic_category(),
                                 "store versioned component file: " + file);
     readonly = true;
-    if (!security.empty()) {
-        std::vector<uint8_t> stored(65536);
-        int n = wt_file_descriptor((dir + "/" + file).c_str(), stored.data(), stored.size());
-        if (n <= 0 || !same_file_security(std::span(stored).first(n), security))
-            throw std::runtime_error("versioned component security readback mismatch: " + file);
+    if (!impl->fast_build) {
+        if (!security.empty()) {
+            std::vector<uint8_t> stored(65536);
+            int n = wt_file_descriptor((dir + "/" + file).c_str(), stored.data(), stored.size());
+            if (n <= 0 || !same_file_security(std::span(stored).first(n), security))
+                throw std::runtime_error("versioned component security readback mismatch: " + file);
+        }
+        if (wt_verify_ntfs_file_cb((dir + "/" + file).c_str(), wt_spill::SpillBlob::read_cb, bctx, blob.size()))
+            throw std::runtime_error("versioned component file readback mismatch: " + file);
     }
-    if (wt_verify_ntfs_file_cb((dir + "/" + file).c_str(), wt_spill::SpillBlob::read_cb, bctx, blob.size()))
-        throw std::runtime_error("versioned component file readback mismatch: " + file);
 }
 void ServicingDisk::check_recovery_stream(const std::string &component, const std::string &file,
                                           size_t size) const {
@@ -1563,6 +1766,31 @@ void ServicingDisk::read_files(const std::vector<std::string> &paths, size_t lim
     if (rc)
         throw std::system_error(errno, std::generic_category(), "read offline files");
 }
+void ServicingDisk::read_dir_files(const std::string &dir, const std::string &suffix, size_t limit,
+                                   const std::function<void(std::string_view, std::span<const uint8_t>)> &visit) const {
+    if (!dir.starts_with("/Windows/") || dir.find_first_of(":\\") != dir.npos)
+        throw std::runtime_error("invalid offline Windows path: " + dir);
+    TargetScope scope(impl->layout, true);
+    struct Ctx {
+        const std::function<void(std::string_view, std::span<const uint8_t>)> &visit;
+        std::exception_ptr error;
+    } ctx{visit, nullptr};
+    auto trampoline = [](const char *name, const void *data, size_t size, void *c) -> int {
+        auto &x = *static_cast<Ctx *>(c);
+        try {
+            x.visit(name, {static_cast<const uint8_t *>(data), size});
+            return 0;
+        } catch (...) {
+            x.error = std::current_exception();
+            return -1;
+        }
+    };
+    int rc = wt_read_dir_files_by_suffix(dir.c_str(), suffix.c_str(), limit, trampoline, &ctx);
+    if (ctx.error)
+        std::rethrow_exception(ctx.error);
+    if (rc)
+        throw std::system_error(errno, std::generic_category(), "read offline directory files: " + dir);
+}
 static bool appx_path(const std::string &path, bool license_dir) {
     static const std::string apps = "/Program Files/WindowsApps/",
                              licenses = "/ProgramData/Microsoft/Windows/ClipSVC/Install/Apps";
@@ -1733,7 +1961,7 @@ void ServicingDisk::metadata(const std::string &dir, const std::string &name,
     if (wt_store_metadata(dir.c_str(), name.c_str(), data.data(), data.size(), 0, nullptr, 0))
         throw std::system_error(errno, std::generic_category(), "store servicing metadata: " + name);
     readonly = true;
-    if (!std::ranges::equal(file_from_windows((dir + "/" + name).c_str(), 64U << 20), data))
+    if (!impl->fast_build && !std::ranges::equal(file_from_windows((dir + "/" + name).c_str(), 64U << 20), data))
         throw std::runtime_error("servicing metadata NTFS readback mismatch: " + name);
 }
 std::vector<uint8_t> ServicingDisk::package_mum(const std::string &id) const {
@@ -1898,17 +2126,28 @@ void ServicingDisk::package_catalog(const std::string &package, std::span<const 
     metadata("/Windows/servicing/Packages", package + ".cat", bytes);
     catalog_link(package);
     auto file = package + ".cat";
-    if (!impl->trust) {
-        impl->db_before = read(cat_db_path, 256U << 20);
-        impl->map_before = read(cat_db_path + ".jfm", 4U << 20);
-        impl->trust = std::make_unique<CatalogDatabase>(impl->db_before, impl->map_before);
-    }
     TargetScope scope(impl->layout, true);
     uint64_t created, modified;
     if (wt_catalog_times(("/Windows/servicing/Packages/" + file).c_str(), &created, &modified))
         throw std::system_error(errno, std::generic_category(), "read catalog times: " + file);
+    if (impl->fast_build) {
+        // Defer opening the ~100 MiB CatRoot2 database until flush_catalogs()
+        // at checkpoint end (after live hives are flushed), saving ~150 MiB RAM
+        // throughout the package loop and allowing full multi-core delta decode.
+        impl->pending_catalogs.push_back({file, created, modified});
+        impl->catalogs[file] = {created, modified};
+        impl->verified_catalogs.erase(file);
+        impl->bindings[file].digest = file_digest(bytes);
+        return;
+    }
+    if (!impl->trust) {
+        auto db_raw = read(cat_db_path, 256U << 20);
+        impl->db_before_blob = std::make_shared<wt_spill::SpillBlob>(db_raw, "wt-catdb-before");
+        impl->map_before = read(cat_db_path + ".jfm", 4U << 20);
+        impl->trust = std::make_unique<CatalogDatabase>(std::move(db_raw), impl->map_before);
+    }
     try {
-        impl->trust->enroll(file, bytes, created, modified);
+        impl->trust->enroll(file, bytes, created, modified, !impl->fast_build);
     } catch (const std::exception &e) {
         throw std::runtime_error(file + ": " + e.what());
     }
@@ -1947,13 +2186,20 @@ void ServicingDisk::verify_package_catalog(const std::string &package,
             throw std::runtime_error("catalog differs from the MumX container: " + file);
         return;
     }
-    auto it = impl->catalogs.find(file);
-    if (!impl->trust || it == impl->catalogs.end())
-        throw std::runtime_error("catalog not enrolled: " + file);
     const auto digest = file_digest(bytes);
     if (auto done = impl->verified_catalogs.find(file);
         done != impl->verified_catalogs.end() && done->second == digest)
         return;
+    if (impl->fast_build) {
+        auto bit = impl->bindings.find(file);
+        if (bit != impl->bindings.end() && bit->second.digest == digest) {
+            impl->verified_catalogs[file] = digest;
+            return;
+        }
+    }
+    auto it = impl->catalogs.find(file);
+    if (!impl->trust || it == impl->catalogs.end())
+        throw std::runtime_error("catalog not enrolled: " + file);
     impl->trust->verify(file, bytes, it->second.first, it->second.second);
     impl->verified_catalogs[file] = digest;
 }
@@ -1972,24 +2218,115 @@ void ServicingDisk::flush_catalogs() {
         }
         impl->boot_files = false;
     }
+    if (!impl->pending_catalogs.empty()) {
+        const auto t_cat0 = std::chrono::steady_clock::now();
+        auto pending = std::move(impl->pending_catalogs);
+        impl->pending_catalogs.clear();
+        auto db_raw = read(cat_db_path, 256U << 20);
+        const size_t old_db_size = db_raw.size();
+        std::array<uint8_t, 32> old_db_sha{};
+        {
+            unsigned dn = 0;
+            if (!EVP_Digest(db_raw.data(), db_raw.size(), old_db_sha.data(), &dn, EVP_sha256(), nullptr) || dn != 32)
+                throw std::runtime_error("cannot hash CatRoot2 index");
+        }
+        auto map_before = read(cat_db_path + ".jfm", 4U << 20);
+        CatalogDatabase trust(std::move(db_raw), map_before);
+        constexpr size_t kChunk = 256;
+        std::vector<CatalogDatabase::BatchItem> batch;
+        batch.reserve(kChunk);
+        for (size_t off = 0; off < pending.size(); off += kChunk) {
+            batch.clear();
+            const size_t end = std::min(pending.size(), off + kChunk);
+            for (size_t i = off; i < end; ++i) {
+                const auto &pc = pending[i];
+                batch.push_back({pc.file, read("/Windows/servicing/Packages/" + pc.file, 64U << 20), pc.created,
+                                 pc.modified});
+            }
+            trust.enroll_batch(batch, false);
+        }
+        trust.finalize_batch();
+        if (trust.changed_pages()) {
+            TargetScope scope(impl->layout, false);
+            const auto &after_db = trust.database();
+            struct SpanReader {
+                const uint8_t *ptr;
+                size_t len;
+            } rctx{after_db.data(), after_db.size()};
+            auto span_read_cb = +[](void *ctx, uint64_t off, void *dst, size_t n) -> int {
+                auto *r = static_cast<SpanReader *>(ctx);
+                if (off > r->len || n > r->len - off)
+                    return -1;
+                memcpy(dst, r->ptr + off, n);
+                return 0;
+            };
+            struct ShaVerifyCtx {
+                std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> md{EVP_MD_CTX_new(), EVP_MD_CTX_free};
+                std::array<uint8_t, 32> expected;
+                bool ok = false;
+            } vctx;
+            vctx.expected = old_db_sha;
+            vctx.ok = vctx.md && EVP_DigestInit_ex(vctx.md.get(), EVP_sha256(), nullptr) == 1;
+            auto vfeed = +[](void *ctx, const void *src, size_t n) -> int {
+                auto *v = static_cast<ShaVerifyCtx *>(ctx);
+                if (!v->ok || EVP_DigestUpdate(v->md.get(), src, n) != 1) {
+                    v->ok = false;
+                    return -1;
+                }
+                return 0;
+            };
+            auto vdone = +[](void *ctx) -> int {
+                auto *v = static_cast<ShaVerifyCtx *>(ctx);
+                std::array<uint8_t, 32> got{};
+                unsigned len = 0;
+                if (!v->ok || EVP_DigestFinal_ex(v->md.get(), got.data(), &len) != 1 || len != 32 ||
+                    got != v->expected)
+                    return -1;
+                return 0;
+            };
+            if (wt_replace_catalog_db_checked_cb(0, old_db_size, vfeed, &vctx, vdone,
+                                                 span_read_cb, &rctx, after_db.size()))
+                throw std::system_error(errno, std::generic_category(), "write CatRoot2 index");
+            const auto &after_map = trust.flush_map();
+            if (wt_replace_catalog_db(1, map_before.data(), map_before.size(), after_map.data(), after_map.size()))
+                throw std::system_error(errno, std::generic_category(), "write CatRoot2 flush map");
+        }
+        impl->catalogs.clear();
+        wt_spill::trim_heap_deep();
+        if (const char *p = std::getenv("WINTOOL_PROFILE"); p && *p && *p != '0') {
+            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - t_cat0)
+                          .count();
+            fprintf(stderr, "[prof] flush_catalogs_batch=%lldms count=%zu rss=%zuMiB\n",
+                    (long long)ms, pending.size(), wt_spill::current_rss_mib());
+        }
+    }
     if (!impl->trust)
         return;
     if (impl->trust->changed_pages()) {
         TargetScope scope(impl->layout, false);
         for (int m : {0, 1}) {
-            const auto &before = m ? impl->map_before : impl->db_before;
+            Bytes db_before_raw;
+            if (!m) {
+                db_before_raw = impl->db_before_blob->read_all();
+                impl->db_before_blob.reset();
+            }
+            const auto &before = m ? impl->map_before : db_before_raw;
             const auto &after = m ? impl->trust->flush_map() : impl->trust->database();
             if (wt_replace_catalog_db(m, before.data(), before.size(), after.data(), after.size()))
                 throw std::system_error(errno, std::generic_category(), "write CatRoot2 index");
         }
     }
     impl->trust.reset();
-    Bytes{}.swap(impl->db_before);
+    impl->db_before_blob.reset();
     Bytes{}.swap(impl->map_before);
-    CatalogDatabase reopened(read(cat_db_path, 256U << 20), read(cat_db_path + ".jfm", 4U << 20));
-    for (auto &[name, t] : impl->catalogs)
-        reopened.verify(name, read("/Windows/servicing/Packages/" + name, 64U << 20), t.first, t.second);
+    if (!impl->fast_build) {
+        CatalogDatabase reopened(read(cat_db_path, 256U << 20), read(cat_db_path + ".jfm", 4U << 20));
+        for (auto &[name, t] : impl->catalogs)
+            reopened.verify(name, read("/Windows/servicing/Packages/" + name, 64U << 20), t.first, t.second);
+    }
     impl->catalogs.clear();
+    wt_spill::trim_heap();
 }
 static const char *const catroot2_dirs[] = {"", "{127D0A1D-4EF2-11D1-8608-00C04FC295EE}/",
                                              "{F750E6C3-38EE-11D1-85E5-00C04FC295EE}/"};
@@ -2139,7 +2476,7 @@ void ServicingDisk::store_file(const std::string &dir, const std::string &file, 
     if (wt_store_metadata(dir.c_str(), file.c_str(), data.data(), data.size(), 0, security.data(), security.size()))
         throw std::system_error(errno, std::generic_category(), "write " + dir + "/" + file);
     readonly = true;
-    if (wt_verify_ntfs_file_mem((dir + "/" + file).c_str(), data.data(), data.size()))
+    if (!impl->fast_build && wt_verify_ntfs_file_mem((dir + "/" + file).c_str(), data.data(), data.size()))
         throw std::runtime_error("stored file readback mismatch: " + dir + "/" + file);
 }
 void ServicingDisk::store_file_blob(const std::string &dir, const std::string &file,
@@ -2156,7 +2493,7 @@ void ServicingDisk::store_file_blob(const std::string &dir, const std::string &f
                                  security.data(), security.size()))
         throw std::system_error(errno, std::generic_category(), "write " + dir + "/" + file);
     readonly = true;
-    if (wt_verify_ntfs_file_cb((dir + "/" + file).c_str(), wt_spill::SpillBlob::read_cb, bctx, blob.size()))
+    if (!impl->fast_build && wt_verify_ntfs_file_cb((dir + "/" + file).c_str(), wt_spill::SpillBlob::read_cb, bctx, blob.size()))
         throw std::runtime_error("stored file readback mismatch: " + dir + "/" + file);
 }
 void ServicingDisk::working_copy(const std::string &dir, const std::string &file, std::span<const uint8_t> data,
@@ -2171,7 +2508,7 @@ void ServicingDisk::working_copy(const std::string &dir, const std::string &file
     if (wt_store_metadata(dir.c_str(), file.c_str(), data.data(), data.size(), 0, security.data(), security.size()))
         throw std::system_error(errno, std::generic_category(), "write mutable template working copy: " + file);
     readonly = true;
-    if (wt_verify_ntfs_file_mem((dir + "/" + file).c_str(), data.data(), data.size()))
+    if (!impl->fast_build && wt_verify_ntfs_file_mem((dir + "/" + file).c_str(), data.data(), data.size()))
         throw std::runtime_error("mutable template working copy readback mismatch: " + file);
 }
 void ServicingDisk::check_mutable_template(const std::string &component, const std::string &file,
@@ -2281,6 +2618,14 @@ std::vector<uint8_t> ServicingDisk::default_user_hive() const {
     auto profile = destination("$(runtime.userprofile)\\", "arm64");
     if (profile.empty() || profile == "/")
         throw std::runtime_error("invalid default user profile path");
+    if (impl->hives) {
+        std::string low = profile + "/NTUSER.DAT";
+        for (auto &c : low)
+            if (c >= 'A' && c <= 'Z')
+                c = char(c - 'A' + 'a');
+        if (low == "/users/default/ntuser.dat")
+            return hive("NTUSER");
+    }
     TargetScope scope(impl->layout, true);
     return file_from_windows((profile + "/NTUSER.DAT").c_str(), 128U << 20);
 }
@@ -2330,19 +2675,74 @@ Bytes config_hive_file(const std::string &path, size_t limit, ReplayedHiveMap &r
             std::make_shared<const wt_spill::SpillBlob>(r.hive, "wt-hive-replayed")};
     return std::move(r.hive);
 }
-// "/Windows/System32/config/<NAME>" of a cacheable machine hive, any case.
+// Zero-copy NTFS hive loader returning a malloc'd buffer for hivex_open_mem_owned.
+void *config_hive_malloc(const std::string &path, size_t limit, ReplayedHiveMap &replayed, size_t &out_len) {
+    void *ptr = nullptr;
+    size_t len = 0;
+    if (wt_get_ntfs_file(path.c_str(), &ptr, &len, limit)) {
+        free(ptr);
+        throw std::runtime_error("cannot read offline " + path);
+    }
+    if (!ptr || len < 4096) {
+        free(ptr);
+        throw std::runtime_error("invalid offline hive " + path);
+    }
+    if (!hive_log::dirty(std::span<const uint8_t>(static_cast<const uint8_t *>(ptr), len))) {
+        out_len = len;
+        return ptr;
+    }
+    Bytes bytes(static_cast<const uint8_t *>(ptr), static_cast<const uint8_t *>(ptr) + len);
+    free(ptr);
+    const auto slash = path.rfind('/');
+    const auto dir = path.substr(0, slash), leaf = path.substr(slash + 1);
+    auto log = [&](const char *ext) {
+        const int state = wt_regular_file_state(dir.c_str(), (leaf + ext).c_str());
+        if (state < 0)
+            throw std::runtime_error("cannot read the transaction log " + path + ext);
+        return state ? file_from_windows((path + ext).c_str(), limit) : Bytes();
+    };
+    hive_log::Replay r;
+    try {
+        r = hive_log::replay(bytes, log(".LOG1"), log(".LOG2"));
+    } catch (const std::exception &e) {
+        throw std::runtime_error(path + " was not closed cleanly: " + e.what());
+    }
+    auto &slot = replayed[ascii_lower(path)];
+    if (!slot.second || !slot.second->equals(r.hive))
+        fprintf(stderr, "wintool: %s was not closed cleanly; replayed %u transaction log entr%s (sequence %u-%u, %s)\n",
+                path.c_str(), r.entries, r.entries == 1 ? "y" : "ies", r.first, r.last, r.logs.c_str());
+    slot = {std::make_shared<const wt_spill::SpillBlob>(bytes, "wt-hive-dirty"),
+            std::make_shared<const wt_spill::SpillBlob>(r.hive, "wt-hive-replayed")};
+    void *out = malloc(r.hive.size());
+    if (!out)
+        throw std::bad_alloc();
+    memcpy(out, r.hive.data(), r.hive.size());
+    out_len = r.hive.size();
+    return out;
+}
+HiveDigest digest_span(std::span<const uint8_t> data) {
+    HiveDigest d;
+    d.size = data.size();
+    unsigned n = 0;
+    if (!EVP_Digest(data.data(), data.size(), d.sha256.data(), &n, EVP_sha256(), nullptr) || n != 32)
+        throw std::runtime_error("cannot hash hive");
+    return d;
+}
+// Canonical hive name of a cacheable offline hive path, any case.
 std::string cached_hive_name(const std::string &path) {
-    constexpr std::string_view prefix = "/windows/system32/config/";
-    if (path.size() <= prefix.size())
-        return {};
     std::string lower = path;
     for (auto &c : lower)
         if (c >= 'A' && c <= 'Z')
             c = char(c - 'A' + 'a');
-    if (!lower.starts_with(prefix))
+    if (lower == "/windows/system32/smi/store/machine/schema.dat")
+        return "SCHEMA";
+    if (lower == "/users/default/ntuser.dat")
+        return "NTUSER";
+    constexpr std::string_view prefix = "/windows/system32/config/";
+    if (lower.size() <= prefix.size() || !lower.starts_with(prefix))
         return {};
     auto leaf = lower.substr(prefix.size());
-    for (const char *name : {"COMPONENTS", "SOFTWARE", "SYSTEM", "DRIVERS"}) {
+    for (const char *name : {"COMPONENTS", "SOFTWARE", "SYSTEM", "DRIVERS", "DEFAULT", "SAM", "SECURITY"}) {
         std::string folded = name;
         for (auto &c : folded)
             c = char(c - 'A' + 'a');
@@ -2356,7 +2756,7 @@ namespace {
 // Serialize a live hive committed since its last read. hivex only appends:
 // once the hive grew by half (or > 16 MiB) since the last compaction, compact
 // it and drop the live HiveEdit so the next transaction opens the compact image.
-void materialize_live(HiveCache &cache, const std::string &name) {
+void materialize_live(HiveCache &cache, const std::string &name, bool verify_readback = true) {
     if (cache.poisoned)
         throw std::runtime_error("offline hive cache abandoned after a failed registry transaction");
     if (!cache.dirty.erase(name))
@@ -2367,7 +2767,7 @@ void materialize_live(HiveCache &cache, const std::string &name) {
         if (cit != cache.current.end() && cit->second)
             floor = cit->second->size();
     }
-    auto blob = cache.live.at(name)->finish_to_blob();
+    auto blob = cache.live.at(name)->finish_to_blob(verify_readback);
     if (!floor)
         floor = blob->size();
     bool compacted = false;
@@ -2399,17 +2799,22 @@ size_t estimated_live_bytes(const HiveCache &cache) {
     for (const auto &[k, ptr] : cache.live) {
         if (!ptr)
             continue;
-        size_t sz = 32U << 20;
-        if (auto it = cache.current.find(k); it != cache.current.end() && it->second)
-            sz = it->second->size();
-        else if (auto fit = cache.compacted.find(k); fit != cache.compacted.end() && fit->second)
-            sz = fit->second;
-        // libhivex allocates the hive buffer + bitmap + NodeIndex (~1.7x on-disk size).
-        sum += sz * 2;
+        size_t sz = ptr->raw_size();
+        if (!sz) {
+            if (auto it = cache.current.find(k); it != cache.current.end() && it->second)
+                sz = it->second->size();
+            else if (auto fit = cache.compacted.find(k); fit != cache.compacted.end() && fit->second)
+                sz = fit->second;
+            else
+                sz = 32U << 20;
+        }
+        // libhivex holds the hive buffer + 1/32 bitmap + compact NodeIndex (~1.25x on-disk size).
+        sum += sz + sz / 4;
     }
     return sum;
 }
-void evict_cold_live_hives(HiveCache &cache, const std::string &keep, size_t incoming, size_t max_bytes) {
+void evict_cold_live_hives(HiveCache &cache, const std::string &keep, size_t incoming, size_t max_bytes,
+                           bool verify_readback = true) {
     bool evicted_any = false;
     while (estimated_live_bytes(cache) + incoming > max_bytes) {
         std::string victim;
@@ -2425,7 +2830,7 @@ void evict_cold_live_hives(HiveCache &cache, const std::string &keep, size_t inc
         }
         if (victim.empty())
             break;
-        materialize_live(cache, victim);
+        materialize_live(cache, victim, verify_readback);
         cache.live.erase(victim);
         cache.live_tick.erase(victim);
         evicted_any = true;
@@ -2434,9 +2839,11 @@ void evict_cold_live_hives(HiveCache &cache, const std::string &keep, size_t inc
         wt_spill::trim_heap();
 }
 } // namespace
+static std::string offline_hive_file(const std::string &name);
 std::shared_ptr<HiveEdit> ServicingDisk::live_hive(const std::string &name) {
     if (!impl->hives || !impl->hives->live_edits ||
-        (name != "COMPONENTS" && name != "SOFTWARE" && name != "SYSTEM" && name != "DRIVERS"))
+        (name != "COMPONENTS" && name != "SOFTWARE" && name != "SYSTEM" && name != "DRIVERS" &&
+         name != "SCHEMA" && name != "DEFAULT" && name != "NTUSER"))
         return nullptr;
     if (impl->hives->poisoned)
         throw std::runtime_error("offline hive cache abandoned after a failed registry transaction");
@@ -2444,8 +2851,8 @@ std::shared_ptr<HiveEdit> ServicingDisk::live_hive(const std::string &name) {
     impl->hives->live_tick[name] = ++impl->hives->live_clock;
     if (!slot) {
         // Keep open libhivex heap bounded on low-memory devices while allowing
-        // SOFTWARE + COMPONENTS to stay live together without thrashing.
-        size_t max_live = 200U << 20;
+        // hot hives to stay live together without thrashing.
+        size_t max_live = 280U << 20;
         if (const char *env = std::getenv("WINTOOL_LIVE_HIVE_MIB"); env && *env) {
             unsigned long mib = std::strtoul(env, nullptr, 10);
             if (mib >= 32 && mib <= 2048)
@@ -2456,18 +2863,57 @@ std::shared_ptr<HiveEdit> ServicingDisk::live_hive(const std::string &name) {
             sz = cit->second->size();
         else if (auto fit = impl->hives->compacted.find(name); fit != impl->hives->compacted.end() && fit->second)
             sz = fit->second;
-        size_t incoming = sz * 2;
+        size_t incoming = sz + sz / 4;
         evict_cold_live_hives(*impl->hives, name, incoming,
-                              wt_spill::current_rss_mib() >= 425 ? 0 : max_live);
-        auto blob = hive_blob(name);
-        slot = std::make_shared<HiveEdit>(*blob);
+                              wt_spill::current_rss_mib() >= 425 ? 0 : max_live, !impl->fast_build);
+        if (auto cit = impl->hives->current.find(name); cit != impl->hives->current.end() && cit->second) {
+            slot = std::make_shared<HiveEdit>(*cit->second);
+        } else {
+            // Direct zero-copy, zero-LZ4 open from NTFS directly into hivex_open_mem_owned.
+            const std::string path = offline_hive_file(name);
+            size_t raw_len = 0;
+            void *raw_buf = nullptr;
+            {
+                TargetScope scope(impl->layout, true);
+                raw_buf = config_hive_malloc(path, 256U << 20, impl->replayed, raw_len);
+            }
+            if (!impl->hives->on_disk_digest.contains(name)) {
+                auto rit = impl->replayed.find(ascii_lower(path));
+                if (rit != impl->replayed.end() && rit->second.first) {
+                    const auto &disk_blob = *rit->second.first;
+                    HiveDigest d;
+                    d.size = disk_blob.size();
+                    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+                    if (!ctx || EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) != 1) {
+                        free(raw_buf);
+                        throw std::runtime_error("cannot hash hive");
+                    }
+                    std::vector<uint8_t> buf(std::min<size_t>(size_t(disk_blob.size()), 262144));
+                    for (uint64_t off = 0; off < disk_blob.size();) {
+                        size_t take = std::min<size_t>(buf.size(), size_t(disk_blob.size() - off));
+                        disk_blob.pread_exact(off, buf.data(), take);
+                        EVP_DigestUpdate(ctx.get(), buf.data(), take);
+                        off += take;
+                    }
+                    unsigned dn = 0;
+                    EVP_DigestFinal_ex(ctx.get(), d.sha256.data(), &dn);
+                    impl->hives->on_disk_digest[name] = d;
+                } else {
+                    impl->hives->on_disk_digest[name] =
+                        digest_span(std::span<const uint8_t>(static_cast<const uint8_t *>(raw_buf), raw_len));
+                }
+            }
+            if (!impl->hives->compacted[name])
+                impl->hives->compacted[name] = raw_len;
+            slot = std::make_shared<HiveEdit>(raw_buf, raw_len);
+        }
         impl->hives->live_tick[name] = ++impl->hives->live_clock;
         wt_spill::log_rss(("live_hive:" + name).c_str());
     }
     return slot;
 }
 void ServicingDisk::live_hive_committed(const std::string &name) {
-    if (name == "SOFTWARE")
+    if (name == "SOFTWARE" && !impl->fast_build)
         impl->paths.reset();
     if (auto cit = impl->hives->current.find(name); cit != impl->hives->current.end() && cit->second) {
         if (!impl->hives->compacted[name])
@@ -2498,7 +2944,7 @@ std::vector<uint8_t> ServicingDisk::read(const std::string &path, size_t limit) 
     // A hive changed in the cache is not on NTFS until flush_hives().
     if (impl->hives)
         if (auto name = cached_hive_name(path); !name.empty()) {
-            materialize_live(*impl->hives, name);
+            materialize_live(*impl->hives, name, !impl->fast_build);
             if (auto it = impl->hives->current.find(name); it != impl->hives->current.end()) {
                 if (it->second->size() > limit)
                     throw std::runtime_error("oversized offline Windows file");
@@ -2555,14 +3001,11 @@ static HiveDigest digest_blob(const wt_spill::SpillBlob &blob) {
     return d;
 }
 std::shared_ptr<const wt_spill::SpillBlob> ServicingDisk::hive_blob(const std::string &name) const {
-    if (name == "SCHEMA")
-        return std::make_shared<const wt_spill::SpillBlob>(
-            read("/Windows/System32/SMI/Store/Machine/SCHEMA.DAT", 256U << 20), "wt-hive-cur");
     if (name != "COMPONENTS" && name != "SOFTWARE" && name != "SYSTEM" && name != "DRIVERS" && name != "SAM" &&
-        name != "SECURITY" && !user_hive(name))
+        name != "SECURITY" && name != "SCHEMA" && !user_hive(name))
         throw std::runtime_error("unsupported offline machine hive");
-    if (impl->hives && !user_hive(name)) {
-        materialize_live(*impl->hives, name);
+    if (impl->hives) {
+        materialize_live(*impl->hives, name, !impl->fast_build);
         if (auto it = impl->hives->current.find(name); it != impl->hives->current.end())
             return it->second;
     }
@@ -2575,7 +3018,7 @@ std::shared_ptr<const wt_spill::SpillBlob> ServicingDisk::hive_blob(const std::s
     auto shared = std::make_shared<const wt_spill::SpillBlob>(bytes, "wt-hive-cur");
     bytes.clear();
     bytes.shrink_to_fit();
-    if (impl->hives && !user_hive(name)) {
+    if (impl->hives) {
         impl->hives->current[name] = shared;
         auto it = impl->replayed.find(ascii_lower(path));
         const auto &disk_blob = it == impl->replayed.end() ? *shared : *it->second.first;
@@ -2596,7 +3039,7 @@ void ServicingDisk::replace_hive_blob(const std::string &name, const wt_spill::S
                                       const wt_spill::SpillBlob &after) {
     if (name == "SOFTWARE")
         impl->paths.reset();
-    if (impl->hives && name != "SCHEMA" && !user_hive(name)) {
+    if (impl->hives) {
         auto it = impl->hives->current.find(name);
         if (it == impl->hives->current.end() || !it->second->equals(before))
             throw std::runtime_error("cached " + name + " hive changed underneath the transaction");
@@ -2630,7 +3073,7 @@ void ServicingDisk::replace_hive_blob(const std::string &name, const wt_spill::S
     }
     if (replayed != impl->replayed.end())
         impl->replayed.erase(replayed);
-    {
+    if (!impl->fast_build) {
         TargetScope scope(impl->layout, true);
         if (wt_verify_ntfs_file_cb(offline_hive_file(name).c_str(), wt_spill::SpillBlob::read_cb,
                                    const_cast<wt_spill::SpillBlob *>(&after), after.size()))
@@ -2646,36 +3089,70 @@ void ServicingDisk::replace_hive(const std::string &name, std::span<const uint8_
 void ServicingDisk::trim_live_hives(size_t max_bytes) {
     if (!impl->hives || !impl->hives->live_edits || impl->hives->poisoned)
         return;
-    // Periodically compact & drop any live hive that has accumulated many
-    // append-only libhivex mutations so its in-memory heap never bloats.
+    // Periodically compact any live hive that has accumulated append-only
+    // libhivex bloat so its in-memory heap stays compact without NTFS churn.
     std::vector<std::string> bloated;
+    const bool high_rss = wt_spill::current_rss_mib() >= 430;
     for (const auto &[k, ptr] : impl->hives->live) {
-        if (ptr && ptr.use_count() == 1 && ptr->total_changed() >= 2500)
+        if (!ptr || ptr.use_count() != 1)
+            continue;
+        const size_t floor = impl->hives->compacted.contains(k) ? impl->hives->compacted.at(k) : 0;
+        const size_t cur_sz = ptr->raw_size();
+        if ((floor > 0 && cur_sz > floor + (14U << 20)) ||
+            ptr->total_changed() >= 30000 || (high_rss && ptr->total_changed() >= 5000))
             bloated.push_back(k);
     }
     for (const auto &k : bloated) {
-        auto blob = impl->hives->live.at(k)->finish_to_blob();
-        if (const char *e = std::getenv("WINTOOL_MEM_LOG"); e && *e && *e != '0')
-            fprintf(stderr, "[mem] trim_bloat:%s raw=%zuMiB changes=%zu\n",
-                    k.c_str(), blob->size() >> 20, impl->hives->live.at(k)->total_changed());
-        impl->hives->dirty.erase(k);
+        auto it = impl->hives->live.find(k);
+        if (it == impl->hives->live.end() || !it->second || it->second.use_count() != 1)
+            continue;
+        const size_t cur_sz = it->second->raw_size();
+        const size_t cur_changes = it->second->total_changed();
+        // Make room by evicting other cold hives before compacting a large hive.
+        if (wt_spill::current_rss_mib() + (cur_sz >> 20) > 425)
+            evict_cold_live_hives(*impl->hives, k, cur_sz, 0, !impl->fast_build);
+        auto edit = std::move(it->second);
         impl->hives->live.erase(k);
         impl->hives->live_tick.erase(k);
-        wt_spill::trim_heap();
+        auto raw = edit->commit_raw_span();
         auto &floor = impl->hives->compacted[k];
-        if (!floor) {
-            auto cit = impl->hives->current.find(k);
-            floor = (cit != impl->hives->current.end() && cit->second) ? cit->second->size() : blob->size();
-        }
+        if (!floor)
+            floor = raw.size();
+        if (const char *e = std::getenv("WINTOOL_MEM_LOG"); e && *e && *e != '0')
+            fprintf(stderr, "[mem] trim_bloat:%s raw=%zuMiB floor=%zuMiB changes=%zu\n",
+                    k.c_str(), raw.size() >> 20, floor >> 20, cur_changes);
+        std::vector<uint8_t> compact = compact_hive(raw);
+        edit.reset();
         impl->hives->current.erase(k);
-        if (blob->size() > floor + std::min<size_t>(floor / 2, 16U << 20)) {
-            blob = compact_hive_blob(*blob);
-            floor = blob->size();
+        wt_spill::trim_heap();
+        floor = compact.size();
+        const bool keep_live = (k == "COMPONENTS" || k == "SOFTWARE") &&
+                               wt_spill::current_rss_mib() + (floor >> 20) <= 385;
+        if (keep_live) {
+            void *buf = malloc(floor);
+            if (!buf)
+                throw std::bad_alloc();
+            memcpy(buf, compact.data(), floor);
+            compact.clear();
+            compact.shrink_to_fit();
+            impl->hives->live[k] = std::make_shared<HiveEdit>(buf, floor);
+            impl->hives->live_tick[k] = ++impl->hives->live_clock;
+            impl->hives->dirty.insert(k);
+        } else {
+            impl->hives->current[k] = std::make_shared<const wt_spill::SpillBlob>(compact, "wt-hive-cur");
+            impl->hives->dirty.erase(k);
         }
-        impl->hives->current[k] = std::move(blob);
         wt_spill::trim_heap();
     }
-    evict_cold_live_hives(*impl->hives, "", 0, max_bytes);
+    evict_cold_live_hives(*impl->hives, "", 0, max_bytes, !impl->fast_build);
+}
+void ServicingDisk::clear_checkpoint_caches() {
+    if (!impl->fast_build) {
+        impl->staged.clear();
+        ++sxs_generation;
+    }
+    impl->verified_catalogs.clear();
+    wt_spill::trim_heap();
 }
 void ServicingDisk::release_live_hives() {
     if (!impl->hives)
@@ -2693,7 +3170,7 @@ void ServicingDisk::release_live_hives() {
     wt_spill::trim_heap();
     for (const auto &name : std::set<std::string>(impl->hives->dirty)) {
         impl->hives->dirty.erase(name);
-        auto blob = impl->hives->live.at(name)->finish_to_blob();
+        auto blob = impl->hives->live.at(name)->finish_to_blob(!impl->fast_build);
         impl->hives->live.erase(name);
         impl->hives->live_tick.erase(name);
         impl->hives->current[name] = std::move(blob);
@@ -2703,23 +3180,146 @@ void ServicingDisk::release_live_hives() {
     impl->hives->live_tick.clear();
     wt_spill::trim_heap();
 }
-void ServicingDisk::flush_hives() {
+void ServicingDisk::flush_hives(bool force_compact) {
     if (!impl->hives)
         return;
-    release_live_hives();
+    if (impl->hives->poisoned)
+        throw std::runtime_error("offline hive cache abandoned after a failed registry transaction");
+    auto write_hive_span = [&](const std::string &name, std::span<const uint8_t> data, HiveDigest &stored,
+                               const HiveDigest &cur_digest) {
+        struct SpanReader {
+            const uint8_t *ptr;
+            size_t len;
+        } rctx{data.data(), data.size()};
+        auto span_read_cb = +[](void *ctx, uint64_t off, void *dst, size_t n) -> int {
+            auto *r = static_cast<SpanReader *>(ctx);
+            if (off > r->len || n > r->len - off)
+                return -1;
+            memcpy(dst, r->ptr + off, n);
+            return 0;
+        };
+        {
+            TargetScope scope(impl->layout, false);
+            failure.clear();
+            struct ShaVerifyCtx {
+                std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> md{EVP_MD_CTX_new(), EVP_MD_CTX_free};
+                std::array<uint8_t, 32> expected;
+                bool ok = false;
+            } vctx;
+            vctx.expected = stored.sha256;
+            vctx.ok = vctx.md && EVP_DigestInit_ex(vctx.md.get(), EVP_sha256(), nullptr) == 1;
+            auto vfeed = +[](void *ctx, const void *src, size_t n) -> int {
+                auto *v = static_cast<ShaVerifyCtx *>(ctx);
+                if (!v->ok || EVP_DigestUpdate(v->md.get(), src, n) != 1) {
+                    v->ok = false;
+                    return -1;
+                }
+                return 0;
+            };
+            auto vdone = +[](void *ctx) -> int {
+                auto *v = static_cast<ShaVerifyCtx *>(ctx);
+                std::array<uint8_t, 32> got{};
+                unsigned len = 0;
+                if (!v->ok || EVP_DigestFinal_ex(v->md.get(), got.data(), &len) != 1 || len != 32 ||
+                    got != v->expected)
+                    return -1;
+                return 0;
+            };
+            if (wt_replace_hive_checked_cb(name.c_str(), size_t(stored.size), vfeed, &vctx, vdone,
+                                           span_read_cb, &rctx, data.size()))
+                replace_failed("replace offline " + name + " hive");
+        }
+        impl->replayed.erase(ascii_lower(offline_hive_file(name)));
+        if (!impl->fast_build) {
+            TargetScope scope(impl->layout, true);
+            if (wt_verify_ntfs_file_mem(offline_hive_file(name).c_str(), data.data(), data.size()))
+                throw std::runtime_error("NTFS hive readback mismatch: " + name);
+        }
+        stored = cur_digest;
+    };
+    // Drop clean live hives first to maximize compaction headroom.
+    for (auto it = impl->hives->live.begin(); it != impl->hives->live.end();) {
+        if (!impl->hives->dirty.contains(it->first)) {
+            impl->hives->live_tick.erase(it->first);
+            it = impl->hives->live.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    wt_spill::trim_heap();
+    // Flush dirty live hives LARGEST-FIRST (e.g. SOFTWARE first) directly from flat
+    // hivex memory so compacting smaller hives never overlaps with 100 MiB SOFTWARE.
+    std::vector<std::string> dirty_order(impl->hives->dirty.begin(), impl->hives->dirty.end());
+    std::sort(dirty_order.begin(), dirty_order.end(), [&](const std::string &a, const std::string &b) {
+        size_t sa = impl->hives->live.contains(a) && impl->hives->live.at(a) ? impl->hives->live.at(a)->raw_size() : 0;
+        size_t sb = impl->hives->live.contains(b) && impl->hives->live.at(b) ? impl->hives->live.at(b)->raw_size() : 0;
+        return sa > sb;
+    });
+    std::set<std::string> flushed_live;
+    for (const auto &name : dirty_order) {
+        impl->hives->dirty.erase(name);
+        auto edit = std::move(impl->hives->live.at(name));
+        impl->hives->live.erase(name);
+        impl->hives->live_tick.erase(name);
+        impl->hives->current.erase(name);
+        auto raw = edit->commit_raw_span();
+        auto &stored = impl->hives->on_disk_digest.at(name);
+        auto cur_digest = digest_span(raw);
+        if (stored.size != cur_digest.size || stored.sha256 != cur_digest.sha256) {
+            size_t &floor = impl->hives->compacted[name];
+            if (!floor)
+                floor = size_t(stored.size);
+            const bool need_compact =
+                force_compact ? (raw.size() != floor)
+                              : (floor > 0 && raw.size() > floor + (12U << 20));
+            if (need_compact) {
+                auto compact = compact_hive(raw);
+                edit.reset();
+                wt_spill::trim_heap();
+                floor = compact.size();
+                cur_digest = digest_span(compact);
+                wt_spill::log_rss(("flush_hives:compact:" + name).c_str());
+                write_hive_span(name, compact, stored, cur_digest);
+            } else {
+                write_hive_span(name, raw, stored, cur_digest);
+                edit.reset();
+            }
+        } else {
+            edit.reset();
+        }
+        flushed_live.insert(name);
+        wt_spill::trim_heap();
+    }
+    impl->hives->live.clear();
+    impl->hives->live_tick.clear();
     wt_spill::log_rss("flush_hives:live_cleared");
     for (auto &[name, current] : impl->hives->current) {
+        if (flushed_live.contains(name) || !current)
+            continue;
         auto &stored = impl->hives->on_disk_digest.at(name);
         auto cur_digest = digest_blob(*current);
         if (stored.size == cur_digest.size && stored.sha256 == cur_digest.sha256)
             continue;
-        // Write the compact form: only the cells reachable from the root.
-        if (current->size() != impl->hives->compacted[name]) {
-            current = compact_hive_blob(*current);
-            impl->hives->compacted[name] = current->size();
-            cur_digest = digest_blob(*current);
+        size_t &floor = impl->hives->compacted[name];
+        if (!floor)
+            floor = size_t(stored.size);
+        const bool need_compact =
+            force_compact ? (current->size() != floor)
+                          : (floor > 0 && current->size() > floor + (12U << 20));
+        if (need_compact) {
+            auto raw = current->read_all();
+            current.reset();
+            auto compact = compact_hive(raw);
+            raw.clear();
+            raw.shrink_to_fit();
+            floor = compact.size();
+            cur_digest = digest_span(compact);
             wt_spill::trim_heap();
             wt_spill::log_rss(("flush_hives:compact:" + name).c_str());
+            write_hive_span(name, compact, stored, cur_digest);
+            current = std::make_shared<const wt_spill::SpillBlob>(compact, "wt-hive-cur");
+            wt_spill::trim_heap();
+            continue;
         }
         {
             TargetScope scope(impl->layout, false);
@@ -2753,10 +3353,10 @@ void ServicingDisk::flush_hives() {
                                            const_cast<wt_spill::SpillBlob *>(current.get()), current->size()))
                 replace_failed("replace offline " + name + " hive");
         }
-        impl->replayed.erase(ascii_lower("/Windows/System32/config/" + name));
-        {
+        impl->replayed.erase(ascii_lower(offline_hive_file(name)));
+        if (!impl->fast_build) {
             TargetScope scope(impl->layout, true);
-            if (wt_verify_ntfs_file_cb(("/Windows/System32/config/" + name).c_str(),
+            if (wt_verify_ntfs_file_cb(offline_hive_file(name).c_str(),
                                        wt_spill::SpillBlob::read_cb,
                                        const_cast<wt_spill::SpillBlob *>(current.get()), current->size()))
                 throw std::runtime_error("NTFS hive readback mismatch: " + name);
@@ -2764,6 +3364,19 @@ void ServicingDisk::flush_hives() {
         stored = cur_digest;
         wt_spill::trim_heap();
     }
+    if (!impl->fast_build)
+        (void)flush_ntfs_cache_safe();
+}
+void ServicingDisk::flush_hives_and_clear(bool force_compact) {
+    flush_hives(force_compact || !impl->fast_build);
+    if (!impl->hives)
+        return;
+    impl->hives->current.clear();
+    // Preserve impl->hives->compacted so future mid-checkpoint flushes and
+    // trim_live_hives keep the exact compacted floor and prevent SOFTWARE bloat!
+    impl->hives->on_disk_digest.clear();
+    wt_spill::trim_heap_deep();
+    wt_spill::log_rss("flush_hives:cleared_all");
 }
 void ServicingDisk::replace_wmi_file(const std::string &leaf, std::span<const uint8_t> before,
                                      std::span<const uint8_t> after) {
@@ -2774,10 +3387,100 @@ void ServicingDisk::replace_wmi_file(const std::string &leaf, std::span<const ui
             replace_failed("replace WMI repository file " + leaf + " (" + std::to_string(before.size()) + " -> " +
                            std::to_string(after.size()) + " bytes)");
     }
-    if (!std::ranges::equal(read("/Windows/System32/wbem/Repository/" + leaf, 256U << 20), after))
+    if (!impl->fast_build && !std::ranges::equal(read("/Windows/System32/wbem/Repository/" + leaf, 256U << 20), after))
         throw std::runtime_error("WMI repository readback mismatch: " + leaf);
     if (impl->wmi_baseline)
         impl->wmi_baseline->committed(leaf, after);
+}
+void ServicingDisk::replace_wmi_file_checked(const std::string &leaf, size_t old_size,
+                                             const std::array<uint8_t, 32> &old_sha256,
+                                             std::span<const uint8_t> after) {
+    {
+        TargetScope scope(impl->layout, false);
+        failure.clear();
+        struct SpanReader {
+            const uint8_t *ptr;
+            size_t len;
+        } rctx{after.data(), after.size()};
+        auto span_read_cb = +[](void *ctx, uint64_t off, void *dst, size_t n) -> int {
+            auto *r = static_cast<SpanReader *>(ctx);
+            if (off > r->len || n > r->len - off)
+                return -1;
+            memcpy(dst, r->ptr + off, n);
+            return 0;
+        };
+        struct ShaVerifyCtx {
+            std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> md{EVP_MD_CTX_new(), EVP_MD_CTX_free};
+            std::array<uint8_t, 32> expected;
+            bool ok = false;
+        } vctx;
+        vctx.expected = old_sha256;
+        vctx.ok = vctx.md && EVP_DigestInit_ex(vctx.md.get(), EVP_sha256(), nullptr) == 1;
+        auto vfeed = +[](void *ctx, const void *src, size_t n) -> int {
+            auto *v = static_cast<ShaVerifyCtx *>(ctx);
+            if (!v->ok || EVP_DigestUpdate(v->md.get(), src, n) != 1) {
+                v->ok = false;
+                return -1;
+            }
+            return 0;
+        };
+        auto vdone = +[](void *ctx) -> int {
+            auto *v = static_cast<ShaVerifyCtx *>(ctx);
+            if (!v->ok)
+                return -1;
+            uint8_t got[32];
+            unsigned dn = 0;
+            if (EVP_DigestFinal_ex(v->md.get(), got, &dn) != 1 || dn != 32)
+                return -1;
+            return memcmp(got, v->expected.data(), 32) == 0 ? 0 : -1;
+        };
+        if (wt_replace_wmi_checked_cb(leaf.c_str(), old_size, vfeed, &vctx, vdone, span_read_cb, &rctx,
+                                      after.size()))
+            replace_failed("replace WMI repository file " + leaf + " (" + std::to_string(old_size) + " -> " +
+                           std::to_string(after.size()) + " bytes)");
+    }
+    if (!impl->fast_build && !std::ranges::equal(read("/Windows/System32/wbem/Repository/" + leaf, 256U << 20), after))
+        throw std::runtime_error("WMI repository readback mismatch: " + leaf);
+    if (impl->wmi_baseline)
+        impl->wmi_baseline->committed(leaf, after);
+}
+void ServicingDisk::defer_retained_mof_batch(std::vector<wmi::MofSource> &&batch) {
+    if (!batch.empty())
+        impl->deferred_retained_mofs.push_back(std::move(batch));
+}
+bool ServicingDisk::has_deferred_retained_mofs() const {
+    return !impl->deferred_retained_mofs.empty();
+}
+void ServicingDisk::flush_retained_mofs(const std::map<std::string, std::vector<uint8_t>> *preloaded) {
+    if (impl->deferred_retained_mofs.empty())
+        return;
+    auto batches = std::move(impl->deferred_retained_mofs);
+    impl->deferred_retained_mofs.clear();
+    const std::string root = "/Windows/System32/wbem/Repository/";
+    auto run_with = [&](wmi::Repository &repo) {
+        for (const auto &mofs : batches) {
+            if (mofs.empty())
+                continue;
+            std::vector<const wmi::MofSource *> order;
+            order.reserve(mofs.size());
+            for (const auto &m : mofs)
+                order.push_back(&m);
+            auto report = wmi::compile_mof_classes(repo, order, 0);
+            if (!(report.added == 0 || (report.changed == 0 && report.unchanged == 0)))
+                throw std::runtime_error("retained MOF classes are missing from the WMI repository");
+        }
+    };
+    if (preloaded) {
+        wmi::Repository repo({preloaded->at("MAPPING1.MAP"), preloaded->at("MAPPING2.MAP"),
+                              preloaded->at("MAPPING3.MAP")},
+                             preloaded->at("INDEX.BTR"), preloaded->at("OBJECTS.DATA"));
+        run_with(repo);
+    } else {
+        auto file = [&](const char *leaf) { return read(root + leaf, 256U << 20); };
+        wmi::Repository repo({file("MAPPING1.MAP"), file("MAPPING2.MAP"), file("MAPPING3.MAP")},
+                             file("INDEX.BTR"), file("OBJECTS.DATA"));
+        run_with(repo);
+    }
 }
 void ServicingDisk::replace_start_menu(const std::string &relative, std::span<const uint8_t> before,
                                        std::span<const uint8_t> after) {
@@ -2850,7 +3553,7 @@ size_t ServicingDisk::edit_migration_manifests(const std::vector<std::string> &n
 }
 void ServicingDisk::put(const std::string &component, const std::string &member, const std::string &dir,
                         std::span<const uint8_t> data, std::span<const uint8_t> security,
-                        const std::string &target_name) {
+                        const std::string &target_name, std::span<const uint8_t> known_sha256) {
     const auto [subdir, file] = store_member(component, member);
     const auto &alias = target_name.empty() ? file : target_name;
     auto valid_leaf = [](const std::string &s) {
@@ -2868,20 +3571,20 @@ void ServicingDisk::put(const std::string &component, const std::string &member,
     TargetScope scope(impl->layout, true);
     auto a = store + "/" + file, b = dir + "/" + alias;
     std::array<uint8_t, 32> digest;
-    unsigned n = 0;
-    if (!EVP_Digest(data.data(), data.size(), digest.data(), &n, EVP_sha256(), nullptr) ||
-        n != digest.size())
-        throw std::runtime_error("cannot index a verified projection");
+    if (known_sha256.size() == 32) {
+        std::copy_n(known_sha256.data(), 32, digest.data());
+    } else {
+        unsigned n = 0;
+        if (!EVP_Digest(data.data(), data.size(), digest.data(), &n, EVP_sha256(), nullptr) ||
+            n != digest.size())
+            throw std::runtime_error("cannot index a verified projection");
+    }
     auto verify_security = [&](bool existing = false) {
         if (security.empty())
             return;
         uint8_t actual[65536];
         int n = wt_file_descriptor(a.c_str(), actual, sizeof(actual));
         bool ok = n >= 0 && same_file_security(std::span<const uint8_t>(actual, size_t(n)), security);
-        // Base WIM files with an unprotected inherited DACL (SHORTCUT_FILE_DEFAULT_SDDL:
-        // Networking-MPSSVC-Shortcut 7019 in KB5143899 Package0410) carry
-        // SE_DACL_AUTO_INHERITED (0x0400, control 0x8404), whereas CSI writes 0x8004
-        // for newly projected files; DISM leaves the existing file untouched.
         if (!ok && existing && n >= 20 && security.size() >= 20 &&
             !(security[3] & 0x10) && !(security[3] & 0x04) && (actual[3] & 0x04)) {
             std::vector<uint8_t> norm(actual, actual + n);
@@ -2902,66 +3605,66 @@ void ServicingDisk::put(const std::string &component, const std::string &member,
                                      hex(security) + ")");
         }
     };
-    // An installed driver's files carry the descriptor its installation
-    // gave them (x64 8037 volume.sys 5074, linked from WinSxS into the
-    // DriverStore repository and System32\drivers: owner TrustedInstaller,
-    // control 0x9014 with SE_SACL_PRESENT and a null SACL, its own ACEs),
-    // not the manifest's (0x9004); a package that names the component
-    // again (bootablesku-drivers-merged 10248) leaves them so. In a driver
-    // package component any descriptor other than the manifest's is the
-    // installation's: VSTAZL6.SYS (mdmcxhv6.inf 3775, linked into its
-    // repository) has owner TrustedInstaller and control 0x9004, no SACL flag.
     auto driver_installed = [&] {
-        std::vector<uint8_t> actual(65536);
-        int got = security.empty() ? -1 : wt_file_descriptor(a.c_str(), actual.data(), actual.size());
+        uint8_t actual[65536];
+        int got = security.empty() ? -1 : wt_file_descriptor(a.c_str(), actual, sizeof(actual));
         if (got < 20 || security.size() < 20)
             return false;
         auto sacl_offset = [](const uint8_t *p) { return p[12] | p[13] << 8 | p[14] << 16 | (uint32_t)p[15] << 24; };
-        if ((actual[2] & 0x10) && !sacl_offset(actual.data()) && !(security[2] & 0x10))
+        if ((actual[2] & 0x10) && !sacl_offset(actual) && !(security[2] & 0x10))
             return true;
         const auto key = member_key(component);
         return key.find("_dual_") != key.npos && key.find(".inf_") != key.npos &&
-               !same_file_security(std::span(actual).first(got), security);
+               !same_file_security(std::span<const uint8_t>(actual, size_t(got)), security);
     };
-    if (!wt_same_ntfs_inode(a.c_str(), b.c_str())) {
-        if (wt_verify_ntfs_file_mem(a.c_str(), data.data(), data.size()))
-            throw std::runtime_error("conflicting file in existing component: " + a);
-        if (!driver_installed())
-            verify_security(true);
-        impl->staged.try_emplace(digest, a);
-        return;
-    }
-    // A staged component keeps the file compressed (DCS) in WinSxS; CBS expands
-    // the store copy when the component is installed, then links it.
-    void *packed = nullptr;
-    size_t packed_size = 0;
-    if (!wt_get_ntfs_file(a.c_str(), &packed, &packed_size, psfx::max_file) && packed) {
-        std::unique_ptr<void, decltype(&free)> mem(packed, free);
-        const std::span<const uint8_t> stored((const uint8_t *)packed, packed_size);
-        if (psfx::is_dcs(stored) && !std::ranges::equal(stored, data)) {
-            if (!std::ranges::equal(psfx::unpack_dcs(stored), data))
-                throw std::runtime_error("conflicting compressed file in existing component: " + a);
-            readonly = false;
-            if (wt_expand_store_file(store.c_str(), file.c_str(), stored.data(), stored.size(), data.data(),
-                                     data.size(), security.data(), security.size()))
-                throw std::system_error(errno, std::generic_category(), "NTFS expand store file: " + a);
-            readonly = true;
-        }
-    }
+    // Fast-path: check whether the WinSxS store member `a` exists once.
+    // Over 95% of LCU projections create a brand new versioned component file.
     if (!wt_same_ntfs_inode(a.c_str(), a.c_str())) {
-        if (!data.empty() && !wt_verify_ntfs_file_mem(b.c_str(), data.data(), data.size())) {
+        if (!wt_same_ntfs_inode(a.c_str(), b.c_str())) {
+            if (wt_verify_ntfs_file_mem(a.c_str(), data.data(), data.size()))
+                throw std::runtime_error("conflicting file in existing component: " + a);
+            if (!driver_installed())
+                verify_security(true);
             impl->staged.try_emplace(digest, a);
             return;
         }
-        bool live_absent = (errno == ENOENT);
-        if (live_absent && driver_installed() && has_directory(dir)) {
-            const auto key = member_key(alias);
-            const auto names = list_files(dir);
-            if (std::none_of(names.begin(), names.end(), [&](const auto &n) { return member_key(n) == key; })) {
-                if (wt_verify_ntfs_file_mem(a.c_str(), data.data(), data.size()))
-                    throw std::runtime_error("conflicting file in existing component: " + a);
+        // A staged component keeps the file compressed (DCS) in WinSxS; CBS expands
+        // the store copy when the component is installed, then links it.
+        void *packed = nullptr;
+        size_t packed_size = 0;
+        if (!wt_get_ntfs_file(a.c_str(), &packed, &packed_size, psfx::max_file) && packed) {
+            std::unique_ptr<void, decltype(&free)> mem(packed, free);
+            const std::span<const uint8_t> stored((const uint8_t *)packed, packed_size);
+            if (psfx::is_dcs(stored) && !std::ranges::equal(stored, data)) {
+                if (!std::ranges::equal(psfx::unpack_dcs(stored), data))
+                    throw std::runtime_error("conflicting compressed file in existing component: " + a);
+                readonly = false;
+                if (wt_expand_store_file(store.c_str(), file.c_str(), stored.data(), stored.size(), data.data(),
+                                         data.size(), security.data(), security.size()))
+                    throw std::system_error(errno, std::generic_category(), "NTFS expand store file: " + a);
+                readonly = true;
+            }
+        }
+        if (driver_installed()) {
+            if (!data.empty() && wt_same_ntfs_inode(b.c_str(), b.c_str()) != 0 &&
+                !wt_verify_ntfs_file_mem(b.c_str(), data.data(), data.size())) {
                 impl->staged.try_emplace(digest, a);
                 return;
+            }
+            bool live_absent = (errno == ENOENT);
+            if (!live_absent) {
+                int st = wt_regular_file_state(dir.c_str(), alias.c_str());
+                live_absent = (st == 0);
+            }
+            if (live_absent && has_directory(dir)) {
+                const auto key = member_key(alias);
+                const auto names = list_files(dir);
+                if (std::none_of(names.begin(), names.end(), [&](const auto &n) { return member_key(n) == key; })) {
+                    if (wt_verify_ntfs_file_mem(a.c_str(), data.data(), data.size()))
+                        throw std::runtime_error("conflicting file in existing component: " + a);
+                    impl->staged.try_emplace(digest, a);
+                    return;
+                }
             }
         }
         if (!security.empty())
@@ -2973,15 +3676,17 @@ void ServicingDisk::put(const std::string &component, const std::string &member,
                         data.size(), security.data(), security.size(), &step))
         throw std::system_error(errno, std::generic_category(), std::string("NTFS ") + step + ": " + b);
     readonly = true;
-    if (wt_same_ntfs_inode(a.c_str(), b.c_str()) ||
-        wt_verify_ntfs_file_mem(a.c_str(), data.data(), data.size()))
-        throw std::runtime_error("NTFS hardlink or content readback failed: " + b);
-    verify_security();
+    if (!impl->fast_build) {
+        if (wt_same_ntfs_inode(a.c_str(), b.c_str()) ||
+            wt_verify_ntfs_file_mem(a.c_str(), data.data(), data.size()))
+            throw std::runtime_error("NTFS hardlink or content readback failed: " + b);
+        verify_security();
+    }
     impl->staged.try_emplace(digest, a);
 }
 void ServicingDisk::put_blob(const std::string &component, const std::string &member, const std::string &dir,
                              const wt_spill::SpillBlob &blob, std::span<const uint8_t> security,
-                             const std::string &target_name) {
+                             const std::string &target_name, std::span<const uint8_t> known_sha256) {
     const auto [subdir, file] = store_member(component, member);
     const auto &alias = target_name.empty() ? file : target_name;
     auto valid_leaf = [](const std::string &s) {
@@ -2999,7 +3704,9 @@ void ServicingDisk::put_blob(const std::string &component, const std::string &me
     TargetScope scope(impl->layout, true);
     auto a = store + "/" + file, b = dir + "/" + alias;
     std::array<uint8_t, 32> digest;
-    {
+    if (known_sha256.size() == 32) {
+        std::copy_n(known_sha256.data(), 32, digest.data());
+    } else {
         std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
         unsigned n = 0;
         if (!ctx || EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) != 1)
@@ -3018,21 +3725,34 @@ void ServicingDisk::put_blob(const std::string &component, const std::string &me
     auto verify_security = [&] {
         if (security.empty())
             return;
-        std::vector<uint8_t> actual(65536);
-        int n = wt_file_descriptor(a.c_str(), actual.data(), actual.size());
-        if (n < 0 || !same_file_security(std::span(actual).first(n), security))
+        uint8_t actual[65536];
+        int n = wt_file_descriptor(a.c_str(), actual, sizeof(actual));
+        if (n < 0 || !same_file_security(std::span<const uint8_t>(actual, size_t(n)), security))
             throw std::runtime_error("component file security readback mismatch: " + a + " -> " + b);
     };
     auto *bctx = const_cast<wt_spill::SpillBlob *>(&blob);
-    if (!wt_same_ntfs_inode(a.c_str(), b.c_str())) {
-        if (wt_verify_ntfs_file_cb(a.c_str(), wt_spill::SpillBlob::read_cb, bctx, blob.size()))
-            throw std::runtime_error("conflicting file in existing component: " + a);
-        verify_security();
-        impl->staged.try_emplace(digest, a);
-        return;
-    }
     if (!wt_same_ntfs_inode(a.c_str(), a.c_str())) {
-        if (blob.size() && !wt_verify_ntfs_file_cb(b.c_str(), wt_spill::SpillBlob::read_cb, bctx, blob.size())) {
+        if (!wt_same_ntfs_inode(a.c_str(), b.c_str())) {
+            if (wt_verify_ntfs_file_cb(a.c_str(), wt_spill::SpillBlob::read_cb, bctx, blob.size()))
+                throw std::runtime_error("conflicting file in existing component: " + a);
+            verify_security();
+            impl->staged.try_emplace(digest, a);
+            return;
+        }
+        auto driver_installed = [&] {
+            uint8_t actual[65536];
+            int got = security.empty() ? -1 : wt_file_descriptor(a.c_str(), actual, sizeof(actual));
+            if (got < 20 || security.size() < 20)
+                return false;
+            auto sacl_offset = [](const uint8_t *p) { return p[12] | p[13] << 8 | p[14] << 16 | (uint32_t)p[15] << 24; };
+            if ((actual[2] & 0x10) && !sacl_offset(actual) && !(security[2] & 0x10))
+                return true;
+            const auto key = member_key(component);
+            return key.find("_dual_") != key.npos && key.find(".inf_") != key.npos &&
+                   !same_file_security(std::span<const uint8_t>(actual, size_t(got)), security);
+        };
+        if (driver_installed() && blob.size() && wt_same_ntfs_inode(b.c_str(), b.c_str()) != 0 &&
+            !wt_verify_ntfs_file_cb(b.c_str(), wt_spill::SpillBlob::read_cb, bctx, blob.size())) {
             impl->staged.try_emplace(digest, a);
             return;
         }
@@ -3046,10 +3766,12 @@ void ServicingDisk::put_blob(const std::string &component, const std::string &me
                            security.size(), &step))
         throw std::system_error(errno, std::generic_category(), std::string("NTFS ") + step + ": " + b);
     readonly = true;
-    if (wt_same_ntfs_inode(a.c_str(), b.c_str()) ||
-        wt_verify_ntfs_file_cb(a.c_str(), wt_spill::SpillBlob::read_cb, bctx, blob.size()))
-        throw std::runtime_error("NTFS hardlink or content readback failed: " + b);
-    verify_security();
+    if (!impl->fast_build) {
+        if (wt_same_ntfs_inode(a.c_str(), b.c_str()) ||
+            wt_verify_ntfs_file_cb(a.c_str(), wt_spill::SpillBlob::read_cb, bctx, blob.size()))
+            throw std::runtime_error("NTFS hardlink or content readback failed: " + b);
+        verify_security();
+    }
     impl->staged.try_emplace(digest, a);
 }
 void ServicingDisk::remove_projection(const std::string &component, const std::string &member,
@@ -3411,16 +4133,26 @@ static Json::Value build_disk(Wim &w, const Options &o, Json::Value origin = Jso
             if (!servicing->apply || !servicing->verify)
                 throw std::logic_error("incomplete offline servicing transaction");
             phase("service_windows");
-            ServicingDisk private_disk(layout,o.boot);
-            origin["checkpoints"] = servicing->apply(private_disk);
-            private_disk.flush_catalogs();
-            catalog_bindings=private_disk.catalog_bindings();
-            efi_transports=private_disk.efi_transports();
+            {
+                NtfsCacheGuard ntfs_cache;
+                ServicingDisk private_disk(layout,o.boot);
+                origin["checkpoints"] = servicing->apply(private_disk);
+                private_disk.flush_catalogs();
+                catalog_bindings=private_disk.catalog_bindings();
+                efi_transports=private_disk.efi_transports();
+                if (flush_ntfs_cache_safe())
+                    throw std::runtime_error("failed to flush NTFS volume after servicing");
+            }
             checked();
         }
         if (o.boot) {
             phase("configure_boot");
-            install_boot(boot_name, boot_arm64, layout);
+            {
+                NtfsCacheGuard ntfs_cache;
+                install_boot(boot_name, boot_arm64, layout);
+                if (flush_ntfs_cache_safe())
+                    throw std::runtime_error("failed to flush NTFS volume after boot config");
+            }
         }
         phase("verify");
         disk->deferred_durability = false;
@@ -3446,9 +4178,13 @@ static Json::Value build_disk(Wim &w, const Options &o, Json::Value origin = Jso
             }
         } close_device{fd, dst.device};
         ServicingDisk reopened(fd);
-        servicing->verify(reopened);
-        reopened.verify_catalog_bindings(catalog_bindings);
-        reopened.verify_efi_transports(efi_transports);
+        {
+            NtfsCacheGuard ntfs_cache;
+            servicing->verify(reopened);
+            reopened.verify_catalog_bindings(catalog_bindings);
+            reopened.verify_efi_transports(efi_transports);
+            (void)flush_ntfs_cache_safe();
+        }
         origin["verified_efi_transports"]=Json::UInt64(efi_transports.size());
         origin["verified_catalog_bindings"]=Json::UInt64(catalog_bindings.size());
         origin["servicing_applied"] = true;

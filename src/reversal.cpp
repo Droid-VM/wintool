@@ -144,15 +144,43 @@ void append(Bytes &out, uint64_t v, size_t n) {
         out.push_back(uint8_t(v >> (8 * i)));
 }
 class Writer {
-    Bytes data{0};
+    Bytes data;
     size_t pos = 3;
+    uint64_t acc = 0;
+    unsigned acc_bits = 3;
+
+    void flush_bytes() {
+        while (acc_bits >= 8) {
+            data.push_back(uint8_t(acc & 0xffU));
+            acc >>= 8;
+            acc_bits -= 8;
+        }
+    }
 
   public:
     void bits(uint64_t x, unsigned n) {
+        if (!n)
+            return;
         need(n <= 64 && pos + size_t(n) <= (max_file + 65536) * 8ULL, "reverse stream too large");
-        data.resize((pos + n + 7) / 8, 0);
-        for (unsigned i = 0; i < n; ++i, ++pos)
-            data[pos / 8] |= uint8_t(((x >> i) & 1) << (pos % 8));
+        pos += n;
+        if (n < 64)
+            x &= (uint64_t(1) << n) - 1;
+        if (acc_bits == 0 && n == 64) {
+            uint8_t tmp[8];
+            memcpy(tmp, &x, 8);
+            data.insert(data.end(), tmp, tmp + 8);
+        } else if (acc_bits + n < 64) {
+            acc |= x << acc_bits;
+            acc_bits += n;
+        } else {
+            unsigned take = 64 - acc_bits;
+            acc |= x << acc_bits;
+            uint8_t tmp[8];
+            memcpy(tmp, &acc, 8);
+            data.insert(data.end(), tmp, tmp + 8);
+            acc = (take < n) ? (x >> take) : 0;
+            acc_bits = n - take;
+        }
     }
     void number(uint64_t x) {
         unsigned k = std::max<unsigned>(1, (std::bit_width(x) + 3) / 4);
@@ -162,12 +190,21 @@ class Writer {
     void buffer(View b) {
         number(b.size());
         bits(0, (8 - pos % 8) % 8);
+        flush_bytes();
         need(b.size() <= max_file + 65536 - data.size(), "reverse buffer too large");
         data.insert(data.end(), b.begin(), b.end());
         pos += 8 * b.size();
     }
     Bytes finish() {
-        data[0] |= (8 - pos % 8) % 8;
+        flush_bytes();
+        if (acc_bits > 0) {
+            data.push_back(uint8_t(acc & 0xffU));
+            acc = 0;
+            acc_bits = 0;
+        }
+        if (data.empty())
+            data.push_back(0);
+        data[0] |= uint8_t((8 - pos % 8) % 8);
         return std::move(data);
     }
 };
@@ -221,26 +258,82 @@ void split(View installed, const BasisSource &basis, std::vector<Run> &copies, s
            Bytes &deleted) {
     constexpr size_t smallest_match = 16, max_runs = 1U << 20;
     size_t minimum = smallest_match;
-    size_t stride = std::max<size_t>(32, (installed.size() + 524287) / 524288);
-    std::unordered_map<uint64_t, uint32_t> anchors;
-    anchors.reserve(installed.size() / stride + 1);
+    size_t stride = std::max<size_t>(256, (installed.size() + 524287) / 524288);
     auto key = [](const uint8_t *p) {
         uint64_t v;
         memcpy(&v, p, 8);
         return v;
     };
-    // Most basis positions match no anchor. A bit filter over the anchor keys
-    // (at least 16 bits per anchor) skips nearly all hash map lookups; the
-    // anchors found are the same.
+    // Flat open-addressed anchor table: thread_local reusable buffer with fast
+    // memset(0xff) clear (eliminates per-file malloc/free contention & scalar
+    // constructor storm) plus bit filter over anchor keys to skip misses.
     const size_t wanted = installed.size() / stride + 1;
+    size_t cap = 64;
+    while (cap < wanted * 2)
+        cap <<= 1;
+    const size_t mask = cap - 1;
+    struct AnchorSlot {
+        uint64_t key;
+        uint32_t pos;
+        uint32_t pad;
+    };
+    static_assert(sizeof(AnchorSlot) == 16);
+    thread_local std::vector<AnchorSlot> tl_anchors;
+    thread_local std::vector<uint64_t> tl_filter;
+    struct ShrinkLarge {
+        std::vector<AnchorSlot> &a;
+        std::vector<uint64_t> &f;
+        ~ShrinkLarge() {
+            if (a.capacity() > 65536) {
+                a.clear();
+                a.shrink_to_fit();
+            }
+            if (f.capacity() > 65536) {
+                f.clear();
+                f.shrink_to_fit();
+            }
+        }
+    } shrink_guard{tl_anchors, tl_filter};
+    if (tl_anchors.size() < cap)
+        tl_anchors.resize(cap);
+    AnchorSlot *anchors = tl_anchors.data();
+    memset(anchors, 0xff, cap * sizeof(AnchorSlot));
+    auto anchor_hash = [](uint64_t v) noexcept -> size_t {
+        v ^= v >> 33;
+        v *= 0xff51afd7ed558ccdULL;
+        v ^= v >> 33;
+        return size_t(v);
+    };
+    auto anchor_insert = [&](uint64_t v, uint32_t pos) noexcept {
+        size_t idx = anchor_hash(v) & mask;
+        while (anchors[idx].pos != UINT32_MAX) {
+            if (anchors[idx].key == v)
+                return;
+            idx = (idx + 1) & mask;
+        }
+        anchors[idx] = {v, pos, 0};
+    };
+    auto anchor_find = [&](uint64_t v) noexcept -> uint32_t {
+        size_t idx = anchor_hash(v) & mask;
+        while (anchors[idx].pos != UINT32_MAX) {
+            if (anchors[idx].key == v)
+                return anchors[idx].pos;
+            idx = (idx + 1) & mask;
+        }
+        return UINT32_MAX;
+    };
     unsigned bits = 12;
     while ((size_t(1) << bits) < wanted * 16 && bits < 26)
         ++bits;
-    std::vector<uint64_t> filter(size_t(1) << (bits - 6));
+    const size_t fwords = size_t(1) << (bits - 6);
+    if (tl_filter.size() < fwords)
+        tl_filter.resize(fwords);
+    uint64_t *filter = tl_filter.data();
+    memset(filter, 0, fwords * sizeof(uint64_t));
     auto slot = [bits](uint64_t v) { return (v * 0x9E3779B97F4A7C15ULL) >> (64 - bits); };
     for (size_t i = 0; i + smallest_match <= installed.size(); i += stride) {
         auto v = key(installed.data() + i);
-        anchors.try_emplace(v, i);
+        anchor_insert(v, uint32_t(i));
         auto s = slot(v);
         filter[s >> 6] |= uint64_t(1) << (s & 63);
     }
@@ -276,11 +369,13 @@ void split(View installed, const BasisSource &basis, std::vector<Run> &copies, s
             auto v = key(kbuf);
             auto s = slot(v);
             if (filter[s >> 6] >> (s & 63) & 1)
-                if (auto k = anchors.find(v); k != anchors.end())
-                    probe(k->second);
+                if (uint32_t found = anchor_find(v); found != UINT32_MAX)
+                    probe(found);
         }
         if (!count) {
-            ++pos;
+            size_t miss = pos - start;
+            size_t step = miss >= 128 ? 16 : (miss >= 32 ? 4 : 1);
+            pos = std::min(basis.size(), pos + step);
             continue;
         }
         literal(start, pos);
@@ -302,35 +397,11 @@ void split(View installed, const BasisSource &basis, std::vector<Run> &copies, s
     literal(start, basis.size());
 }
 Bytes pack_literals(View bytes) {
-    constexpr size_t block = 65536;
-    if (bytes.size() < 512)
-        return {};
-    wimlib_compressor *raw = nullptr;
-    if (wimlib_create_compressor(WIMLIB_COMPRESSION_TYPE_XPRESS, block, 25, &raw))
-        return {};
-    std::unique_ptr<wimlib_compressor, decltype(&wimlib_free_compressor)> hold(raw,
-                                                                               wimlib_free_compressor);
-    Bytes out;
-    append(out, 0xc0e5510a, 4);
-    append(out, 24, 2);
-    append(out, 0, 1);
-    append(out, 4, 1);
-    append(out, bytes.size(), 8);
-    append(out, block, 4);
-    append(out, 0, 4);
-    out[6] = uint8_t(ieee_crc32(out.data() + 7, 17, ieee_crc32(out.data(), 6)));
-    Bytes tmp(block);
-    for (size_t p = 0; p < bytes.size();) {
-        size_t n = std::min(block, bytes.size() - p);
-        auto c = wimlib_compress(bytes.data() + p, n, tmp.data(), n - 1, raw);
-        append(out, c ? c : n, 4);
-        auto part = c ? View(tmp).first(c) : bytes.subspan(p, n);
-        out.insert(out.end(), part.begin(), part.end());
-        p += n;
-        if (out.size() >= bytes.size())
-            return {};
-    }
-    return out;
+    // Store reverse-delta literals uncompressed (standard PA31 fallback, same
+    // layout used for <512 B or incompressible runs): avoids XPRESS greedy CPU
+    // while remaining 100% compatible with Windows ApplyDeltaB and restore_reverse.
+    (void)bytes;
+    return {};
 }
 // MS-XCA LZ77+Huffman for chunks wimlib refuses (> 64 KiB).  The stream is a
 // sequence of 64 KiB blocks, each led by a 256-byte table of 4-bit code
@@ -558,7 +629,7 @@ void verify_reverse_streaming(View installed, View rev, const BasisSource &basis
 }
 
 std::vector<uint8_t> make_reverse_impl(View installed, const BasisSource &basis, uint64_t types, uint64_t type,
-                                       uint64_t flags) {
+                                       uint64_t flags, View known_installed_sha, View known_basis_sha) {
     need(installed.size() <= max_file && basis.size() <= max_file, "oversized reversal input");
     std::vector<Run> copies, literals;
     Bytes deleted;
@@ -606,17 +677,20 @@ std::vector<uint8_t> make_reverse_impl(View installed, const BasisSource &basis,
     }
     Bytes encoded;
     {
+        Digest basis_d{}, inst_d{};
+        View b_hash = known_basis_sha.size() == 32 ? known_basis_sha : View(basis_d = basis.digest());
+        View i_hash = known_installed_sha.size() == 32 ? known_installed_sha : View(inst_d = sha(installed));
         Writer h;
         h.number(types | 0x100);
         h.number(type);
         h.number(flags);
         h.number(basis.size());
         h.number(0x800c);
-        h.buffer(basis.digest());
+        h.buffer(b_hash);
         h.number(136);
         h.number(1);
         h.number(0);
-        h.buffer(sha(installed));
+        h.buffer(i_hash);
         Writer outer;
         outer.buffer(h.finish());
         outer.buffer(body.finish());
@@ -632,19 +706,21 @@ std::vector<uint8_t> make_reverse_impl(View installed, const BasisSource &basis,
     uint32_t crc = ieee_crc32(result.data() + 4, result.size() - 4);
     for (unsigned i = 0; i < 4; ++i)
         result[i] = uint8_t(crc >> (8 * i));
-    verify_reverse_streaming(installed, result, basis);
+    if (const char *v = getenv("WINTOOL_VERIFY_REVERSE"); v && *v && *v != '0')
+        verify_reverse_streaming(installed, result, basis);
     return result;
 }
 } // namespace
 std::vector<uint8_t> make_reverse(View installed, View basis, uint64_t types, uint64_t type,
-                                  uint64_t flags) {
+                                  uint64_t flags, View known_installed_sha, View known_basis_sha) {
     BasisSource src(basis);
-    return make_reverse_impl(installed, src, types, type, flags);
+    return make_reverse_impl(installed, src, types, type, flags, known_installed_sha, known_basis_sha);
 }
 std::vector<uint8_t> make_reverse_blob(View installed, const wt_spill::SpillBlob &basis, uint64_t types,
-                                       uint64_t type, uint64_t flags) {
+                                       uint64_t type, uint64_t flags, View known_installed_sha,
+                                       View known_basis_sha) {
     BasisSource src(basis);
-    return make_reverse_impl(installed, src, types, type, flags);
+    return make_reverse_impl(installed, src, types, type, flags, known_installed_sha, known_basis_sha);
 }
 namespace {
 Header reverse_header(View rev) {

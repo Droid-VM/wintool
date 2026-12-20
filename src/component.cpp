@@ -1,8 +1,11 @@
 #include "component.hpp"
+#include "spill_store.hpp"
 #include "windows_guid.hpp"
 #include "catalog.hpp"
 #include "csi_paths.hpp"
 #include <functional>
+#include <list>
+#include <mutex>
 #include <thread>
 #include <atomic>
 #include <libxml/parser.h>
@@ -7806,7 +7809,7 @@ CbsPayload resolve_payload(const PackageMetadata &meta, std::span<const uint8_t>
     meta.prefetch_members({owner + ".mum", owner + ".cat"});
     auto mum = meta.read(owner + ".mum", 32U << 20);
     auto catalog = meta.catalog(owner);
-    auto hashes = catalog_subjects(catalog);
+    CatalogLookup hashes(catalog);
     need(hashes.contains(digest(mum)), "package MUM missing from catalog subject list");
     auto doc = document(mum);
     auto root = xmlDocGetRootElement(doc.get());
@@ -7936,38 +7939,23 @@ CbsPayload resolve_payload(const PackageMetadata &meta, std::span<const uint8_t>
         }
         meta.prefetch_members(members);
         // Read the stored manifests in order (the metadata reader is not
-        // thread-safe), then parse them on several threads. Results and the
-        // first error are taken in declaration order, as a sequential parse would.
-        std::vector<std::vector<uint8_t>> stored(declared.size());
+        // Read and parse component manifests in parallel (meta.read is thread-safe).
+        // Results and the first error are taken in declaration order, as a sequential parse would.
         std::vector<std::optional<CbsComponent>> parsed(declared.size());
         std::vector<std::exception_ptr> failed(declared.size());
-        for (size_t i = 0; i < declared.size(); ++i)
-            try {
-                const auto &name = declared[i].second;
-                need(name.size() <= 255 && name.find_first_of("/\\:") == S::npos, "invalid WinSxS component name");
-                stored[i] = meta.read(name + ".manifest", 32U << 20);
-            } catch (...) {
-                failed[i] = std::current_exception();
-            }
         {
-            std::atomic<size_t> next{0};
-            auto work = [&] {
-                for (size_t i; (i = next.fetch_add(1)) < declared.size();)
-                    if (!failed[i]) {
-                        try {
-                            parsed[i] = parse_component(std::move(stored[i]), dictionary, declared[i].second);
-                        } catch (...) {
-                            failed[i] = std::current_exception();
-                        }
-                    }
-            };
-            const unsigned threads = std::clamp(std::thread::hardware_concurrency(), 1U, 8U);
-            std::vector<std::thread> pool;
-            for (unsigned t = 1; t < threads && t < declared.size(); ++t)
-                pool.emplace_back(work);
-            work();
-            for (auto &t : pool)
-                t.join();
+            const unsigned threads = std::clamp(std::thread::hardware_concurrency(), 1U, 6U);
+            wt_spill::parallel_for(declared.size(), threads, [&](size_t i) {
+                try {
+                    const auto &name = declared[i].second;
+                    need(name.size() <= 255 && name.find_first_of("/\\:") == S::npos,
+                         "invalid WinSxS component name");
+                    auto raw = meta.read(name + ".manifest", 32U << 20);
+                    parsed[i] = parse_component(std::move(raw), dictionary, name);
+                } catch (...) {
+                    failed[i] = std::current_exception();
+                }
+            });
         }
         for (size_t index = 0; index < declared.size(); ++index) {
             const auto &[k, name] = declared[index];
@@ -8071,19 +8059,13 @@ CbsPayload resolve_payload(const PackageMetadata &meta, std::span<const uint8_t>
     };
     // The dependency identity omits versionScope, so its hash (the store name's
     // last field) may differ from the component's: compare the stem before it.
-    std::set<S> lcu_stems;
-    for (const auto &name : meta.names(".manifest")) {
-        auto stem = lower(name.substr(0, name.size() - 9));
-        auto cut = stem.rfind('_');
-        if (cut != S::npos)
-            lcu_stems.insert(stem.substr(0, cut));
-    }
     auto satisfied = [&](const CbsDependency &dep) {
         if (by_identity.contains(dep.identity))
             return true;
         // CBS applies the whole update in one transaction: a prerequisite this
         // update ships in another of its packages is satisfied as well.
-        if (auto cut = dep.identity.rfind('_'); cut != S::npos && lcu_stems.contains(lower(dep.identity.substr(0, cut))))
+        if (auto cut = dep.identity.rfind('_');
+            cut != S::npos && meta.has_manifest_stem(lower(dep.identity.substr(0, cut))))
             return true;
         if (!dep.prerequisite)
             return false;
@@ -8129,35 +8111,80 @@ CbsPayload resolve_payload(const PackageMetadata &meta, std::span<const uint8_t>
 
 bool mum_names_deployment(std::span<const uint8_t> bytes, const S &package, const S &update,
                           const S &deployment) {
-    auto doc = document(bytes);
-    auto root = xmlDocGetRootElement(doc.get());
-    auto id = unique(root, asm3, "assemblyIdentity");
-    S lang = attr(id, "language");
-    S name = attr(id, "name") + "~" + attr(id, "publicKeyToken") + "~" +
-             attr(id, "processorArchitecture") + "~" + (lower(lang) == "neutral" ? "" : lang) + "~" +
-             attr(id, "version");
-    if (lower(name) != lower(package))
-        return false;
-    auto pkg = unique(root, asm3, "package");
-    for (auto u = pkg->children; u; u = u->next) {
-        if (!is(u, asm3, "update") || lower(attr(u, "name")) != lower(update))
-            continue;
-        for (auto c = u->children; c; c = c->next)
-            if (is(c, asm3, "component") || is(c, asm3, "driver")) {
-                auto i = unique(c, asm3, "assemblyIdentity");
-                CsiIdentity identity{attr(i, "name"),
-                                     attr(i, "language"),
-                                     attr(i, "version"),
-                                     attr(i, "publicKeyToken"),
-                                     attr(i, "processorArchitecture"),
-                                     attr(i, "versionScope"),
-                                     attr(i, "type"),
-                                     attr(i, "typeName")};
-                if (identity.deployment_name() == lower(deployment))
-                    return true;
-            }
+    struct ParsedMum {
+        S package_lower;
+        std::map<S, std::set<S>> updates;
+    };
+    struct MumKey {
+        size_t size = 0;
+        std::array<uint8_t, 32> sha{};
+        bool operator<(const MumKey &o) const {
+            return size != o.size ? size < o.size : sha < o.sha;
+        }
+    };
+    MumKey key{bytes.size(), {}};
+    unsigned len = 0;
+    need(EVP_Digest(bytes.data(), bytes.size(), key.sha.data(), &len, EVP_sha256(), nullptr) && len == 32,
+         "SHA-256 failed");
+
+    static std::mutex mu;
+    static std::list<std::pair<MumKey, std::shared_ptr<const ParsedMum>>> lru;
+    static std::map<MumKey, decltype(lru)::iterator> by_key;
+
+    std::shared_ptr<const ParsedMum> parsed;
+    {
+        std::lock_guard lk(mu);
+        if (auto it = by_key.find(key); it != by_key.end()) {
+            lru.splice(lru.begin(), lru, it->second);
+            parsed = it->second->second;
+        }
     }
-    return false;
+    if (!parsed) {
+        auto doc = document(bytes);
+        auto root = xmlDocGetRootElement(doc.get());
+        auto id = unique(root, asm3, "assemblyIdentity");
+        S lang = attr(id, "language");
+        S name = attr(id, "name") + "~" + attr(id, "publicKeyToken") + "~" +
+                 attr(id, "processorArchitecture") + "~" + (lower(lang) == "neutral" ? "" : lang) + "~" +
+                 attr(id, "version");
+        auto built = std::make_shared<ParsedMum>();
+        built->package_lower = lower(name);
+        auto pkg = unique(root, asm3, "package");
+        for (auto u = pkg->children; u; u = u->next) {
+            if (!is(u, asm3, "update"))
+                continue;
+            auto &deps = built->updates[lower(attr(u, "name"))];
+            for (auto c = u->children; c; c = c->next)
+                if (is(c, asm3, "component") || is(c, asm3, "driver")) {
+                    auto i = unique(c, asm3, "assemblyIdentity");
+                    CsiIdentity identity{attr(i, "name"),
+                                         attr(i, "language"),
+                                         attr(i, "version"),
+                                         attr(i, "publicKeyToken"),
+                                         attr(i, "processorArchitecture"),
+                                         attr(i, "versionScope"),
+                                         attr(i, "type"),
+                                         attr(i, "typeName")};
+                    deps.insert(identity.deployment_name());
+                }
+        }
+        parsed = built;
+        std::lock_guard lk(mu);
+        if (auto it = by_key.find(key); it != by_key.end()) {
+            lru.splice(lru.begin(), lru, it->second);
+        } else {
+            if (lru.size() >= 16) {
+                by_key.erase(lru.back().first);
+                lru.pop_back();
+            }
+            lru.emplace_front(key, parsed);
+            by_key.emplace(key, lru.begin());
+        }
+    }
+    if (parsed->package_lower != lower(package))
+        return false;
+    auto uit = parsed->updates.find(lower(update));
+    return uit != parsed->updates.end() && uit->second.contains(lower(deployment));
 }
 
 std::string component_destination(const S &path, const S &arch) {
@@ -8193,4 +8220,118 @@ std::optional<std::vector<std::pair<std::string, std::string>>> http_reservation
         rows.emplace_back(url, sddl);
     }
     return rows;
+}
+void preload_execution_metadata(const PackageMetadata &meta, std::span<const uint8_t> dictionary,
+                                const std::vector<std::string> &packages,
+                                const std::vector<std::string> &extra_packages) {
+    // Wave 0: all selected packages' .mum + .cat (plus wrappers' .mum + .cat).
+    std::vector<S> wave0;
+    wave0.reserve((packages.size() + extra_packages.size()) * 2 + 1);
+    auto add_pkg = [&](const S &p) {
+        wave0.push_back(p + ".mum");
+        if (meta.contains(p + ".cat"))
+            wave0.push_back(p + ".cat");
+    };
+    for (const auto &p : packages)
+        add_pkg(p);
+    for (const auto &p : extra_packages)
+        add_pkg(p);
+    if (meta.contains("update.cat"))
+        wave0.push_back("update.cat");
+    meta.preload_members(wave0);
+
+    // Wave 1: deployment root manifests declared in the selected packages' .mum files.
+    std::set<S> seen;
+    std::vector<S> wave;
+    for (const auto &p : packages) {
+        if (!meta.contains(p + ".mum"))
+            continue;
+        try {
+            auto mum = meta.read(p + ".mum", 32U << 20);
+            auto doc = document(mum);
+            auto root = xmlDocGetRootElement(doc.get());
+            auto pkg = unique(root, asm3, "package", false);
+            if (!pkg)
+                continue;
+            for (auto u = pkg->children; u; u = u->next) {
+                if (u->type != XML_ELEMENT_NODE || !is(u, asm3, "update"))
+                    continue;
+                for (auto c = xmlFirstElementChild(u); c; c = xmlNextElementSibling(c)) {
+                    if (!is(c, asm3, "component") && !is(c, asm3, "driver"))
+                        continue;
+                    auto ref = unique(c, asm3, "assemblyIdentity", false);
+                    if (!ref)
+                        continue;
+                    auto name = store_reference(ref);
+                    if (seen.insert(name).second && meta.contains(name + ".manifest"))
+                        wave.push_back(name);
+                }
+            }
+        } catch (...) {
+        }
+    }
+
+    // Subsequent waves: walk <dependency><dependentAssembly><assemblyIdentity> transitively.
+    const unsigned threads = std::clamp(std::thread::hardware_concurrency(), 1U, 4U);
+    for (unsigned depth = 0; depth < 6 && !wave.empty(); ++depth) {
+        std::vector<S> members;
+        members.reserve(wave.size());
+        for (const auto &name : wave)
+            members.push_back(name + ".manifest");
+        meta.preload_members(members);
+
+        std::vector<std::vector<uint8_t>> raw(wave.size());
+        for (size_t i = 0; i < wave.size(); ++i) {
+            try {
+                raw[i] = meta.read(wave[i] + ".manifest", 32U << 20);
+            } catch (...) {
+            }
+        }
+        std::vector<std::vector<S>> discovered(wave.size());
+        std::atomic<size_t> next{0};
+        auto worker = [&] {
+            for (size_t i; (i = next.fetch_add(1)) < wave.size();) {
+                if (raw[i].empty())
+                    continue;
+                try {
+                    auto bytes = std::move(raw[i]);
+                    if (bytes.size() >= 4 && !memcmp(bytes.data(), "DCM\1", 4))
+                        bytes = decode_manifest(dictionary, bytes);
+                    auto doc = document(bytes);
+                    auto root = xmlDocGetRootElement(doc.get());
+                    if (!root)
+                        continue;
+                    for (auto n = root->children; n; n = n->next) {
+                        if (n->type != XML_ELEMENT_NODE || !is(n, asm3, "dependency"))
+                            continue;
+                        for (auto d = n->children; d; d = d->next) {
+                            if (d->type != XML_ELEMENT_NODE || !is(d, asm3, "dependentAssembly"))
+                                continue;
+                            auto ref = unique(d, asm3, "assemblyIdentity", false);
+                            if (!ref)
+                                continue;
+                            discovered[i].push_back(store_reference(ref));
+                        }
+                    }
+                } catch (...) {
+                }
+            }
+        };
+        std::vector<std::thread> pool;
+        for (unsigned t = 1; t < threads && t < wave.size(); ++t)
+            pool.emplace_back(worker);
+        worker();
+        for (auto &t : pool)
+            t.join();
+
+        std::vector<S> next_wave;
+        for (auto &list : discovered) {
+            for (auto &name : list) {
+                if (seen.insert(name).second && meta.contains(name + ".manifest"))
+                    next_wave.push_back(std::move(name));
+            }
+        }
+        wave.swap(next_wave);
+    }
+    meta.finish_preload();
 }

@@ -1,9 +1,13 @@
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 struct UpdateRange {
@@ -21,13 +25,62 @@ bool mumx_container_v2(int fd, UpdateRange esd);
 
 class MumxCollection;
 class PackageMetadata {
+    mutable std::once_flag manifest_stems_once_;
+    mutable std::string manifest_stem_buf_;
+    mutable std::vector<std::pair<uint32_t, uint32_t>> manifest_stem_spans_;
+
   public:
     virtual ~PackageMetadata() = default;
+    // Cached lowercase stem index (<name> before the trailing _<hash>.manifest),
+    // built lazily once on first payload-prerequisite query instead of rebuilding
+    // a 100k-entry std::set on every package.
+    bool has_manifest_stem(std::string_view lower_stem) const {
+        std::call_once(manifest_stems_once_, [&] {
+            auto all = names(".manifest");
+            manifest_stem_spans_.reserve(all.size());
+            size_t total = 0;
+            for (const auto &n : all)
+                total += n.size();
+            manifest_stem_buf_.reserve(total);
+            for (const auto &n : all) {
+                if (n.size() <= 9)
+                    continue;
+                size_t cut = n.rfind('_', n.size() - 10);
+                if (cut == std::string::npos)
+                    continue;
+                uint32_t off = static_cast<uint32_t>(manifest_stem_buf_.size());
+                uint32_t len = static_cast<uint32_t>(cut);
+                manifest_stem_buf_.resize(off + len);
+                for (uint32_t i = 0; i < len; ++i) {
+                    unsigned char ch = static_cast<unsigned char>(n[i]);
+                    manifest_stem_buf_[off + i] = static_cast<char>(ch >= 'A' && ch <= 'Z' ? ch + 32 : ch);
+                }
+                manifest_stem_spans_.emplace_back(off, len);
+            }
+            auto sv = [&](std::pair<uint32_t, uint32_t> p) {
+                return std::string_view(manifest_stem_buf_.data() + p.first, p.second);
+            };
+            std::sort(manifest_stem_spans_.begin(), manifest_stem_spans_.end(),
+                      [&](auto a, auto b) { return sv(a) < sv(b); });
+            manifest_stem_spans_.erase(
+                std::unique(manifest_stem_spans_.begin(), manifest_stem_spans_.end(),
+                            [&](auto a, auto b) { return sv(a) == sv(b); }),
+                manifest_stem_spans_.end());
+        });
+        auto sv = [&](std::pair<uint32_t, uint32_t> p) {
+            return std::string_view(manifest_stem_buf_.data() + p.first, p.second);
+        };
+        auto it = std::lower_bound(manifest_stem_spans_.begin(), manifest_stem_spans_.end(), lower_stem,
+                                   [&](auto p, std::string_view key) { return sv(p) < key; });
+        return it != manifest_stem_spans_.end() && sv(*it) == lower_stem;
+    }
     virtual std::shared_ptr<const MumxCollection> mumx_shared() const { return nullptr; }
     virtual std::string exact_manifest(const std::string &prefix) const = 0;
     // Batch independent reads when the source is a solid WIM; memory-backed
     // sources already provide cheap random access.
     virtual void prefetch_members(const std::vector<std::string> &) const {}
+    virtual void preload_members(const std::vector<std::string> &) const {}
+    virtual void finish_preload() const {}
     virtual void clear_cache() const {}
     void prefetch_mums(const std::vector<std::string> &packages) const {
         std::vector<std::string> members;
@@ -58,6 +111,8 @@ class UpdateMetadata final : public PackageMetadata {
     ~UpdateMetadata() override;
     std::shared_ptr<const MumxCollection> mumx_shared() const override;
     void prefetch_members(const std::vector<std::string> &members) const override;
+    void preload_members(const std::vector<std::string> &members) const override;
+    void finish_preload() const override;
     void clear_cache() const override;
     std::string exact_manifest(const std::string &prefix) const override;
     bool contains(const std::string &name) const override;

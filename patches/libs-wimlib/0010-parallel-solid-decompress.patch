@@ -1,0 +1,384 @@
+--- a/src/resource.c
++++ b/src/resource.c
+@@ -27,7 +27,11 @@
+ 
+ #include <errno.h>
+ #include <fcntl.h>
++#include <stdlib.h>
+ #include <unistd.h>
++#ifndef _WIN32
++#  include <pthread.h>
++#endif
+ 
+ #include "wimlib/alloca.h"
+ #include "wimlib/assert.h"
+@@ -316,6 +320,136 @@
+  *
+  *	or other error code returned by the callback function.
+  */
++#ifndef _WIN32
++enum {
++	WT_SLOT_EMPTY = 0,
++	WT_SLOT_BUSY = 1,
++	WT_SLOT_READY = 2,
++	WT_SLOT_ERR = 3,
++};
++
++struct wt_solid_job {
++	u64 chunk_idx;
++	u64 file_off;
++	u32 csize;
++	u32 usize;
++};
++
++struct wt_solid_slot {
++	u8 *ubuf;
++	size_t job_idx;
++	int state;
++	int err;
++};
++
++struct wt_solid_state {
++	pthread_mutex_t mu;
++	pthread_cond_t cv;
++	struct filedes *in_fd;
++	const struct wt_solid_job *jobs;
++	size_t njobs;
++	size_t next_job;
++	size_t consumed;
++	size_t nslots;
++	struct wt_solid_slot *slots;
++	int ctype;
++	u32 chunk_size;
++	bool recover_data;
++	int abort_flag;
++	int first_err;
++	struct wimlib_decompressor *shared_dec;
++};
++
++struct wt_worker_arg {
++	struct wt_solid_state *st;
++	size_t id;
++};
++
++static void *
++wt_solid_worker_entry(void *arg)
++{
++	struct wt_worker_arg *wa = arg;
++	struct wt_solid_state *st = wa->st;
++	struct wimlib_decompressor *dec = (wa->id == 0) ? st->shared_dec : NULL;
++	bool owns_dec = false;
++	u8 *w_cbuf = NULL;
++	size_t w_cbuf_cap = 0;
++
++	if (!dec) {
++		int rc = wimlib_create_decompressor(st->ctype, st->chunk_size, &dec);
++		if (unlikely(rc)) {
++			pthread_mutex_lock(&st->mu);
++			st->abort_flag = 1;
++			if (!st->first_err)
++				st->first_err = rc;
++			pthread_cond_broadcast(&st->cv);
++			pthread_mutex_unlock(&st->mu);
++			return NULL;
++		}
++		owns_dec = true;
++	}
++
++	for (;;) {
++		pthread_mutex_lock(&st->mu);
++		while (!st->abort_flag && st->next_job < st->njobs &&
++		       st->next_job - st->consumed >= st->nslots) {
++			pthread_cond_wait(&st->cv, &st->mu);
++		}
++		if (st->abort_flag || st->next_job >= st->njobs) {
++			pthread_mutex_unlock(&st->mu);
++			break;
++		}
++		size_t my_job = st->next_job++;
++		size_t sid = my_job % st->nslots;
++		st->slots[sid].job_idx = my_job;
++		st->slots[sid].state = WT_SLOT_BUSY;
++		st->slots[sid].err = 0;
++		pthread_mutex_unlock(&st->mu);
++
++		const struct wt_solid_job *job = &st->jobs[my_job];
++		u8 *ubuf = st->slots[sid].ubuf;
++		int r = 0;
++		if (job->csize == job->usize) {
++			r = full_pread(st->in_fd, ubuf, job->csize, job->file_off);
++		} else {
++			if (job->csize > w_cbuf_cap) {
++				FREE(w_cbuf);
++				w_cbuf = MALLOC(job->csize);
++				if (unlikely(!w_cbuf)) {
++					w_cbuf_cap = 0;
++					r = WIMLIB_ERR_NOMEM;
++				} else {
++					w_cbuf_cap = job->csize;
++				}
++			}
++			if (!r)
++				r = full_pread(st->in_fd, w_cbuf, job->csize, job->file_off);
++			if (!r)
++				r = decompress_chunk(w_cbuf, job->csize, ubuf, job->usize,
++						     dec, st->recover_data);
++		}
++
++		pthread_mutex_lock(&st->mu);
++		st->slots[sid].err = r;
++		st->slots[sid].state = r ? WT_SLOT_ERR : WT_SLOT_READY;
++		if (unlikely(r)) {
++			st->abort_flag = 1;
++			if (!st->first_err)
++				st->first_err = r;
++		}
++		pthread_cond_broadcast(&st->cv);
++		pthread_mutex_unlock(&st->mu);
++		if (unlikely(r))
++			break;
++	}
++
++	FREE(w_cbuf);
++	if (owns_dec)
++		wimlib_free_decompressor(dec);
++	return NULL;
++}
++#endif
++
+ static int
+ read_compressed_wim_resource(const struct wim_resource_descriptor * const rdesc,
+ 			     const struct data_range * const ranges,
+@@ -582,6 +716,232 @@
+ 	u64 cur_range_pos = cur_range->offset;
+ 	u64 cur_range_end = cur_range->offset + cur_range->size;
+ 
++#ifndef _WIN32
++	/* Parallel bounded-ring solid chunk decompression for large LZMS/solid
++	 * extracts (e.g. Windows install.esd). Overlaps multi-core decompression
++	 * with main-thread SHA-1 and NTFS extraction while bounding peak RAM. */
++	if (alt_chunk_table && !is_pipe_read && !in_fd->is_pipe && !in_fd->wt_media &&
++	    chunk_size >= (4U << 20) && last_needed_chunk > read_start_chunk)
++	{
++		size_t max_jobs = (size_t)(last_needed_chunk - read_start_chunk + 1);
++		struct wt_solid_job *jobs = MALLOC(max_jobs * sizeof(*jobs));
++		if (likely(jobs != NULL)) {
++			size_t njobs = 0;
++			u64 scan_off = cur_read_offset;
++			const struct data_range *sr = cur_range;
++			u64 sr_pos = cur_range_pos;
++			u64 sr_end = cur_range_end;
++			bool valid = true;
++
++			for (u64 ci = read_start_chunk; ci <= last_needed_chunk; ci++) {
++				u32 cu = ((ci == num_chunks - 1) && (rdesc->uncompressed_size & (chunk_size - 1)))
++					     ? (u32)(rdesc->uncompressed_size & (chunk_size - 1))
++					     : chunk_size;
++				u32 cc;
++				if (ci == num_chunks - 1) {
++					cc = (u32)(rdesc->size_in_wim - chunk_table_full_size -
++						   chunk_offsets[ci - read_start_chunk]);
++				} else {
++					cc = (u32)(chunk_offsets[ci + 1 - read_start_chunk] -
++						   chunk_offsets[ci - read_start_chunk]);
++				}
++				if (unlikely(cc == 0 || cc > cu)) {
++					valid = false;
++					break;
++				}
++				const u64 c_start = ci << chunk_order;
++				const u64 c_end = c_start + cu;
++				if (sr_pos < c_end) {
++					jobs[njobs].chunk_idx = ci;
++					jobs[njobs].file_off = scan_off;
++					jobs[njobs].csize = cc;
++					jobs[njobs].usize = cu;
++					njobs++;
++					while (sr_pos < c_end) {
++						u64 step = min(sr_end, c_end) - sr_pos;
++						sr_pos += step;
++						if (sr_pos == sr_end) {
++							if (++sr == end_range) {
++								sr_pos = ~0ULL;
++							} else {
++								sr_pos = sr->offset;
++								sr_end = sr->offset + sr->size;
++							}
++						}
++					}
++				}
++				scan_off += cc;
++			}
++
++			if (valid && njobs >= 2) {
++				if (use_chunk_cache)
++					wt_wim_clear_chunk_cache(rdesc->wim);
++				/* Release eager serial ubuf/cbuf before allocating ring. */
++				if (ubuf_malloced) {
++					FREE(ubuf);
++					ubuf = NULL;
++					ubuf_malloced = false;
++				}
++				if (cbuf_malloced) {
++					FREE(cbuf);
++					cbuf = NULL;
++					cbuf_malloced = false;
++				}
++				size_t nthreads = (chunk_size <= (16U << 20)) ? 5
++						: (chunk_size <= (32U << 20)) ? 4
++									      : 2;
++				{
++					const char *env = getenv("WINTOOL_WIM_THREADS");
++					if (env && *env) {
++						unsigned long v = strtoul(env, NULL, 10);
++						if (v >= 1 && v <= 8)
++							nthreads = (size_t)v;
++					}
++				}
++				size_t nslots = (chunk_size <= (32U << 20)) ? (nthreads + 1) : nthreads;
++				if (nthreads > njobs)
++					nthreads = njobs;
++				if (nslots > njobs)
++					nslots = njobs;
++
++				struct wt_solid_slot *slots = CALLOC(nslots, sizeof(*slots));
++				pthread_t *tids = CALLOC(nthreads, sizeof(*tids));
++				struct wt_worker_arg *wargs = CALLOC(nthreads, sizeof(*wargs));
++				bool alloc_ok = (slots != NULL && tids != NULL && wargs != NULL);
++				if (alloc_ok) {
++					for (size_t s = 0; s < nslots; s++) {
++						slots[s].ubuf = MALLOC(chunk_size);
++						if (!slots[s].ubuf) {
++							alloc_ok = false;
++							break;
++						}
++					}
++				}
++				if (alloc_ok) {
++					struct wt_solid_state st;
++					memset(&st, 0, sizeof(st));
++					pthread_mutex_init(&st.mu, NULL);
++					pthread_cond_init(&st.cv, NULL);
++					st.in_fd = in_fd;
++					st.jobs = jobs;
++					st.njobs = njobs;
++					st.nslots = nslots;
++					st.slots = slots;
++					st.ctype = ctype;
++					st.chunk_size = chunk_size;
++					st.recover_data = recover_data;
++					st.shared_dec = decompressor;
++
++					size_t spawned = 0;
++					for (size_t w = 0; w < nthreads; w++) {
++						wargs[w].st = &st;
++						wargs[w].id = w;
++						if (pthread_create(&tids[w], NULL, wt_solid_worker_entry, &wargs[w]) != 0) {
++							pthread_mutex_lock(&st.mu);
++							st.abort_flag = 1;
++							if (!st.first_err)
++								st.first_err = WIMLIB_ERR_NOMEM;
++							pthread_cond_broadcast(&st.cv);
++							pthread_mutex_unlock(&st.mu);
++							break;
++						}
++						spawned++;
++					}
++
++					ret = 0;
++					if (spawned == nthreads) {
++						for (size_t k = 0; k < njobs; k++) {
++							size_t sid = k % nslots;
++							pthread_mutex_lock(&st.mu);
++							while (!((slots[sid].job_idx == k &&
++								  (slots[sid].state == WT_SLOT_READY ||
++								   slots[sid].state == WT_SLOT_ERR)) ||
++								 st.abort_flag)) {
++								pthread_cond_wait(&st.cv, &st.mu);
++							}
++							if (slots[sid].job_idx == k && slots[sid].state == WT_SLOT_ERR) {
++								ret = slots[sid].err;
++								st.abort_flag = 1;
++								pthread_cond_broadcast(&st.cv);
++								pthread_mutex_unlock(&st.mu);
++								break;
++							}
++							if (st.abort_flag && !(slots[sid].job_idx == k &&
++									       slots[sid].state == WT_SLOT_READY)) {
++								ret = st.first_err ? st.first_err : WIMLIB_ERR_DECOMPRESSION;
++								pthread_mutex_unlock(&st.mu);
++								break;
++							}
++							pthread_mutex_unlock(&st.mu);
++
++							const u64 c_start = jobs[k].chunk_idx << chunk_order;
++							const u64 c_end = c_start + jobs[k].usize;
++							const u8 *chunk_out = slots[sid].ubuf;
++							do {
++								size_t start = (size_t)(cur_range_pos - c_start);
++								size_t end = (size_t)(min(cur_range_end, c_end) - c_start);
++								size_t sz = end - start;
++								ret = consume_chunk(cb, &chunk_out[start], sz);
++								if (unlikely(ret))
++									break;
++								cur_range_pos += sz;
++								if (cur_range_pos == cur_range_end) {
++									if (++cur_range == end_range) {
++										cur_range_pos = ~0ULL;
++									} else {
++										cur_range_pos = cur_range->offset;
++										cur_range_end = cur_range->offset + cur_range->size;
++									}
++								}
++							} while (cur_range_pos < c_end);
++
++							pthread_mutex_lock(&st.mu);
++							if (unlikely(ret)) {
++								st.abort_flag = 1;
++								pthread_cond_broadcast(&st.cv);
++								pthread_mutex_unlock(&st.mu);
++								break;
++							}
++							slots[sid].state = WT_SLOT_EMPTY;
++							st.consumed = k + 1;
++							pthread_cond_broadcast(&st.cv);
++							pthread_mutex_unlock(&st.mu);
++						}
++					} else {
++						ret = st.first_err ? st.first_err : WIMLIB_ERR_NOMEM;
++					}
++
++					for (size_t w = 0; w < spawned; w++)
++						pthread_join(tids[w], NULL);
++					pthread_cond_destroy(&st.cv);
++					pthread_mutex_destroy(&st.mu);
++					for (size_t s = 0; s < nslots; s++)
++						FREE(slots[s].ubuf);
++					FREE(slots);
++					FREE(tids);
++					FREE(wargs);
++					FREE(jobs);
++					goto out_cleanup;
++				}
++				if (slots) {
++					for (size_t s = 0; s < nslots; s++)
++						FREE(slots[s].ubuf);
++					FREE(slots);
++				}
++				FREE(tids);
++				FREE(wargs);
++			}
++			FREE(jobs);
++			if (!valid) {
++				ERROR("Invalid chunk size in compressed resource!");
++				errno = EINVAL;
++				ret = WIMLIB_ERR_DECOMPRESSION;
++				goto out_cleanup;
++			}
++		}
++	}
++#endif
++
+ 	/* Read and process each needed chunk.  */
+ 	for (u64 i = read_start_chunk; i <= last_needed_chunk; i++) {
+ 

@@ -1,0 +1,107 @@
+--- a/lib/write.c
++++ b/lib/write.c
+@@ -493,6 +493,42 @@
+   assert (IS_VALID_BLOCK (h, nk_offs));
+   assert (block_id_eq (h, nk_offs, "nk"));
+ 
++  /* Zero-allocation fast path for ASCII nk names (>99.9% of Windows hive keys). */
++  struct ntreg_nk_record *nk =
++    (struct ntreg_nk_record *) ((char *) h->addr + nk_offs);
++  size_t len = le16toh (nk->name_len);
++  size_t seg_len = block_len (h, nk_offs, NULL);
++  if ((le16toh (nk->flags) & 0x20) && sizeof (struct ntreg_nk_record) + len - 1 <= seg_len) {
++    size_t i;
++    int ascii = 1;
++    for (i = 0; i < len; ++i) {
++      if ((unsigned char) nk->name[i] >= 0x80) {
++        ascii = 0;
++        break;
++      }
++    }
++    if (ascii) {
++      const unsigned char *s1 = (const unsigned char *) name;
++      for (i = 0; i < len; ++i) {
++        unsigned char c1 = s1[i];
++        unsigned char c2 = (unsigned char) nk->name[i];
++        if (c2 == '\0')
++          return c1 == '\0' ? 0 : 1;
++        if (c1 == '\0')
++          return -1;
++        if (c1 >= 'a' && c1 <= 'z')
++          c1 = (unsigned char) ('A' + (c1 - 'a'));
++        if (c2 >= 'a' && c2 <= 'z')
++          c2 = (unsigned char) ('A' + (c2 - 'a'));
++        if (c1 < c2)
++          return -1;
++        if (c1 > c2)
++          return 1;
++      }
++      return s1[len] == '\0' ? 0 : 1;
++    }
++  }
++
+   /* Name in nk is not necessarily nul-terminated. */
+   char *nname = hivex_node_name (h, nk_offs);
+ 
+@@ -566,23 +602,53 @@
+       old_offs = blocks[i];
+       old_lf = (struct ntreg_lf_record *) ((char *) h->addr + old_offs);
+       old_li = NULL;
+-      for (j = 0; j < le16toh (old_lf->nr_keys); ++j) {
+-        hive_node_h nk_offs = le32toh (old_lf->keys[j].offset);
+-        nk_offs += 0x1000;
++      size_t nr = le16toh (old_lf->nr_keys);
++      if (nr == 0) {
++        j = 0;
++        continue;
++      }
++      hive_node_h last_nk = le32toh (old_lf->keys[nr - 1].offset) + 0x1000;
++      if (compare_name_with_nk_name (h, name, last_nk) >= 0) {
++        j = nr;
++        continue;
++      }
++      size_t lo = 0, hi = nr;
++      while (lo < hi) {
++        size_t mid = lo + (hi - lo) / 2;
++        hive_node_h nk_offs = le32toh (old_lf->keys[mid].offset) + 0x1000;
+         if (compare_name_with_nk_name (h, name, nk_offs) < 0)
+-          goto insert_it;
++          hi = mid;
++        else
++          lo = mid + 1;
+       }
++      j = lo;
++      goto insert_it;
+     }
+     else if (block_id_eq (h, blocks[i], "li")) {
+       old_offs = blocks[i];
+       old_lf = NULL;
+       old_li = (struct ntreg_ri_record *) ((char *) h->addr + old_offs);
+-      for (j = 0; j < le16toh (old_li->nr_offsets); ++j) {
+-        hive_node_h nk_offs = le32toh (old_li->offset[j]);
+-        nk_offs += 0x1000;
++      size_t nr = le16toh (old_li->nr_offsets);
++      if (nr == 0) {
++        j = 0;
++        continue;
++      }
++      hive_node_h last_nk = le32toh (old_li->offset[nr - 1]) + 0x1000;
++      if (compare_name_with_nk_name (h, name, last_nk) >= 0) {
++        j = nr;
++        continue;
++      }
++      size_t lo = 0, hi = nr;
++      while (lo < hi) {
++        size_t mid = lo + (hi - lo) / 2;
++        hive_node_h nk_offs = le32toh (old_li->offset[mid]) + 0x1000;
+         if (compare_name_with_nk_name (h, name, nk_offs) < 0)
+-          goto insert_it;
++          hi = mid;
++        else
++          lo = mid + 1;
+       }
++      j = lo;
++      goto insert_it;
+     }
+   }
+ 

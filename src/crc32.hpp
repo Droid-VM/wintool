@@ -1,13 +1,16 @@
 #pragma once
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <zlib.h>
 
 inline uint32_t ieee_crc32(const uint8_t *data, size_t size, uint32_t seed = 0) {
-    uint32_t crc = ~seed;
-    for (size_t i = 0; i < size; ++i) {
-        crc ^= data[i];
-        for (int bit = 0; bit < 8; ++bit)
-            crc = (crc >> 1) ^ ((crc & 1U) ? 0xedb88320U : 0U);
+    uLong crc = seed;
+    while (size > 0) {
+        uInt chunk = uInt(std::min<size_t>(size, 1U << 30));
+        crc = ::crc32(crc, data, chunk);
+        data += chunk;
+        size -= chunk;
     }
-    return ~crc;
+    return uint32_t(crc);
 }

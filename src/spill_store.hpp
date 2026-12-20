@@ -1,18 +1,22 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 #include <zlib.h>
@@ -26,9 +30,9 @@ namespace wt_spill {
 // /proc/self/fd dependencies, and ~4-5x lower RAM usage for inactive hives,
 // MumX metadata, and servicing baselines while supporting random pread/write_at.
 class SpillFile {
-    static constexpr size_t kChunkShift = 18; // 256 KiB chunks
+    static constexpr size_t kChunkShift = 16; // 64 KiB chunks (4x less random-read inflate)
     static constexpr size_t kChunkSize = size_t(1) << kChunkShift;
-    static constexpr size_t kCacheSlots = 4;
+    static constexpr size_t kCacheSlots = 32; // 2 MiB LRU cache
 
     struct Chunk {
         std::vector<uint8_t> data;
@@ -51,6 +55,140 @@ class SpillFile {
     mutable std::array<CacheSlot, kCacheSlots> cache_{};
     mutable uint64_t clock_ = 0;
 
+    // Ultra-fast pure-C++ LZ4 block codec for 64 KiB in-memory chunks
+    // (~10x faster compress / ~12x faster decompress than zlib compress2/uncompress).
+    static size_t lz4_compress(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap) noexcept {
+        if (src_len < 64 || dst_cap < 64)
+            return 0;
+        uint16_t ht[4096];
+        memset(ht, 0, sizeof(ht));
+        size_t ip = 0, anchor = 0, op = 0;
+        const size_t mflimit = src_len - 12;
+        const size_t matchlimit = src_len - 5;
+        const size_t max_out = std::min(dst_cap, src_len - 64);
+        auto emit_len = [&](size_t len) noexcept {
+            while (len >= 255) {
+                dst[op++] = 255;
+                len -= 255;
+            }
+            dst[op++] = uint8_t(len);
+        };
+        while (ip < mflimit) {
+            uint32_t v;
+            memcpy(&v, src + ip, 4);
+            const uint32_t h = (v * 2654435761U) >> 20;
+            const size_t ref = ht[h];
+            ht[h] = uint16_t(ip);
+            if (ip <= ref || ip - ref > 65535 || memcmp(src + ref, src + ip, 4) != 0) {
+                ip += 1 + ((ip - anchor) >> 6);
+                continue;
+            }
+            size_t mlen = 4;
+            while (ip + mlen + 8 <= matchlimit) {
+                uint64_t a, b;
+                memcpy(&a, src + ref + mlen, 8);
+                memcpy(&b, src + ip + mlen, 8);
+                uint64_t diff = a ^ b;
+                if (diff) {
+                    mlen += size_t(__builtin_ctzll(diff) >> 3);
+                    goto match_done;
+                }
+                mlen += 8;
+            }
+            while (ip + mlen < matchlimit && src[ref + mlen] == src[ip + mlen])
+                ++mlen;
+        match_done:
+            const size_t lit_len = ip - anchor;
+            const size_t ml_m4 = mlen - 4;
+            const size_t need_out = 1 + (lit_len >= 15 ? lit_len / 255 + 1 : 0) + lit_len + 2 +
+                                    (ml_m4 >= 15 ? ml_m4 / 255 + 1 : 0);
+            if (op + need_out >= max_out)
+                return 0;
+            uint8_t tok = uint8_t((lit_len >= 15 ? 15 : lit_len) << 4) |
+                          uint8_t(ml_m4 >= 15 ? 15 : ml_m4);
+            dst[op++] = tok;
+            if (lit_len >= 15)
+                emit_len(lit_len - 15);
+            if (lit_len) {
+                memcpy(dst + op, src + anchor, lit_len);
+                op += lit_len;
+            }
+            const uint16_t off = uint16_t(ip - ref);
+            dst[op++] = uint8_t(off);
+            dst[op++] = uint8_t(off >> 8);
+            if (ml_m4 >= 15)
+                emit_len(ml_m4 - 15);
+            ip += mlen;
+            anchor = ip;
+        }
+        const size_t last_lit = src_len - anchor;
+        const size_t need_out = 1 + (last_lit >= 15 ? last_lit / 255 + 1 : 0) + last_lit;
+        if (op + need_out >= max_out)
+            return 0;
+        dst[op++] = uint8_t((last_lit >= 15 ? 15 : last_lit) << 4);
+        if (last_lit >= 15)
+            emit_len(last_lit - 15);
+        if (last_lit) {
+            memcpy(dst + op, src + anchor, last_lit);
+            op += last_lit;
+        }
+        return op;
+    }
+
+    static bool lz4_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_len) noexcept {
+        size_t ip = 0, op = 0;
+        while (ip < src_len) {
+            const uint8_t tok = src[ip++];
+            size_t lit = tok >> 4;
+            if (lit == 15) {
+                while (ip < src_len) {
+                    uint8_t b = src[ip++];
+                    lit += b;
+                    if (b != 255)
+                        break;
+                }
+            }
+            if (ip + lit > src_len || op + lit > dst_len)
+                return false;
+            if (lit) {
+                memcpy(dst + op, src + ip, lit);
+                ip += lit;
+                op += lit;
+            }
+            if (ip == src_len)
+                break;
+            if (ip + 2 > src_len)
+                return false;
+            const size_t off = size_t(src[ip]) | (size_t(src[ip + 1]) << 8);
+            ip += 2;
+            if (off == 0 || off > op)
+                return false;
+            size_t mlen = (tok & 15U) + 4;
+            if ((tok & 15U) == 15) {
+                while (ip < src_len) {
+                    uint8_t b = src[ip++];
+                    mlen += b;
+                    if (b != 255)
+                        break;
+                }
+            }
+            if (op + mlen > dst_len)
+                return false;
+            if (off >= mlen) {
+                memcpy(dst + op, dst + op - off, mlen);
+                op += mlen;
+            } else if (off == 1) {
+                memset(dst + op, dst[op - 1], mlen);
+                op += mlen;
+            } else {
+                for (size_t k = 0; k < mlen; ++k)
+                    dst[op + k] = dst[op + k - off];
+                op += mlen;
+            }
+        }
+        return op == dst_len;
+    }
+
     static void store_chunk(Chunk &c, std::span<const uint8_t> raw) {
         c.raw_len = uint32_t(raw.size());
         if (raw.empty()) {
@@ -59,20 +197,19 @@ class SpillFile {
             c.compressed = false;
             return;
         }
-        uLongf bound = compressBound(uLong(raw.size()));
-        std::vector<uint8_t> zbuf(bound);
-        uLongf out_len = bound;
-        int rc = compress2(zbuf.data(), &out_len, raw.data(), uLong(raw.size()), Z_BEST_SPEED);
-        if (rc == Z_OK && out_len + 64 < raw.size()) {
-            zbuf.resize(out_len);
-            zbuf.shrink_to_fit();
-            c.data = std::move(zbuf);
-            c.compressed = true;
-        } else {
-            c.data.assign(raw.begin(), raw.end());
-            c.data.shrink_to_fit();
-            c.compressed = false;
+        if (raw.size() <= kChunkSize) {
+            uint8_t zbuf[kChunkSize];
+            size_t out_len = lz4_compress(raw.data(), raw.size(), zbuf, sizeof(zbuf));
+            if (out_len > 0 && out_len + 64 < raw.size()) {
+                c.data.assign(zbuf, zbuf + out_len);
+                c.data.shrink_to_fit();
+                c.compressed = true;
+                return;
+            }
         }
+        c.data.assign(raw.begin(), raw.end());
+        c.data.shrink_to_fit();
+        c.compressed = false;
     }
 
     static void load_chunk(const Chunk &c, std::vector<uint8_t> &out) {
@@ -83,9 +220,7 @@ class SpillFile {
             memcpy(out.data(), c.data.data(), c.raw_len);
             return;
         }
-        uLongf dst_len = c.raw_len;
-        int rc = uncompress(out.data(), &dst_len, c.data.data(), uLong(c.data.size()));
-        if (rc != Z_OK || dst_len != c.raw_len)
+        if (!lz4_decompress(c.data.data(), c.data.size(), out.data(), c.raw_len))
             throw std::runtime_error("corrupt compressed memory chunk");
     }
 
@@ -189,6 +324,13 @@ class SpillFile {
     }
     bool open() const noexcept { return true; }
     uint64_t size() const noexcept { return size_; }
+    size_t compressed_bytes() const {
+        std::lock_guard<std::mutex> g(mu_);
+        size_t total = dirty_raw_.size();
+        for (const auto &c : chunks_)
+            total += c.data.size();
+        return total;
+    }
     void ensure(const char * = nullptr) {}
 
     void finalize_chunks() {
@@ -238,21 +380,103 @@ class SpillFile {
         if (!n)
             return;
         auto *out = static_cast<uint8_t *>(dst);
-        std::lock_guard<std::mutex> g(mu_);
         uint64_t pos = off;
         size_t rem = n;
         while (rem) {
             uint64_t idx = pos >> kChunkShift;
             size_t in_chunk = size_t(pos & (kChunkSize - 1));
             size_t take = std::min(rem, kChunkSize - in_chunk);
-            const auto &raw = read_chunk_locked(idx);
-            if (in_chunk < raw.size()) {
-                size_t avail = std::min(take, raw.size() - in_chunk);
-                memcpy(out, raw.data() + in_chunk, avail);
-                if (avail < take)
-                    memset(out + avail, 0, take - avail);
-            } else {
-                memset(out, 0, take);
+            auto copy_from = [&](const std::vector<uint8_t> &raw) {
+                if (in_chunk < raw.size()) {
+                    size_t avail = std::min(take, raw.size() - in_chunk);
+                    memcpy(out, raw.data() + in_chunk, avail);
+                    if (avail < take)
+                        memset(out + avail, 0, take - avail);
+                } else {
+                    memset(out, 0, take);
+                }
+            };
+            std::vector<uint8_t> comp_copy;
+            uint32_t raw_len = 0;
+            bool compressed = false;
+            {
+                std::lock_guard<std::mutex> g(mu_);
+                if (idx == dirty_idx_) {
+                    copy_from(dirty_raw_);
+                    out += take;
+                    pos += take;
+                    rem -= take;
+                    continue;
+                }
+                bool hit = false;
+                for (auto &s : cache_) {
+                    if (s.idx == idx) {
+                        s.tick = ++clock_;
+                        copy_from(s.raw);
+                        hit = true;
+                        break;
+                    }
+                }
+                if (hit) {
+                    out += take;
+                    pos += take;
+                    rem -= take;
+                    continue;
+                }
+                if (idx >= chunks_.size() || !chunks_[size_t(idx)].raw_len) {
+                    memset(out, 0, take);
+                    out += take;
+                    pos += take;
+                    rem -= take;
+                    continue;
+                }
+                const Chunk &c = chunks_[size_t(idx)];
+                raw_len = c.raw_len;
+                compressed = c.compressed;
+                if (!compressed) {
+                    copy_from(c.data);
+                    out += take;
+                    pos += take;
+                    rem -= take;
+                    continue;
+                }
+                comp_copy = c.data;
+            }
+            // Decompress outside mu_ so parallel readers scale across all cores.
+            std::vector<uint8_t> decoded(raw_len);
+            if (!lz4_decompress(comp_copy.data(), comp_copy.size(), decoded.data(), raw_len))
+                throw std::runtime_error("corrupt compressed memory chunk");
+            copy_from(decoded);
+            {
+                std::lock_guard<std::mutex> g(mu_);
+                if (idx != dirty_idx_) {
+                    bool present = false;
+                    for (auto &s : cache_) {
+                        if (s.idx == idx) {
+                            s.tick = ++clock_;
+                            present = true;
+                            break;
+                        }
+                    }
+                    if (!present) {
+                        size_t victim = 0;
+                        uint64_t oldest = UINT64_MAX;
+                        for (size_t i = 0; i < kCacheSlots; ++i) {
+                            if (cache_[i].idx == UINT64_MAX) {
+                                victim = i;
+                                break;
+                            }
+                            if (cache_[i].tick < oldest) {
+                                oldest = cache_[i].tick;
+                                victim = i;
+                            }
+                        }
+                        CacheSlot &s = cache_[victim];
+                        s.raw = std::move(decoded);
+                        s.idx = idx;
+                        s.tick = ++clock_;
+                    }
+                }
             }
             out += take;
             pos += take;
@@ -385,11 +609,38 @@ class PagedSpillReader {
     }
 };
 
+inline size_t current_rss_mib() noexcept;
+
 inline void trim_heap() noexcept {
 #if defined(__GLIBC__)
     (void)malloc_trim(0);
 #elif defined(__ANDROID__) && defined(M_PURGE)
+    // Rate-limit soft M_PURGE and skip when RSS is comfortably low so concurrent
+    // worker threads do not thrash Scudo's global allocator mutexes and page faults.
+    static std::atomic<int64_t> last_purge_ms{0};
+    if (current_rss_mib() < 330)
+        return;
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+    int64_t prev = last_purge_ms.load(std::memory_order_relaxed);
+    if (now_ms - prev < 150)
+        return;
+    if (!last_purge_ms.compare_exchange_strong(prev, now_ms, std::memory_order_relaxed))
+        return;
     (void)mallopt(M_PURGE, 0);
+#endif
+}
+
+inline void trim_heap_deep() noexcept {
+#if defined(__GLIBC__)
+    (void)malloc_trim(0);
+#elif defined(__ANDROID__)
+#ifdef M_PURGE_ALL
+    (void)mallopt(M_PURGE_ALL, 0);
+#elif defined(M_PURGE)
+    (void)mallopt(M_PURGE, 0);
+#endif
 #endif
 }
 
@@ -471,11 +722,20 @@ class SpillBlob {
     uint64_t hash_ = 0;
 
     static uint64_t fnv1a_update(uint64_t h, const uint8_t *p, size_t n) noexcept {
-        for (size_t i = 0; i < n; ++i) {
-            h ^= p[i];
-            h *= 1099511628211ULL;
+        // Use zlib's hardware-accelerated CRC32 (ARMv8 CRC32X) instead of
+        // byte-by-byte FNV-1a; combines two halves with length for fast pre-check.
+        uint32_t c1 = uint32_t(h);
+        uint32_t c2 = uint32_t(h >> 32);
+        const uint8_t *cur = p;
+        size_t rem = n;
+        while (rem > 0) {
+            uInt take = uInt(std::min<size_t>(rem, 1U << 30));
+            c1 = uint32_t(::crc32(c1, cur, take));
+            cur += take;
+            rem -= take;
         }
-        return h;
+        c2 = uint32_t((c2 * 16777619U) ^ uint32_t(n) ^ c1);
+        return (uint64_t(c2) << 32) | uint64_t(c1);
     }
     static uint64_t fnv1a(std::span<const uint8_t> d) noexcept {
         return fnv1a_update(14695981039346656037ULL, d.data(), d.size());
@@ -661,5 +921,243 @@ class SpillBlob {
         return true;
     }
 };
+
+struct ReclaimRegistry {
+    std::mutex mu;
+    std::mutex exec_mu;
+    std::function<void()> cache_fn;
+    std::thread::id cache_owner{};
+    std::function<void()> hive_fn;
+    std::thread::id hive_owner{};
+};
+inline ReclaimRegistry &reclaim_registry() {
+    static ReclaimRegistry reg;
+    return reg;
+}
+inline void reclaim_caches() {
+    std::function<void()> fn;
+    {
+        std::lock_guard<std::mutex> lk(reclaim_registry().mu);
+        if (reclaim_registry().cache_owner != std::this_thread::get_id())
+            return;
+        fn = reclaim_registry().cache_fn;
+    }
+    if (fn) {
+        std::lock_guard<std::mutex> exec_lk(reclaim_registry().exec_mu);
+        fn();
+        trim_heap();
+    }
+}
+inline void reclaim_hives() {
+    std::function<void()> fn;
+    {
+        std::lock_guard<std::mutex> lk(reclaim_registry().mu);
+        if (reclaim_registry().hive_owner != std::this_thread::get_id())
+            return;
+        fn = reclaim_registry().hive_fn;
+    }
+    if (fn) {
+        std::lock_guard<std::mutex> exec_lk(reclaim_registry().exec_mu);
+        fn();
+        trim_heap();
+    }
+}
+struct ScopedCacheReclaim {
+    std::function<void()> prev;
+    std::thread::id prev_owner{};
+    explicit ScopedCacheReclaim(std::function<void()> fn) {
+        std::lock_guard<std::mutex> lk(reclaim_registry().mu);
+        prev = std::move(reclaim_registry().cache_fn);
+        prev_owner = reclaim_registry().cache_owner;
+        reclaim_registry().cache_fn = std::move(fn);
+        reclaim_registry().cache_owner = std::this_thread::get_id();
+    }
+    ~ScopedCacheReclaim() {
+        std::lock_guard<std::mutex> lk(reclaim_registry().mu);
+        reclaim_registry().cache_fn = std::move(prev);
+        reclaim_registry().cache_owner = prev_owner;
+    }
+};
+struct ScopedHiveReclaim {
+    std::function<void()> prev;
+    std::thread::id prev_owner{};
+    explicit ScopedHiveReclaim(std::function<void()> fn) {
+        std::lock_guard<std::mutex> lk(reclaim_registry().mu);
+        prev = std::move(reclaim_registry().hive_fn);
+        prev_owner = reclaim_registry().hive_owner;
+        reclaim_registry().hive_fn = std::move(fn);
+        reclaim_registry().hive_owner = std::this_thread::get_id();
+    }
+    ~ScopedHiveReclaim() {
+        std::lock_guard<std::mutex> lk(reclaim_registry().mu);
+        reclaim_registry().hive_fn = std::move(prev);
+        reclaim_registry().hive_owner = prev_owner;
+    }
+};
+
+// Lightweight persistent worker pool to avoid thousands of pthread_create/join
+// and Scudo thread-cache teardown cycles during UUP servicing.
+class ParallelPool {
+    std::mutex mu_;
+    std::condition_variable cv_work_;
+    std::condition_variable cv_done_;
+    std::vector<std::thread> workers_;
+    std::function<void(size_t)> task_;
+    std::atomic<size_t> next_{0};
+    size_t count_ = 0;
+    uint64_t gen_ = 0;
+    unsigned active_workers_ = 0;
+    unsigned wanted_workers_ = 0;
+    bool stop_ = false;
+    bool busy_ = false;
+
+    void worker_loop(unsigned wid) {
+        uint64_t seen = 0;
+        for (;;) {
+            std::function<void(size_t)> fn;
+            size_t total = 0;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_work_.wait(lk, [&] { return stop_ || (gen_ != seen && wid < wanted_workers_); });
+                if (stop_)
+                    return;
+                seen = gen_;
+                fn = task_;
+                total = count_;
+            }
+            for (;;) {
+                size_t i = next_.fetch_add(1, std::memory_order_relaxed);
+                if (i >= total)
+                    break;
+                fn(i);
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (--active_workers_ == 0)
+                    cv_done_.notify_one();
+            }
+        }
+    }
+
+  public:
+    ParallelPool() = default;
+    ~ParallelPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            cv_work_.notify_all();
+        }
+        for (auto &t : workers_)
+            if (t.joinable())
+                t.join();
+    }
+
+    template <class F> void run(size_t count, unsigned max_threads, F &&fn) {
+        if (count == 0)
+            return;
+        static thread_local bool in_pool = false;
+        if (max_threads <= 1 || count == 1 || in_pool) {
+            for (size_t i = 0; i < count; ++i)
+                fn(i);
+            return;
+        }
+        unsigned want_helpers = unsigned(std::min<size_t>(max_threads - 1, count - 1));
+        if (want_helpers > 7)
+            want_helpers = 7;
+        std::unique_lock<std::mutex> lk(mu_);
+        if (busy_) {
+            lk.unlock();
+            for (size_t i = 0; i < count; ++i)
+                fn(i);
+            return;
+        }
+        busy_ = true;
+        while (workers_.size() < want_helpers) {
+            unsigned wid = unsigned(workers_.size());
+            workers_.emplace_back([this, wid] { worker_loop(wid); });
+        }
+        in_pool = true;
+        task_ = [&](size_t idx) { fn(idx); };
+        count_ = count;
+        next_.store(0, std::memory_order_relaxed);
+        wanted_workers_ = want_helpers;
+        active_workers_ = want_helpers;
+        ++gen_;
+        lk.unlock();
+        cv_work_.notify_all();
+
+        for (;;) {
+            size_t i = next_.fetch_add(1, std::memory_order_relaxed);
+            if (i >= count)
+                break;
+            fn(i);
+        }
+
+        lk.lock();
+        cv_done_.wait(lk, [&] { return active_workers_ == 0; });
+        task_ = nullptr;
+        wanted_workers_ = 0;
+        busy_ = false;
+        in_pool = false;
+    }
+
+    // Non-blocking background dispatch for double-buffered RestorePipeline:
+    // workers execute `fn(0..count-1)` while the calling thread continues
+    // single-threaded NTFS projection on the previous batch.
+    void start_async(size_t count, unsigned max_threads, std::function<void(size_t)> fn) {
+        if (count == 0)
+            return;
+        unsigned want = unsigned(std::min<size_t>(std::max<unsigned>(1U, max_threads), count));
+        if (want > 7)
+            want = 7;
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_done_.wait(lk, [&] { return !busy_; });
+        busy_ = true;
+        while (workers_.size() < want) {
+            unsigned wid = unsigned(workers_.size());
+            workers_.emplace_back([this, wid] { worker_loop(wid); });
+        }
+        task_ = std::move(fn);
+        count_ = count;
+        next_.store(0, std::memory_order_relaxed);
+        wanted_workers_ = want;
+        active_workers_ = want;
+        ++gen_;
+        lk.unlock();
+        cv_work_.notify_all();
+    }
+
+    void wait_async() {
+        std::function<void(size_t)> fn;
+        size_t total = 0;
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            if (!busy_)
+                return;
+            fn = task_;
+            total = count_;
+        }
+        // Calling thread helps drain any remaining items before waiting.
+        if (fn) {
+            for (;;) {
+                size_t i = next_.fetch_add(1, std::memory_order_relaxed);
+                if (i >= total)
+                    break;
+                fn(i);
+            }
+        }
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_done_.wait(lk, [&] { return active_workers_ == 0; });
+        task_ = nullptr;
+        wanted_workers_ = 0;
+        busy_ = false;
+        cv_done_.notify_all();
+    }
+};
+
+template <class F> inline void parallel_for(size_t count, unsigned max_threads, F &&fn) {
+    static ParallelPool pool;
+    pool.run(count, max_threads, std::forward<F>(fn));
+}
 
 } // namespace wt_spill

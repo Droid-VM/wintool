@@ -2983,7 +2983,7 @@ bool verify_cbs_package_metadata(const std::string &identity, const std::vector<
     std::array<uint8_t, 32> hash{};
     unsigned len = 0;
     need(EVP_Digest(bytes.data(), bytes.size(), hash.data(), &len, EVP_sha256(), nullptr) &&
-             len == hash.size() && catalog_subjects(catalog).contains(hash),
+             len == hash.size() && catalog_contains_subject(catalog, hash),
          "package MUM is not in catalog: " + identity);
     Mum mum(bytes);
     need(mum.identity.str() == lower(identity), "unexpected CBS package identity");

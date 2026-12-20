@@ -8,6 +8,7 @@
 #include <limits>
 #include <stdexcept>
 #include <system_error>
+#include <unordered_map>
 #include <vector>
 #include <fcntl.h>
 #include <linux/fs.h>
@@ -108,27 +109,116 @@ static bool plain_qcow_header(const uint8_t *h, bool writable) {
 // No backing chains, snapshots, compressed writes or external images to parse.
 class Qcow final : public Disk {
     static constexpr u64 C = 65536, N = C / 8, R = C / 2, COPIED = 1ULL << 63;
+    static constexpr size_t kMaxL2Slots = 128; // 128 * 64 KiB = 8 MiB max (covers 64 GiB)
+    static constexpr size_t kDataSets = 128;   // 128 * 2 ways * 64 KiB = 16 MiB write-back cluster cache
+    struct L2Slot {
+        std::vector<u64> data;
+        bool dirty = false;
+        u64 tick = 0;
+    };
+    struct DataSlot {
+        u64 host = UINT64_MAX;
+        u64 tick = 0;
+        bool dirty = false;
+        std::unique_ptr<uint8_t[]> data;
+    };
     int fd;
-    u64 next = 0, l1off = 0, active = 0;
-    std::vector<u64> l1, l2;
+    u64 next = 0, file_clusters = 0, l1off = 0, l2_clock = 0, data_clock = 0;
+    std::vector<u64> l1;
+    std::unordered_map<u64, L2Slot> l2_cache;
+    std::array<std::array<DataSlot, 2>, kDataSets> data_cache{};
     std::vector<uint16_t> refs;
     std::vector<u64> rblocks; // host offset of each refcount block
     std::vector<bool> dirty_refs;
-    bool dirty_l2 = false;
     static u64 ceil(u64 a, u64 b) {
         return (a + b - 1) / b;
     }
+    DataSlot *find_data(u64 host) noexcept {
+        auto &set = data_cache[(host / C) & (kDataSets - 1)];
+        for (auto &s : set) {
+            if (s.host == host) {
+                s.tick = ++data_clock;
+                return &s;
+            }
+        }
+        return nullptr;
+    }
+    DataSlot &load_data(u64 host, bool zero_init) {
+        auto &set = data_cache[(host / C) & (kDataSets - 1)];
+        for (auto &s : set) {
+            if (s.host == host) {
+                s.tick = ++data_clock;
+                return s;
+            }
+        }
+        DataSlot &victim = (set[0].host == UINT64_MAX || (set[1].host != UINT64_MAX && set[0].tick < set[1].tick))
+                               ? set[0]
+                               : set[1];
+        if (victim.host != UINT64_MAX && victim.dirty)
+            put(fd, victim.host, victim.data.get(), C);
+        if (!victim.data)
+            victim.data = std::make_unique<uint8_t[]>(C);
+        if (zero_init)
+            memset(victim.data.get(), 0, C);
+        else
+            io(fd, host, victim.data.get(), C, false);
+        victim.host = host;
+        victim.dirty = zero_init;
+        victim.tick = ++data_clock;
+        return victim;
+    }
+    void flush_data() {
+        std::vector<std::pair<u64, DataSlot *>> dirty;
+        for (auto &set : data_cache)
+            for (auto &s : set)
+                if (s.host != UINT64_MAX && s.dirty)
+                    dirty.emplace_back(s.host, &s);
+        std::sort(dirty.begin(), dirty.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+        for (auto &[host, s] : dirty) {
+            put(fd, host, s->data.get(), C);
+            s->dirty = false;
+        }
+    }
+    L2Slot &load_l2(u64 table, bool fresh) {
+        auto it = l2_cache.find(table);
+        if (it != l2_cache.end()) {
+            it->second.tick = ++l2_clock;
+            return it->second;
+        }
+        if (l2_cache.size() >= kMaxL2Slots) {
+            auto victim = l2_cache.begin();
+            for (auto cur = std::next(victim); cur != l2_cache.end(); ++cur)
+                if (cur->second.tick < victim->second.tick)
+                    victim = cur;
+            if (victim->second.dirty)
+                put(fd, victim->first, victim->second.data.data(), C);
+            l2_cache.erase(victim);
+        }
+        L2Slot slot;
+        slot.data.resize(N, 0);
+        if (!fresh)
+            io(fd, table, slot.data.data(), C, false);
+        slot.dirty = fresh;
+        slot.tick = ++l2_clock;
+        return l2_cache.emplace(table, std::move(slot)).first->second;
+    }
     void flush_l2() {
-        if (dirty_l2) {
-            put(fd, active, l2.data(), C);
-            dirty_l2 = false;
+        for (auto &[table, slot] : l2_cache) {
+            if (slot.dirty) {
+                put(fd, table, slot.data.data(), C);
+                slot.dirty = false;
+            }
         }
     }
     u64 alloc() {
         if (next >= refs.size())
             throw std::runtime_error("QCOW2 capacity exceeded");
         auto k = next++;
-        resize(fd, next * C);
+        if (next > file_clusters) {
+            // Batch ftruncate in 16 MiB chunks to avoid 100k+ syscalls on large disks.
+            file_clusters = std::min<u64>(refs.size(), next + 256);
+            resize(fd, file_clusters * C);
+        }
         refs[k] = htobe16(1);
         dirty_refs[k / R] = true;
         return k * C;
@@ -138,18 +228,16 @@ class Qcow final : public Disk {
         u64 table = be64toh(l1.at(i)) & ~COPIED;
         if (!table && !create)
             return 0;
+        bool fresh_l2 = false;
         if (!table) {
             table = alloc();
             l1[i] = htobe64(COPIED | table);
+            fresh_l2 = true;
         }
-        if (table != active) {
-            flush_l2();
-            io(fd, table, l2.data(), C, false);
-            active = table;
-        }
-        if (be64toh(l2[j]) & (1ULL << 62))
+        auto &slot = load_l2(table, fresh_l2);
+        if (be64toh(slot.data[j]) & (1ULL << 62))
             throw std::runtime_error("compressed QCOW2 cluster");
-        u64 data = be64toh(l2[j]) & ~COPIED;
+        u64 data = be64toh(slot.data[j]) & ~COPIED;
         if (data & 1) {
             // v3 "reads as zeros" (qemu-img amend/convert may write it): a write
             // gets a fresh cluster; a preallocated one stays referenced.
@@ -159,14 +247,14 @@ class Qcow final : public Disk {
         }
         if (!data && create) {
             data = alloc();
-            l2[j] = htobe64(COPIED | data);
-            dirty_l2 = true;
+            slot.data[j] = htobe64(COPIED | data);
+            slot.dirty = true;
         }
         return data;
     }
 
   public:
-    Qcow(int f, u64 length) : Disk(length), fd(f), l1(ceil(length, C * N)), l2(N) {
+    Qcow(int f, u64 length) : Disk(length), fd(f), l1(ceil(length, C * N)) {
         const auto clusters = ceil(length, C), l1clusters = ceil(l1.size() * 8, C);
         const auto blocks = ceil(clusters + l1.size() + l1clusters + 4, R - 1);
         if (!blocks || blocks > N)
@@ -175,6 +263,7 @@ class Qcow final : public Disk {
         dirty_refs.resize(blocks, true);
         l1off = (2 + blocks) * C;
         next = 2 + blocks + l1clusters;
+        file_clusters = next;
         resize(fd, next * C);
         std::fill_n(refs.begin(), next, htobe16(1));
         uint8_t h[104] = {};
@@ -215,7 +304,7 @@ class Qcow final : public Disk {
         io(f, 24, &v, 8, false);
         return be64toh(v);
     }
-    Qcow(int f, Existing) : Disk(header_size(f)), fd(f), l2(N) {
+    Qcow(int f, Existing) : Disk(header_size(f)), fd(f) {
         uint8_t h[112];
         io(fd, 0, h, sizeof h, false);
         auto b32 = [&](size_t o) {
@@ -241,6 +330,7 @@ class Qcow final : public Disk {
             l1off + l1.size() * 8 > host || rt % C || !rt_clusters || rt_clusters > 16 || rt + rt_clusters * C > host)
             throw std::runtime_error("invalid QCOW2 geometry");
         next = host / C;
+        file_clusters = next;
         io(fd, l1off, l1.data(), l1.size() * 8, false);
         std::vector<u64> table(rt_clusters * N);
         io(fd, rt, table.data(), table.size() * 8, false);
@@ -266,12 +356,19 @@ class Qcow final : public Disk {
         range(o, n, size);
         auto *p = static_cast<uint8_t *>(buf);
         while (n) {
-            size_t len = std::min<u64>(n, C - o % C);
+            size_t off = size_t(o % C);
+            size_t len = std::min<size_t>(n, size_t(C) - off);
             auto a = addr(o / C, false);
-            if (a)
-                io(fd, a + o % C, p, len, false);
-            else
+            if (!a) {
                 memset(p, 0, len);
+            } else if (auto *slot = find_data(a)) {
+                memcpy(p, slot->data.get() + off, len);
+            } else if (len == C) {
+                io(fd, a, p, C, false);
+            } else {
+                auto &loaded = load_data(a, false);
+                memcpy(p, loaded.data.get() + off, len);
+            }
             o += len;
             p += len;
             n -= len;
@@ -281,21 +378,39 @@ class Qcow final : public Disk {
         range(o, n, size);
         auto *p = static_cast<const uint8_t *>(buf);
         while (n) {
-            size_t len = std::min<u64>(n, C - o % C);
+            size_t off = size_t(o % C);
+            size_t len = std::min<size_t>(n, size_t(C) - off);
             auto a = addr(o / C, false);
-            if (!a && std::any_of(p, p + len, [](uint8_t v) { return v != 0; }))
-                a = addr(o / C, true);
+            bool fresh = false;
+            if (!a) {
+                const bool nonzero = std::any_of(p, p + len, [](uint8_t v) { return v != 0; });
+                if (nonzero) {
+                    a = addr(o / C, true);
+                    fresh = true;
+                }
+            }
             // In-place servicing never writes a shared (snapshot) cluster.
             if (a && be16toh(refs.at(a / C)) != 1)
                 throw std::runtime_error("QCOW2 cluster is shared");
-            if (a)
-                put(fd, a + o % C, p, len);
+            if (a) {
+                if (auto *slot = find_data(a)) {
+                    memcpy(slot->data.get() + off, p, len);
+                    slot->dirty = true;
+                } else if (len == C) {
+                    put(fd, a, p, C);
+                } else {
+                    auto &slot = load_data(a, fresh);
+                    memcpy(slot.data.get() + off, p, len);
+                    slot.dirty = true;
+                }
+            }
             o += len;
             p += len;
             n -= len;
         }
     }
     void sync() override {
+        flush_data();
         flush_l2();
         put(fd, l1off, l1.data(), l1.size() * 8);
         for (size_t i = 0; i < dirty_refs.size(); i++)
@@ -303,8 +418,19 @@ class Qcow final : public Disk {
                 put(fd, rblocks[i], refs.data() + i * R, C);
                 dirty_refs[i] = false;
             }
+        if (file_clusters != next) {
+            resize(fd, next * C);
+            file_clusters = next;
+        }
         if (!deferred_durability && fsync(fd) < 0)
             sysfail("sync QCOW2");
+    }
+    ~Qcow() override {
+        try {
+            flush_data();
+            flush_l2();
+        } catch (...) {
+        }
     }
 };
 std::unique_ptr<Disk> create_disk(int fd, u64 bytes, const std::string &format) {

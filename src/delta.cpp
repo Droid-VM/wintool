@@ -160,7 +160,8 @@ Bytes bspatch_stream(SrcByte &&src_byte, size_t src_size, View patch, size_t siz
 }
 Bytes decode(View source, View delta, bool baseless, bool envelope,
              const BasisResolver *resolver = nullptr, Bytes *reversal = nullptr,
-             Bytes *owned_delta = nullptr) {
+             Bytes *owned_delta = nullptr,
+             std::array<uint8_t, 32> *verified_target_sha = nullptr) {
     need(source.size() <= max_file && delta.size() <= max_file, "delta exceeds resource limit");
     const View whole = delta; // for WINTOOL_PA31_INPUTS
     auto prefix = take(delta, 12);
@@ -206,6 +207,7 @@ Bytes decode(View source, View delta, bool baseless, bool envelope,
                              : target_hash.size() == 32,
          "missing target hash");
     Bytes resolved;
+    Bytes source_hash_copy;
     if (pa31) {
         need(header.number() == 0x88 && header.number() == 1 && header.number() <= 1,
              "unsupported PA31 header version");
@@ -215,7 +217,13 @@ Bytes decode(View source, View delta, bool baseless, bool envelope,
             need(source_hash.empty() && source.empty(), "delta requires a basis");
         else {
             need(source_hash.size() == 32, "missing PA31 basis SHA-256");
+            if (size > (32U << 20)) {
+                wt_spill::reclaim_caches();
+                if (wt_spill::current_rss_mib() + (size >> 20) + 64 >= 460)
+                    wt_spill::reclaim_hives();
+            }
             if (resolver) {
+                source_hash_copy.assign(source_hash.begin(), source_hash.end());
                 resolved = (*resolver)(source_hash);
                 need(resolved.size() <= max_file, "basis exceeds resource limit");
                 source = resolved;
@@ -231,8 +239,14 @@ Bytes decode(View source, View delta, bool baseless, bool envelope,
     const Bytes target_hash_copy(target_hash.begin(), target_hash.end());
     const bool large_file =
         !source.empty() && (source.size() > (16U << 20) || size > (16U << 20));
+    const bool reread_basis_for_reversal =
+        !raw && large_file && reversal && resolver && !source_hash_copy.empty() && size > (48U << 20);
     std::shared_ptr<const wt_spill::SpillBlob> basis_spill;
-    if (large_file && reversal) {
+    // Only pre-spill basis before PE preprocessing (which mutates `resolved`
+    // in place). For giant files (>48 MiB, e.g. Defender mpasbase.vdm 127 MiB)
+    // re-read the unmodified basis after freeing `pe` & `delta` instead of holding
+    // a duplicate 56+ MiB incompressible copy in RAM during patching.
+    if (!raw && large_file && reversal && !reread_basis_for_reversal) {
         basis_spill = std::make_shared<wt_spill::SpillBlob>(basis, "wt-basis");
     }
     std::optional<PreparedPE> pe;
@@ -263,11 +277,27 @@ Bytes decode(View source, View delta, bool baseless, bool envelope,
         source = pe->bytes;
     }
     Bytes result;
-    if (large_file) {
-        // Spill transformed/raw source to disk and free it before allocating `result`
-        // so basis and target are never resident in RAM simultaneously.
-        wt_spill::SpillFile src_spill("wt-dsrc");
+    // Only spill source to compressed SpillFile/SpillBlob if keeping both source
+    // and target resident would push RSS near the 512 MiB cap; first reclaim WIM
+    // chunk caches and live hives so we stay on the fast flat-memory path.
+    bool spill_src = false;
+    if (large_file && (size > (32U << 20) || wt_spill::current_rss_mib() + (size >> 20) + 64 >= 475)) {
+        wt_spill::reclaim_caches();
+        if (wt_spill::current_rss_mib() + (size >> 20) + 48 >= 475)
+            wt_spill::reclaim_hives();
+        // Never spill `raw` deltas, <=48 MiB files (caller flushes hives before large files
+        // so flat pseudo_lzx fits comfortably in RAM), or >48 MiB files where basis is re-read.
+        spill_src = !raw && !reread_basis_for_reversal && size > (48U << 20) &&
+                    (wt_spill::current_rss_mib() + (size >> 20) + 32 >= 475);
+    }
+    if (spill_src) {
+        if (const char *p = getenv("WINTOOL_PROFILE"); p && *p)
+            fprintf(stderr, "[prof] delta_spill_src src=%zuMiB dst=%zuMiB rss=%zuMiB\n",
+                    source.size() >> 20, size >> 20, wt_spill::current_rss_mib());
+        // Spill transformed source to compressed store and free it before allocating
+        // `result` so basis and target are never resident in RAM simultaneously.
         const size_t src_size = source.size();
+        wt_spill::SpillFile src_spill("wt-dsrc");
         (void)src_spill.append(source);
         if (pe) {
             pe->bytes.clear();
@@ -276,27 +306,44 @@ Bytes decode(View source, View delta, bool baseless, bool envelope,
         resolved.clear();
         resolved.shrink_to_fit();
         wt_spill::trim_heap();
+        auto pread_src = [&](size_t base, uint8_t *dst, size_t want) {
+            src_spill.pread_exact(base, dst, want);
+        };
         if (!(flags & bsdiff_flag)) {
             result = pseudo_lzx_paged(src_spill, src_size, patch, size, pe ? &pe->target_to_source : nullptr);
         } else {
-            constexpr size_t kPageShift = 21; // 2 MiB
+            constexpr size_t kPageShift = 16; // 64 KiB pages (16 slots = 1 MiB)
             constexpr size_t kPageSize = size_t(1) << kPageShift;
-            std::array<std::vector<uint8_t>, 2> pages;
-            std::array<uint64_t, 2> page_ids{UINT64_MAX, UINT64_MAX};
-            uint8_t lru = 0;
+            constexpr size_t kSlots = 16;
+            std::array<std::vector<uint8_t>, kSlots> pages;
+            std::array<uint64_t, kSlots> page_ids;
+            std::array<uint64_t, kSlots> ticks{};
+            page_ids.fill(UINT64_MAX);
+            uint64_t clk = 0;
             auto src_byte = [&](size_t off) -> uint8_t {
                 uint64_t pid = off >> kPageShift;
-                size_t slot = (page_ids[0] == pid) ? 0 : (page_ids[1] == pid) ? 1 : size_t(lru ^ 1);
-                if (page_ids[slot] != pid) {
-                    if (pages[slot].size() != kPageSize)
-                        pages[slot].resize(kPageSize);
+                size_t hit = kSlots;
+                for (size_t s = 0; s < kSlots; ++s) {
+                    if (page_ids[s] == pid) {
+                        hit = s;
+                        break;
+                    }
+                }
+                if (hit == kSlots) {
+                    size_t victim = 0;
+                    for (size_t s = 1; s < kSlots; ++s)
+                        if (ticks[s] < ticks[victim])
+                            victim = s;
+                    hit = victim;
+                    if (pages[hit].size() != kPageSize)
+                        pages[hit].resize(kPageSize);
                     size_t base = size_t(pid << kPageShift);
                     size_t want = std::min(kPageSize, src_size - base);
-                    src_spill.pread_exact(base, pages[slot].data(), want);
-                    page_ids[slot] = pid;
+                    pread_src(base, pages[hit].data(), want);
+                    page_ids[hit] = pid;
                 }
-                lru = uint8_t(slot);
-                return pages[slot][off & (kPageSize - 1)];
+                ticks[hit] = ++clk;
+                return pages[hit][off & (kPageSize - 1)];
             };
             result = bspatch_stream(src_byte, src_size, patch, size);
         }
@@ -315,6 +362,17 @@ Bytes decode(View source, View delta, bool baseless, bool envelope,
         else
             result = bspatch_stream([&](size_t off) { return source[off]; }, source.size(), patch, size);
         pe.reset();
+        if (large_file) {
+            if (!raw) {
+                resolved.clear();
+                resolved.shrink_to_fit();
+            }
+            if (owned_delta) {
+                owned_delta->clear();
+                owned_delta->shrink_to_fit();
+            }
+            wt_spill::trim_heap();
+        }
     }
     need(result.size() == size, "PA31 target size mismatch");
     if (flags & e8_flag) {
@@ -364,13 +422,22 @@ Bytes decode(View source, View delta, bool baseless, bool envelope,
             throw;
         }
     }
-    if (!target_hash_copy.empty())
+    if (!target_hash_copy.empty()) {
         verify(result, target_hash_copy, "PA31 target SHA-256 mismatch");
+        if (verified_target_sha && target_hash_copy.size() == 32)
+            std::copy_n(target_hash_copy.begin(), 32, verified_target_sha->begin());
+    }
     if (reversal) {
-        if (basis_spill)
-            *reversal = make_reverse_blob(result, *basis_spill, types, type, flags);
+        View known_inst = target_hash_copy.size() == 32 ? View(target_hash_copy) : View{};
+        View known_base = source_hash_copy.size() == 32 ? View(source_hash_copy) : View{};
+        if (reread_basis_for_reversal) {
+            Bytes fresh_basis = (*resolver)(source_hash_copy);
+            need(fresh_basis.size() <= max_file, "basis exceeds resource limit");
+            *reversal = make_reverse(result, fresh_basis, types, type, flags, known_inst, known_base);
+        } else if (basis_spill)
+            *reversal = make_reverse_blob(result, *basis_spill, types, type, flags, known_inst, known_base);
         else
-            *reversal = make_reverse(result, basis, types, type, flags);
+            *reversal = make_reverse(result, basis, types, type, flags, known_inst, known_base);
     }
     return result;
 }
@@ -381,8 +448,36 @@ View checked_patch(View delta) {
     return delta;
 }
 } // namespace
-std::vector<uint8_t> apply_delta(View source, View delta, bool baseless) {
-    return decode(source, checked_patch(delta), baseless, false);
+std::vector<uint8_t> apply_delta(View source, View delta, bool baseless,
+                                 std::array<uint8_t, 32> *verified_target_sha) {
+    return decode(source, checked_patch(delta), baseless, false, nullptr, nullptr, nullptr, verified_target_sha);
+}
+std::optional<std::array<uint8_t, 32>> pa31_basis_hash(View delta) {
+    try {
+        if (delta.size() < 20 || delta.size() > max_file)
+            return std::nullopt;
+        View p = delta.subspan(4);
+        if (p.size() < 13 || std::memcmp(p.data(), "PA31", 4) != 0)
+            return std::nullopt;
+        Bits outer(p.subspan(12));
+        Bits header(outer.buffer());
+        (void)header.number(); // types
+        (void)header.number(); // type
+        (void)header.number(); // flags
+        (void)header.number(); // size
+        (void)header.number(); // algorithm
+        (void)header.buffer(); // target_hash
+        if (header.number() != 0x88 || header.number() != 1 || header.number() > 1)
+            return std::nullopt;
+        auto src = header.buffer();
+        if (src.size() != 32)
+            return std::nullopt;
+        std::array<uint8_t, 32> out{};
+        std::copy_n(src.begin(), 32, out.begin());
+        return out;
+    } catch (...) {
+        return std::nullopt;
+    }
 }
 std::shared_ptr<const wt_spill::SpillBlob> apply_baseless_delta_to_blob(const wt_spill::SpillBlob &delta_blob) {
     need(delta_blob.size() >= 16 && delta_blob.size() <= max_file, "delta exceeds resource limit");
@@ -560,13 +655,15 @@ std::vector<uint8_t> apply_raw_delta(View source, View delta) {
     need(delta.size() <= max_file, "delta exceeds resource limit");
     return decode(source, delta, false, true); // PA30 as well
 }
-std::vector<uint8_t> apply_from_store(View delta, const BasisResolver &resolve, Bytes *reversal) {
-    return decode({}, checked_patch(delta), false, false, &resolve, reversal);
+std::vector<uint8_t> apply_from_store(View delta, const BasisResolver &resolve, Bytes *reversal,
+                                      std::array<uint8_t, 32> *verified_target_sha) {
+    return decode({}, checked_patch(delta), false, false, &resolve, reversal, nullptr, verified_target_sha);
 }
 std::vector<uint8_t> apply_from_store_move(std::vector<uint8_t> &&delta, const BasisResolver &resolve,
-                                           Bytes *reversal) {
+                                           Bytes *reversal,
+                                           std::array<uint8_t, 32> *verified_target_sha) {
     Bytes owned = std::move(delta);
-    return decode({}, checked_patch(owned), false, false, &resolve, reversal, &owned);
+    return decode({}, checked_patch(owned), false, false, &resolve, reversal, &owned, verified_target_sha);
 }
 bool is_dcs(View file) {
     return file.size() >= 12 && le(file.first(4)) == 0x01534344;
@@ -602,17 +699,102 @@ std::vector<uint8_t> unpack_dcs(View p) {
     need(p.empty() && out.size() == total, "DCS store file size mismatch");
     return out;
 }
+namespace {
+struct DcsCodecPool {
+    std::mutex mu;
+    std::vector<wimlib_compressor *> encs;
+    std::vector<wimlib_decompressor *> decs;
+    ~DcsCodecPool() {
+        for (auto *e : encs)
+            wimlib_free_compressor(e);
+        for (auto *d : decs)
+            wimlib_free_decompressor(d);
+    }
+    wimlib_compressor *acquire_enc(size_t block) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (!encs.empty()) {
+                auto *e = encs.back();
+                encs.pop_back();
+                return e;
+            }
+        }
+        wimlib_compressor *e = nullptr;
+        need(!wimlib_create_compressor(WIMLIB_COMPRESSION_TYPE_LZMS, block, 10, &e), "create LZMS encoder");
+        return e;
+    }
+    void release_enc(wimlib_compressor *e) {
+        if (!e)
+            return;
+        std::lock_guard<std::mutex> lk(mu);
+        if (encs.size() < 6) {
+            encs.push_back(e);
+            return;
+        }
+        wimlib_free_compressor(e);
+    }
+    wimlib_decompressor *acquire_dec(size_t block) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (!decs.empty()) {
+                auto *d = decs.back();
+                decs.pop_back();
+                return d;
+            }
+        }
+        wimlib_decompressor *d = nullptr;
+        need(!wimlib_create_decompressor(WIMLIB_COMPRESSION_TYPE_LZMS, block, &d), "create LZMS decoder");
+        return d;
+    }
+    void release_dec(wimlib_decompressor *d) {
+        if (!d)
+            return;
+        std::lock_guard<std::mutex> lk(mu);
+        if (decs.size() < 6) {
+            decs.push_back(d);
+            return;
+        }
+        wimlib_free_decompressor(d);
+    }
+};
+DcsCodecPool &dcs_codec_cache() {
+    static DcsCodecPool c;
+    return c;
+}
+} // namespace
+void clear_dcs_cache() {
+    auto &c = dcs_codec_cache();
+    std::vector<wimlib_compressor *> old_encs;
+    std::vector<wimlib_decompressor *> old_decs;
+    {
+        std::lock_guard<std::mutex> lk(c.mu);
+        old_encs.swap(c.encs);
+        old_decs.swap(c.decs);
+    }
+    for (auto *e : old_encs)
+        wimlib_free_compressor(e);
+    for (auto *d : old_decs)
+        wimlib_free_decompressor(d);
+}
 std::vector<uint8_t> pack_dcs(View file) {
     constexpr size_t block = 1U << 20;
     need(!file.empty() && file.size() <= max_file, "invalid DCS input size");
-    wimlib_compressor *raw = nullptr;
-    need(!wimlib_create_compressor(WIMLIB_COMPRESSION_TYPE_LZMS, block, 0, &raw), "create LZMS encoder");
-    std::unique_ptr<wimlib_compressor, decltype(&wimlib_free_compressor)> enc(raw, wimlib_free_compressor);
-    wimlib_decompressor *raw_dec = nullptr;
-    need(!wimlib_create_decompressor(WIMLIB_COMPRESSION_TYPE_LZMS, block, &raw_dec), "create LZMS decoder");
-    std::unique_ptr<wimlib_decompressor, decltype(&wimlib_free_decompressor)> dec(
-        raw_dec, wimlib_free_decompressor);
+    const bool verify_rt = [] {
+        const char *e = std::getenv("WINTOOL_VERIFY_DCS");
+        return e && *e && *e != '0';
+    }();
+    auto &cc = dcs_codec_cache();
+    struct Guard {
+        DcsCodecPool &p;
+        wimlib_compressor *e = nullptr;
+        wimlib_decompressor *d = nullptr;
+        ~Guard() {
+            p.release_enc(e);
+            p.release_dec(d);
+        }
+    } g{cc, cc.acquire_enc(block), verify_rt ? cc.acquire_dec(block) : nullptr};
     Bytes out;
+    out.reserve(file.size() / 2 + 64);
     auto put = [&](uint64_t v) {
         for (int i = 0; i < 4; ++i)
             out.push_back(uint8_t(v >> (8 * i)));
@@ -620,15 +802,19 @@ std::vector<uint8_t> pack_dcs(View file) {
     put(0x01534344);
     put((file.size() + block - 1) / block);
     put(file.size());
-    Bytes tmp(block), check(block);
+    Bytes tmp(block);
+    Bytes check;
+    if (verify_rt)
+        check.resize(block);
     for (size_t p = 0; p < file.size(); p += block) {
         auto n = std::min(block, file.size() - p);
-        auto c = wimlib_compress(file.data() + p, n, tmp.data(), tmp.size(), enc.get());
+        auto c = wimlib_compress(file.data() + p, n, tmp.data(), tmp.size(), g.e);
         // Every DCS block seen holds LZMS; a block that does not compress has no reference.
         need(c > 0, "DCS block does not compress (unverified layout)");
-        need(!wimlib_decompress(tmp.data(), c, check.data(), n, dec.get()) &&
-                 std::memcmp(check.data(), file.data() + p, n) == 0,
-             "DCS round trip mismatch");
+        if (verify_rt)
+            need(!wimlib_decompress(tmp.data(), c, check.data(), n, g.d) &&
+                     std::memcmp(check.data(), file.data() + p, n) == 0,
+                 "DCS round trip mismatch");
         put(c + 4);
         put(n);
         out.insert(out.end(), tmp.begin(), tmp.begin() + c);
@@ -638,13 +824,20 @@ std::vector<uint8_t> pack_dcs(View file) {
 std::shared_ptr<const wt_spill::SpillBlob> pack_dcs_blob(const wt_spill::SpillBlob &file) {
     constexpr size_t block = 1U << 20;
     need(file.size() && file.size() <= max_file, "invalid DCS input size");
-    wimlib_compressor *raw = nullptr;
-    need(!wimlib_create_compressor(WIMLIB_COMPRESSION_TYPE_LZMS, block, 0, &raw), "create LZMS encoder");
-    std::unique_ptr<wimlib_compressor, decltype(&wimlib_free_compressor)> enc(raw, wimlib_free_compressor);
-    wimlib_decompressor *raw_dec = nullptr;
-    need(!wimlib_create_decompressor(WIMLIB_COMPRESSION_TYPE_LZMS, block, &raw_dec), "create LZMS decoder");
-    std::unique_ptr<wimlib_decompressor, decltype(&wimlib_free_decompressor)> dec(
-        raw_dec, wimlib_free_decompressor);
+    const bool verify_rt = [] {
+        const char *e = std::getenv("WINTOOL_VERIFY_DCS");
+        return e && *e && *e != '0';
+    }();
+    auto &cc = dcs_codec_cache();
+    struct Guard {
+        DcsCodecPool &p;
+        wimlib_compressor *e = nullptr;
+        wimlib_decompressor *d = nullptr;
+        ~Guard() {
+            p.release_enc(e);
+            p.release_dec(d);
+        }
+    } g{cc, cc.acquire_enc(block), verify_rt ? cc.acquire_dec(block) : nullptr};
     wt_spill::SpillFile out("wt-dcs");
     auto put32 = [&](uint32_t v) {
         uint8_t b[4] = {uint8_t(v), uint8_t(v >> 8), uint8_t(v >> 16), uint8_t(v >> 24)};
@@ -653,15 +846,19 @@ std::shared_ptr<const wt_spill::SpillBlob> pack_dcs_blob(const wt_spill::SpillBl
     put32(0x01534344);
     put32(uint32_t((file.size() + block - 1) / block));
     put32(uint32_t(file.size()));
-    Bytes in_buf(block), tmp(block), check(block);
+    Bytes in_buf(block), tmp(block);
+    Bytes check;
+    if (verify_rt)
+        check.resize(block);
     for (size_t p = 0; p < file.size(); p += block) {
         auto n = std::min(block, file.size() - p);
         file.pread_exact(p, in_buf.data(), n);
-        auto c = wimlib_compress(in_buf.data(), n, tmp.data(), tmp.size(), enc.get());
+        auto c = wimlib_compress(in_buf.data(), n, tmp.data(), tmp.size(), g.e);
         need(c > 0, "DCS block does not compress (unverified layout)");
-        need(!wimlib_decompress(tmp.data(), c, check.data(), n, dec.get()) &&
-                 std::memcmp(check.data(), in_buf.data(), n) == 0,
-             "DCS round trip mismatch");
+        if (verify_rt)
+            need(!wimlib_decompress(tmp.data(), c, check.data(), n, g.d) &&
+                     std::memcmp(check.data(), in_buf.data(), n) == 0,
+                 "DCS round trip mismatch");
         put32(uint32_t(c + 4));
         put32(uint32_t(n));
         (void)out.append(std::span<const uint8_t>(tmp.data(), c));

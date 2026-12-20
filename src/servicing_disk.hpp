@@ -1,11 +1,15 @@
 #pragma once
 #include "spill_store.hpp"
 #include "wmi_repository.hpp"
+namespace wmi {
+struct MofSource;
+}
 #include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <map>
+#include <optional>
 #include <span>
 #include <set>
 #include <string>
@@ -49,6 +53,21 @@ struct HiveCache {
     // (128-bit key digest -> interned component family IDs) plus spilled
     // per-manifest key lists, replacing hundreds of MiB of std::map<string,...>.
     std::shared_ptr<DeclaredKeysIndex> declared_index;
+    // Component records in COMPONENTS\DerivedData\Components carrying a
+    // WinSxS\Backup file flag (0x40), keyed by family stem; cached across all
+    // transactions in a checkpoint instead of rescanning 35,000+ keys per package.
+    std::optional<std::map<std::string, std::vector<std::string>>> backup_flagged;
+    // Cached CSI deployment reference representation (forward/reverse marker
+    // values and CBS source-mark separator), keyed by (catalogless << 1) | install.
+    struct DeploymentSchema {
+        uint32_t forward_type = 0;
+        std::vector<uint8_t> forward_bytes;
+        bool has_reverse = false;
+        uint32_t reverse_type = 0;
+        std::vector<uint8_t> reverse_bytes;
+        std::string separator;
+    };
+    std::map<int, DeploymentSchema> deployment_schema;
 };
 class ServicingDisk {
     struct Impl;
@@ -64,10 +83,10 @@ class ServicingDisk {
     std::string destination(const std::string &path, const std::string &arch) const;
     void put(const std::string &component, const std::string &name, const std::string &destination,
              std::span<const uint8_t> bytes, std::span<const uint8_t> security = {},
-             const std::string &target_name = {});
+             const std::string &target_name = {}, std::span<const uint8_t> known_sha256 = {});
     void put_blob(const std::string &component, const std::string &name, const std::string &destination,
                   const wt_spill::SpillBlob &blob, std::span<const uint8_t> security = {},
-                  const std::string &target_name = {});
+                  const std::string &target_name = {}, std::span<const uint8_t> known_sha256 = {});
     // Unlink a live name of a component's store file (a link its update no
     // longer declares); nothing when the name is already gone.
     void remove_projection(const std::string &component, const std::string &member, const std::string &dir,
@@ -121,6 +140,10 @@ class ServicingDisk {
     // for each path in order; errno is ENOENT for a missing file.
     void read_files(const std::vector<std::string> &paths, size_t limit,
                     const std::function<void(size_t, std::span<const uint8_t>, int)> &visit) const;
+    // Read all regular files in a \Windows directory matching `suffix` (case-insensitive)
+    // in MFT-sorted order with a single directory scan (read-only).
+    void read_dir_files(const std::string &dir, const std::string &suffix, size_t limit,
+                        const std::function<void(std::string_view, std::span<const uint8_t>)> &visit) const;
     bool has_directory(const std::string &dir) const;
     // Regular file names (or with `directories`, subdirectory names) in a
     // \Windows directory (read-only).
@@ -206,11 +229,18 @@ class ServicingDisk {
     void use_hive_cache(HiveCache *cache); // nullptr detaches
     HiveCache *hive_cache() const;
     // Write hives changed in the attached cache to NTFS and read them back.
-    void flush_hives();
+    void flush_hives(bool force_compact = true);
+    // Flush dirty hives to NTFS AND clear cached hive blobs/live handles to free RAM.
+    void flush_hives_and_clear(bool force_compact = false);
+    // Whether this ServicingDisk writes to an unpublished private build image
+    // that will be verified end-to-end after reopening (skips per-file readbacks).
+    bool fast_build() const noexcept;
     // Serialize any dirty live HiveEdit handles to SpillBlobs and drop all open live handles.
     void release_live_hives();
     // Evict cold idle live hives beyond max_bytes (keeps hot hives open for speed).
     void trim_live_hives(size_t max_bytes = 210U << 20);
+    // Drop per-checkpoint staging/digest caches between chained updates.
+    void clear_checkpoint_caches();
     // The live HiveEdit of a machine hive, or nullptr without live_edits.
     std::shared_ptr<HiveEdit> live_hive(const std::string &name);
     void live_hive_committed(const std::string &name);
@@ -224,6 +254,13 @@ class ServicingDisk {
     // Rewrite one native WMI repository file (checked against `before`, read back).
     void replace_wmi_file(const std::string &leaf, std::span<const uint8_t> before,
                           std::span<const uint8_t> after);
+    // Streaming-verified WMI replacement (avoids keeping a 60 MiB `before` copy alongside commit).
+    void replace_wmi_file_checked(const std::string &leaf, size_t old_size,
+                                  const std::array<uint8_t, 32> &old_sha256,
+                                  std::span<const uint8_t> after);
+    void defer_retained_mof_batch(std::vector<wmi::MofSource> &&batch);
+    bool has_deferred_retained_mofs() const;
+    void flush_retained_mofs(const std::map<std::string, std::vector<uint8_t>> *preloaded = nullptr);
     // Rewrite a machine Start Menu shortcut or desktop.ini below Start Menu\Programs.
     void replace_start_menu(const std::string &relative, std::span<const uint8_t> before,
                             std::span<const uint8_t> after);

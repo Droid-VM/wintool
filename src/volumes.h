@@ -12,6 +12,9 @@ uint32_t wt_sector_size(void);
 int wt_read(int part, uint64_t offset, void *buf, size_t n);
 int wt_write(int part, uint64_t offset, const void *buf, size_t n);
 int wt_sync(void);
+void wt_ntfs_cache_begin(void);
+int wt_ntfs_cache_flush(void);
+void wt_ntfs_cache_end(void);
 int wt_format_ntfs(void);
 int wt_format_esp(void);
 int wt_fat_open(void);
@@ -58,10 +61,16 @@ int wt_replace_hive_cb(const char *name, wt_read_cb before_cb, void *before_ctx,
 int wt_replace_hive_checked_cb(const char *name, size_t old_size, wt_write_cb verify_cb, void *verify_ctx,
                                int (*verify_done)(void *), wt_read_cb after_cb, void *after_ctx,
                                size_t new_size);
+int wt_replace_catalog_db_checked_cb(int map, size_t old_size, wt_write_cb verify_cb, void *verify_ctx,
+                                     int (*verify_done)(void *), wt_read_cb after_cb, void *after_ctx,
+                                     size_t new_size);
 int wt_verify_ntfs_file_cb(const char *path, wt_read_cb expected_cb, void *expected_ctx, size_t expected_size);
 /* One file of the native WMI repository (INDEX.BTR, OBJECTS.DATA, MAPPING1-3.MAP). */
 int wt_replace_wmi(const char *leaf, const void *before, size_t old_size, const void *after,
                    size_t new_size);
+int wt_replace_wmi_checked_cb(const char *leaf, size_t old_size, wt_write_cb verify_cb, void *verify_ctx,
+                              int (*verify_done)(void *), wt_read_cb after_cb, void *after_ctx,
+                              size_t new_size);
 int wt_make_csi_dir(const char *path, const void *security, size_t size,int uncompressed, uint32_t attributes);
 int wt_check_csi_dir(const char *path,int uncompressed, uint32_t attributes);
 int wt_pending_servicing_xml(void);
@@ -72,6 +81,9 @@ int wt_check_recovery_stream(const char *path, size_t size);
 int wt_same_ntfs_inode(const char *a, const char *b);
 int wt_read_files(const char *const *paths, size_t count, size_t limit,
                   int (*visit)(size_t i, const void *data, size_t size, int err, void *ctx), void *ctx);
+int wt_read_dir_files_by_suffix(const char *dir, const char *suffix, size_t limit,
+                                int (*visit)(const char *name, const void *data, size_t size, void *ctx),
+                                void *ctx);
 int wt_link_identical_files(const char *const *paths, size_t count, uint64_t *relinked, uint64_t *freed_bytes,
                             size_t *failed_at);
 int wt_unlink_projection(const char *store, const char *dir, const char *name, int copy);

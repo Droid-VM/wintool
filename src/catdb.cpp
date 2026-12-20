@@ -1,5 +1,6 @@
 #include "catdb.hpp"
 #include "catalog.hpp"
+#include "spill_store.hpp"
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <algorithm>
@@ -153,7 +154,21 @@ struct Store {
     std::array<Table, 2> lvs{};
     std::set<uint32_t> modified;
     std::set<uint32_t> fm_dirty;
+    bool defer_checksums = false;
+    std::set<uint32_t> checksum_dirty;
+    std::set<S> batch_seen_names;
+    std::array<std::vector<std::pair<B, S>>, 2> batch_hashes;
+    std::vector<std::pair<B, B>> batch_names;
+    mutable std::vector<uint8_t> verified_pages;
     uint64_t time;
+    bool page_verified(uint32_t id) const noexcept {
+        return id < verified_pages.size() && verified_pages[id] != 0;
+    }
+    void mark_verified(uint32_t id) const {
+        if (id >= verified_pages.size())
+            verified_pages.resize(size_t(id) + 256, 0);
+        verified_pages[id] = 1;
+    }
     struct Before {
         size_t length;
         uint64_t time;
@@ -170,6 +185,7 @@ struct Store {
             action();
         } catch (...) {
             before = nullptr;
+            verified_pages.clear();
             db.resize(log.length);
             for (auto &[id, raw] : log.pages)
                 std::copy(raw.begin(), raw.end(), db.begin() + page_offset(id));
@@ -193,25 +209,32 @@ struct Store {
     Page read(uint32_t id, uint32_t owner, bool space = false) const {
         auto v = V(db).subspan(page_offset(id), pg);
         uint32_t flags = get(v, 36), count = get(v, 34, 2);
-        need(get(v, 24) == owner && u64(v, 0) == page_sum(v, id) && u64(v, 8) <= time &&
+        const bool already_ok = page_verified(id);
+        need(get(v, 24) == owner && (already_ok || u64(v, 0) == page_sum(v, id)) && u64(v, 8) <= time &&
                  (flags & 0x2800) == 0x2800 && !(flags & ~0x1a8a7U) && bool(flags & 0x20) == space &&
                  count && count < pg / 4 && get(v, 30, 2) <= get(v, 28, 2),
              "invalid catalog tree page");
-        const auto fmoff = id / ((fm - 64) * 4);
-        auto mb = V(map).subspan((fmoff + 1) * fm, fm);
-        unsigned slot = id % ((fm - 64) * 4), ft = (mb[64 + slot / 4] >> (6 - 2 * (slot % 4))) & 3;
-        need(!ft || ft == ((flags >> 15) & 3), "page disagrees with flush map");
+        if (!already_ok) {
+            const auto fmoff = id / ((fm - 64) * 4);
+            auto mb = V(map).subspan((fmoff + 1) * fm, fm);
+            unsigned slot = id % ((fm - 64) * 4), ft = (mb[64 + slot / 4] >> (6 - 2 * (slot % 4))) & 3;
+            need(!ft || ft == ((flags >> 15) & 3), "page disagrees with flush map");
+        }
         Page p{id, owner, flags, get(v, 16), get(v, 20), {}, {}};
         p.reserved = get(v, 30, 2);
         size_t end = get(v, 32, 2), occupied = 0;
         std::vector<std::pair<unsigned, unsigned>> extents;
+        if (!already_ok)
+            extents.reserve(count);
         need(hdr + end + 4 * count <= pg, "invalid data extent");
+        p.nodes.reserve(count > 0 ? count - 1 : 0);
         for (unsigned i = 0; i < count; i++) {
             auto z = pg - 4 * (i + 1);
             unsigned cb = get(v, z, 2), size = cb & 0x1fff, raw = get(v, z + 2, 2), pos = raw & 0x1fff;
             need(pos <= end && size <= end - pos, "invalid page tag");
             if (size) {
-                extents.emplace_back(pos, pos + size);
+                if (!already_ok)
+                    extents.emplace_back(pos, pos + size);
                 occupied += size;
             }
             auto val = v.subspan(hdr + pos, size);
@@ -240,9 +263,12 @@ struct Store {
                  "unordered tree keys");
             p.nodes.push_back(std::move(n));
         }
-        std::sort(extents.begin(), extents.end());
-        for (size_t i = 1; i < extents.size(); i++)
-            need(extents[i - 1].second <= extents[i].first, "overlapping tags");
+        if (!already_ok) {
+            std::sort(extents.begin(), extents.end());
+            for (size_t i = 1; i < extents.size(); i++)
+                need(extents[i - 1].second <= extents[i].first, "overlapping tags");
+            mark_verified(id);
+        }
         need(occupied + get(v, 28, 2) + hdr + 4 * count == pg, "invalid free space count");
         return p;
     }
@@ -335,43 +361,95 @@ struct Store {
         throw std::runtime_error("CatRoot2: excessive tree depth");
     }
     std::optional<B> lookup(const Table &t, const B &key) const {
-        auto path = route(t, key);
-        for (auto &n : path.back().nodes)
-            if (n.key == key)
-                return n.data;
-        return {};
-    }
-    std::optional<B> pack(const Page &p) const {
-        size_t count = 1 + p.nodes.size();
-        if (count >= pg / 4)
-            return {};
-        B ex = p.root() ? p.external : B{};
-        if (!p.root()) {
-            // A page prefix can compress a subset of the keys. Requiring a
-            // prefix shared by all of them wastes most of a catalog-name page.
-            size_t best = 0;
-            for (size_t i = 0; i < p.nodes.size(); ++i) {
-                auto &key = p.nodes[i].key;
-                size_t len = 0;
-                if (i)
-                    len = common(key, p.nodes[i - 1].key);
-                if (i + 1 < p.nodes.size())
-                    len = std::max(len, common(key, p.nodes[i + 1].key));
-                if (len <= 2)
-                    continue;
-                auto prefix = V(key).first(len);
-                size_t saved = 0;
-                for (const auto &n : p.nodes) {
-                    auto shared = common(prefix, n.key);
-                    if (shared > 2)
-                        saved += shared - 2;
-                }
-                if (saved > len + best) {
-                    best = saved - len;
-                    ex = copy(prefix);
-                }
+        // Zero-allocation B-tree probe directly over the raw 4 KiB page tags.
+        uint32_t id = t.root;
+        for (unsigned d = 0; d < 10; ++d) {
+            auto v = V(db).subspan(page_offset(id), pg);
+            uint32_t flags = get(v, 36), count = get(v, 34, 2);
+            if (!page_verified(id)) {
+                (void)read(id, t.id); // first-touch full structural & ECC validation
+            } else {
+                need(get(v, 24) == t.id && count && count < pg / 4, "invalid catalog tree page");
             }
+            const bool is_root = (flags & 1) != 0;
+            const bool is_leaf = (flags & 2) != 0;
+            need((d == 0) == is_root && bool(flags & 0x80) == (t.parent != 1),
+                 "invalid root or LV flag");
+            // Tag 0 = external header (prefix pool for non-root pages).
+            unsigned cb0 = get(v, pg - 4, 2), sz0 = cb0 & 0x1fff, raw0 = get(v, pg - 2, 2), pos0 = raw0 & 0x1fff;
+            auto ext = v.subspan(hdr + pos0, sz0);
+            const unsigned nkeys = count - 1;
+            auto compare_tag = [&](unsigned idx, V &data_out) -> int {
+                auto z = pg - 4 * (idx + 2);
+                unsigned cb = get(v, z, 2), sz = cb & 0x1fff, raw = get(v, z + 2, 2), pos = raw & 0x1fff;
+                auto val = v.subspan(hdr + pos, sz);
+                unsigned nf = raw >> 13;
+                V pref{};
+                if (nf & 4) {
+                    auto plen = get(val, 0, 2);
+                    pref = ext.first(plen);
+                    val = val.subspan(2);
+                }
+                size_t slen = get(val, 0, 2);
+                V suff = val.subspan(2, slen);
+                data_out = val.subspan(2 + slen);
+                const size_t tlen = pref.size() + suff.size();
+                if (!tlen)
+                    return -1; // empty rightmost branch sentinel: key < empty
+                // Compare `key` against `pref || suff`.
+                size_t cmp1 = std::min(key.size(), pref.size());
+                if (cmp1) {
+                    int c = std::memcmp(key.data(), pref.data(), cmp1);
+                    if (c != 0)
+                        return c;
+                }
+                if (key.size() < pref.size())
+                    return -1;
+                size_t rem_k = key.size() - pref.size();
+                size_t cmp2 = std::min(rem_k, suff.size());
+                if (cmp2) {
+                    int c = std::memcmp(key.data() + pref.size(), suff.data(), cmp2);
+                    if (c != 0)
+                        return c;
+                }
+                return key.size() < tlen ? -1 : (key.size() > tlen ? 1 : 0);
+            };
+            if (is_leaf) {
+                unsigned lo = 0, hi = nkeys;
+                while (lo < hi) {
+                    unsigned mid = lo + (hi - lo) / 2;
+                    V data;
+                    int c = compare_tag(mid, data);
+                    if (c == 0)
+                        return copy(data);
+                    if (c < 0)
+                        hi = mid;
+                    else
+                        lo = mid + 1;
+                }
+                return {};
+            }
+            // Internal node: find first idx where key < tag[idx] (or empty sentinel).
+            unsigned lo = 0, hi = nkeys;
+            while (lo < hi) {
+                unsigned mid = lo + (hi - lo) / 2;
+                V data;
+                int c = compare_tag(mid, data);
+                if (c < 0)
+                    hi = mid;
+                else
+                    lo = mid + 1;
+            }
+            need(lo < nkeys, "key outside branch bounds");
+            V branch_data;
+            (void)compare_tag(lo, branch_data);
+            need(branch_data.size() == 4, "invalid branch");
+            id = get(branch_data, 0);
         }
+        throw std::runtime_error("CatRoot2: excessive tree depth");
+    }
+    std::optional<B> pack_with_prefix(const Page &p, const B &ex) const {
+        size_t count = 1 + p.nodes.size();
         B out = copy(V(db).subspan(page_offset(p.id), pg));
         put(out, 16, p.prev);
         put(out, 20, p.next);
@@ -392,12 +470,13 @@ struct Store {
         };
         if (!tag(0, ex, 0, 0))
             return {};
+        B enc;
         for (size_t i = 0; i < p.nodes.size(); i++) {
             auto &n = p.nodes[i];
-            size_t prefix = p.root() ? 0 : common(ex, n.key);
+            size_t prefix = (p.root() || ex.empty()) ? 0 : common(ex, n.key);
             if (prefix <= 2)
                 prefix = 0;
-            B enc(prefix ? 4 : 2);
+            enc.resize(prefix ? 4 : 2);
             if (prefix)
                 put(enc, 0, prefix, 2);
             put(enc, prefix ? 2 : 0, n.key.size() - prefix, 2);
@@ -410,6 +489,41 @@ struct Store {
         put(out, 32, at, 2);
         put(out, 34, count, 2);
         return out;
+    }
+    std::optional<B> pack(const Page &p) const {
+        size_t count = 1 + p.nodes.size();
+        if (count >= pg / 4)
+            return {};
+        if (p.root())
+            return pack_with_prefix(p, p.external);
+        // Fast path: reuse existing prefix (or empty prefix on hash tables).
+        // Fall back to O(N^2) prefix search only if the page wouldn't fit.
+        if (auto fast = pack_with_prefix(p, p.external); fast.has_value())
+            return fast;
+        B ex;
+        size_t best = 0;
+        for (size_t i = 0; i < p.nodes.size(); ++i) {
+            auto &key = p.nodes[i].key;
+            size_t len = 0;
+            if (i)
+                len = common(key, p.nodes[i - 1].key);
+            if (i + 1 < p.nodes.size())
+                len = std::max(len, common(key, p.nodes[i + 1].key));
+            if (len <= 2)
+                continue;
+            auto prefix = V(key).first(len);
+            size_t saved = 0;
+            for (const auto &n : p.nodes) {
+                auto shared = common(prefix, n.key);
+                if (shared > 2)
+                    saved += shared - 2;
+            }
+            if (saved > len + best) {
+                best = saved - len;
+                ex = copy(prefix);
+            }
+        }
+        return pack_with_prefix(p, ex);
     }
     void store(uint32_t id, B data) {
         if (before) {
@@ -425,8 +539,13 @@ struct Store {
         auto flags = get(data, 36);
         unsigned next = 1 + ((flags >> 15) & 3) % 3;
         put(data, 36, (flags & ~0x18000U) | (next << 15));
-        put(data, 0, page_sum(data, id), 8);
+        if (defer_checksums) {
+            checksum_dirty.insert(id);
+        } else {
+            put(data, 0, page_sum(data, id), 8);
+        }
         std::copy(data.begin(), data.end(), db.begin() + page_offset(id));
+        mark_verified(id);
         modified.insert(id);
         uint32_t mi = id / ((fm - 64) * 4), slot = id % ((fm - 64) * 4);
         auto v = W(map).subspan((mi + 1) * fm, fm);
@@ -1030,11 +1149,12 @@ std::vector<S> check_catroot2_recovery(const CatRoot2Files &before, const CatRoo
 CatalogDatabase::CatalogDatabase(B db, B fm)
     : impl(std::make_unique<Impl>(std::move(db), std::move(fm))) {}
 CatalogDatabase::~CatalogDatabase() = default;
-void CatalogDatabase::enroll(const S &filename, V cat, uint64_t created, uint64_t modified) {
+void CatalogDatabase::enroll(const S &filename, V cat, uint64_t created, uint64_t modified, bool verify_after) {
     Enrollment e(filename, cat, created, modified);
     auto &s = *impl;
     if (s.lookup(s.tables[2], e.key)) {
-        check_registration(s, e);
+        if (verify_after)
+            check_registration(s, e);
         return;
     }
     s.atomic([&] {
@@ -1054,8 +1174,175 @@ void CatalogDatabase::enroll(const S &filename, V cat, uint64_t created, uint64_
         }
         s.upsert(s.tables[2], e.key, record(e.attrs, {e.pname, e.wname}));
         s.checkpoint();
-        check_registration(s, e);
+        if (verify_after)
+            check_registration(s, e);
     });
+}
+void CatalogDatabase::enroll_batch(std::span<const BatchItem> items, bool final_checkpoint) {
+    if (items.empty()) {
+        if (final_checkpoint)
+            finalize_batch();
+        return;
+    }
+    auto &s = *impl;
+    std::vector<std::optional<Enrollment>> parsed(items.size());
+    std::exception_ptr first_err;
+    std::mutex err_mu;
+    const unsigned threads = std::clamp(std::thread::hardware_concurrency(), 1U, 6U);
+    wt_spill::parallel_for(items.size(), threads, [&](size_t i) {
+        try {
+            parsed[i].emplace(items[i].filename, items[i].cat, items[i].creation_time, items[i].write_time);
+        } catch (...) {
+            std::lock_guard g(err_mu);
+            if (!first_err)
+                first_err = std::current_exception();
+        }
+    });
+    if (first_err)
+        std::rethrow_exception(first_err);
+    for (size_t i = 0; i < parsed.size(); ++i) {
+        auto &e = *parsed[i];
+        auto folded_name = fold(e.name);
+        if (s.batch_seen_names.contains(folded_name) || s.lookup(s.tables[2], e.key)) {
+            parsed[i].reset();
+            continue;
+        }
+        s.batch_seen_names.insert(std::move(folded_name));
+        for (const auto &h : e.members)
+            s.batch_hashes[h.size() == 20 ? 0 : 1].emplace_back(h, e.name);
+        s.batch_names.emplace_back(std::move(e.key), record(e.attrs, {e.pname, e.wname}));
+        parsed[i].reset();
+    }
+    if (final_checkpoint)
+        finalize_batch();
+}
+void CatalogDatabase::finalize_batch() {
+    auto &s = *impl;
+    s.defer_checksums = true;
+    auto node_packed_bytes = [](const Page &p, const B &k, size_t data_len) -> size_t {
+        size_t prefix = (p.root() || p.external.empty()) ? 0 : common(p.external, k);
+        if (prefix <= 2)
+            prefix = 0;
+        return 4 + (prefix ? 4 : 2) + (k.size() - prefix) + data_len;
+    };
+    auto leaf_packed_bytes = [&](const Page &p) -> size_t {
+        size_t used = hdr + 4 + p.external.size() + p.reserved;
+        for (const auto &n : p.nodes)
+            used += node_packed_bytes(p, n.key, n.data.size());
+        return used;
+    };
+    for (size_t ti = 0; ti < 2; ++ti) {
+        auto &entries = s.batch_hashes[ti];
+        if (entries.empty())
+            continue;
+        auto &table = s.tables[ti];
+        // Stable sort by hash key so identical hashes group together in ascending
+        // B-tree key order while preserving catalog enrollment order within a hash.
+        std::stable_sort(entries.begin(), entries.end(),
+                         [](const auto &a, const auto &b) { return key_less(a.first, b.first); });
+        std::optional<Page> cur_leaf;
+        B cur_upper;
+        size_t cur_used = 0;
+        bool cur_dirty = false;
+        auto flush_leaf = [&]() {
+            if (cur_leaf && cur_dirty) {
+                auto raw = s.pack(*cur_leaf);
+                need(raw.has_value(), "catalog batched leaf pack failed");
+                s.store(cur_leaf->id, std::move(*raw));
+                cur_dirty = false;
+            }
+            cur_leaf.reset();
+            cur_upper.clear();
+            cur_used = 0;
+        };
+        for (size_t i = 0; i < entries.size();) {
+            size_t j = i + 1;
+            while (j < entries.size() && entries[j].first == entries[i].first)
+                ++j;
+            const B &h = entries[i].first;
+            B key = hashkey(h);
+            if (cur_leaf && !cur_upper.empty() && !key_less(key, cur_upper))
+                flush_leaf();
+            if (!cur_leaf) {
+                auto path = s.route(table, key);
+                cur_upper.clear();
+                for (size_t d = path.size() - 1; d-- > 0;) {
+                    const auto &anc = path[d];
+                    size_t idx = s.choose(anc, key);
+                    if (!anc.nodes[idx].key.empty()) {
+                        cur_upper = anc.nodes[idx].key;
+                        break;
+                    }
+                }
+                cur_leaf = std::move(path.back());
+                cur_used = leaf_packed_bytes(*cur_leaf);
+                cur_dirty = false;
+            }
+            auto &nodes = cur_leaf->nodes;
+            auto it = std::lower_bound(nodes.begin(), nodes.end(), key,
+                                       [](const Node &n, const B &k) { return key_less(n.key, k); });
+            const bool exists = (it != nodes.end() && it->key == key);
+            Owners owners;
+            if (exists)
+                owners = read_owners(s, it->data, h);
+            bool any_added = false;
+            for (size_t k = i; k < j; ++k) {
+                const S &cname = entries[k].second;
+                if (!owners.names.empty() && owns(owners.names, cname))
+                    continue;
+                owners.names.insert(owners.names.end(), cname.begin(), cname.end());
+                owners.names.push_back('|');
+                any_added = true;
+            }
+            if (any_added) {
+                B val = save_owners(s, owners, h);
+                size_t new_used = exists ? (cur_used - it->data.size() + val.size())
+                                         : (cur_used + node_packed_bytes(*cur_leaf, key, val.size()));
+                size_t new_count = 1 + nodes.size() + (exists ? 0 : 1);
+                if (new_used <= pg && new_count < pg / 4 && !cur_leaf->root()) {
+                    if (exists) {
+                        if (it->data != val) {
+                            it->data = std::move(val);
+                            cur_used = new_used;
+                            cur_dirty = true;
+                        }
+                    } else {
+                        nodes.insert(it, {std::move(key), std::move(val), 0});
+                        cur_used = new_used;
+                        cur_dirty = true;
+                    }
+                } else {
+                    flush_leaf();
+                    s.upsert(table, key, std::move(val));
+                }
+            }
+            i = j;
+        }
+        flush_leaf();
+        entries.clear();
+        entries.shrink_to_fit();
+    }
+    if (!s.batch_names.empty()) {
+        std::stable_sort(s.batch_names.begin(), s.batch_names.end(),
+                         [](const auto &a, const auto &b) { return key_less(a.first, b.first); });
+        for (auto &[k, v] : s.batch_names)
+            s.upsert(s.tables[2], k, std::move(v));
+        s.batch_names.clear();
+        s.batch_names.shrink_to_fit();
+    }
+    s.batch_seen_names.clear();
+    if (!s.checksum_dirty.empty()) {
+        std::vector<uint32_t> ids(s.checksum_dirty.begin(), s.checksum_dirty.end());
+        s.checksum_dirty.clear();
+        const unsigned threads = std::clamp(std::thread::hardware_concurrency(), 1U, 6U);
+        wt_spill::parallel_for(ids.size(), threads, [&](size_t i) {
+            uint32_t id = ids[i];
+            auto page = W(s.db).subspan(s.page_offset(id), pg);
+            put(page, 0, page_sum(page, id), 8);
+        });
+    }
+    s.defer_checksums = false;
+    s.checkpoint();
 }
 void CatalogDatabase::verify(const S &n, V cat, uint64_t created, uint64_t modified) const {
     check_registration(*impl, Enrollment(n, cat, created, modified));

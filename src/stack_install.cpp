@@ -276,6 +276,7 @@ Json::Value stage_stack(ServicingDisk &disk, StackContents &archive, const Stack
     report["components"] = Json::UInt64(assemblies);
     report["scope"] = install ? "servicing_stack_install" : "servicing_stack_staging";
     report["servicing_applied"] = false;
-    disk.flush_catalogs();
+    if (!disk.fast_build())
+        disk.flush_catalogs();
     return report;
 }

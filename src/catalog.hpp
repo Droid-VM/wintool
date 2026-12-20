@@ -2,6 +2,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <set>
 #include <optional>
 #include <span>
@@ -13,6 +14,15 @@ using CatalogSubjects = std::set<std::array<uint8_t, 32>>;
 // The caller supplies a catalog from the hash-locked MSU. This reads actual CTL
 // member identifiers, not hashes that merely appear in certificates or attributes.
 CatalogSubjects catalog_subjects(std::span<const uint8_t> catalog);
+bool catalog_contains_subject(std::span<const uint8_t> catalog, const std::array<uint8_t, 32> &subject);
+class CatalogLookup {
+    std::shared_ptr<const void> impl;
+
+  public:
+    explicit CatalogLookup(std::span<const uint8_t> catalog);
+    bool contains(const std::array<uint8_t, 32> &subject) const;
+};
+void clear_catalog_cache();
 std::set<std::vector<uint8_t>> catalog_index_members(std::span<const uint8_t> catalog);
 // Verify the Authenticode digest in the owning CTL, and any included page hashes.
 // require_pages is kept for callers; an image-only member is accepted when the

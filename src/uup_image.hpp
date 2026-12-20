@@ -19,6 +19,8 @@ class UupImage {
     Json::Value inspect(unsigned index) const;
     std::vector<uint8_t> read(unsigned index, const std::string &path, size_t limit) const;
     std::vector<uint8_t> read_wbem_source(unsigned index, const std::string &path, size_t limit) const;
+    void read_wbem_all(unsigned index,
+                       const std::function<void(const std::string &, std::span<const uint8_t>)> &visit) const;
     WIMStruct *handle() const;
 };
 class ServicingDisk;

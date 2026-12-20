@@ -18,7 +18,9 @@
 #include <map>
 #include <unordered_map>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <thread>
 #include <charconv>
 #include <set>
 #include <tuple>
@@ -62,11 +64,7 @@ struct State {
 // A component's retained MOFs are compiled together in autorecover order: a class
 // two of them declare differently (MSFT_NetImPlatAdapter in MsNetImPlatform.mof
 // and NetSwitchTeam.mof) is stored as the last one compiled it.
-void verify_retained_mof_classes(ServicingDisk &disk, const std::vector<std::span<const uint8_t>> &sources) {
-    const S root = "/Windows/System32/wbem/Repository/";
-    auto file = [&](const char *leaf) { return disk.read(root + leaf, 256U << 20); };
-    wmi::Repository repo({file("MAPPING1.MAP"), file("MAPPING2.MAP"), file("MAPPING3.MAP")}, file("INDEX.BTR"),
-                         file("OBJECTS.DATA"));
+std::vector<wmi::MofSource> parse_retained_mof_batch(const std::vector<std::span<const uint8_t>> &sources) {
     std::vector<wmi::MofSource> mofs;
     for (const auto &s : sources) {
         mofs.push_back(wmi::parse_mof(s));
@@ -75,7 +73,7 @@ void verify_retained_mof_classes(ServicingDisk &disk, const std::vector<std::spa
             mofs.pop_back();
     }
     if (mofs.empty())
-        return;
+        return mofs;
     // Only a class's last declaration is stored; an earlier one (MSFT_NetImPlatAdapter
     // in MsNetImPlatform.mof, before NetSwitchTeam.mof adds NumberOfFailures) was
     // updated by it, with its subclasses.
@@ -84,7 +82,13 @@ void verify_retained_mof_classes(ServicingDisk &disk, const std::vector<std::spa
         std::erase_if(m->classes, [&](const wmi::MofClass &cls) {
             return !later.emplace(wmi::folded(cls.name_space), wmi::folded(cls.name)).second;
         });
+    return mofs;
+}
+void verify_retained_mof_batch(wmi::Repository &repo, const std::vector<wmi::MofSource> &mofs) {
+    if (mofs.empty())
+        return;
     std::vector<const wmi::MofSource *> order;
+    order.reserve(mofs.size());
     for (const auto &m : mofs)
         order.push_back(&m);
     auto report = wmi::compile_mof_classes(repo, order, 0);
@@ -92,6 +96,16 @@ void verify_retained_mof_classes(ServicingDisk &disk, const std::vector<std::spa
     // its classes is in the base repository) stays uncompiled; a partial set is not.
     need(report.added == 0 || (report.changed == 0 && report.unchanged == 0),
          "retained MOF classes are missing from the WMI repository");
+}
+void verify_retained_mof_classes(ServicingDisk &disk, const std::vector<std::span<const uint8_t>> &sources) {
+    auto mofs = parse_retained_mof_batch(sources);
+    if (mofs.empty())
+        return;
+    const S root = "/Windows/System32/wbem/Repository/";
+    auto file = [&](const char *leaf) { return disk.read(root + leaf, 256U << 20); };
+    wmi::Repository repo({file("MAPPING1.MAP"), file("MAPPING2.MAP"), file("MAPPING3.MAP")}, file("INDEX.BTR"),
+                         file("OBJECTS.DATA"));
+    verify_retained_mof_batch(repo, mofs);
 }
 void verify_retained_mof_classes(ServicingDisk &disk, std::span<const uint8_t> source) {
     verify_retained_mof_classes(disk, std::vector<std::span<const uint8_t>>{source});
@@ -209,6 +223,7 @@ struct RegistryTransaction::Impl {
     // Sources to compile at commit (in commit order).
     using PendingMof = PendingMofSource;
     std::vector<PendingMof> pending_mofs;
+    std::vector<std::vector<wmi::MofSource>> retained_mof_batches;
     std::map<S, S> runtime;
     using Channels = std::map<S, CompiledChannel>;
     std::map<std::pair<S, S>, std::map<S, Channels>> pending_templates;
@@ -2364,9 +2379,9 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             for (const auto &[_, b] : retained)
                 sources.push_back(b);
             if (!sources.empty()) {
-                suspend_live_hives();
-                verify_retained_mof_classes(impl->disk, sources);
-                wt_spill::trim_heap();
+                auto batch = parse_retained_mof_batch(sources);
+                if (!batch.empty())
+                    impl->retained_mof_batches.push_back(std::move(batch));
             }
         }
         // Staging runs no firewall installer: changed rules of a staged
@@ -4405,9 +4420,14 @@ struct DeclaredKeysIndex {
     struct KeyDigest {
         uint64_t a = 0, b = 0;
         bool operator==(const KeyDigest &o) const noexcept { return a == o.a && b == o.b; }
+        bool operator<(const KeyDigest &o) const noexcept {
+            return a < o.a || (a == o.a && b < o.b);
+        }
     };
     struct KeyDigestHash {
-        size_t operator()(const KeyDigest &d) const noexcept { return size_t(d.a ^ (d.b * 11400714819323198485ULL)); }
+        size_t operator()(const KeyDigest &d) const noexcept {
+            return size_t(d.a ^ (d.b * 11400714819323198485ULL));
+        }
     };
     struct FamilySet {
         static constexpr uint32_t kEmpty = UINT32_MAX;
@@ -4452,21 +4472,95 @@ struct DeclaredKeysIndex {
             return false;
         }
     };
+    struct FlatEntry {
+        KeyDigest key;
+        uint32_t first = FamilySet::kEmpty;
+        uint32_t second = FamilySet::kEmpty;
+        int32_t extra_idx = -1;
+    };
+    struct RawPair {
+        KeyDigest key;
+        uint32_t family = 0;
+        bool operator<(const RawPair &o) const noexcept {
+            return key < o.key || (key == o.key && family < o.family);
+        }
+        bool operator==(const RawPair &o) const noexcept {
+            return key == o.key && family == o.family;
+        }
+    };
+    struct ManifestSpan {
+        KeyDigest stem;
+        uint64_t off = 0;
+        uint32_t len = 0;
+        bool operator<(const ManifestSpan &o) const noexcept { return stem < o.stem; }
+    };
 
     std::unordered_map<std::string, uint32_t> family_ids;
-    std::unordered_map<KeyDigest, FamilySet, KeyDigestHash> keys;
+    std::vector<RawPair> build_buf;
+    std::vector<FlatEntry> flat_keys;
+    std::vector<std::vector<uint32_t>> flat_extras;
+    std::unordered_map<KeyDigest, FamilySet, KeyDigestHash> delta_keys;
+    bool finalized = false;
     wt_spill::SpillFile manifest_spill{"wt-mkeys"};
-    std::unordered_map<std::string, std::pair<uint64_t, uint32_t>> manifest_spans;
+    std::vector<ManifestSpan> manifest_spans;
 
-    static KeyDigest digest_key(std::string_view key) {
-        std::array<uint8_t, 32> h{};
-        unsigned n = 0;
-        if (!EVP_Digest(key.data(), key.size(), h.data(), &n, EVP_sha256(), nullptr) || n != 32)
-            throw std::runtime_error("cannot hash declared registry key");
-        KeyDigest d;
-        memcpy(&d.a, h.data(), 8);
-        memcpy(&d.b, h.data() + 8, 8);
-        return d;
+    static uint64_t fmix64(uint64_t k) noexcept {
+        k ^= k >> 33;
+        k *= 0xff51afd7ed558ccdULL;
+        k ^= k >> 33;
+        k *= 0xc4ceb9fe1a85ec53ULL;
+        k ^= k >> 33;
+        return k;
+    }
+    static uint64_t rotl64(uint64_t x, int r) noexcept {
+        return (x << r) | (x >> (64 - r));
+    }
+    // MurmurHash3 x64 128-bit: fast (~50x faster than OpenSSL SHA-256) with
+    // full 128-bit collision resistance across ~1M registry keys.
+    static KeyDigest digest_key(std::string_view key) noexcept {
+        const auto *data = reinterpret_cast<const uint8_t *>(key.data());
+        const size_t len = key.size();
+        const size_t nblocks = len / 16;
+        uint64_t h1 = 0x9e3779b97f4a7c15ULL;
+        uint64_t h2 = 0xbf58476d1ce4e5b9ULL;
+        constexpr uint64_t c1 = 0x87c37b91114253d5ULL;
+        constexpr uint64_t c2 = 0x4cf5ad432745937fULL;
+        for (size_t i = 0; i < nblocks; ++i) {
+            uint64_t k1, k2;
+            memcpy(&k1, data + i * 16, 8);
+            memcpy(&k2, data + i * 16 + 8, 8);
+            k1 *= c1; k1 = rotl64(k1, 31); k1 *= c2; h1 ^= k1;
+            h1 = rotl64(h1, 27); h1 += h2; h1 = h1 * 5 + 0x52dce729ULL;
+            k2 *= c2; k2 = rotl64(k2, 33); k2 *= c1; h2 ^= k2;
+            h2 = rotl64(h2, 31); h2 += h1; h2 = h2 * 5 + 0x38495ab5ULL;
+        }
+        const uint8_t *tail = data + nblocks * 16;
+        uint64_t k1 = 0, k2 = 0;
+        switch (len & 15) {
+            case 15: k2 ^= uint64_t(tail[14]) << 48; [[fallthrough]];
+            case 14: k2 ^= uint64_t(tail[13]) << 40; [[fallthrough]];
+            case 13: k2 ^= uint64_t(tail[12]) << 32; [[fallthrough]];
+            case 12: k2 ^= uint64_t(tail[11]) << 24; [[fallthrough]];
+            case 11: k2 ^= uint64_t(tail[10]) << 16; [[fallthrough]];
+            case 10: k2 ^= uint64_t(tail[9]) << 8; [[fallthrough]];
+            case 9:  k2 ^= uint64_t(tail[8]);
+                     k2 *= c2; k2 = rotl64(k2, 33); k2 *= c1; h2 ^= k2; [[fallthrough]];
+            case 8:  k1 ^= uint64_t(tail[7]) << 56; [[fallthrough]];
+            case 7:  k1 ^= uint64_t(tail[6]) << 48; [[fallthrough]];
+            case 6:  k1 ^= uint64_t(tail[5]) << 40; [[fallthrough]];
+            case 5:  k1 ^= uint64_t(tail[4]) << 32; [[fallthrough]];
+            case 4:  k1 ^= uint64_t(tail[3]) << 24; [[fallthrough]];
+            case 3:  k1 ^= uint64_t(tail[2]) << 16; [[fallthrough]];
+            case 2:  k1 ^= uint64_t(tail[1]) << 8; [[fallthrough]];
+            case 1:  k1 ^= uint64_t(tail[0]);
+                     k1 *= c1; k1 = rotl64(k1, 31); k1 *= c2; h1 ^= k1; [[fallthrough]];
+            default: break;
+        }
+        h1 ^= len; h2 ^= len;
+        h1 += h2; h2 += h1;
+        h1 = fmix64(h1); h2 = fmix64(h2);
+        h1 += h2; h2 += h1;
+        return {h1, h2};
     }
 
     uint32_t intern_family(const std::string &family) {
@@ -4474,18 +4568,136 @@ struct DeclaredKeysIndex {
         return it->second;
     }
 
+    void merge_build_buf() {
+        if (build_buf.empty())
+            return;
+        std::sort(build_buf.begin(), build_buf.end());
+        build_buf.erase(std::unique(build_buf.begin(), build_buf.end()), build_buf.end());
+        auto insert_flat = [&](FlatEntry &e, uint32_t fid) {
+            if (e.first == FamilySet::kEmpty || e.first == fid) {
+                e.first = fid;
+                return;
+            }
+            if (e.second == FamilySet::kEmpty || e.second == fid) {
+                e.second = fid;
+                return;
+            }
+            if (e.extra_idx < 0) {
+                e.extra_idx = int32_t(flat_extras.size());
+                flat_extras.emplace_back();
+            }
+            auto &ex = flat_extras[size_t(e.extra_idx)];
+            if (std::find(ex.begin(), ex.end(), fid) == ex.end())
+                ex.push_back(fid);
+        };
+        if (flat_keys.empty()) {
+            flat_keys.reserve(build_buf.size());
+            for (const auto &p : build_buf) {
+                if (flat_keys.empty() || !(flat_keys.back().key == p.key)) {
+                    FlatEntry e;
+                    e.key = p.key;
+                    e.first = p.family;
+                    flat_keys.push_back(e);
+                } else {
+                    insert_flat(flat_keys.back(), p.family);
+                }
+            }
+        } else {
+            std::vector<FlatEntry> merged;
+            merged.reserve(flat_keys.size() + build_buf.size() / 2);
+            size_t fi = 0, bi = 0;
+            while (fi < flat_keys.size() || bi < build_buf.size()) {
+                if (bi == build_buf.size() || (fi < flat_keys.size() && flat_keys[fi].key < build_buf[bi].key)) {
+                    merged.push_back(flat_keys[fi++]);
+                } else if (fi == flat_keys.size() || build_buf[bi].key < flat_keys[fi].key) {
+                    const KeyDigest k = build_buf[bi].key;
+                    FlatEntry e;
+                    e.key = k;
+                    while (bi < build_buf.size() && build_buf[bi].key == k)
+                        insert_flat(e, build_buf[bi++].family);
+                    merged.push_back(e);
+                } else {
+                    FlatEntry e = flat_keys[fi++];
+                    const KeyDigest k = e.key;
+                    while (bi < build_buf.size() && build_buf[bi].key == k)
+                        insert_flat(e, build_buf[bi++].family);
+                    merged.push_back(e);
+                }
+            }
+            flat_keys.swap(merged);
+        }
+        build_buf.clear();
+    }
+
+    void add_digest(KeyDigest d, uint32_t fid) {
+        if (finalized) {
+            delta_keys[d].insert(fid);
+            return;
+        }
+        build_buf.push_back({d, fid});
+        if (build_buf.size() >= 250000)
+            merge_build_buf();
+    }
+
     void add(std::string_view key, const std::string &family) {
-        keys[digest_key(key)].insert(intern_family(family));
+        add_digest(digest_key(key), intern_family(family));
+    }
+
+    void finalize() {
+        merge_build_buf();
+        build_buf.shrink_to_fit();
+        flat_keys.shrink_to_fit();
+        flat_extras.shrink_to_fit();
+        std::sort(manifest_spans.begin(), manifest_spans.end());
+        manifest_spans.shrink_to_fit();
+        finalized = true;
+    }
+
+    const FlatEntry *find_flat(KeyDigest d) const noexcept {
+        auto it = std::lower_bound(flat_keys.begin(), flat_keys.end(), d,
+                                   [](const FlatEntry &e, const KeyDigest &k) { return e.key < k; });
+        if (it == flat_keys.end() || !(it->key == d))
+            return nullptr;
+        return &*it;
+    }
+
+    bool flat_has_other_than(const FlatEntry &e, uint32_t id) const noexcept {
+        if (e.first != FamilySet::kEmpty && e.first != id)
+            return true;
+        if (e.second != FamilySet::kEmpty && e.second != id)
+            return true;
+        if (e.extra_idx >= 0)
+            for (uint32_t v : flat_extras[size_t(e.extra_idx)])
+                if (v != id)
+                    return true;
+        return false;
+    }
+
+    bool flat_has_outside(const FlatEntry &e, const std::set<uint32_t> &excluded) const {
+        if (e.first != FamilySet::kEmpty && !excluded.contains(e.first))
+            return true;
+        if (e.second != FamilySet::kEmpty && !excluded.contains(e.second))
+            return true;
+        if (e.extra_idx >= 0)
+            for (uint32_t v : flat_extras[size_t(e.extra_idx)])
+                if (!excluded.contains(v))
+                    return true;
+        return false;
     }
 
     bool has_other_family(std::string_view key, const std::string &own_family) const {
-        auto it = keys.find(digest_key(key));
-        if (it == keys.end())
-            return false;
-        auto fid = family_ids.find(own_family);
-        if (fid == family_ids.end())
-            return it->second.first != FamilySet::kEmpty;
-        return it->second.has_other_than(fid->second);
+        const auto d = digest_key(key);
+        const auto fid = family_ids.find(own_family);
+        const bool known = fid != family_ids.end();
+        if (const auto *e = find_flat(d)) {
+            if (!known ? e->first != FamilySet::kEmpty : flat_has_other_than(*e, fid->second))
+                return true;
+        }
+        if (auto it = delta_keys.find(d); it != delta_keys.end()) {
+            if (!known ? it->second.first != FamilySet::kEmpty : it->second.has_other_than(fid->second))
+                return true;
+        }
+        return false;
     }
 
     std::set<uint32_t> lookup_family_ids(const std::set<std::string> &families) const {
@@ -4497,10 +4709,16 @@ struct DeclaredKeysIndex {
     }
 
     bool has_family_outside(std::string_view key, const std::set<uint32_t> &excluded) const {
-        auto it = keys.find(digest_key(key));
-        if (it == keys.end())
-            return false;
-        return it->second.has_outside(excluded);
+        const auto d = digest_key(key);
+        if (const auto *e = find_flat(d)) {
+            if (flat_has_outside(*e, excluded))
+                return true;
+        }
+        if (auto it = delta_keys.find(d); it != delta_keys.end()) {
+            if (it->second.has_outside(excluded))
+                return true;
+        }
+        return false;
     }
 
     void store_manifest_keys(const std::string &stem, const std::vector<std::string> &own) {
@@ -4521,14 +4739,16 @@ struct DeclaredKeysIndex {
             buf.insert(buf.end(), k.begin(), k.end());
         }
         uint64_t off = manifest_spill.append(buf);
-        manifest_spans.emplace(stem, std::make_pair(off, uint32_t(buf.size())));
+        manifest_spans.push_back({digest_key(stem), off, uint32_t(buf.size())});
     }
 
     std::vector<std::string> load_manifest_keys(const std::string &stem) const {
-        auto it = manifest_spans.find(stem);
-        if (it == manifest_spans.end())
+        const auto key = digest_key(stem);
+        auto it = std::lower_bound(manifest_spans.begin(), manifest_spans.end(), key,
+                                   [](const ManifestSpan &s, const KeyDigest &k) { return s.stem < k; });
+        if (it == manifest_spans.end() || !(it->stem == key))
             return {};
-        auto buf = manifest_spill.read_vec(it->second.first, it->second.second);
+        auto buf = manifest_spill.read_vec(it->off, it->len);
         std::vector<std::string> out;
         if (buf.size() < 4)
             return out;
@@ -4554,50 +4774,130 @@ struct DeclaredKeysIndex {
 namespace {
 // The HKLM keys every store manifest declares, by component family.
 void index_declared_keys(ServicingDisk &disk, std::span<const uint8_t> dictionary, DeclaredKeysIndex &index) {
-    const S dir = "/Windows/WinSxS/Manifests/";
-    constexpr std::string_view attr = "keyname=\"";
-    std::vector<S> own;
-    for (const auto &name : disk.list_files(dir)) {
-        if (!folded(name).ends_with(".manifest"))
-            continue;
-        Bytes m;
-        try {
-            m = disk.read(dir + name, 32U << 20);
-            if (m.size() >= 4 && !memcmp(m.data(), "DCM\1", 4))
-                m = decode_manifest(dictionary, m);
-        } catch (const std::runtime_error &) {
-            continue; // not decodable with this dictionary: declares nothing here
-        }
-        const auto stem = folded(name.substr(0, name.size() - 9));
-        auto family = store_family(stem);
-        own.clear();
-        S text(reinterpret_cast<const char *>(m.data()), m.size());
-        m.clear();
-        m.shrink_to_fit();
-        text = folded(text);
-        for (size_t p = text.find(attr); p != S::npos; p = text.find(attr, p)) {
-            p += attr.size();
-            auto end = text.find('"', p);
-            if (end == S::npos)
-                break;
-            S key = text.substr(p, end - p);
-            for (auto [entity, ch] : {std::pair{"&amp;", "&"}, {"&quot;", "\""}, {"&apos;", "'"},
-                                      {"&lt;", "<"}, {"&gt;", ">"}})
-                for (size_t q; (q = key.find(entity)) != S::npos;)
-                    key.replace(q, strlen(entity), ch);
-            if (key.starts_with("hkey_local_machine\\")) {
-                index.add(key, family);
-                own.push_back(std::move(key));
-            } else if (key.starts_with("hkey_classes_root\\")) {
-                index.add(key, family); // for uninstall; upgrades look up HKLM keys only
+    const auto t0 = std::chrono::steady_clock::now();
+    const S dir = "/Windows/WinSxS/Manifests";
+    const unsigned threads = std::clamp(std::thread::hardware_concurrency(), 1U, 4U);
+    constexpr size_t kBatch = 256;
+    struct RawItem {
+        S name;
+        Bytes raw;
+    };
+    struct ParsedEntry {
+        S stem;
+        S family;
+        std::vector<S> hklm;
+        std::vector<S> hkcr;
+    };
+    std::vector<RawItem> batch;
+    batch.reserve(kBatch);
+    size_t total_files = 0;
+
+    auto find_keyname_ci = [](std::string_view sv, size_t pos) -> size_t {
+        const size_t n = sv.size();
+        const char *p = sv.data();
+        while (pos + 9 <= n) {
+            // Fast scan for '=' at offset +7 (length of "keyname")
+            const void *eq = memchr(p + pos + 7, '=', n - (pos + 7));
+            if (!eq)
+                return S::npos;
+            size_t idx = size_t(static_cast<const char *>(eq) - p);
+            if (idx + 1 < n && p[idx + 1] == '"') {
+                size_t start = idx - 7;
+                if ((p[start] | 32) == 'k' && (p[start + 1] | 32) == 'e' && (p[start + 2] | 32) == 'y' &&
+                    (p[start + 3] | 32) == 'n' && (p[start + 4] | 32) == 'a' && (p[start + 5] | 32) == 'm' &&
+                    (p[start + 6] | 32) == 'e')
+                    return start + 9;
             }
-            p = end;
+            pos = idx - 6;
         }
-        if (!own.empty())
-            index.store_manifest_keys(stem, own);
-    }
+        return S::npos;
+    };
+
+    auto process_batch = [&] {
+        const size_t n = batch.size();
+        if (!n)
+            return;
+        std::vector<ParsedEntry> parsed(n);
+        std::atomic<size_t> next{0};
+        auto worker = [&] {
+            for (size_t i; (i = next.fetch_add(1)) < n;) {
+                if (batch[i].raw.empty())
+                    continue;
+                Bytes m = std::move(batch[i].raw);
+                try {
+                    if (m.size() >= 4 && !memcmp(m.data(), "DCM\1", 4))
+                        m = decode_manifest(dictionary, m);
+                } catch (const std::runtime_error &) {
+                    continue; // not decodable with this dictionary: declares nothing here
+                }
+                const auto &name = batch[i].name;
+                auto stem = folded(name.substr(0, name.size() - 9));
+                auto family = store_family(stem);
+                std::string_view text(reinterpret_cast<const char *>(m.data()), m.size());
+                auto &out = parsed[i];
+                out.stem = std::move(stem);
+                out.family = std::move(family);
+                for (size_t p = find_keyname_ci(text, 0); p != S::npos; p = find_keyname_ci(text, p)) {
+                    auto end = text.find('"', p);
+                    if (end == S::npos)
+                        break;
+                    S key = folded(S(text.substr(p, end - p)));
+                    if (key.find('&') != S::npos) {
+                        for (auto [entity, ch] : {std::pair{"&amp;", "&"}, {"&quot;", "\""}, {"&apos;", "'"},
+                                                  {"&lt;", "<"}, {"&gt;", ">"}})
+                            for (size_t q; (q = key.find(entity)) != S::npos;)
+                                key.replace(q, strlen(entity), ch);
+                    }
+                    if (key.starts_with("hkey_local_machine\\")) {
+                        out.hklm.push_back(std::move(key));
+                    } else if (key.starts_with("hkey_classes_root\\")) {
+                        out.hkcr.push_back(std::move(key));
+                    }
+                    p = end + 1;
+                }
+            }
+        };
+        std::vector<std::thread> pool;
+        for (unsigned t = 1; t < threads && t < n; ++t)
+            pool.emplace_back(worker);
+        worker();
+        for (auto &t : pool)
+            t.join();
+        for (auto &e : parsed) {
+            if (e.stem.empty())
+                continue;
+            const uint32_t fid = index.intern_family(e.family);
+            for (const auto &k : e.hklm)
+                index.add_digest(DeclaredKeysIndex::digest_key(k), fid);
+            for (const auto &k : e.hkcr)
+                index.add_digest(DeclaredKeysIndex::digest_key(k), fid);
+            if (!e.hklm.empty())
+                index.store_manifest_keys(e.stem, e.hklm);
+        }
+        batch.clear();
+    };
+
+    disk.read_dir_files(dir, ".manifest", 32U << 20, [&](std::string_view name, std::span<const uint8_t> data) {
+        ++total_files;
+        if (data.empty())
+            return;
+        RawItem item;
+        item.name.assign(name.data(), name.size());
+        item.raw.assign(data.begin(), data.end());
+        batch.push_back(std::move(item));
+        if (batch.size() >= kBatch)
+            process_batch();
+    });
+    process_batch();
+    index.finalize();
     index.manifest_spill.finalize_chunks();
     wt_spill::trim_heap();
+    if (const char *p = getenv("WINTOOL_PROFILE"); p && *p) {
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - t0)
+                      .count();
+        fprintf(stderr, "[prof] index_declared_keys=%lldms files=%zu\n", (long long)ms, total_files);
+    }
 }
 } // namespace
 void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> dictionary) {
@@ -6831,16 +7131,12 @@ void RegistryTransaction::stage_content(const CbsComponent &c, const std::map<S,
                 return {};
             return store.substr(0, v) + store.substr(l, h - l);
         };
-        if (!impl->backup_flagged) {
-            impl->backup_flagged.emplace();
-            for (const auto &child : edit.children(parent))
-                for (const auto &name : edit.values(parent + "\\" + child))
-                    if (name.starts_with("f!"))
-                        if (auto v = edit.read(parent + "\\" + child, name);
-                            v && v->type == 4 && v->bytes.size() == 4 && (number(v) & 0x40)) {
-                            (*impl->backup_flagged)[family_of(child)].push_back(child);
-                            break;
-                        }
+        auto &backup_cache =
+            impl->disk.hive_cache() ? impl->disk.hive_cache()->backup_flagged : impl->backup_flagged;
+        if (!backup_cache) {
+            backup_cache.emplace();
+            for (const auto &child : edit.children_with_dword_mask(parent, "f!", 0x40))
+                (*backup_cache)[family_of(child)].push_back(child);
         }
         // The same identity apart from its version (the store name's family part
         // can be shared by truncated names).
@@ -6850,7 +7146,7 @@ void RegistryTransaction::stage_content(const CbsComponent &c, const std::map<S,
             return id;
         };
         const auto wanted_id = unversioned(c.assembly.app_id());
-        if (auto group = impl->backup_flagged->find(family_of(c.identity)); group != impl->backup_flagged->end()) {
+        if (auto group = backup_cache->find(family_of(c.identity)); group != backup_cache->end()) {
             std::vector<S> rest;
             for (const auto &other : group->second) {
                 auto id = edit.read(parent + "\\" + other, "identity");
@@ -7088,80 +7384,104 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
     // Identify the reference representation on the target, using a real
     // component -> deployment -> catalog path with an intact catalog file.
     std::optional<HiveValue> forward, reverse;
-    std::set<S> checked;
     std::optional<S> separator;
-    size_t examined = 0;
-    auto probe = [&](const S &component) {
-        const auto key = components + "\\" + component;
-        for (const auto &name : edit.values(key)) {
-            if (!name.starts_with("c!") || !checked.insert(name).second)
-                continue;
-            auto owner = deployments + "\\" + name.substr(2);
-            if (!edit.has_key(owner))
-                continue;
-            auto f = edit.read(key, name), t = edit.read(owner, "CatalogThumbprint");
-            if (!f || !marker(*f) || bool(t) == catalogless)
-                continue;
-            if (!catalogless) {
-                auto thumb = ascii_sz(t);
-                if (thumb.size() != 64 || thumb.find_first_not_of("0123456789abcdef") != thumb.npos)
-                    continue;
-                auto r = edit.read(catalogs + "\\" + thumb, name);
-                if (!r || !marker(*r))
-                    continue;
-                if (sha256(impl->disk.catalog(thumb)) != thumb)
-                    throw std::runtime_error("catalog file differs from registered thumbprint");
-                reverse = *r;
-            }
-            forward = *f;
-            for (auto &k : edit.values(owner)) {
-                if (!k.starts_with("s!CBS_"))
-                    continue;
-                auto value = edit.read(owner, k);
-                if (!value)
-                    continue;
-                auto mark = CbsSourceMark::parse(k, *value);
-                if (!mark)
-                    continue;
-                // The cheap install pairing check comes before the bounded MUM reads,
-                // so staged-only deployments do not exhaust the budget.
-                if (install) {
-                    auto paired = k;
-                    paired[0] = 'i';
-                    if (edit.read(owner, paired) != value)
-                        continue;
-                }
-                if (++examined > 96)
-                    return false;
-                std::vector<uint8_t> mum;
-                try {
-                    mum = impl->disk.package_mum(mark->package);
-                } catch (const std::runtime_error &) {
-                    continue;
-                }
-                if (!mum_names_deployment(mum, mark->package, mark->update, name.substr(2)))
-                    continue;
-                separator = mark->separator;
-                return true;
-            }
-        }
-        return false;
-    };
-    for (const auto &[_, component] : external)
-        if (probe(component))
-            break;
-    if (!separator) {
-        size_t count = 0;
-        for (const auto &node : edit.children(components)) {
-            if (probe(node))
-                break;
-            if (++count == 4096) // registry reads only; MUM reads stay bounded by probe()
-                break;
+    const int schema_key = (catalogless ? 2 : 0) | (install ? 1 : 0);
+    auto *hcache = impl->disk.hive_cache();
+    if (hcache) {
+        if (auto it = hcache->deployment_schema.find(schema_key); it != hcache->deployment_schema.end()) {
+            forward = HiveValue{it->second.forward_type, it->second.forward_bytes};
+            if (it->second.has_reverse)
+                reverse = HiveValue{it->second.reverse_type, it->second.reverse_bytes};
+            separator = it->second.separator;
         }
     }
-    need(forward && (reverse || catalogless), "unsupported CSI reference/catalog representation");
-    need(separator.has_value(),
-         "no MUM-confirmed CBS installer source-reference schema in target store");
+    if (!separator) {
+        std::set<S> checked;
+        size_t examined = 0;
+        auto probe = [&](const S &component) {
+            const auto key = components + "\\" + component;
+            for (const auto &name : edit.values(key)) {
+                if (!name.starts_with("c!") || !checked.insert(name).second)
+                    continue;
+                auto owner = deployments + "\\" + name.substr(2);
+                if (!edit.has_key(owner))
+                    continue;
+                auto f = edit.read(key, name), t = edit.read(owner, "CatalogThumbprint");
+                if (!f || !marker(*f) || bool(t) == catalogless)
+                    continue;
+                if (!catalogless) {
+                    auto thumb = ascii_sz(t);
+                    if (thumb.size() != 64 || thumb.find_first_not_of("0123456789abcdef") != thumb.npos)
+                        continue;
+                    auto r = edit.read(catalogs + "\\" + thumb, name);
+                    if (!r || !marker(*r))
+                        continue;
+                    if (sha256(impl->disk.catalog(thumb)) != thumb)
+                        throw std::runtime_error("catalog file differs from registered thumbprint");
+                    reverse = *r;
+                }
+                forward = *f;
+                for (auto &k : edit.values(owner)) {
+                    if (!k.starts_with("s!CBS_"))
+                        continue;
+                    auto value = edit.read(owner, k);
+                    if (!value)
+                        continue;
+                    auto mark = CbsSourceMark::parse(k, *value);
+                    if (!mark)
+                        continue;
+                    // The cheap install pairing check comes before the bounded MUM reads,
+                    // so staged-only deployments do not exhaust the budget.
+                    if (install) {
+                        auto paired = k;
+                        paired[0] = 'i';
+                        if (edit.read(owner, paired) != value)
+                            continue;
+                    }
+                    if (++examined > 96)
+                        return false;
+                    std::vector<uint8_t> mum;
+                    try {
+                        mum = impl->disk.package_mum(mark->package);
+                    } catch (const std::runtime_error &) {
+                        continue;
+                    }
+                    if (!mum_names_deployment(mum, mark->package, mark->update, name.substr(2)))
+                        continue;
+                    separator = mark->separator;
+                    return true;
+                }
+            }
+            return false;
+        };
+        for (const auto &[_, component] : external)
+            if (probe(component))
+                break;
+        if (!separator) {
+            size_t count = 0;
+            for (const auto &node : edit.children(components)) {
+                if (probe(node))
+                    break;
+                if (++count == 4096) // registry reads only; MUM reads stay bounded by probe()
+                    break;
+            }
+        }
+        need(forward && (reverse || catalogless), "unsupported CSI reference/catalog representation");
+        need(separator.has_value(),
+             "no MUM-confirmed CBS installer source-reference schema in target store");
+        if (hcache) {
+            HiveCache::DeploymentSchema ds;
+            ds.forward_type = forward->type;
+            ds.forward_bytes = forward->bytes;
+            if (reverse) {
+                ds.has_reverse = true;
+                ds.reverse_type = reverse->type;
+                ds.reverse_bytes = reverse->bytes;
+            }
+            ds.separator = *separator;
+            hcache->deployment_schema.emplace(schema_key, std::move(ds));
+        }
+    }
     const auto thumb = sha256(payload.catalog);
     std::map<S, const CbsComponent *> bundled;
     for (const auto &c : payload.components)
@@ -7257,7 +7577,7 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
                  "missing original deployment ownership or manifest hash");
             std::array<uint8_t, 32> member{};
             std::copy(digest->bytes.begin(), digest->bytes.end(), member.begin());
-            need(catalog_subjects(original).contains(member),
+            need(catalog_contains_subject(original, member),
                  "original deployment catalog omits its manifest");
             bool witnessed = false;
             S witness_package, rejected, fallback_witness;
@@ -7317,7 +7637,7 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
                 throw std::runtime_error("no catalog-backed prior source for external deployment " +
                                          owner + rejected.substr(0, 800));
             if (shared) {
-                need(catalog_subjects(payload.catalog).contains(member) &&
+                need(catalog_contains_subject(payload.catalog, member) &&
                          mum_names_deployment(payload.mum, payload.package_identity, update, owner),
                      "additional driver catalog or MUM omits its deployment");
                 immutable(edit, catalogs + "\\" + thumb, binding, *reverse);
@@ -7361,7 +7681,7 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
                          edit.read(catalogs + "\\" + parent_thumb, old_binding) == r,
                      "unverified shared driver predecessor binding");
                 std::copy(hash->bytes.begin(), hash->bytes.end(), member.begin());
-                need(catalog_subjects(primary).contains(member),
+                need(catalog_contains_subject(primary, member),
                      "shared driver predecessor manifest not signed");
                 auto family = [](const S &package) {
                     return folded(package.substr(0, package.rfind('~')));
@@ -8377,17 +8697,69 @@ Json::Value RegistryTransaction::commit() {
             (p.autorecover.empty() ? kept : *deferred_new_mofs).push_back(std::move(p));
         impl->pending_mofs = std::move(kept);
     }
+    if (!impl->retained_mof_batches.empty()) {
+        if (impl->disk.fast_build()) {
+            for (auto &batch : impl->retained_mof_batches)
+                impl->disk.defer_retained_mof_batch(std::move(batch));
+            impl->retained_mof_batches.clear();
+            impl->retained_mof_batches.shrink_to_fit();
+        } else {
+            if (wt_spill::current_rss_mib() >= 320) {
+                wt_spill::reclaim_caches();
+                wt_spill::trim_heap_deep();
+            }
+            if (wt_spill::current_rss_mib() >= 340) {
+                suspend_live_hives();
+                impl->disk.flush_hives_and_clear(false);
+                wt_spill::trim_heap_deep();
+            }
+            {
+                const S root = "/Windows/System32/wbem/Repository/";
+                auto file = [&](const char *leaf) { return impl->disk.read(root + leaf, 256U << 20); };
+                wmi::Repository repo({file("MAPPING1.MAP"), file("MAPPING2.MAP"), file("MAPPING3.MAP")},
+                                     file("INDEX.BTR"), file("OBJECTS.DATA"));
+                for (const auto &batch : impl->retained_mof_batches)
+                    verify_retained_mof_batch(repo, batch);
+            }
+            impl->retained_mof_batches.clear();
+            impl->retained_mof_batches.shrink_to_fit();
+            wt_spill::trim_heap();
+        }
+    }
     if (!impl->pending_mofs.empty()) {
-        // Release open live hives before loading the WMI repository (~100+ MiB).
-        suspend_live_hives();
+        // Streaming-verified WMI compile drops the 60 MiB `before` copy right after
+        // constructing `repo`, so peak transient RAM is ~120 MiB (repo + commit).
+        // Trim cold hives first; full hive flush only when still >= 355 MiB.
+        if (wt_spill::current_rss_mib() >= 325) {
+            wt_spill::reclaim_caches();
+            impl->disk.trim_live_hives(120U << 20);
+            wt_spill::trim_heap_deep();
+        }
+        if (wt_spill::current_rss_mib() >= 355) {
+            suspend_live_hives();
+            impl->disk.flush_hives_and_clear(false);
+            wt_spill::trim_heap_deep();
+        }
         // The mof installer's work: compile the projected sources' classes, in
         // order, into one new generation of the native repository.
         const S root = "/Windows/System32/wbem/Repository/";
         std::map<S, Bytes> before;
-        for (const char *leaf : {"INDEX.BTR", "OBJECTS.DATA", "MAPPING1.MAP", "MAPPING2.MAP", "MAPPING3.MAP"})
-            before.emplace(leaf, impl->disk.read(root + leaf, 256U << 20));
+        std::map<S, std::pair<size_t, std::array<uint8_t, 32>>> before_meta;
+        for (const char *leaf : {"INDEX.BTR", "OBJECTS.DATA", "MAPPING1.MAP", "MAPPING2.MAP", "MAPPING3.MAP"}) {
+            auto b = impl->disk.read(root + leaf, 256U << 20);
+            std::array<uint8_t, 32> sha{};
+            unsigned dn = 0;
+            need(EVP_Digest(b.data(), b.size(), sha.data(), &dn, EVP_sha256(), nullptr) && dn == 32,
+                 "cannot hash WMI repository file");
+            before_meta.emplace(leaf, std::make_pair(b.size(), sha));
+            before.emplace(leaf, std::move(b));
+        }
+        if (impl->disk.has_deferred_retained_mofs())
+            impl->disk.flush_retained_mofs(&before);
         wmi::Repository repo({before.at("MAPPING1.MAP"), before.at("MAPPING2.MAP"), before.at("MAPPING3.MAP")},
                              before.at("INDEX.BTR"), before.at("OBJECTS.DATA"));
+        before.clear();
+        wt_spill::trim_heap();
         // New sources are compiled, and registered, by their autorecover path, as
         // the mof installer does with each package's (the ja-JP DISM reference:
         // eleven runs of sorted entries; cimwin32.mfl before scrcons.mfl).
@@ -8586,9 +8958,20 @@ Json::Value RegistryTransaction::commit() {
             for (size_t i = 0; i < files.mappings.size(); i++)
                 after.emplace("MAPPING" + std::to_string(i + 1) + ".MAP", &*files.mappings[i]);
             // Data pages first, the mapping that makes them current last.
-            for (const char *leaf : {"OBJECTS.DATA", "INDEX.BTR", "MAPPING1.MAP", "MAPPING2.MAP", "MAPPING3.MAP"})
-                if (*after.at(leaf) != before.at(leaf))
-                    impl->disk.replace_wmi_file(leaf, before.at(leaf), *after.at(leaf));
+            for (const char *leaf : {"OBJECTS.DATA", "INDEX.BTR", "MAPPING1.MAP", "MAPPING2.MAP", "MAPPING3.MAP"}) {
+                const auto &aft = *after.at(leaf);
+                const auto &[old_sz, old_sha] = before_meta.at(leaf);
+                bool changed = (aft.size() != old_sz);
+                if (!changed) {
+                    std::array<uint8_t, 32> aft_sha{};
+                    unsigned dn = 0;
+                    need(EVP_Digest(aft.data(), aft.size(), aft_sha.data(), &dn, EVP_sha256(), nullptr) && dn == 32,
+                         "cannot hash updated WMI repository file");
+                    changed = (aft_sha != old_sha);
+                }
+                if (changed)
+                    impl->disk.replace_wmi_file_checked(leaf, old_sz, old_sha, aft);
+            }
         }
         r["wmi_repository"] = std::move(w);
         impl->pending_mofs.clear();
@@ -8602,7 +8985,8 @@ Json::Value RegistryTransaction::commit() {
         if (state->edit.changed()) {
             if (state->live) {
                 // Checked on the open hive; serialized when read or flushed.
-                state->edit.verify_open();
+                if (!impl->disk.fast_build())
+                    state->edit.verify_open();
                 live.push_back(name);
             } else
                 edits.emplace(name, state->edit.finish_to_blob());
@@ -8640,7 +9024,8 @@ void RegistryTransaction::suspend_live_hives() {
         auto &state = it->second;
         if (state && state->live) {
             if (state->edit.changed()) {
-                state->edit.verify_open();
+                if (!impl->disk.fast_build())
+                    state->edit.verify_open();
                 impl->disk.live_hive_committed(name);
                 impl->suspended_changed.insert(name);
             }

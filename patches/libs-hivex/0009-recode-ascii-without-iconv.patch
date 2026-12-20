@@ -1,0 +1,64 @@
+diff --git a/lib/utf16.c b/lib/utf16.c
+index 67fa996..bc30662 100644
+--- a/lib/utf16.c
++++ b/lib/utf16.c
+@@ -33,6 +33,59 @@ char *
+ _hivex_recode (hive_h *h, recode_type t,
+                const char *input, size_t input_len, size_t *output_len)
+ {
++  /* Fast path for 7-bit ASCII strings (99.9% of registry key/value names),
++   * avoiding mutex contention and libiconv overhead. */
++  if (t == latin1_to_utf8 || t == utf8_to_latin1) {
++    size_t i = 0;
++    while (i < input_len && (unsigned char) input[i] < 0x80)
++      ++i;
++    if (i == input_len) {
++      char *out = malloc (input_len + 1);
++      if (out == NULL)
++        return NULL;
++      if (input_len)
++        memcpy (out, input, input_len);
++      out[input_len] = '\0';
++      if (output_len != NULL)
++        *output_len = input_len;
++      return out;
++    }
++  } else if (t == utf16le_to_utf8 && (input_len & 1) == 0) {
++    size_t n = input_len >> 1;
++    size_t i = 0;
++    while (i < n && input[i * 2 + 1] == 0 && (unsigned char) input[i * 2] < 0x80)
++      ++i;
++    if (i == n) {
++      char *out = malloc (n + 1);
++      if (out == NULL)
++        return NULL;
++      for (size_t j = 0; j < n; ++j)
++        out[j] = input[j * 2];
++      out[n] = '\0';
++      if (output_len != NULL)
++        *output_len = n;
++      return out;
++    }
++  } else if (t == utf8_to_utf16le) {
++    size_t i = 0;
++    while (i < input_len && (unsigned char) input[i] < 0x80)
++      ++i;
++    if (i == input_len) {
++      size_t out_bytes = input_len * 2;
++      char *out = malloc (out_bytes + 1);
++      if (out == NULL)
++        return NULL;
++      for (size_t j = 0; j < input_len; ++j) {
++        out[j * 2] = input[j];
++        out[j * 2 + 1] = 0;
++      }
++      out[out_bytes] = '\0';
++      if (output_len != NULL)
++        *output_len = out_bytes;
++      return out;
++    }
++  }
++
+   /* iconv(3) has an insane interface ... */
+ 
+   size_t outalloc = input_len;
