@@ -2443,9 +2443,9 @@ std::shared_ptr<HiveEdit> ServicingDisk::live_hive(const std::string &name) {
     auto &slot = impl->hives->live[name];
     impl->hives->live_tick[name] = ++impl->hives->live_clock;
     if (!slot) {
-        // Keep open libhivex heap bounded on low-memory devices while never
-        // evicting hives pinned by an active RegistryTransaction (use_count > 1).
-        size_t max_live = 140U << 20;
+        // Keep open libhivex heap bounded on low-memory devices while allowing
+        // SOFTWARE + COMPONENTS to stay live together without thrashing.
+        size_t max_live = 200U << 20;
         if (const char *env = std::getenv("WINTOOL_LIVE_HIVE_MIB"); env && *env) {
             unsigned long mib = std::strtoul(env, nullptr, 10);
             if (mib >= 32 && mib <= 2048)
@@ -2458,7 +2458,7 @@ std::shared_ptr<HiveEdit> ServicingDisk::live_hive(const std::string &name) {
             sz = fit->second;
         size_t incoming = sz * 2;
         evict_cold_live_hives(*impl->hives, name, incoming,
-                              wt_spill::current_rss_mib() >= 340 ? 0 : max_live);
+                              wt_spill::current_rss_mib() >= 425 ? 0 : max_live);
         auto blob = hive_blob(name);
         slot = std::make_shared<HiveEdit>(*blob);
         impl->hives->live_tick[name] = ++impl->hives->live_clock;
@@ -3213,18 +3213,18 @@ static void service_existing_boot_files() {
     }
     fatok(wt_fat_close());
 }
-static void install_boot(Wim &w, unsigned index, const Layout &l) {
+static void install_boot(const std::string &img_name, bool is_arm64, const Layout &l) {
     auto efi = file_from_windows("/Windows/Boot/EFI/bootmgfw.efi");
     auto tpl = file_from_windows("/Windows/System32/config/BCD-Template");
-    auto bcd = make_bcd(tpl, l, w.prop(index, "NAME"));
+    auto bcd = make_bcd(tpl, l, img_name);
     fatok(wt_fat_open());
     for (auto p : {"EFI", "EFI/BOOT", "EFI/Microsoft", "EFI/Microsoft/Boot"})
         fatok(wt_fat_dir(p));
     copy_boot_tree("/Windows/Boot/EFI", "EFI/Microsoft/Boot", true);
     copy_boot_tree("/Windows/Boot/Fonts", "EFI/Microsoft/Boot/Fonts", false);
     copy_boot_tree("/Windows/Boot/Resources", "EFI/Microsoft/Boot/Resources", false);
-    fatok(wt_fat_put(w.prop(index, "WINDOWS/ARCH") == "12" ? "EFI/BOOT/BOOTAA64.EFI"
-                                                           : "EFI/BOOT/BOOTX64.EFI",
+    fatok(wt_fat_put(is_arm64 ? "EFI/BOOT/BOOTAA64.EFI"
+                              : "EFI/BOOT/BOOTX64.EFI",
                      efi.data(), efi.size()));
     fatok(wt_fat_put("EFI/Microsoft/Boot/BCD", bcd.data(), bcd.size()));
     fatok(wt_fat_close());
@@ -3367,6 +3367,8 @@ static Json::Value build_disk(Wim &w, const Options &o, Json::Value origin = Jso
     auto begin = std::chrono::steady_clock::now();
     auto before = host_write_bytes();
     preflight(w, o.index, o.boot);
+    const std::string boot_name = w.prop(o.index, "NAME");
+    const bool boot_arm64 = w.prop(o.index, "WINDOWS/ARCH") == "12";
     checked();
     Output dst(o.out, o.overwrite_device);
     CatalogBindings catalog_bindings;
@@ -3401,6 +3403,10 @@ static Json::Value build_disk(Wim &w, const Options &o, Json::Value origin = Jso
         phase("apply_windows");
         wimlib_register_progress_function(w.w, progress, nullptr);
         wc(wimlib_extract_image(w.w, o.index, "wintool:windows", WIMLIB_EXTRACT_FLAG_NTFS), "apply WIM");
+        if (servicing && servicing->release_source) {
+            servicing->release_source();
+            w.w = nullptr;
+        }
         if (servicing) {
             if (!servicing->apply || !servicing->verify)
                 throw std::logic_error("incomplete offline servicing transaction");
@@ -3414,7 +3420,7 @@ static Json::Value build_disk(Wim &w, const Options &o, Json::Value origin = Jso
         }
         if (o.boot) {
             phase("configure_boot");
-            install_boot(w, o.index, layout);
+            install_boot(boot_name, boot_arm64, layout);
         }
         phase("verify");
         disk->deferred_durability = false;
@@ -3527,6 +3533,8 @@ Json::Value write_uup_disk(WIMStruct *image, unsigned index, const std::string &
             std::string path;
             ~StageRawGuard() { unlink(path.c_str()); }
         } stage_guard{stage_raw};
+        std::string img_name = w.prop(int(index), "NAME");
+        bool is_arm64 = w.prop(int(index), "WINDOWS/ARCH") == "12";
         Options so;
         so.index = index;
         so.out = stage_raw;
@@ -3544,8 +3552,6 @@ Json::Value write_uup_disk(WIMStruct *image, unsigned index, const std::string &
         auto d = open_disk(fd);
         auto l = read_layout(*d);
         TargetScope scope(l, true);
-        std::string img_name = w.prop(int(index), "NAME");
-        bool is_arm64 = w.prop(int(index), "WINDOWS/ARCH") == "12";
         if (format == "iso")
             return export_iso_from_ntfs(img_name, is_arm64, output, staged["source"], phase, &stop_requested);
         return export_wim_or_esd_from_ntfs(img_name, output, format, staged["source"], phase, &stop_requested);

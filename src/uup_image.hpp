@@ -25,6 +25,7 @@ class ServicingDisk;
 struct UupServicing {
     // Work on the WIM-applied NTFS of a private disk, then attest the reopened
     // disk independently before linking the destination inode.
+    std::function<void()> release_source;
     std::function<Json::Value(ServicingDisk &)> apply;
     std::function<void(const ServicingDisk &)> verify;
 };

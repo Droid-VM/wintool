@@ -2046,7 +2046,7 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                 labels.insert(c.identity + variant + name);
             ++total;
         }
-        if ((++comp_idx & 7) == 0 && wt_spill::current_rss_mib() >= 340)
+        if ((++comp_idx & 7) == 0 && wt_spill::current_rss_mib() >= 420)
             registry.suspend_live_hives();
     }
     require(!payload.deployment_roots.empty() && total <= 16384,
@@ -2119,7 +2119,7 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
             const bool new_attributed =
                 file.dos_attributes &&
                 !trial.file_attributes(c.identity, file.name, file.dos_attributes, false);
-            if (pipeline.estimated_size(file) > (2ULL << 20) || wt_spill::current_rss_mib() >= 335)
+            if (pipeline.estimated_size(file) > (16ULL << 20) || wt_spill::current_rss_mib() >= 420)
                 registry.suspend_live_hives();
             auto restored = pipeline.take(file);
             const unsigned kind = restored.kind;
@@ -3180,15 +3180,16 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
             throw std::runtime_error(name + ": " + e.what());
         }
         done.insert(name);
+        execution.packages.erase(name);
         wt_spill::log_hwm_jump("after_pkg:" + name);
-        if ((done.size() % 30) == 0 || wt_spill::current_rss_mib() >= 340) {
+        if ((done.size() % 120) == 0 || wt_spill::current_rss_mib() >= 435) {
             disk.flush_hives();
             hive_cache.current.clear();
             hive_cache.compacted.clear();
             hive_cache.on_disk_digest.clear();
             source.metadata.clear_cache();
         } else {
-            disk.trim_live_hives(96U << 20);
+            disk.trim_live_hives(200U << 20);
         }
         trim_heap(); // return the package's freed buffers before the next one
         progress("install_rollup_payloads", done.size(), execution.order.size());
@@ -3562,10 +3563,11 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
     require(flock(dir.n, LOCK_UN) == 0, "cannot release UUP cache lock");
     wims.insert(wims.begin(), primary);
     progress("preflight_image", 0, 0);
-    UupImage image(wims);
-    auto index = image.select(arch, o.edition, o.language, version);
-    image.attach_cabinets(index, cabs, progress);
-    auto report = image.inspect(index);
+    std::optional<UupImage> image;
+    image.emplace(wims);
+    auto index = image->select(arch, o.edition, o.language, version);
+    image->attach_cabinets(index, cabs, progress);
+    auto report = image->inspect(index);
     if (!report["wim_resources_complete"].asBool())
         throw UupBuildError("missing_wim_resource",
                             "missing Windows WIM resource: " +
@@ -3577,7 +3579,7 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
         CbsFeatures features;
         CbsOwners owners;
         auto identity =
-            read_cbs_identity([&](const S &member) { return image.read(index, member, 256U << 20); },
+            read_cbs_identity([&](const S &member) { return image->read(index, member, 256U << 20); },
                               o.language, &packages, &features, &owners);
         require(
             identity["architecture"] == arch && lowercase(identity["edition"].asString()) == o.edition &&
@@ -3600,7 +3602,7 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
         progress("resolve_cbs_transaction", 0, 0);
         auto selection = select_cbs_roots(
             metadata, packages, first["kb"].asString(), first["to"].asString(), arch, features, owners,
-            [&](const S &p) { return image.read(index, p, 64U << 20); }, o.edition);
+            [&](const S &p) { return image->read(index, p, 64U << 20); }, o.edition);
         auto &graph = selection["payload_graph"];
         auto rules = graph["unresolved_rules"].getMemberNames();
         if (!rules.empty()) {
@@ -3647,9 +3649,31 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
         CbsPackages required;
         J installed_steps(Json::arrayValue);
         const auto &steps = required_servicing["steps"];
-        WmiBaseline baseline(
-            [&](const S &path, size_t limit) { return image.read_wbem_source(index, path, limit); });
-        TaskBaseline tasks([&]{return image.read(index,"/Windows/System32/config/SOFTWARE",256U<<20);});
+        std::shared_ptr<const wt_spill::SpillBlob> base_sw_blob;
+        WmiBaseline baseline([&](const S &path, size_t limit) {
+            if (image)
+                return image->read_wbem_source(index, path, limit);
+            UupImage tmp(wims);
+            tmp.attach_cabinets(index, cabs, nullptr);
+            return tmp.read_wbem_source(index, path, limit);
+        });
+        TaskBaseline tasks([&] {
+            if (base_sw_blob)
+                return base_sw_blob->read_all();
+            if (image)
+                return image->read(index, "/Windows/System32/config/SOFTWARE", 256U << 20);
+            UupImage tmp(wims);
+            tmp.attach_cabinets(index, cabs, nullptr);
+            return tmp.read(index, "/Windows/System32/config/SOFTWARE", 256U << 20);
+        });
+        servicing.release_source = [&] {
+            if (image) {
+                auto sw = image->read(index, "/Windows/System32/config/SOFTWARE", 256U << 20);
+                base_sw_blob = std::make_shared<wt_spill::SpillBlob>(sw, "base-sw");
+                image.reset();
+                trim_heap();
+            }
+        };
         servicing.apply = [&](ServicingDisk &disk) {
             disk.use_wmi_baseline(baseline);
             disk.use_task_baseline(tasks);
@@ -3686,10 +3710,10 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
         };
         report["image_version"] = "10.0." + build;
         report["scope"] = "native_offline_servicing";
-        return write_uup_disk(image.handle(), index, o.output, o.size_mib, o.sector_size,
+        return write_uup_disk(image->handle(), index, o.output, o.size_mib, o.sector_size,
                               std::move(report), &servicing, o.format);
     }
-    return write_uup_disk(image.handle(), index, o.output, o.size_mib, o.sector_size, std::move(report),
+    return write_uup_disk(image->handle(), index, o.output, o.size_mib, o.sector_size, std::move(report),
                           nullptr, o.format);
 }
 } // namespace
