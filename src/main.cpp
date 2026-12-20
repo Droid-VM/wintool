@@ -2458,7 +2458,7 @@ std::shared_ptr<HiveEdit> ServicingDisk::live_hive(const std::string &name) {
             sz = fit->second;
         size_t incoming = sz * 2;
         evict_cold_live_hives(*impl->hives, name, incoming,
-                              wt_spill::current_rss_mib() >= 365 ? 0 : max_live);
+                              wt_spill::current_rss_mib() >= 340 ? 0 : max_live);
         auto blob = hive_blob(name);
         slot = std::make_shared<HiveEdit>(*blob);
         impl->hives->live_tick[name] = ++impl->hives->live_clock;
@@ -4210,10 +4210,28 @@ int main(int argc, char **argv) {
                     e["total"] = Json::UInt64(total);
                 std::cerr << json(e) << '\n';
             };
+            auto progress_json_bg = +[](const Json::Value &e) {
+                static std::string last_phase;
+                if (e.isObject() && e["phase"].isString()) {
+                    last_phase = e["phase"].asString();
+                    active_phase = last_phase.c_str();
+                }
+                std::cout << json(e) << '\n' << std::flush;
+            };
+            auto progress_json_fg = +[](const Json::Value &e) {
+                static std::string last_phase;
+                if (e.isObject() && e["phase"].isString()) {
+                    last_phase = e["phase"].asString();
+                    active_phase = last_phase.c_str();
+                }
+                std::cerr << json(e) << '\n' << std::flush;
+            };
+            set_uup_progress_json(background ? progress_json_bg : progress_json_fg);
             const bool compose = argc > 2 && std::string_view(argv[2]) == "build";
             auto begin = std::chrono::steady_clock::now();
             auto before = compose ? host_write_bytes() : 0;
             auto v = run_uup({argv + 2, argv + argc}, background ? phase : progress);
+            set_uup_progress_json(nullptr);
             if (compose) {
                 v["disk_stage_ms"] = v["elapsed_ms"];
                 v["disk_stage_write_bytes"] = v["host_write_bytes"];

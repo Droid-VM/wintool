@@ -68,6 +68,9 @@
 #include <unistd.h>
 #include <fstream>
 
+static UupProgressJson g_uup_progress_json = nullptr;
+void set_uup_progress_json(UupProgressJson fn) { g_uup_progress_json = fn; }
+
 namespace {
 using J = Json::Value;
 using S = std::string;
@@ -768,15 +771,78 @@ void check_capacity(int dir, const std::map<S, uint64_t> &objects) {
                                 "UUP cache requires at least " + std::to_string(remaining) +
                                     " additional bytes; available " + std::to_string(available));
 }
+static void emit_progress_json(const J &v, UupProgress fallback) {
+    if (g_uup_progress_json) {
+        g_uup_progress_json(v);
+    } else if (fallback) {
+        fallback(v["phase"].asCString(),
+                 v.isMember("done") ? v["done"].asUInt64() : 0,
+                 v.isMember("total") ? v["total"].asUInt64() : 0);
+    }
+}
+static S file_basename(const S &raw) {
+    auto pos = raw.find_last_of("/\\");
+    return pos == S::npos ? raw : raw.substr(pos + 1);
+}
+struct DownloadBatch {
+    uint64_t cached_files = 0;
+    uint64_t cached_bytes = 0;
+    uint64_t download_files = 0;
+    uint64_t download_bytes = 0;
+    uint64_t total_files = 0;
+    uint64_t total_bytes = 0;
+    uint64_t completed_download_bytes = 0;
+    uint64_t max_reported_done = 0;
+    uint64_t current_index = 0;
+};
+static DownloadBatch prepare_download_batch(const J &files, int dir,
+                                            std::span<const S> ordered_keys,
+                                            UupProgress progress) {
+    DownloadBatch batch;
+    std::set<S> seen_sha;
+    for (const auto &k : ordered_keys) {
+        const auto &f = files[k];
+        const S sha = f["sha256"].asString();
+        if (!seen_sha.insert(sha).second)
+            continue;
+        const uint64_t sz = f["size"].asUInt64();
+        batch.total_files += 1;
+        batch.total_bytes += sz;
+        struct stat st{};
+        if (fstatat(dir, sha.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+            S_ISREG(st.st_mode) && static_cast<uint64_t>(st.st_size) == sz) {
+            batch.cached_files += 1;
+            batch.cached_bytes += sz;
+        } else {
+            batch.download_files += 1;
+            batch.download_bytes += sz;
+        }
+    }
+    J ev(Json::objectValue);
+    ev["phase"] = "plan_download";
+    ev["done"] = Json::UInt64(0);
+    ev["total"] = Json::UInt64(batch.download_bytes);
+    ev["cached_files"] = Json::UInt64(batch.cached_files);
+    ev["cached_bytes"] = Json::UInt64(batch.cached_bytes);
+    ev["download_files"] = Json::UInt64(batch.download_files);
+    ev["download_bytes"] = Json::UInt64(batch.download_bytes);
+    ev["total_files"] = Json::UInt64(batch.total_files);
+    ev["total_bytes"] = Json::UInt64(batch.total_bytes);
+    emit_progress_json(ev, progress);
+    return batch;
+}
 struct Transfer {
     Easy &curl;
     int fd;
     uint64_t offset, size, pos;
-    UupProgress progress;
+    std::function<void(const char *, uint64_t, uint64_t)> emit;
     S range;
     bool begun = false, range_seen = false;
     std::exception_ptr error;
     std::chrono::steady_clock::time_point last{};
+    std::chrono::steady_clock::time_point win_start{};
+    uint64_t win_bytes = 0;
+    double ewma_bps = 0.0;
     static size_t header(char *p, size_t a, size_t b, void *opaque) noexcept {
         auto &t = *static_cast<Transfer *>(opaque);
         size_t n = a * b;
@@ -810,6 +876,7 @@ struct Transfer {
             auto code = t.curl.status();
             if (code != 200 && code != 206)
                 return n;
+            auto now = std::chrono::steady_clock::now();
             if (!t.begun) {
                 if (code == 206) {
                     require(t.offset < t.size && t.range == "bytes " + std::to_string(t.offset) + "-" +
@@ -817,7 +884,7 @@ struct Transfer {
                                                                 std::to_string(t.size),
                             "inconsistent Content-Range");
                     if (t.offset)
-                        t.progress("resume_transfer", t.offset, t.size);
+                        t.emit("resume_transfer", t.offset, 0);
                 } else {
                     require(!t.range_seen && ftruncate(t.fd, 0) == 0, "cannot restart cache object");
                     t.pos = 0;
@@ -825,13 +892,23 @@ struct Transfer {
                 require(lseek(t.fd, t.pos, SEEK_SET) == static_cast<off_t>(t.pos),
                         "cannot seek cache object");
                 t.begun = true;
+                t.win_start = now;
+                t.last = now;
+                t.win_bytes = 0;
             }
             require(n <= t.size - t.pos, "payload exceeds declared size");
             write_all(t.fd, p, n);
             t.pos += n;
-            auto now = std::chrono::steady_clock::now();
-            if (now - t.last >= 1s) {
-                t.progress("transfer", t.pos, t.size);
+            t.win_bytes += n;
+            if (now - t.last >= 250ms || t.pos == t.size) {
+                double dt = std::chrono::duration<double>(now - t.win_start).count();
+                if (dt >= 0.05 && t.win_bytes > 0) {
+                    double inst = static_cast<double>(t.win_bytes) / dt;
+                    t.ewma_bps = (t.ewma_bps <= 0.0) ? inst : (0.65 * t.ewma_bps + 0.35 * inst);
+                    t.win_start = now;
+                    t.win_bytes = 0;
+                }
+                t.emit("transfer", t.pos, static_cast<uint64_t>(t.ewma_bps));
                 t.last = now;
             }
             return n;
@@ -842,7 +919,8 @@ struct Transfer {
     }
 };
 bool download(const J &u, std::span<const S> pending, int dir, Locations &loc, UupProgress progress,
-              bool supplied, bool allow_http, bool offline = false, int *verified = nullptr) {
+              bool supplied, bool allow_http, bool offline = false, int *verified = nullptr,
+              DownloadBatch *batch = nullptr) {
     const auto &key = pending.front();
     auto &file = u["files"][key];
     S digest = file["sha256"].asString();
@@ -862,13 +940,46 @@ bool download(const J &u, std::span<const S> pending, int dir, Locations &loc, U
     if (offline)
         throw UupBuildError("cache_miss",
                             "offline cache missing: " + file["name"].asString() + " (" + digest + ")");
+    const S display_name = file_basename(file["name"].asString());
+    if (batch)
+        batch->current_index += 1;
+    const uint64_t file_idx = batch ? batch->current_index : 1;
+    const uint64_t file_cnt = batch ? std::max(batch->download_files, file_idx) : 1;
+    const uint64_t batch_base = batch ? batch->completed_download_bytes : 0;
+    const uint64_t batch_total = batch ? std::max(batch->download_bytes, batch_base + size) : size;
+    auto emit_file_progress = [&](const char *ph, uint64_t file_pos, uint64_t speed_bps) {
+        uint64_t overall_done = std::min(batch_total, batch_base + file_pos);
+        if (batch) {
+            if (overall_done < batch->max_reported_done)
+                overall_done = batch->max_reported_done;
+            else
+                batch->max_reported_done = overall_done;
+        }
+        J ev(Json::objectValue);
+        ev["phase"] = ph;
+        ev["done"] = Json::UInt64(overall_done);
+        ev["total"] = Json::UInt64(batch_total);
+        ev["file"] = display_name;
+        ev["file_done"] = Json::UInt64(file_pos);
+        ev["file_total"] = Json::UInt64(size);
+        ev["file_index"] = Json::UInt64(file_idx);
+        ev["file_count"] = Json::UInt64(file_cnt);
+        ev["speed_bps"] = Json::UInt64(speed_bps);
+        if (batch) {
+            ev["cached_files"] = Json::UInt64(batch->cached_files);
+            ev["cached_bytes"] = Json::UInt64(batch->cached_bytes);
+            ev["download_files"] = Json::UInt64(batch->download_files);
+            ev["download_bytes"] = Json::UInt64(batch->download_bytes);
+        }
+        emit_progress_json(ev, progress);
+    };
     S part = digest + ".part";
     Fd f(openat(dir, part.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600));
     for (int retry = 0; retry < 4; ++retry) {
         auto offset = file_size(f.n, true);
         require(offset <= size, "oversized partial object");
         if (offset == size) {
-            progress("verify_package", 0, size);
+            emit_file_progress("verify_package", size, 0);
             if (hash_fd(f.n, size) != digest) {
                 require(ftruncate(f.n, 0) == 0, "cannot discard corrupt partial");
                 fail("SHA-256 mismatch; partial discarded");
@@ -877,6 +988,8 @@ bool download(const J &u, std::span<const S> pending, int dir, Locations &loc, U
             require(renameat2(dir, part.c_str(), dir, digest.c_str(), RENAME_NOREPLACE) == 0 &&
                         fsync(dir) == 0,
                     "cannot publish verified object");
+            if (batch)
+                batch->completed_download_bytes += size;
             if (verified)
                 *verified = std::exchange(f.n, -1);
             return true;
@@ -886,11 +999,11 @@ bool download(const J &u, std::span<const S> pending, int dir, Locations &loc, U
             loc.erase(it);
         if (!loc.count(key)) {
             require(!supplied, "missing or expired Microsoft link; supply a fresh locations response");
-            progress("resolve", 0, 0);
+            emit_file_progress("resolve", offset, 0);
             if (u["provider"] == "uup-v1") {
                 std::vector<S> ids{key};
                 for (const auto &next : pending.subspan(1)) {
-                    if (ids.size() == 32)
+                    if (ids.size() == 128)
                         break;
                     struct stat st{};
                     const auto hash = u["files"][next]["sha256"].asString();
@@ -903,10 +1016,11 @@ bool download(const J &u, std::span<const S> pending, int dir, Locations &loc, U
         }
         require(loc.count(key), "file digest missing from Microsoft response");
         S next = cdn_url(loc.at(key).url, allow_http);
+        emit_file_progress("transfer", offset, 0);
         bool complete = false;
         for (int redirects = 0; redirects <= 4; ++redirects) {
             Easy c;
-            Transfer t{c, f.n, offset, size, offset, progress};
+            Transfer t{c, f.n, offset, size, offset, emit_file_progress};
             S range = std::to_string(offset) + "-";
             const bool http = next.starts_with("http://");
             if (http)
@@ -1932,7 +2046,7 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                 labels.insert(c.identity + variant + name);
             ++total;
         }
-        if ((++comp_idx & 7) == 0 && wt_spill::current_rss_mib() >= 375)
+        if ((++comp_idx & 7) == 0 && wt_spill::current_rss_mib() >= 340)
             registry.suspend_live_hives();
     }
     require(!payload.deployment_roots.empty() && total <= 16384,
@@ -2005,7 +2119,7 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
             const bool new_attributed =
                 file.dos_attributes &&
                 !trial.file_attributes(c.identity, file.name, file.dos_attributes, false);
-            if (pipeline.estimated_size(file) > (2ULL << 20) || wt_spill::current_rss_mib() >= 355)
+            if (pipeline.estimated_size(file) > (2ULL << 20) || wt_spill::current_rss_mib() >= 335)
                 registry.suspend_live_hives();
             auto restored = pipeline.take(file);
             const unsigned kind = restored.kind;
@@ -2327,7 +2441,8 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                 sidecar.shrink_to_fit();
                 wt_spill::trim_heap();
             }
-            progress("verify_ntfs_projection", ++files, total);
+            if (progress)
+                progress("verify_ntfs_projection", ++files, total);
         }
         if (c.inf_staged_driver && active.contains(c.identity)) {
             require(!staged_inf.empty(), "INF-staged driver has no INF payload: " + c.identity);
@@ -2424,7 +2539,9 @@ J apply_package(LcuSource &source, const S &owner, ServicingDisk &trial, std::ma
         require(feature || !step.isMember("superseded"),
                 "CBS dependency is superseded by a newer installed version: " + name);
         if (step["kind"] == "payload") {
-            auto leaf = apply_leaf(source, name, trial, prior, progress, intent, native, nullptr, feature);
+            auto leaf = apply_leaf(source, name, trial, prior,
+                                   plan["packages"].size() > 1 ? nullptr : progress,
+                                   intent, native, nullptr, feature);
             auto state = leaf["registry"]["package_state"].asUInt();
             require(!install || state == 112 || state == 128,
                     "CBS required payload did not reach Installed: " + name);
@@ -3058,20 +3175,20 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
     progress("install_rollup_payloads", 0, execution.order.size());
     for (const auto &name : execution.order) {
         try {
-            (void)execute_selected(source, name, execution.packages.at(name), disk, prior, progress, arch);
+            (void)execute_selected(source, name, execution.packages.at(name), disk, prior, nullptr, arch);
         } catch (const std::exception &e) {
             throw std::runtime_error(name + ": " + e.what());
         }
         done.insert(name);
         wt_spill::log_hwm_jump("after_pkg:" + name);
-        if ((done.size() % 40) == 0 || wt_spill::current_rss_mib() >= 380) {
+        if ((done.size() % 30) == 0 || wt_spill::current_rss_mib() >= 340) {
             disk.flush_hives();
             hive_cache.current.clear();
             hive_cache.compacted.clear();
             hive_cache.on_disk_digest.clear();
             source.metadata.clear_cache();
         } else {
-            disk.trim_live_hives(128U << 20);
+            disk.trim_live_hives(96U << 20);
         }
         trim_heap(); // return the package's freed buffers before the next one
         progress("install_rollup_payloads", done.size(), execution.order.size());
@@ -3219,9 +3336,9 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
     }
     Locations locations;
     unsigned fetched = 0, reused = 0;
-    auto acquire = [&](std::span<const S> pending) {
+    auto acquire = [&](std::span<const S> pending, DownloadBatch *batch = nullptr) {
         int fd = -1;
-        if (download(u, pending, dir.n, locations, progress, false, o.allow_http, o.offline, &fd))
+        if (download(u, pending, dir.n, locations, progress, false, o.allow_http, o.offline, &fd, batch))
             ++fetched;
         else
             ++reused;
@@ -3286,6 +3403,7 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
     J required_servicing;
     std::vector<std::unique_ptr<Fd>> update_bundles;
     std::unique_ptr<StackContents> checkpoint_stack;
+    std::optional<DownloadBatch> batch_opt;
     if (args[0] == "servicing-plan" || (version != "10.0." + build && !o.base_only)) {
         J plan;
         if (metadata_fd) {
@@ -3349,10 +3467,25 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
             requirements.emplace(hash, files[it->second]["size"].asUInt64());
             pending.push_back(it->second);
         }
+        const auto pre_meta = info["metadata_sha256"].asString();
+        require(digest_id(pre_meta) && db.payload.count(pre_meta),
+                "canonical edition does not specify a metadata ESD");
+        require(db.payload.size() <= 512, "canonical edition exceeds the open resource limit");
+        std::vector<S> all_keys = pending;
+        {
+            std::vector<S> canonical_keys;
+            for (auto &[h, size] : db.payload) {
+                require(keys.count(h), "canonical payload missing from locked revision: " + h);
+                canonical_keys.push_back(keys.at(h));
+            }
+            std::sort(canonical_keys.begin(), canonical_keys.end());
+            all_keys.insert(all_keys.end(), canonical_keys.begin(), canonical_keys.end());
+        }
         check_capacity(dir.n, requirements);
+        DownloadBatch shared_batch = prepare_download_batch(files, dir.n, all_keys, progress);
         for (size_t i = 0; i < pending.size(); ++i) {
             auto &step = plan["steps"][Json::ArrayIndex(i)];
-            auto msu = acquire(std::span<const S>(pending).subspan(i));
+            auto msu = acquire(std::span<const S>(pending).subspan(i), &shared_batch);
             try {
                 if (!step["servicing_stack"].empty()) {
                     progress("preflight_servicing_stack", 0, 0);
@@ -3376,6 +3509,7 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
             update_bundles.push_back(std::move(msu));
         }
         required_servicing = std::move(plan);
+        batch_opt = shared_batch;
     }
     const auto metadata = info["metadata_sha256"].asString();
     require(digest_id(metadata) && db.payload.count(metadata),
@@ -3397,8 +3531,10 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
         objects.push_back(keys.at(h));
     }
     std::sort(objects.begin(), objects.end());
-    progress("plan_download", 0, bytes);
-    check_capacity(dir.n, db.payload);
+    if (!batch_opt) {
+        check_capacity(dir.n, db.payload);
+        batch_opt = prepare_download_batch(files, dir.n, objects, progress);
+    }
     pin_revision();
     std::vector<std::unique_ptr<Fd>> hold;
     std::vector<int> wims, cabs;
@@ -3406,7 +3542,7 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
     for (size_t i = 0; i < objects.size(); ++i) {
         auto &f = files[objects[i]];
         auto name = lowercase(f["name"].asString());
-        auto fd = acquire(std::span<const S>(objects).subspan(i));
+        auto fd = acquire(std::span<const S>(objects).subspan(i), &*batch_opt);
         auto n = fd->n;
         if (f["sha256"] == metadata)
             primary = n;
@@ -3417,7 +3553,8 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
         else
             fail("unsupported canonical package: " + f["name"].asString());
         hold.push_back(std::move(fd));
-        progress("verified_files", i + 1, objects.size());
+        if (batch_opt->download_files == 0 || i + 1 == objects.size())
+            progress("verified_files", i + 1, objects.size());
     }
     require(primary >= 0, "metadata ESD unavailable");
     // Published objects are immutable to our cache writers. Held fds keep this
@@ -3456,6 +3593,7 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
             for (const auto &leaf : stack.payloads)
                 (void)resolve_payload(*checkpoint_stack, {}, leaf, true);
             progress("select_servicing_stack", stack.payloads.size(), stack.payloads.size());
+            checkpoint_stack.reset();
         }
         auto parts = locate_msu(update_bundles.front()->n);
         UpdateMetadata metadata(update_bundles.front()->n, parts.metadata, parts.mumx);
@@ -3497,6 +3635,13 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
     report["downloaded_objects"] = fetched;
     report["reused_objects"] = reused;
     report["intermediate_images"] = 0;
+    // Free catalog manifest, CompDB, and download tables before extracting & servicing (~50-70 MiB).
+    u = J();
+    keys.clear();
+    db = Components();
+    objects.clear();
+    locations.clear();
+    trim_heap();
     if (!required_servicing.isNull()) {
         UupServicing servicing;
         CbsPackages required;
@@ -10701,10 +10846,13 @@ Json::Value run_uup(const std::vector<std::string> &args, UupProgress progress) 
         locations = read_locations(parse(read_small(a[4])), u);
     }
     unsigned fetched = 0, verified = 0;
+    DownloadBatch fetch_batch = prepare_download_batch(u["files"], dir.n, keys, progress);
     for (size_t i = 0; i < keys.size(); ++i) {
         fetched += download(u, std::span<const S>(keys).subspan(i), dir.n, locations, progress, supplied,
-                            allow_http);
-        progress("verified_files", ++verified, keys.size());
+                            allow_http, false, nullptr, &fetch_batch);
+        ++verified;
+        if (fetch_batch.download_files == 0 || i + 1 == keys.size())
+            progress("verified_files", verified, keys.size());
     }
     if (!single) {
         auto name = a[2] + ".json";
