@@ -540,20 +540,35 @@ void add_service(Install &in, const S &config, const InfLine &line) {
     const bool first = in.services.insert(inf_fold(name)).second;
     in.system.ensure(key);
     auto get = [&](const char *k) { return in.inf.value(section, k); };
+    const uint32_t svc_type = uint32_t(number(expand(in, get("ServiceType"))));
     const uint32_t start = uint32_t(number(expand(in, get("StartType"))));
-    in.system.replace(key, "Type", reg_dword(uint32_t(number(expand(in, get("ServiceType"))))));
+    in.system.replace(key, "Type", reg_dword(svc_type));
     in.system.replace(key, "Start", reg_dword(start));
     in.system.replace(key, "ErrorControl", reg_dword(uint32_t(number(expand(in, get("ErrorControl"))))));
-    // A boot-start image is relative to the system root; others name \SystemRoot.
+    // A boot-start kernel driver image is relative to the system root; other
+    // kernel drivers name \SystemRoot\...; user-mode Win32 services (0x10/0x20,
+    // e.g. %11%\viosockwspsvc.exe) use %SystemRoot%\... and LocalSystem.
     S binary = get("ServiceBinary");
+    if (binary.size() >= 2 && binary.front() == '"' && binary.back() == '"')
+        binary = binary.substr(1, binary.size() - 2);
     S relative;
     if (inf_fold(binary).starts_with("%13%\\"))
         relative = "System32\\DriverStore\\FileRepository\\" + in.package + binary.substr(4);
     else if (inf_fold(binary).starts_with("%12%\\"))
         relative = "System32\\drivers" + binary.substr(4);
+    else if (inf_fold(binary).starts_with("%11%\\"))
+        relative = "System32" + binary.substr(4);
+    else if (inf_fold(binary).starts_with("%10%\\"))
+        relative = binary.substr(5);
     else
         throw std::runtime_error("driver: unsupported ServiceBinary " + binary);
-    in.system.replace(key, "ImagePath", {2, reg_utf16(start == 0 ? relative : "\\SystemRoot\\" + relative)});
+    const bool win32_service = (svc_type & 0x30) != 0;
+    const S image_path = win32_service
+                             ? "%SystemRoot%\\" + relative
+                             : (start == 0 ? relative : "\\SystemRoot\\" + relative);
+    in.system.replace(key, "ImagePath", {2, reg_utf16(image_path)});
+    if (win32_service)
+        in.system.replace(key, "ObjectName", reg_string("LocalSystem"));
     if (auto d = get("DisplayName"); !d.empty())
         in.system.replace(key, "DisplayName", indirect_string(in, d));
     if (auto d = get("Description"); !d.empty())
@@ -797,19 +812,51 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
                 if ((l.has_key && has13(l.key)) || std::any_of(l.fields.begin(), l.fields.end(), has13))
                     dirid13 = true;
             }
-    // Service images in System32\drivers (%12%): offline DISM copies them there,
-    // since a boot-start driver (rdmapool) loads before PnP could install its
-    // device. Folded name -> the package file's name. A staged package
-    // configures nothing, so nothing is copied.
+    // Service images in System32\drivers (%12%) and System32 (%11%, e.g.
+    // viosockwspsvc.exe and viosocklib.dll): offline DISM copies them there so
+    // boot-start drivers and auto-start Win32 helper services are present on
+    // first boot. A staged package configures nothing, so nothing is copied.
     std::map<S, S> system_drivers;
+    std::map<S, S> system32_files;
+    auto dest_dir_id = [&](const S &sec) -> S {
+        auto v = inf.value("DestinationDirs", sec);
+        if (v.empty())
+            v = inf.value("DestinationDirs", "DefaultDestDir");
+        auto comma = v.find(',');
+        if (comma != S::npos)
+            v.resize(comma);
+        return inf_fold(v);
+    };
     for (const auto &config : configurations) {
         for (const S suffix : {S(""), S(".HW"), S(".Services"), S(".CoInstallers"), S(".Wdf"), S(".Interfaces"),
                                S(".Filters"), S(".Components"), S(".Software"), S(".Events")})
             if (!directive_sections(inf, config + suffix, "Include").empty())
                 include = true;
-        for (const S suffix : {S(""), S(".CoInstallers")})
-            if (!directive_sections(inf, config + suffix, "CopyFiles").empty())
+        for (const S suffix : {S(""), S(".CoInstallers")}) {
+            auto copy_secs = directive_sections(inf, config + suffix, "CopyFiles");
+            if (!copy_secs.empty())
                 copies = true;
+            if (!staged) {
+                for (const auto &csec : copy_secs) {
+                    if (csec.empty() || csec[0] == '@' || dest_dir_id(csec) != "11")
+                        continue;
+                    if (auto *cs = inf.section(csec)) {
+                        for (const auto &cl : *cs) {
+                            if (cl.fields.empty() || cl.fields[0].empty())
+                                continue;
+                            const S dst = cl.fields[0];
+                            const S src = cl.fields.size() >= 2 && !cl.fields[1].empty() ? cl.fields[1] : dst;
+                            if (dst.find_first_of("\\/:") != S::npos || dst == "." || dst == "..")
+                                continue;
+                            auto it = std::find_if(data.begin(), data.end(),
+                                                   [&](const auto &d) { return inf_fold(d.first) == inf_fold(src); });
+                            if (it != data.end())
+                                system32_files.emplace(inf_fold(dst), it->first);
+                        }
+                    }
+                }
+            }
+        }
         if (auto *w = inf.section(config + ".Wdf"))
             for (const auto &l : *w)
                 if (l.has_key && fold_equal(l.key, "UmdfService"))
@@ -822,16 +869,32 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
              }()))
             if (svc_line.has_key && inf_fold(svc_line.key) == "addservice" && svc_line.fields.size() >= 3) {
                 reached.push_back(svc_line.fields[2]);
-                const S binary = inf.value(svc_line.fields[2], "ServiceBinary");
-                if (staged || svc_line.fields[0].empty() || !inf_fold(binary).starts_with("%12%\\"))
+                S binary = inf.value(svc_line.fields[2], "ServiceBinary");
+                if (binary.size() >= 2 && binary.front() == '"' && binary.back() == '"')
+                    binary = binary.substr(1, binary.size() - 2);
+                if (staged || svc_line.fields[0].empty())
                     continue;
-                const S leaf = binary.substr(5);
-                need(!leaf.empty() && leaf.find_first_of("\\/:") == S::npos && leaf != "." && leaf != "..",
-                     "driver: unsupported ServiceBinary " + binary);
-                auto it = std::find_if(data.begin(), data.end(),
-                                       [&](const auto &d) { return inf_fold(d.first) == inf_fold(leaf); });
-                need(it != data.end(), "driver: service binary " + leaf + " is not a file of " + inf_name);
-                system_drivers.emplace(inf_fold(leaf), it->first);
+                const S folded_bin = inf_fold(binary);
+                if (folded_bin.starts_with("%12%\\")) {
+                    const S leaf = binary.substr(5);
+                    need(!leaf.empty() && leaf.find_first_of("\\/:") == S::npos && leaf != "." && leaf != "..",
+                         "driver: unsupported ServiceBinary " + binary);
+                    auto it = std::find_if(data.begin(), data.end(),
+                                           [&](const auto &d) { return inf_fold(d.first) == inf_fold(leaf); });
+                    need(it != data.end(), "driver: service binary " + leaf + " is not a file of " + inf_name);
+                    system_drivers.emplace(inf_fold(leaf), it->first);
+                } else if (folded_bin.starts_with("%11%\\")) {
+                    S leaf = binary.substr(5);
+                    auto sp = leaf.find(' ');
+                    if (sp != S::npos)
+                        leaf.resize(sp);
+                    if (!leaf.empty() && leaf.find_first_of("\\/:") == S::npos && leaf != "." && leaf != "..") {
+                        auto it = std::find_if(data.begin(), data.end(),
+                                               [&](const auto &d) { return inf_fold(d.first) == inf_fold(leaf); });
+                        if (it != data.end())
+                            system32_files.emplace(inf_fold(leaf), it->first);
+                    }
+                }
             }
         for (const auto &sec : reached)
             for (const auto &reg : directive_sections(inf, sec, "AddReg"))
@@ -900,9 +963,15 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
     const auto drivers_sd = system_drivers.empty()
                                 ? Bytes()
                                 : inherited_security_descriptor(image.directory_security(drivers_dir), false);
+    const S system32_dir = "/Windows/System32";
+    const auto system32_sd = system32_files.empty()
+                                 ? Bytes()
+                                 : inherited_security_descriptor(image.directory_security(system32_dir), false);
     // An identical file already there is kept; a different one is an error.
     for (const auto &[folded, name] : system_drivers)
         image.store_file(drivers_dir, name, data.at(name), drivers_sd);
+    for (const auto &[folded, name] : system32_files)
+        image.store_file(system32_dir, name, data.at(name), system32_sd);
     image.directory(repository + "/" + package, dir_sd);
     for (const auto &[name, b] : data)
         image.store_file(repository + "/" + package, name, b, file_sd);
