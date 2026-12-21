@@ -78,10 +78,10 @@ class Raw final : public Disk {
             sysfail("sync RAW");
     }
 };
-// A standalone, uncompressed QCOW2 header with 16-bit refcounts: v2, or v3
-// without incompatible or autoclear features. Bytes 0..103 of the image.
-// `writable`: also no compatible features (lazy refcounts leave the refcount
-// blocks stale) and a zlib compression type.
+// A QCOW2 v2/v3 header with optional backing file, no encryption, no snapshots,
+// and zlib (type 0) compression. Bytes 0..104 of the image.
+// `writable`: requires 64 KiB clusters, 16-bit refcounts, no compatible/autoclear
+// features (lazy refcounts leave refcount blocks stale).
 static bool plain_qcow_header(const uint8_t *h, bool writable) {
     auto b32 = [&](size_t o) {
         uint32_t x;
@@ -93,20 +93,81 @@ static bool plain_qcow_header(const uint8_t *h, bool writable) {
         memcpy(&x, h + o, 8);
         return be64toh(x);
     };
-    // No backing file (8, 16), no encryption (32), no snapshots (60).
-    if (b32(0) != 0x514649fb || b64(8) || b32(16) || b32(20) != 16 || b32(32) || b32(60))
+    // Magic, no encryption (32), no snapshots (60).
+    if (b32(0) != 0x514649fb || b32(32) || b32(60))
         return false;
-    if (b32(4) == 2)
+    const uint32_t ver = b32(4);
+    const uint32_t cbits = b32(20);
+    if (writable ? (cbits != 16) : (cbits < 9 || cbits > 21))
+        return false;
+    const u64 boff = b64(8);
+    const uint32_t bsz = b32(16);
+    if (boff || bsz) {
+        const u64 min_off = ver == 2 ? 72u : b32(100);
+        if (!boff || !bsz || bsz > 1023 || boff < min_off || boff + bsz > (1ULL << cbits))
+            return false;
+    }
+    if (ver == 2)
         return true;
-    // v3: incompatible (72) and autoclear (88) features, refcount_order 4
-    // (16-bit, 96), header_length (100); a longer header holds the
-    // compression type at 104, which only compressed clusters use.
-    return b32(4) == 3 && !b64(72) && !b64(88) && b32(96) == 4 && b32(100) >= 104 &&
-           (!writable || (!b64(80) && (b32(100) < 105 || !h[104])));
+    // v3: incompatible (72) and autoclear (88) features, refcount_order (96),
+    // header_length (100); byte 104 is compression_type (0 = zlib).
+    const u64 incf = b64(72);
+    const uint32_t rorder = b32(96);
+    const uint32_t hlen = b32(100);
+    if (ver != 3 || incf || b64(88) || hlen < 104 || (hlen >= 105 && h[104] != 0))
+        return false;
+    if (writable)
+        return rorder == 4 && !b64(80);
+    return rorder <= 6;
+}
+static std::string resolve_backing_path(int fd, const std::string &raw) {
+    if (raw.empty() || raw.find('\0') != std::string::npos)
+        throw std::runtime_error("invalid QCOW2 backing file path");
+    if (raw.front() == '/')
+        return raw;
+    char link[4096];
+    const auto proc = "/proc/self/fd/" + std::to_string(fd);
+    ssize_t n = readlink(proc.c_str(), link, sizeof(link) - 1);
+    if (n <= 0 || link[0] != '/')
+        throw std::runtime_error("cannot resolve relative QCOW2 backing path: " + raw);
+    link[n] = '\0';
+    std::string dir(link, size_t(n));
+    auto slash = dir.rfind('/');
+    if (slash == std::string::npos)
+        throw std::runtime_error("cannot resolve relative QCOW2 backing path: " + raw);
+    dir.resize(slash + 1);
+    return dir + raw;
+}
+static std::unique_ptr<Disk> open_disk_impl(int fd, bool owns_fd, int depth);
+static std::unique_ptr<Disk> open_backing_disk(int fd, u64 boff, uint32_t bsz, int depth) {
+    if (depth >= 32)
+        throw std::runtime_error("QCOW2 backing chain is too deep");
+    std::string raw(bsz, '\0');
+    io(fd, boff, raw.data(), bsz, false);
+    const auto path = resolve_backing_path(fd, raw);
+    int bfd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (bfd < 0)
+        throw std::system_error(errno, std::generic_category(), "open QCOW2 backing file " + path);
+    try {
+        return open_disk_impl(bfd, true, depth);
+    } catch (...) {
+        close(bfd);
+        throw;
+    }
+}
+static void read_from_backing(Disk &backing, u64 off, uint8_t *dst, size_t len) {
+    if (off >= backing.size) {
+        memset(dst, 0, len);
+        return;
+    }
+    const size_t take = std::min<u64>(len, backing.size - off);
+    backing.read(off, dst, take);
+    if (take < len)
+        memset(dst + take, 0, len - take);
 }
 // Creator for standalone QCOW2 v3 (crosvm, which DroidVM runs, opens no v2),
-// 64 KiB clusters, 16-bit refcounts, no feature bits. Reopens v2 as well.
-// No backing chains, snapshots, compressed writes or external images to parse.
+// 64 KiB clusters, 16-bit refcounts, no feature bits. Reopens v2/v3 standalone
+// and backing-file overlay images as well (COW writes allocate in the overlay).
 class Qcow final : public Disk {
     static constexpr u64 C = 65536, N = C / 8, R = C / 2, COPIED = 1ULL << 63;
     static constexpr size_t kMaxL2Slots = 128; // 128 * 64 KiB = 8 MiB max (covers 64 GiB)
@@ -123,7 +184,9 @@ class Qcow final : public Disk {
         std::unique_ptr<uint8_t[]> data;
     };
     int fd;
-    u64 next = 0, file_clusters = 0, l1off = 0, l2_clock = 0, data_clock = 0;
+    u64 next = 0, file_clusters = 0, l1off = 0, rtoff = 0, rt_clusters = 0, l2_clock = 0, data_clock = 0;
+    bool dirty_rt = false;
+    std::unique_ptr<Disk> backing;
     std::vector<u64> l1;
     std::unordered_map<u64, L2Slot> l2_cache;
     std::array<std::array<DataSlot, 2>, kDataSets> data_cache{};
@@ -211,8 +274,23 @@ class Qcow final : public Disk {
         }
     }
     u64 alloc() {
-        if (next >= refs.size())
-            throw std::runtime_error("QCOW2 capacity exceeded");
+        if (next >= refs.size()) {
+            if (!rt_clusters || rblocks.size() >= rt_clusters * N)
+                throw std::runtime_error("QCOW2 capacity exceeded");
+            // Grow the refcount table on demand (e.g. qemu-img overlays start
+            // with a single refcount block covering 2 GiB).
+            const u64 rb_cluster = next++;
+            if (next > file_clusters) {
+                file_clusters = std::min<u64>(rt_clusters * N * R, next + 256);
+                resize(fd, file_clusters * C);
+            }
+            rblocks.push_back(rb_cluster * C);
+            refs.resize(rblocks.size() * R, 0);
+            dirty_refs.push_back(true);
+            refs[rb_cluster] = htobe16(1);
+            dirty_refs[rb_cluster / R] = true;
+            dirty_rt = true;
+        }
         auto k = next++;
         if (next > file_clusters) {
             // Batch ftruncate in 16 MiB chunks to avoid 100k+ syscalls on large disks.
@@ -223,11 +301,13 @@ class Qcow final : public Disk {
         dirty_refs[k / R] = true;
         return k * C;
     }
-    u64 addr(u64 index, bool create) {
+    // Returns {host_offset, explicit_zero}. When host_offset == 0 and
+    // explicit_zero == false, the cluster is unallocated (reads from backing).
+    std::pair<u64, bool> addr_info(u64 index, bool create) {
         const u64 i = index / N, j = index % N;
         u64 table = be64toh(l1.at(i)) & ~COPIED;
         if (!table && !create)
-            return 0;
+            return {0, false};
         bool fresh_l2 = false;
         if (!table) {
             table = alloc();
@@ -235,22 +315,25 @@ class Qcow final : public Disk {
             fresh_l2 = true;
         }
         auto &slot = load_l2(table, fresh_l2);
-        if (be64toh(slot.data[j]) & (1ULL << 62))
+        const u64 raw = be64toh(slot.data[j]);
+        if (raw & (1ULL << 62))
             throw std::runtime_error("compressed QCOW2 cluster");
-        u64 data = be64toh(slot.data[j]) & ~COPIED;
+        u64 data = raw & ~COPIED;
+        bool explicit_zero = false;
         if (data & 1) {
-            // v3 "reads as zeros" (qemu-img amend/convert may write it): a write
-            // gets a fresh cluster; a preallocated one stays referenced.
+            // v3 "reads as zeros" (qemu-img amend/convert may write it): must not
+            // fall through to backing; a write gets a fresh cluster.
             if (!create)
-                return 0;
+                return {0, true};
             data = 0;
+            explicit_zero = true;
         }
         if (!data && create) {
             data = alloc();
             slot.data[j] = htobe64(COPIED | data);
             slot.dirty = true;
         }
-        return data;
+        return {data, explicit_zero};
     }
 
   public:
@@ -261,6 +344,8 @@ class Qcow final : public Disk {
             throw std::runtime_error("unsupported QCOW2 geometry");
         refs.resize(blocks * R);
         dirty_refs.resize(blocks, true);
+        rtoff = C;
+        rt_clusters = 1;
         l1off = (2 + blocks) * C;
         next = 2 + blocks + l1clusters;
         file_clusters = next;
@@ -294,10 +379,9 @@ class Qcow final : public Disk {
             rblocks.push_back((2 + i) * C);
         sync();
     }
-    // Reopen a standalone QCOW2 v2/v3 written by this tool (or of the same shape)
-    // for in-place servicing. New clusters are appended at the end of the file;
-    // its refcount blocks must already cover them (this creator preallocates
-    // them for the whole virtual size).
+    // Reopen a standalone or backing-file QCOW2 v2/v3 for in-place servicing.
+    // New clusters are appended at the end of the file; refcount blocks grow on
+    // demand if the image was created with fewer blocks than virtual capacity.
     struct Existing {};
     static u64 header_size(int f) {
         u64 v;
@@ -322,18 +406,22 @@ class Qcow final : public Disk {
             sysfail("stat image");
         const u64 host = u64(st.st_size);
         if (!plain_qcow_header(h, true))
-            throw std::runtime_error("in-place servicing supports standalone uncompressed QCOW2 v2/v3");
+            throw std::runtime_error("in-place servicing supports uncompressed QCOW2 v2/v3 (standalone or backing overlay)");
+        if (const u64 boff = b64(8); boff)
+            backing = open_backing_disk(fd, boff, b32(16), 1);
         l1.resize(b32(36));
         l1off = b64(40);
-        const u64 rt = b64(48), rt_clusters = b32(56);
-        if (b64(24) != size || !size || size > (256ULL << 30) || host % C || l1.size() != ceil(size, C * N) || l1off % C ||
-            l1off + l1.size() * 8 > host || rt % C || !rt_clusters || rt_clusters > 16 || rt + rt_clusters * C > host)
+        rtoff = b64(48);
+        rt_clusters = b32(56);
+        if (b64(24) != size || !size || size > (256ULL << 30) || l1.size() != ceil(size, C * N) || l1off % C ||
+            l1off + l1.size() * 8 > host || rtoff % C || !rt_clusters || rt_clusters > 16 ||
+            rtoff + rt_clusters * C > host)
             throw std::runtime_error("invalid QCOW2 geometry");
-        next = host / C;
-        file_clusters = next;
+        next = ceil(host, C);
+        file_clusters = host / C;
         io(fd, l1off, l1.data(), l1.size() * 8, false);
         std::vector<u64> table(rt_clusters * N);
-        io(fd, rt, table.data(), table.size() * 8, false);
+        io(fd, rtoff, table.data(), table.size() * 8, false);
         for (auto e : table) {
             e = be64toh(e);
             if (!e)
@@ -358,9 +446,12 @@ class Qcow final : public Disk {
         while (n) {
             size_t off = size_t(o % C);
             size_t len = std::min<size_t>(n, size_t(C) - off);
-            auto a = addr(o / C, false);
+            auto [a, explicit_zero] = addr_info(o / C, false);
             if (!a) {
-                memset(p, 0, len);
+                if (!explicit_zero && backing)
+                    read_from_backing(*backing, o, p, len);
+                else
+                    memset(p, 0, len);
             } else if (auto *slot = find_data(a)) {
                 memcpy(p, slot->data.get() + off, len);
             } else if (len == C) {
@@ -380,20 +471,34 @@ class Qcow final : public Disk {
         while (n) {
             size_t off = size_t(o % C);
             size_t len = std::min<size_t>(n, size_t(C) - off);
-            auto a = addr(o / C, false);
+            auto [a, explicit_zero] = addr_info(o / C, false);
             bool fresh = false;
+            bool cow_from_backing = false;
             if (!a) {
-                const bool nonzero = std::any_of(p, p + len, [](uint8_t v) { return v != 0; });
-                if (nonzero) {
-                    a = addr(o / C, true);
+                if (!backing || explicit_zero) {
+                    const bool nonzero = std::any_of(p, p + len, [](uint8_t v) { return v != 0; });
+                    if (nonzero) {
+                        a = addr_info(o / C, true).first;
+                        fresh = true;
+                    }
+                } else {
+                    // Overlay write over a backing cluster: always allocate so
+                    // even zero writes shadow the backing image.
+                    a = addr_info(o / C, true).first;
                     fresh = true;
+                    cow_from_backing = (len != C);
                 }
             }
             // In-place servicing never writes a shared (snapshot) cluster.
             if (a && be16toh(refs.at(a / C)) != 1)
                 throw std::runtime_error("QCOW2 cluster is shared");
             if (a) {
-                if (auto *slot = find_data(a)) {
+                if (cow_from_backing) {
+                    auto &slot = load_data(a, true);
+                    read_from_backing(*backing, (o / C) * C, slot.data.get(), C);
+                    memcpy(slot.data.get() + off, p, len);
+                    slot.dirty = true;
+                } else if (auto *slot = find_data(a)) {
                     memcpy(slot->data.get() + off, p, len);
                     slot->dirty = true;
                 } else if (len == C) {
@@ -413,6 +518,13 @@ class Qcow final : public Disk {
         flush_data();
         flush_l2();
         put(fd, l1off, l1.data(), l1.size() * 8);
+        if (dirty_rt) {
+            std::vector<u64> rt(rblocks.size());
+            for (size_t i = 0; i < rblocks.size(); i++)
+                rt[i] = htobe64(rblocks[i]);
+            put(fd, rtoff, rt.data(), rt.size() * 8);
+            dirty_rt = false;
+        }
         for (size_t i = 0; i < dirty_refs.size(); i++)
             if (dirty_refs[i]) {
                 put(fd, rblocks[i], refs.data() + i * R, C);
@@ -554,16 +666,25 @@ u64 rd64(const void *p) {
 }
 class ReadDisk final : public Disk {
     int fd;
+    bool owns_fd;
     u64 phys, cluster;
+    uint32_t cluster_bits;
     std::vector<u64> l1;
+    std::unique_ptr<Disk> backing;
 
   public:
-    ReadDisk(int f, u64 host, u64 virtual_size, u64 c, u64 table, unsigned entries)
-        : Disk(virtual_size), fd(f), phys(host), cluster(c), l1(entries) {
-        if (c) {
+    ReadDisk(int f, bool own, u64 host, u64 virtual_size, uint32_t cbits, u64 table, unsigned entries,
+             std::unique_ptr<Disk> back = nullptr)
+        : Disk(virtual_size), fd(f), owns_fd(own), phys(host), cluster(cbits ? (1ULL << cbits) : 0),
+          cluster_bits(cbits), l1(entries), backing(std::move(back)) {
+        if (cluster) {
             range(table, 8ULL * entries, phys);
             io(fd, table, l1.data(), 8ULL * entries, false);
         }
+    }
+    ~ReadDisk() override {
+        if (owns_fd && fd >= 0)
+            close(fd);
     }
     void read(u64 off, void *buf, size_t n) override {
         range(off, n, size);
@@ -572,32 +693,62 @@ class ReadDisk final : public Disk {
             return;
         }
         auto *p = static_cast<uint8_t *>(buf);
-        u64 slots = cluster / 8;
-        auto offset = [&](u64 entry, bool data_entry) {
-            u64 x = be64toh(entry) & ~(1ULL << 63);
-            if (data_entry && (x & 1))
-                return u64(0); // v3: the cluster reads as zeros
-            if (x) {
-                if (x % cluster)
-                    throw std::runtime_error("unsupported QCOW2 cluster flags");
-                range(x, cluster, phys);
-            }
-            return x;
-        };
+        const u64 slots = cluster / 8;
         while (n) {
-            auto i = off / cluster;
-            size_t len = std::min<uint64_t>(n, cluster - off % cluster);
-            auto l2 = offset(l1.at(i / slots), false);
-            u64 data = 0;
+            const auto i = off / cluster;
+            const size_t in_cluster = size_t(off % cluster);
+            const size_t len = std::min<u64>(n, cluster - in_cluster);
+            const u64 l2 = be64toh(l1.at(i / slots)) & ~(1ULL << 63);
             if (l2) {
-                u64 v;
-                io(fd, l2 + 8 * (i % slots), &v, 8, false);
-                data = offset(v, true);
+                if (l2 % cluster)
+                    throw std::runtime_error("unsupported QCOW2 L2 table offset");
+                range(l2, cluster, phys);
             }
-            if (data)
-                io(fd, data + off % cluster, p, len, false);
-            else
-                memset(p, 0, len);
+            u64 raw = 0;
+            if (l2) {
+                io(fd, l2 + 8 * (i % slots), &raw, 8, false);
+                raw = be64toh(raw);
+            }
+            if (raw & (1ULL << 62)) {
+                // Compressed cluster (zlib raw deflate).
+                const u64 x = raw & ((1ULL << 62) - 1);
+                const unsigned csize_shift = 62 - (cluster_bits - 8);
+                const u64 host_off = x & ((1ULL << csize_shift) - 1);
+                const u64 nb_csectors = (x >> csize_shift) + 1;
+                if (host_off >= phys)
+                    throw std::runtime_error("compressed QCOW2 cluster out of bounds");
+                const u64 cbytes = std::min<u64>(nb_csectors * 512 - (host_off & 511), phys - host_off);
+                std::vector<uint8_t> comp(static_cast<size_t>(cbytes));
+                std::vector<uint8_t> out(static_cast<size_t>(cluster), 0);
+                io(fd, host_off, comp.data(), comp.size(), false);
+                z_stream zs{};
+                zs.next_in = comp.data();
+                zs.avail_in = uInt(comp.size());
+                zs.next_out = out.data();
+                zs.avail_out = uInt(out.size());
+                if (inflateInit2(&zs, -15) != Z_OK)
+                    throw std::runtime_error("zlib inflateInit2 failed for QCOW2 cluster");
+                int rc = inflate(&zs, Z_FINISH);
+                inflateEnd(&zs);
+                if (rc != Z_STREAM_END && rc != Z_OK && rc != Z_BUF_ERROR)
+                    throw std::runtime_error("failed to decompress QCOW2 cluster");
+                memcpy(p, out.data() + in_cluster, len);
+            } else {
+                const u64 x = raw & ~(1ULL << 63);
+                if (x & 1) {
+                    // v3 explicit zero cluster: must not fall through to backing.
+                    memset(p, 0, len);
+                } else if (x) {
+                    if (x % cluster)
+                        throw std::runtime_error("unsupported QCOW2 cluster flags");
+                    range(x, cluster, phys);
+                    io(fd, x + in_cluster, p, len, false);
+                } else if (backing) {
+                    read_from_backing(*backing, off, p, len);
+                } else {
+                    memset(p, 0, len);
+                }
+            }
             off += len;
             p += len;
             n -= len;
@@ -645,23 +796,23 @@ static u64 claim_block_device(int fd, bool writable, uint32_t &sector) {
     sector = ss;
     return bytes;
 }
-std::unique_ptr<Disk> open_disk(int fd) {
+static std::unique_ptr<Disk> open_disk_impl(int fd, bool owns_fd, int depth) {
     struct stat st{};
     if (fstat(fd, &st))
         throw std::runtime_error("invalid disk file");
     if (S_ISBLK(st.st_mode)) {
         uint32_t ss = 0;
         const auto bytes = claim_block_device(fd, false, ss);
-        auto d = std::make_unique<ReadDisk>(fd, bytes, bytes, 0, 0, 0);
+        auto d = std::make_unique<ReadDisk>(fd, owns_fd, bytes, bytes, 0, 0, 0);
         d->logical_sector = ss;
         return d;
     }
     if (!S_ISREG(st.st_mode) || st.st_size < 512)
         throw std::runtime_error("invalid disk file");
-    uint8_t b[104];
-    io(fd, 0, b, sizeof b, false);
+    uint8_t b[112]{};
+    io(fd, 0, b, std::min<size_t>(size_t(st.st_size), sizeof b), false);
     if (memcmp(b, "QFI\xfb", 4))
-        return std::make_unique<ReadDisk>(fd, st.st_size, st.st_size, 0, 0, 0);
+        return std::make_unique<ReadDisk>(fd, owns_fd, st.st_size, st.st_size, 0, 0, 0);
     auto big32 = [&](int o) {
         uint32_t v;
         memcpy(&v, b + o, 4);
@@ -673,13 +824,22 @@ std::unique_ptr<Disk> open_disk(int fd) {
         return be64toh(v);
     };
     if (!plain_qcow_header(b, false))
-        throw std::runtime_error("verify supports standalone uncompressed QCOW2 v2/v3");
-    auto v = big64(24);
-    auto count = big32(36);
-    auto table = big64(40);
-    if (!v || v > (256ULL << 30) || count != (v + (1ULL << 29) - 1) / (1ULL << 29) || table % 65536)
+        throw std::runtime_error("verify supports QCOW2 v2/v3 (standalone or backing overlay)");
+    const uint32_t cbits = big32(20);
+    const u64 cluster = 1ULL << cbits;
+    const u64 l2_span = cluster * (cluster / 8);
+    const auto v = big64(24);
+    const auto count = big32(36);
+    const auto table = big64(40);
+    if (!v || v > (256ULL << 30) || count != (v + l2_span - 1) / l2_span || table % cluster)
         throw std::runtime_error("invalid QCOW2 geometry");
-    return std::make_unique<ReadDisk>(fd, st.st_size, v, 65536, table, count);
+    std::unique_ptr<Disk> backing;
+    if (const u64 boff = big64(8); boff)
+        backing = open_backing_disk(fd, boff, big32(16), depth + 1);
+    return std::make_unique<ReadDisk>(fd, owns_fd, st.st_size, v, cbits, table, count, std::move(backing));
+}
+std::unique_ptr<Disk> open_disk(int fd) {
+    return open_disk_impl(fd, false, 0);
 }
 namespace {
 class RawDisk final : public Disk {
@@ -726,12 +886,14 @@ std::unique_ptr<Disk> open_writable_disk(int fd) {
         d->logical_sector = ss;
         return d;
     }
-    if (!S_ISREG(st.st_mode) || st.st_size < 512 || st.st_size % 512)
+    if (!S_ISREG(st.st_mode) || st.st_size < 512)
         throw std::runtime_error("invalid disk file");
     uint8_t magic[4];
     io(fd, 0, magic, sizeof magic, false);
     if (!memcmp(magic, "QFI\xfb", 4))
         return std::make_unique<Qcow>(fd, Qcow::Existing{});
+    if (st.st_size % 512)
+        throw std::runtime_error("invalid disk file");
     return std::make_unique<RawDisk>(fd, st.st_size);
 }
 // The device's sector size; for an image file, the one at which its primary GPT
