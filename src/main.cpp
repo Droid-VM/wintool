@@ -1,6 +1,7 @@
 #include "disk.hpp"
 #include "media.hpp"
 #include "bcd.hpp"
+#include "driver_sig.hpp"
 #include "volumes.h"
 #include "jobs.hpp"
 #include "uup.hpp"
@@ -5055,6 +5056,8 @@ int main(int argc, char **argv) {
             return usage(true);
         if (cmd == "wmi")
             return wmi::wmi_command(argc - 1, argv + 1);
+        if (cmd == "driver")
+            return wt_driver_sig::driver_command(argc - 1, argv + 1);
         bool uup_build = cmd == "uup" && argc > 2 && std::string_view(argv[2]) == "build";
         bool background = (cmd == "--worker" || cmd == "--inspect-worker" || cmd == "--plan-worker" ||
                            cmd == "--uup-worker");
