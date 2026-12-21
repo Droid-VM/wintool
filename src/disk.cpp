@@ -123,20 +123,36 @@ static bool plain_qcow_header(const uint8_t *h, bool writable) {
 static std::string resolve_backing_path(int fd, const std::string &raw) {
     if (raw.empty() || raw.find('\0') != std::string::npos)
         throw std::runtime_error("invalid QCOW2 backing file path");
-    if (raw.front() == '/')
-        return raw;
     char link[4096];
     const auto proc = "/proc/self/fd/" + std::to_string(fd);
     ssize_t n = readlink(proc.c_str(), link, sizeof(link) - 1);
-    if (n <= 0 || link[0] != '/')
+    std::string fd_path;
+    if (n > 0 && link[0] == '/') {
+        link[n] = '\0';
+        fd_path.assign(link, size_t(n));
+    }
+    if (raw.front() == '/') {
+        // If the overlay itself was opened via Android's direct /data/media/
+        // lower-fs path (bypassing FUSE), rewrite absolute /storage/emulated/
+        // or /sdcard/ backing paths the same way so stale FUSE metadata cannot
+        // truncate a backing file that crosvm grew directly on /data/media/.
+        if (fd_path.rfind("/data/media/", 0) == 0) {
+            constexpr const char emulated[] = "/storage/emulated/";
+            constexpr const char sdcard[] = "/sdcard/";
+            if (raw.rfind(emulated, 0) == 0)
+                return std::string("/data/media/") + raw.substr(sizeof(emulated) - 1);
+            if (raw.rfind(sdcard, 0) == 0)
+                return std::string("/data/media/0/") + raw.substr(sizeof(sdcard) - 1);
+        }
+        return raw;
+    }
+    if (fd_path.empty())
         throw std::runtime_error("cannot resolve relative QCOW2 backing path: " + raw);
-    link[n] = '\0';
-    std::string dir(link, size_t(n));
-    auto slash = dir.rfind('/');
+    auto slash = fd_path.rfind('/');
     if (slash == std::string::npos)
         throw std::runtime_error("cannot resolve relative QCOW2 backing path: " + raw);
-    dir.resize(slash + 1);
-    return dir + raw;
+    fd_path.resize(slash + 1);
+    return fd_path + raw;
 }
 static std::unique_ptr<Disk> open_disk_impl(int fd, bool owns_fd, int depth);
 static std::unique_ptr<Disk> open_backing_disk(int fd, u64 boff, uint32_t bsz, int depth) {
