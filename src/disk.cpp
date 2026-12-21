@@ -17,6 +17,9 @@
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef WT_HAVE_ZSTD
+#include <zstd.h>
+#endif
 
 using u64 = uint64_t;
 // qemu's own limit (32 MiB). An image it shrank keeps its longer L1 table, so more entries than needed are valid.
@@ -112,12 +115,27 @@ static bool plain_qcow_header(const uint8_t *h, bool writable) {
     if (ver == 2)
         return true;
     // v3: incompatible (72) and autoclear (88) features, refcount_order (96),
-    // header_length (100); byte 104 is compression_type (0 = zlib).
+    // header_length (100); byte 104 is compression_type (0 = zlib, 1 = zstd).
     const u64 incf = b64(72);
     const uint32_t rorder = b32(96);
     const uint32_t hlen = b32(100);
-    if (ver != 3 || incf || b64(88) || hlen < 104 || (hlen >= 105 && h[104] != 0))
+    const uint8_t ctype = hlen >= 105 ? h[104] : 0;
+    const bool zstd_ok = !writable && ctype == 1;
+#ifdef WT_HAVE_ZSTD
+    const u64 allowed_incf = zstd_ok ? (1ULL << 3) : 0ULL; // QCOW2_INCOMPAT_COMPRESSION_TYPE
+#else
+    const u64 allowed_incf = 0ULL;
+    (void)zstd_ok;
+#endif
+    if (ver != 3 || (incf & ~allowed_incf) || b64(88) || hlen < 104)
         return false;
+    if (ctype != 0) {
+#ifdef WT_HAVE_ZSTD
+        if (!zstd_ok) return false;
+#else
+        return false;
+#endif
+    }
     if (writable)
         return rorder == 4 && !b64(80);
     return rorder <= 6;
@@ -134,17 +152,26 @@ static std::string resolve_backing_path(int fd, const std::string &raw) {
         fd_path.assign(link, size_t(n));
     }
     if (raw.front() == '/') {
-        // If the overlay itself was opened via Android's direct /data/media/
-        // lower-fs path (bypassing FUSE), rewrite absolute /storage/emulated/
-        // or /sdcard/ backing paths the same way so stale FUSE metadata cannot
-        // truncate a backing file that crosvm grew directly on /data/media/.
-        if (fd_path.rfind("/data/media/", 0) == 0) {
+        // If the overlay itself was opened via Android's direct lower-fs path
+        // (/data/media/ or /mnt/media_rw/), rewrite absolute /storage/emulated/,
+        // /sdcard/, or /storage/<UUID>/ backing paths the same way so stale FUSE
+        // metadata cannot truncate a backing file that crosvm grew directly.
+        if (fd_path.rfind("/data/media/", 0) == 0 || fd_path.rfind("/mnt/media_rw/", 0) == 0) {
             constexpr const char emulated[] = "/storage/emulated/";
             constexpr const char sdcard[] = "/sdcard/";
+            constexpr const char storage[] = "/storage/";
             if (raw.rfind(emulated, 0) == 0)
                 return std::string("/data/media/") + raw.substr(sizeof(emulated) - 1);
             if (raw.rfind(sdcard, 0) == 0)
                 return std::string("/data/media/0/") + raw.substr(sizeof(sdcard) - 1);
+            if (raw.rfind(storage, 0) == 0) {
+                const auto rest = raw.substr(sizeof(storage) - 1);
+                const auto slash = rest.find('/');
+                const auto seg = slash == std::string::npos ? rest : rest.substr(0, slash);
+                if (!seg.empty() && seg != "emulated" && seg != "self" && seg != "enc_emulated") {
+                    return std::string("/mnt/media_rw/") + rest;
+                }
+            }
         }
         return raw;
     }
@@ -689,14 +716,15 @@ class ReadDisk final : public Disk {
     bool owns_fd;
     u64 phys, cluster;
     uint32_t cluster_bits;
+    uint8_t compression_type = 0;
     std::vector<u64> l1;
     std::unique_ptr<Disk> backing;
 
   public:
     ReadDisk(int f, bool own, u64 host, u64 virtual_size, uint32_t cbits, u64 table, unsigned entries,
-             std::unique_ptr<Disk> back = nullptr)
+             std::unique_ptr<Disk> back = nullptr, uint8_t ctype = 0)
         : Disk(virtual_size), fd(f), owns_fd(own), phys(host), cluster(cbits ? (1ULL << cbits) : 0),
-          cluster_bits(cbits), l1(entries), backing(std::move(back)) {
+          cluster_bits(cbits), compression_type(ctype), l1(entries), backing(std::move(back)) {
         if (cluster) {
             range(table, 8ULL * entries, phys);
             io(fd, table, l1.data(), 8ULL * entries, false);
@@ -741,17 +769,27 @@ class ReadDisk final : public Disk {
                 std::vector<uint8_t> comp(static_cast<size_t>(cbytes));
                 std::vector<uint8_t> out(static_cast<size_t>(cluster), 0);
                 io(fd, host_off, comp.data(), comp.size(), false);
-                z_stream zs{};
-                zs.next_in = comp.data();
-                zs.avail_in = uInt(comp.size());
-                zs.next_out = out.data();
-                zs.avail_out = uInt(out.size());
-                if (inflateInit2(&zs, -15) != Z_OK)
-                    throw std::runtime_error("zlib inflateInit2 failed for QCOW2 cluster");
-                int rc = inflate(&zs, Z_FINISH);
-                inflateEnd(&zs);
-                if (rc != Z_STREAM_END && rc != Z_OK && rc != Z_BUF_ERROR)
-                    throw std::runtime_error("failed to decompress QCOW2 cluster");
+                if (compression_type == 1) {
+#ifdef WT_HAVE_ZSTD
+                    const size_t dz = ZSTD_decompress(out.data(), out.size(), comp.data(), comp.size());
+                    if (ZSTD_isError(dz))
+                        throw std::runtime_error(std::string("failed to zstd-decompress QCOW2 cluster: ") + ZSTD_getErrorName(dz));
+#else
+                    throw std::runtime_error("zstd-compressed QCOW2 cluster not supported in this build");
+#endif
+                } else {
+                    z_stream zs{};
+                    zs.next_in = comp.data();
+                    zs.avail_in = uInt(comp.size());
+                    zs.next_out = out.data();
+                    zs.avail_out = uInt(out.size());
+                    if (inflateInit2(&zs, -15) != Z_OK)
+                        throw std::runtime_error("zlib inflateInit2 failed for QCOW2 cluster");
+                    int rc = inflate(&zs, Z_FINISH);
+                    inflateEnd(&zs);
+                    if (rc != Z_STREAM_END && rc != Z_OK && rc != Z_BUF_ERROR)
+                        throw std::runtime_error("failed to decompress QCOW2 cluster");
+                }
                 memcpy(p, out.data() + in_cluster, len);
             } else {
                 const u64 x = raw & ~(1ULL << 63);
@@ -856,7 +894,8 @@ static std::unique_ptr<Disk> open_disk_impl(int fd, bool owns_fd, int depth) {
     std::unique_ptr<Disk> backing;
     if (const u64 boff = big64(8); boff)
         backing = open_backing_disk(fd, boff, big32(16), depth + 1);
-    return std::make_unique<ReadDisk>(fd, owns_fd, st.st_size, v, cbits, table, count, std::move(backing));
+    const uint8_t ctype = (big32(4) == 3 && big32(100) >= 105) ? b[104] : 0;
+    return std::make_unique<ReadDisk>(fd, owns_fd, st.st_size, v, cbits, table, count, std::move(backing), ctype);
 }
 std::unique_ptr<Disk> open_disk(int fd) {
     return open_disk_impl(fd, false, 0);
