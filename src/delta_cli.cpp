@@ -278,8 +278,9 @@ void CliLayout::normalize_tables(Bytes &image, size_t start, size_t length, cons
     uint64_t il_budget = uint64_t(image.size()) * 4;
     // LZX slot 3 follows correspondence between file offsets. Token rifts
     // are indexed by source RID, while this map is indexed by target byte.
+    bool anchor_layout = mapped;
     auto anchor = [&](int64_t src, int64_t target, unsigned unit, int first, const OffsetMap &indices) {
-        if (!mapped)
+        if (!anchor_layout)
             return;
 
         add(src, target + unit * indices.delta(first));
@@ -311,9 +312,8 @@ void CliLayout::normalize_tables(Bytes &image, size_t start, size_t length, cons
                 gaps->emplace_back(target + reach, target + runs[i + 1].first);
         }
     };
-    if (!(!directory[2] && uint64_t(directory[0]) + directory[1] <= max_file && start <= image.size() &&
-          length <= image.size() - start && length >= 24 &&
-          (length == directory[1] || mapped || directory[1] > length))) {
+    if (!(!directory[2] && uint64_t(directory[0]) + directory[1] <= max_file && directory[1] >= 24 &&
+          start <= image.size() && length <= image.size() - start && length >= 24)) {
         char detail[160];
         snprintf(detail, sizeof detail, " (target root %lld size %lld flag %lld, source length %zu, mapped %d)",
                  (long long)directory[0], (long long)directory[1], (long long)directory[2], length, int(mapped));
@@ -332,14 +332,20 @@ void CliLayout::normalize_tables(Bytes &image, size_t start, size_t length, cons
     size_t p = 16 + vers;
     auto count = get(p + 2, 2);
     const int64_t header_shift = int64_t(directory[4]) - int64_t(directory[0] + p + 4);
-    need(count == directory[3] && count <= 8 &&
-             (mapped ? !header_shift : int64_t(directory[1]) - int64_t(length) == header_shift),
+    const bool pure_header_shift =
+        !mapped && header_shift != 0 && int64_t(directory[1]) - int64_t(length) == header_shift;
+    need(count == directory[3] && count <= 8 && (pure_header_shift || !header_shift),
          "incompatible CLR stream header");
     // An unmapped layout whose metadata version string changed length ("v2.0"
     // to "v4.0.30319") moves the stream headers and every stream by the same
     // amount. ApplyDeltaB anchors each heap stream at its target offset, not
     // the stream headers or #~ (IIS web.management resources satellite 8115
     // en-us: an anchor at the headers mismatches, stream anchors match).
+    // An unmapped layout whose streams or tables resized/dropped (e.g.
+    // Appx.PackageManager.Commands.Resources 28020.2207 zh-cn, 1288 -> 608
+    // bytes with empty index maps) still anchors each heap stream and surviving
+    // metadata table at its target offset.
+    bool layout_changed = !mapped && !pure_header_shift && length != directory[1];
     p += 4;
     const std::map<std::string, unsigned> slots{
         {"#Strings", 5}, {"#US", 7}, {"#Blob", 9}, {"#GUID", 11}, {"#~", 13}};
@@ -358,10 +364,15 @@ void CliLayout::normalize_tables(Bytes &image, size_t start, size_t length, cons
                  directory[slot->second] >= directory[0] &&
                  uint64_t(directory[slot->second]) + directory[slot->second + 1] <=
                      uint64_t(directory[0]) + directory[1] &&
-                 (mapped || int64_t(directory[0] + off) + header_shift == int64_t(directory[slot->second])) &&
-                 (size == directory[slot->second + 1] || mapped) &&
                  streams.emplace(name, std::pair{off, size}).second,
              "changed or unsupported CLR stream layout");
+        const bool stream_same =
+            int64_t(directory[0] + off) + header_shift == int64_t(directory[slot->second]) &&
+            size == directory[slot->second + 1];
+        if (!mapped && !stream_same) {
+            need(!pure_header_shift, "changed or unsupported CLR stream layout");
+            layout_changed = true;
+        }
     }
     need(streams.contains("#~"), "missing compressed CLR tables");
     for (const auto &[name, span] : streams) {
@@ -378,23 +389,15 @@ void CliLayout::normalize_tables(Bytes &image, size_t start, size_t length, cons
                  "overlapping target CLR streams");
         }
     }
-    for (const auto &[name, span] : streams) {
-        if (name == "#~")
-            continue;
-        unsigned slot = (slots.at(name) - 5) / 2;
-        if (header_shift)
-            add(int64_t(start + span.first), int64_t(directory[slots.at(name)]));
-        anchor(start + span.first, directory[slots.at(name)], slot == 3 ? 16 : 1, slot == 3,
-               indices[slot]);
-        if (slot != 3)
-            heap_gaps(directory[slots.at(name)], span.second, indices[slot]);
-    }
     auto [tables, size] = streams.at("#~");
     need(size >= 24, "truncated CLR tables");
     auto old_widths = get(tables + 6, 1);
     auto source_valid = get(tables + 8, 4) | (uint64_t(get(tables + 12, 4)) << 32);
-    need(old_widths <= 7 && (mapped || (old_widths == heap_widths && source_valid == valid)),
-         "incompatible CLR table header");
+    need(old_widths <= 7, "incompatible CLR table header");
+    if (!mapped && (old_widths != heap_widths || source_valid != valid)) {
+        need(!pure_header_shift, "incompatible CLR table header");
+        layout_changed = true;
+    }
     size_t at = tables + 24, end = tables + size;
     std::array<uint32_t, 64> before{};
     for (unsigned i = 0; i < 64; ++i)
@@ -402,9 +405,24 @@ void CliLayout::normalize_tables(Bytes &image, size_t start, size_t length, cons
             need(at <= end && end - at >= 4, "truncated CLR row counts");
             before[i] = get(at, 4);
             at += 4;
-            need(mapped || before[i] == rows[i], "changed CLR table row count");
+            if (!mapped && before[i] != rows[i]) {
+                need(!pure_header_shift, "changed CLR table row count");
+                layout_changed = true;
+            }
         }
-    if (rvas.entries().empty() && !mapped)
+    anchor_layout = mapped || layout_changed;
+    for (const auto &[name, span] : streams) {
+        if (name == "#~")
+            continue;
+        unsigned slot = (slots.at(name) - 5) / 2;
+        if (header_shift && !anchor_layout)
+            add(int64_t(start + span.first), int64_t(directory[slots.at(name)]));
+        anchor(start + span.first, directory[slots.at(name)], slot == 3 ? 16 : 1, slot == 3,
+               indices[slot]);
+        if (slot != 3)
+            heap_gaps(directory[slots.at(name)], span.second, indices[slot]);
+    }
+    if (rvas.entries().empty() && !anchor_layout)
         return;
     // Column numbers below 64 are simple table indices. Named columns are
     // fixed fields, heap offsets, or tagged (coded) table indices, ECMA-335 II.22.
@@ -532,7 +550,7 @@ void CliLayout::normalize_tables(Bytes &image, size_t start, size_t length, cons
             int64_t dst = int64_t(dest_at) + (map.map(row) - 1) * int64_t(dst_stride);
             return std::pair{src, dst};
         };
-        const bool anchors = mapped && before[t] && rows[t];
+        const bool anchors = anchor_layout && before[t] && rows[t];
         if (anchors && equal)
             anchor(start + at, dest_at, stride, 1, map);
         if (anchors && !equal)

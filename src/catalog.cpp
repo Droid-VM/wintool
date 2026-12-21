@@ -520,8 +520,8 @@ DriverCatalog read_driver_catalog(View raw, const std::vector<std::vector<uint8_
         out.failure = "signer certificate or digest algorithm not found";
         return out;
     }
-    ASN1_OCTET_STRING *expected = PKCS7_digest_from_attributes(si->auth_attr);
-    ASN1_TYPE *content_type = PKCS7_get_signed_attribute(si, NID_pkcs9_contentType);
+    const ASN1_OCTET_STRING *expected = PKCS7_digest_from_attributes(si->auth_attr);
+    const ASN1_TYPE *content_type = PKCS7_get_signed_attribute(si, NID_pkcs9_contentType);
     const auto actual = md_digest(md, {content});
     if (!expected || size_t(ASN1_STRING_length(expected)) != actual.size() ||
         !std::equal(actual.begin(), actual.end(), ASN1_STRING_get0_data(expected)) || !content_type ||
@@ -537,7 +537,8 @@ DriverCatalog read_driver_catalog(View raw, const std::vector<std::vector<uint8_
     std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> vctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
     if (attrs_len <= 0 || !vctx ||
         EVP_DigestVerifyInit(vctx.get(), nullptr, md, nullptr, X509_get0_pubkey(signer)) != 1 ||
-        EVP_DigestVerify(vctx.get(), si->enc_digest->data, size_t(si->enc_digest->length), attrs,
+        EVP_DigestVerify(vctx.get(), ASN1_STRING_get0_data(si->enc_digest),
+                         size_t(ASN1_STRING_length(si->enc_digest)), attrs,
                          size_t(attrs_len)) != 1) {
         out.failure = "signature does not verify";
         return out;

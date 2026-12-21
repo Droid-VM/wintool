@@ -212,6 +212,12 @@ struct PendingMofSource {
 };
 // New sources left for compile_deferred_mofs() while defer_new_mofs(true).
 std::optional<std::vector<PendingMofSource>> deferred_new_mofs;
+// New InboxApplications registrations left for verify_deferred_inbox_apps()
+// while defer_new_inbox_checks(true): (leaf, component version, family).
+struct PendingInboxCheck {
+    S leaf, version, family;
+};
+std::optional<std::vector<PendingInboxCheck>> deferred_inbox_checks;
 // Component records the running language pack created: a component one of its
 // staged packages registered first is still new when another installs it
 // (wow64 AppID.Resources ja-JP gets CF 0x100 in DISM's).
@@ -2178,30 +2184,50 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                         }
                     }
                 }
+                bool kernel_wmi_counter = false;
                 if (!matches) {
                     // Another component registers the counter service (TAPI's
                     // TAPISRV\Performance comes from the service, the INI from
                     // tapicore): take its entry points as installed, then verify
-                    // the module and its exports below.
+                    // the module and its exports below. A kernel-mode driver
+                    // (e.g. rdyboost in 28000) registers classic counters via
+                    // lodctr without a user-mode PerfDLL (no Library/Open/
+                    // Collect/Close): verify_classic_registration below still
+                    // checks its assigned range and Perflib text tables.
                     auto library = sys.read(key, "Library");
-                    need(library && (library->type == 1 || library->type == 2), "missing counter library");
-                    auto path = folded(reg_text(*library));
-                    constexpr std::string_view prefix = "%systemroot%\\system32\\";
-                    need(path.starts_with(prefix) && path.ends_with(".dll"), "unsupported counter module");
-                    lib = path.substr(prefix.size());
-                    need(lib.size() <= 255 &&
-                             lib.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-_.") == S::npos,
-                         "invalid counter DLL");
-                    for (const char *entry : {"Open", "Collect", "Close"}) {
-                        auto v = sys.read(key, entry);
-                        need(v && v->type == 1, "missing counter entry point");
-                        exports.insert(reg_text(*v));
+                    auto svc_type = sys.read(S(cs) + "\\Services\\" + def.service, "Type");
+                    uint32_t svc_type_val = 0;
+                    if (svc_type && svc_type->type == 4 && svc_type->bytes.size() == 4) {
+                        const auto &b = svc_type->bytes;
+                        svc_type_val = uint32_t(b[0]) | uint32_t(b[1]) << 8 | uint32_t(b[2]) << 16 |
+                                       uint32_t(b[3]) << 24;
                     }
-                    matches = 1;
+                    if (!library && !sys.read(key, "Open") && !sys.read(key, "Collect") &&
+                        !sys.read(key, "Close") && (svc_type_val == 1 || svc_type_val == 2)) {
+                        kernel_wmi_counter = true;
+                        matches = 1;
+                    } else {
+                        need(library && (library->type == 1 || library->type == 2), "missing counter library");
+                        auto path = folded(reg_text(*library));
+                        constexpr std::string_view prefix = "%systemroot%\\system32\\";
+                        need(path.starts_with(prefix) && path.ends_with(".dll"), "unsupported counter module");
+                        lib = path.substr(prefix.size());
+                        need(lib.size() <= 255 &&
+                                 lib.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-_.") == S::npos,
+                             "invalid counter DLL");
+                        for (const char *entry : {"Open", "Collect", "Close"}) {
+                            auto v = sys.read(key, entry);
+                            need(v && v->type == 1, "missing counter entry point");
+                            exports.insert(reg_text(*v));
+                        }
+                        matches = 1;
+                    }
                 }
-                need(matches == 1 && !lib.empty() && exports.size() == 3,
-                     "incomplete counter service entry points");
-                verify_setup_exports(registered_module(lib, "$(runtime.system32)\\", false), exports);
+                if (!kernel_wmi_counter) {
+                    need(matches == 1 && !lib.empty() && exports.size() == 3,
+                         "incomplete counter service entry points");
+                    verify_setup_exports(registered_module(lib, "$(runtime.system32)\\", false), exports);
+                }
                 verify_classic_registration(
                     def, ini, sys, impl->state("SOFTWARE").edit, cs, [&](const S &leaf) {
                         return impl->disk.read("/Windows/System32/" + leaf, 32U << 20);
@@ -2862,7 +2888,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             // added services) the service installer writes, and descriptor
             // definitions for its keys (checked in registry_declaration_update).
             auto alongside = [&](const S &n) {
-                return n == "registryKeys" || n == "migration" || n == "trustInfo" ||
+                return n == "registryKeys" || n == "registryKeys (absent)" || n == "migration" || n == "trustInfo" ||
                        (n == "configuration" && c.opaque_wcm) || // recompiled with it (TwinUI 9444)
                        (n == "memberships" && (memberships_only_change_service_settings(xml, old, current, c.assembly) ||
                                                memberships_only_rename_shortcuts(xml, old, current, c.assembly) ||
@@ -2871,7 +2897,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             };
             const bool registry_changed =
                 install && c.inherited_xml.contains("registryKeys") &&
-                std::find(differences.begin(), differences.end(), "registryKeys") != differences.end();
+                (std::find(differences.begin(), differences.end(), "registryKeys") != differences.end() ||
+                 std::find(differences.begin(), differences.end(), "registryKeys (absent)") != differences.end());
             // The registry projection writes the new declaration; dropped values
             // are retired with it.
             auto update_registry = [&] {
@@ -2950,6 +2977,17 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 // grants its service SID DC instead of LocalService): the x64
                 // 26100.9974 reference stores the new declaration.
                 impl->legacy_acl_updates.insert(c.identity);
+            } else if (install && differences == std::vector<S>{"trustInfo"} && [&] {
+                           std::set<S> reg_sds;
+                           for (const auto &a : c.registry)
+                               if (!a.security.empty() && !a.retain_offline_dacl && !a.retain_local_admin_acl)
+                                   reg_sds.insert(folded(a.security));
+                           return !reg_sds.empty() &&
+                                  trust_only_changes_definitions(xml, old, current, c.assembly, reg_sds);
+                       }()) {
+                // Only a registry key security descriptor changed (e.g.
+                // DNS-Client-MinWin 28000.2206 adds D:P on ZTDNS);
+                // apply_registry applies the updated SDDL via edit.set_security().
             } else if (differences == std::vector<S>{"localization"} &&
                        only_unreferenced_strings_added(xml, current, old, c)) {
                 // Only localized strings that nothing references were added
@@ -6998,10 +7036,19 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 if (!family.has_value() || !sw.has_key(root + "\\" + leaf))
                     throw std::runtime_error("new inbox application entry missing: " + leaf +
                                              (family ? " (not written)" : " (unparsed family)"));
+                bool conflict = false;
                 for (const auto &other : existing)
-                    need(folded(other) == folded(leaf) ||
-                             inbox_package_family(other, c.assembly.version, true) != family,
-                         "another version of a new inbox application is registered");
+                    if (folded(other) != folded(leaf) &&
+                        inbox_package_family(other, c.assembly.version, true) == family) {
+                        conflict = true;
+                        break;
+                    }
+                if (conflict) {
+                    if (deferred_inbox_checks.has_value())
+                        deferred_inbox_checks->push_back({leaf, c.assembly.version, *family});
+                    else
+                        throw std::runtime_error("another version of a new inbox application is registered");
+                }
             }
             return;
         }
@@ -7018,6 +7065,38 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             if (incoming.size() >= 4 && !memcmp(incoming.data(), "DCM\1", 4))
                 incoming = decode_manifest(dictionary, incoming);
             auto before = inbox_app_keys(xml), after = inbox_app_keys(incoming);
+            auto is_velocity_sxs = [](const S &leaf) {
+                constexpr std::string_view pfx = "MicrosoftWindows.";
+                if (!leaf.starts_with(pfx))
+                    return false;
+                size_t i = pfx.size();
+                while (i < leaf.size() && leaf[i] >= '0' && leaf[i] <= '9')
+                    ++i;
+                auto us = leaf.find('_', i);
+                return i > pfx.size() && i < leaf.size() && leaf[i] == '.' && us != S::npos && us > i + 1;
+            };
+            if (!before.empty() && !after.empty() &&
+                std::ranges::all_of(before, [&](const auto &kv) {
+                    return is_velocity_sxs(kv.first) &&
+                           inbox_package_family(kv.first, old.version).has_value();
+                }) &&
+                std::ranges::all_of(after, [&](const auto &kv) {
+                    return is_velocity_sxs(kv.first) &&
+                           inbox_package_family(kv.first, c.assembly.version).has_value();
+                })) {
+                if (before == after)
+                    return;
+                auto &sw = impl->state("SOFTWARE").edit;
+                const S root = "Microsoft\\Windows\\CurrentVersion\\Appx\\AppxAllUserStore\\InboxApplications\\";
+                for (const auto &[leaf, values] : after) {
+                    need(!values.empty(), "unexpected inbox application registrations");
+                    need(sw.has_key(root + leaf), "new inbox application entry missing");
+                }
+                for (const auto &[old_leaf, old_values] : before)
+                    if (!after.contains(old_leaf))
+                        sw.retire_versioned_key(root + old_leaf, old_values);
+                return;
+            }
             need(!before.empty() && before.size() == after.size(),
                  "unexpected inbox application registrations");
             // An app with its own version kept unchanged (FilePicker 9278 keeps
@@ -7330,6 +7409,31 @@ void RegistryTransaction::compile_deferred_mofs() {
         impl->pending_mofs.push_back(std::move(p));
     deferred_new_mofs.reset();
 }
+void RegistryTransaction::defer_new_inbox_checks(bool on) {
+    if (on)
+        deferred_inbox_checks.emplace();
+    else
+        deferred_inbox_checks.reset();
+}
+void RegistryTransaction::verify_deferred_inbox_apps() {
+    if (!deferred_inbox_checks.has_value())
+        return;
+    auto checks = std::move(*deferred_inbox_checks);
+    deferred_inbox_checks.reset();
+    if (checks.empty())
+        return;
+    auto &sw = impl->state("SOFTWARE").edit;
+    const S root = "Microsoft\\Windows\\CurrentVersion\\Appx\\AppxAllUserStore\\InboxApplications";
+    auto existing = sw.children(root);
+    for (const auto &chk : checks) {
+        if (!sw.has_key(root + "\\" + chk.leaf))
+            throw std::runtime_error("new inbox application entry missing: " + chk.leaf);
+        for (const auto &other : existing)
+            need(folded(other) == folded(chk.leaf) ||
+                     inbox_package_family(other, chk.version, true) != chk.family,
+                 "another version of a new inbox application is registered");
+    }
+}
 bool RegistryTransaction::select_winner(const CsiIdentity &id, const S &native_arch) {
     need(native_arch == "arm64" || native_arch == "amd64", "unsupported native winner view");
     auto wanted = parse_version(id.version, 4);
@@ -7340,14 +7444,18 @@ bool RegistryTransaction::select_winner(const CsiIdentity &id, const S &native_a
     S family = "Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners\\" + id.family_name();
     S group = family + "\\" + branch;
     auto selected = edit.read(group, ""), current = edit.read(family, "");
-    if (selected)
-        impl->previous_winners.try_emplace(id.store_name(), ascii_sz(selected));
-    immutable(edit, group, id.version, {3, {1}});
     S scope = id.scope;
     for (auto &ch : scope)
         if (ch >= 'A' && ch <= 'Z')
             ch += 32;
     bool nonsxs = scope == "nonsxs";
+    if (selected)
+        impl->previous_winners.try_emplace(id.store_name(), ascii_sz(selected));
+    else if (current && nonsxs) {
+        if (auto prev = edit.read(family + "\\" + ascii_sz(current), ""))
+            impl->previous_winners.try_emplace(id.store_name(), ascii_sz(prev));
+    }
+    immutable(edit, group, id.version, {3, {1}});
     if (current && nonsxs) {
         auto active = parse_version(ascii_sz(current), 2);
         if (active[0] > wanted[0] || (active[0] == wanted[0] && active[1] > wanted[1])) {
@@ -7807,7 +7915,7 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
         // equal to the primary thumbprint (ja-JP: acpi.inf-languagepack and its
         // 733 peers, Containers-ApplicationGuard staged, c_usbfn shared).
         const bool language_pack = impl->superseded_components;
-        if (((install && live && (impl->expand_store || impl->feature)) || language_pack) &&
+        if (!catalogless && ((install && live && (impl->expand_store || impl->feature)) || language_pack) &&
             edit.has_key("DerivedData\\VersionedIndex")) {
             const auto version = active_component_families(edit) + "\\" + id.family_name() + "\\v!" + id.version;
             const auto primary = ascii_sz(edit.read(key, "CatalogThumbprint"));

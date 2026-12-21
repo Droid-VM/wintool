@@ -70,6 +70,7 @@
 
 static UupProgressJson g_uup_progress_json = nullptr;
 void set_uup_progress_json(UupProgressJson fn) { g_uup_progress_json = fn; }
+std::vector<uint8_t> installed_manifest_dictionary(ServicingDisk &disk);
 
 namespace {
 using J = Json::Value;
@@ -3074,6 +3075,23 @@ J desktop_servicing_plan(Cabinet &aggregate, const S &arch, const S &base, const
     plan["architecture"] = arch;
     plan["steps"] = J(Json::arrayValue);
     std::map<S, J> by_target;
+    std::map<std::array<uint64_t, 3>, J> ekbs_by_build;
+    auto split_ver = [](const S &v) -> std::optional<std::array<uint64_t, 4>> {
+        std::array<uint64_t, 4> out{};
+        size_t at = 0;
+        for (size_t idx = 0; idx < 4; ++idx) {
+            auto dot = v.find('.', at);
+            if ((idx < 3 && dot == S::npos) || (idx == 3 && dot != S::npos))
+                return std::nullopt;
+            auto part = v.substr(at, dot == S::npos ? S::npos : dot - at);
+            if (part.empty() || part.size() > 10 || part.find_first_not_of("0123456789") != S::npos)
+                return std::nullopt;
+            out[idx] = number(part);
+            if (dot != S::npos)
+                at = dot + 1;
+        }
+        return out;
+    };
     uint64_t inspected = 0;
     auto nested_xml = [&](Cabinet &c, const S &name) {
         auto data = c.member(name, 1U << 20);
@@ -3081,8 +3099,79 @@ J desktop_servicing_plan(Cabinet &aggregate, const S &arch, const S &base, const
         require(inspected <= 32U << 20, "servicing metadata exceeds budget");
         return parse(S(data.begin(), data.end()));
     };
+    auto compatible = [&](xmlNode *r) {
+        auto a = lowercase(attr(r, "BuildArch"));
+        return named(r, "CompDB") && attr(r, "Product") == "Desktop" &&
+               (a == arch || (arch == "amd64" && a == "x64"));
+    };
     for (size_t i = 0; base != target && i < aggregate.count(); ++i) {
         S filename = aggregate.name(i), key = lowercase(filename);
+        constexpr std::string_view ekb_prefix = "ekbupdatecompdb_kb", ekb_suffix = ".xml.cab";
+        if (key.starts_with(ekb_prefix) && key.ends_with(ekb_suffix)) {
+            auto digits = key.substr(ekb_prefix.size(), key.size() - ekb_prefix.size() - ekb_suffix.size());
+            if (digits.empty() || digits.size() > 10 || digits.find_first_not_of("0123456789") != S::npos)
+                continue;
+            S kb = "KB" + digits;
+            auto nested = aggregate.member(filename, 4U << 20);
+            inspected += nested.size();
+            require(inspected <= 32U << 20, "servicing metadata exceeds budget");
+            Cabinet cab(nested);
+            S xml_name;
+            for (size_t j = 0; j < cab.count(); ++j) {
+                auto n = lowercase(cab.name(j));
+                if (n == lowercase("EKBUpdateCompDB_" + kb + ".xml")) {
+                    xml_name = cab.name(j);
+                    break;
+                }
+            }
+            if (xml_name.empty())
+                continue;
+            auto db = nested_xml(cab, xml_name);
+            auto root = xmlDocGetRootElement(db.get());
+            if (!compatible(root) || attr(root, "Type") != "BuildUpdate")
+                continue;
+            auto ekb_from = attr(root, "OSVersion"), ekb_min = attr(root, "TargetOSVersion"),
+                 ekb_target = attr(root, "EKBTargetVersion");
+            auto from_v = split_ver(ekb_from), target_v = split_ver(ekb_target);
+            if (!from_v || !target_v || (*from_v)[2] == (*target_v)[2])
+                continue;
+            S cab_name, cab_sha;
+            uint64_t cab_size = 0;
+            visit(child(root, "Packages"), "PayloadItem", [&](xmlNode *n) {
+                auto ptype = attr(n, "PayloadType");
+                auto ppath = attr(n, "Path");
+                auto plower = lowercase(ppath);
+                if (!plower.ends_with(".cab") || plower.ends_with("-baseless.cab"))
+                    return;
+                if (ptype != "PSFX" && ptype != "Canonical")
+                    return;
+                auto sha = sha256_b64(attr(n, "PayloadHash"));
+                auto size = number(attr(n, "PayloadSize"));
+                if (!digest_id(sha) || !keys.count(sha))
+                    return;
+                const auto &f = files[keys.at(sha)];
+                if (lowercase(f["name"].asString()) != plower || !size || size != f["size"].asUInt64())
+                    return;
+                if (cab_sha.empty()) {
+                    cab_name = ppath;
+                    cab_sha = sha;
+                    cab_size = size;
+                }
+            });
+            if (cab_sha.empty())
+                continue;
+            J ekb;
+            ekb["kb"] = kb;
+            ekb["from"] = ekb_from;
+            if (!ekb_min.empty())
+                ekb["target_os_version"] = ekb_min;
+            ekb["ekb_target_version"] = ekb_target;
+            ekb["cab"] = cab_name;
+            ekb["sha256"] = cab_sha;
+            ekb["bytes"] = Json::UInt64(cab_size);
+            ekbs_by_build[{(*target_v)[0], (*target_v)[1], (*target_v)[2]}] = std::move(ekb);
+            continue;
+        }
         constexpr std::string_view prefix = "outer.aggregatedmetadata_kb", suffix = ".cab";
         if (!key.starts_with(prefix) || !key.ends_with(suffix))
             continue;
@@ -3109,11 +3198,6 @@ J desktop_servicing_plan(Cabinet &aggregate, const S &arch, const S &base, const
             continue;
         auto db = nested_xml(cab, lcu);
         auto root = xmlDocGetRootElement(db.get());
-        auto compatible = [&](xmlNode *r) {
-            auto a = lowercase(attr(r, "BuildArch"));
-            return named(r, "CompDB") && attr(r, "Product") == "Desktop" &&
-                   (a == arch || (arch == "amd64" && a == "x64"));
-        };
         if (!compatible(root))
             continue;
         auto feature = child(child(root, "Features"), "Feature");
@@ -3181,10 +3265,31 @@ J desktop_servicing_plan(Cabinet &aggregate, const S &arch, const S &base, const
         require(by_target.size() < 64 && by_target.emplace(output, std::move(step)).second,
                 "ambiguous LCU target");
     }
+    S chain_base = base, chain_target = target;
+    J matched_ekb;
+    bool already_enabled = false;
+    if (auto bv = split_ver(base), tv = split_ver(target); bv && tv && !by_target.contains(target)) {
+        auto ekb_it = ekbs_by_build.find({(*tv)[0], (*tv)[1], (*tv)[2]});
+        if (ekb_it != ekbs_by_build.end()) {
+            auto fv = split_ver(ekb_it->second["from"].asString());
+            if (fv && (*fv)[0] == (*bv)[0] && (*fv)[1] == (*bv)[1]) {
+                auto prefix_str = std::to_string((*fv)[0]) + "." + std::to_string((*fv)[1]) + "." +
+                                  std::to_string((*fv)[2]) + ".";
+                if ((*bv)[2] == (*fv)[2] && (*bv)[2] != (*tv)[2]) {
+                    chain_target = prefix_str + std::to_string((*tv)[3]);
+                    matched_ekb = ekb_it->second;
+                } else if ((*bv)[2] == (*tv)[2]) {
+                    chain_base = prefix_str + std::to_string((*bv)[3]);
+                    chain_target = prefix_str + std::to_string((*tv)[3]);
+                    already_enabled = true;
+                }
+            }
+        }
+    }
     std::vector<J> reverse;
     std::set<S> visited;
-    auto cursor = target;
-    while (cursor != base) {
+    auto cursor = chain_target;
+    while (cursor != chain_base) {
         require(visited.insert(cursor).second, "cyclic cumulative update chain");
         auto it = by_target.find(cursor);
         if (it == by_target.end())
@@ -3192,11 +3297,28 @@ J desktop_servicing_plan(Cabinet &aggregate, const S &arch, const S &base, const
         reverse.push_back(it->second);
         cursor = it->second["from"].asString();
     }
-    plan["chain_complete"] = cursor == base;
-    if (cursor == base)
-        for (auto it = reverse.rbegin(); it != reverse.rend(); ++it)
-            plan["steps"].append(*it);
-    else
+    const bool complete = cursor == chain_base && (!reverse.empty() || !matched_ekb.isNull() || base == target);
+    plan["chain_complete"] = complete;
+    if (complete) {
+        if (!matched_ekb.isNull())
+            plan["enablement"] = matched_ekb;
+        auto tv = split_ver(target);
+        for (size_t idx = 0; idx < reverse.size(); ++idx) {
+            J step = reverse[reverse.size() - 1 - idx];
+            const bool last = idx + 1 == reverse.size();
+            if (already_enabled && tv) {
+                if (auto sv = split_ver(step["to"].asString()))
+                    step["image_to"] = std::to_string((*tv)[0]) + "." + std::to_string((*tv)[1]) + "." +
+                                       std::to_string((*tv)[2]) + "." + std::to_string((*sv)[3]);
+                if (idx == 0)
+                    step["from"] = base;
+            } else if (!matched_ekb.isNull() && last) {
+                step["image_to"] = target;
+                step["enablement"] = matched_ekb;
+            }
+            plan["steps"].append(std::move(step));
+        }
+    } else
         plan["missing_version"] = cursor;
     return plan;
 }
@@ -3577,6 +3699,10 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
     if (prof)
         fprintf(stderr, "[prof] pre_loop_setup=%lldms\n", (long long)prof_ms(tp2, tp_loop0));
     long long prof_prefetch_ms = 0, prof_exec_ms = 0, prof_flush_ms = 0;
+    struct DeferInboxChecks {
+        DeferInboxChecks() { RegistryTransaction::defer_new_inbox_checks(true); }
+        ~DeferInboxChecks() { RegistryTransaction::defer_new_inbox_checks(false); }
+    } defer_inbox_checks;
     for (size_t pi = 0; pi < execution.order.size(); ++pi) {
         auto p0 = prof_now();
         if ((pi % 120) == 0) {
@@ -3652,6 +3778,7 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
                                 [](const auto &w) { return w.second == 64; }));
     {
         RegistryTransaction superseded(disk);
+        superseded.verify_deferred_inbox_apps();
         receipt["superseded_packages"] = superseded.supersede_installed_packages();
         (void)superseded.commit();
     }
@@ -3844,6 +3971,7 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
     };
     J required_servicing;
     std::vector<std::unique_ptr<Fd>> update_bundles;
+    std::unique_ptr<Fd> enablement_bundle;
     std::unique_ptr<StackContents> checkpoint_stack;
     std::optional<DownloadBatch> batch_opt;
     if (args[0] == "servicing-plan" || (version != "10.0." + build && !o.base_only)) {
@@ -3894,7 +4022,8 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
             pin_revision();
             return plan;
         }
-        if (!plan["chain_complete"].asBool() || plan["steps"].empty())
+        if (!plan["chain_complete"].asBool() ||
+            (plan["steps"].empty() && !plan.isMember("enablement")))
             throw UupBuildError("needs_servicing", "catalog build " + build +
                                                        " requires servicing; canonical base is " +
                                                        version +
@@ -3909,11 +4038,22 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
             requirements.emplace(hash, files[it->second]["size"].asUInt64());
             pending.push_back(it->second);
         }
+        S ekb_key;
+        if (plan.isMember("enablement") && plan["enablement"].isObject()) {
+            auto hash = plan["enablement"]["sha256"].asString();
+            auto it = keys.find(hash);
+            require(it != keys.end(), "missing locked enablement package CAB");
+            requirements.emplace(hash, files[it->second]["size"].asUInt64());
+            ekb_key = it->second;
+        }
         const auto pre_meta = info["metadata_sha256"].asString();
         require(digest_id(pre_meta) && db.payload.count(pre_meta),
                 "canonical edition does not specify a metadata ESD");
         require(db.payload.size() <= 512, "canonical edition exceeds the open resource limit");
-        std::vector<S> all_keys = pending;
+        std::vector<S> all_keys;
+        if (!ekb_key.empty())
+            all_keys.push_back(ekb_key);
+        all_keys.insert(all_keys.end(), pending.begin(), pending.end());
         {
             std::vector<S> canonical_keys;
             for (auto &[h, size] : db.payload) {
@@ -3925,9 +4065,14 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
         }
         check_capacity(dir.n, requirements);
         DownloadBatch shared_batch = prepare_download_batch(files, dir.n, all_keys, progress);
+        size_t all_pos = 0;
+        if (!ekb_key.empty()) {
+            enablement_bundle = acquire(std::span<const S>(all_keys).subspan(all_pos), &shared_batch);
+            ++all_pos;
+        }
         for (size_t i = 0; i < pending.size(); ++i) {
             auto &step = plan["steps"][Json::ArrayIndex(i)];
-            auto msu = acquire(std::span<const S>(pending).subspan(i), &shared_batch);
+            auto msu = acquire(std::span<const S>(all_keys).subspan(all_pos + i), &shared_batch);
             try {
                 if (!step["servicing_stack"].empty()) {
                     progress("preflight_servicing_stack", 0, 0);
@@ -4028,8 +4173,8 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
             "canonical UUP resources disagree with installed Windows identity");
         require(!identity["packages_pending"].asBool() && !identity["reboot_pending"].asBool(),
                 "canonical image has a pending CBS transaction");
-        auto &first = required_servicing["steps"][0];
-        if (checkpoint_stack) {
+        if (checkpoint_stack && !required_servicing["steps"].empty()) {
+            auto &first = required_servicing["steps"][0];
             progress("select_servicing_stack", 0, 0);
             auto stack = select_stack_packages(*checkpoint_stack, packages, arch,
                                                first["stack_version"].asString());
@@ -4094,15 +4239,48 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
                 trim_heap();
             }
         };
+        S installed_ekb_root;
+        auto apply_enablement = [&](ServicingDisk &disk, const J &ekb) -> J {
+            require(enablement_bundle != nullptr, "missing downloaded enablement package");
+            progress("install_package_content", 0, 1);
+            std::unique_ptr<PackageCabinet> contents = open_package_file(enablement_bundle->n);
+            installed_ekb_root = contents->root_package();
+            LcuSource source(std::move(contents), installed_manifest_dictionary(disk));
+            std::map<S, S> prior;
+            auto r = apply_package(source, installed_ekb_root, disk, prior, progress, CbsIntent::install,
+                                   true);
+            r["migration_manifests"] = Json::UInt64(disk.add_migration_manifests(source.migration_manifests));
+            r["kb"] = ekb["kb"];
+            r["package"] = installed_ekb_root;
+            if (!disk.fast_build())
+                disk.flush_catalogs();
+            disk.clear_checkpoint_caches();
+            progress("install_package_content", 1, 1);
+            return r;
+        };
         servicing.apply = [&](ServicingDisk &disk) {
             disk.use_wmi_baseline(baseline);
             disk.use_task_baseline(tasks);
+            if (steps.empty() && required_servicing.isMember("enablement")) {
+                try {
+                    installed_steps.append(apply_enablement(disk, required_servicing["enablement"]));
+                } catch (const std::exception &e) {
+                    throw UupBuildError("needs_servicing",
+                                        required_servicing["enablement"]["kb"].asString() + ": " + e.what());
+                }
+                return installed_steps;
+            }
             for (Json::ArrayIndex i = 0; i < steps.size(); ++i) {
                 try {
+                    J ekb_receipt;
+                    if (steps[i].isMember("enablement"))
+                        ekb_receipt = apply_enablement(disk, steps[i]["enablement"]);
                     required.clear();
-                    installed_steps.append(install_checkpoint(update_bundles.at(i)->n, steps[i], disk,
-                                                              arch, o.edition, o.language, progress,
-                                                              required));
+                    auto step_receipt = install_checkpoint(update_bundles.at(i)->n, steps[i], disk, arch,
+                                                           o.edition, o.language, progress, required);
+                    if (!ekb_receipt.isNull())
+                        step_receipt["enablement"] = std::move(ekb_receipt);
+                    installed_steps.append(std::move(step_receipt));
                     disk.clear_checkpoint_caches();
                 } catch (const std::exception &e) {
                     throw UupBuildError("needs_servicing", steps[i]["kb"].asString() + ": " + e.what());
@@ -4116,6 +4294,15 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
             CbsPackages inv;
             checkpoint_state(disk, arch, o.edition, o.language, "10.0." + build, &inv);
             check_required_states(inv, required);
+            if (!installed_ekb_root.empty()) {
+                auto ekb_found = std::find_if(inv.begin(), inv.end(), [&](const auto &entry) {
+                    return lowercase(entry.first) == lowercase(installed_ekb_root);
+                });
+                require(ekb_found != inv.end() && (ekb_found->second == 112 || ekb_found->second == 128),
+                        "reopened disk lacks installed enablement package: " + installed_ekb_root);
+            }
+            if (steps.empty() && !installed_ekb_root.empty())
+                return;
             require(installed_steps.size() == steps.size() && !installed_steps.empty(),
                     "incomplete checkpoint chain");
             for (Json::ArrayIndex i = 0; i < installed_steps.size(); ++i) {
@@ -8636,7 +8823,10 @@ J install_psfx_msu(int fd, ServicingDisk &disk) {
         return out;
     };
     const auto vf = split(from), vt = split(to), vi = split(version);
-    const bool same_build = vi[2] == vt[2] || (vt[2] == 26100 && vi[2] == 26200);
+    const bool same_build = vi[2] == vt[2] || (vt[2] == 26100 && vi[2] == 26200) ||
+                            (vt[2] == 28000 && vi[2] == 28020) ||
+                            (vt[2] == 22621 && vi[2] == 22631) ||
+                            (vt[2] == 19041 && vi[2] == 19045);
     require(same_build && vf[2] == vt[2] && vi[3] >= vf[3] && vi[3] < vt[3],
             "image " + version + " is not on the update's edge " + from + " -> " + to);
     S language;

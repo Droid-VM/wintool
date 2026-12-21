@@ -2435,11 +2435,16 @@ bool ServicingDisk::member_projects_to(const std::string &component, const std::
                       component.starts_with("wow64_")) &&
                      (destination == "/Windows/SysWOW64" ||
                       (destination == "/Windows/SysWOW64/wbem" && file.ends_with(".mof")));
-    // Windows Defender's task programs (MpCmdRun.exe) live in Program Files.
-    // (KB5143899's Package03 references windows-defender-service amd64 8972's.)
-    const bool defender = native && impl->paths &&
-                          destination == impl->paths->destination("$(runtime.programFiles)\\Windows Defender",
-                                                                  component.starts_with("amd64_") ? "amd64" : "arm64");
+    // Windows Defender's task programs live in Program Files (MpCmdRun.exe,
+    // KB5143899's Package03) or ProgramData (SenseTask.exe, Windows-SenseClient-Task).
+    const char *native_arch = component.starts_with("amd64_") ? "amd64" : "arm64";
+    const bool defender =
+        native && impl->paths &&
+        (destination == impl->paths->destination("$(runtime.programFiles)\\Windows Defender", native_arch) ||
+         destination ==
+             impl->paths->destination(
+                 "$(runtime.programData)\\Microsoft\\Windows Defender Advanced Threat Protection\\Task",
+                 native_arch));
     if (!simple(component) || !simple(file) ||
         (destination != "/Windows/System32" && destination != "/Windows/System32/drivers" &&
          !localized && !inf && !wow && !perf_inf && !defender))

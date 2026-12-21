@@ -37,6 +37,13 @@ class RegistryTransaction {
     // compile_deferred_mofs(), which compiles every one of them together.
     static void defer_new_mofs(bool on);
     void compile_deferred_mofs();
+    // While on, transactions defer the duplicate-family check for newly added
+    // InboxApplications until verify_deferred_inbox_apps(), so another package
+    // in the same rollup can retire the superseded family first (e.g.
+    // WinAppSDK-CBS introducing CBS.1.6 while WinAppSDK-vNext-CBS upgrades
+    // from CBS.1.6 to CBS.1.8).
+    static void defer_new_inbox_checks(bool on);
+    void verify_deferred_inbox_apps();
     void register_installed_container(const std::string &identity, bool self_update,
                                       const std::vector<std::string> &children, unsigned relation = 3,
                                       bool visible = false, bool staged_children = false,

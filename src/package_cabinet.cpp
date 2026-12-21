@@ -1,5 +1,7 @@
 #include "update_metadata.hpp"
 #include "cabinet.hpp"
+#include <libxml/parser.h>
+#include <memory>
 #include <stdexcept>
 
 namespace {
@@ -19,6 +21,63 @@ std::string key_name(std::string s) {
         if (c >= 'A' && c <= 'Z')
             c = char(c - 'A' + 'a');
     return s;
+}
+std::string xml_attr(xmlNode *n, const char *name) {
+    std::string out;
+    if (auto *v = xmlGetProp(n, BAD_CAST name)) {
+        out = reinterpret_cast<const char *>(v);
+        xmlFree(v);
+    }
+    return out;
+}
+void ensure_update_identity_aliases(std::map<std::string, std::vector<uint8_t>> &files,
+                                    std::map<std::string, std::string> &spelled) {
+    auto update = files.find("update.mum");
+    if (update == files.end())
+        return;
+    for (const auto &[key, data] : files)
+        if (key != "update.mum" && key.ends_with(".mum") && key.find('/') == std::string::npos &&
+            data == update->second)
+            return;
+    std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)> doc(
+        xmlReadMemory(reinterpret_cast<const char *>(update->second.data()), int(update->second.size()),
+                      nullptr, nullptr, XML_PARSE_NONET | XML_PARSE_NOBLANKS),
+        xmlFreeDoc);
+    if (!doc)
+        return;
+    auto *root = xmlDocGetRootElement(doc.get());
+    if (!root)
+        return;
+    xmlNode *aid = nullptr;
+    for (auto *c = xmlFirstElementChild(root); c; c = xmlNextElementSibling(c))
+        if (xmlStrEqual(c->name, BAD_CAST "assemblyIdentity")) {
+            aid = c;
+            break;
+        }
+    if (!aid)
+        return;
+    auto name = xml_attr(aid, "name"), token = xml_attr(aid, "publicKeyToken"),
+         arch = xml_attr(aid, "processorArchitecture"), lang = xml_attr(aid, "language"),
+         ver = xml_attr(aid, "version");
+    if (name.empty() || token.empty() || arch.empty() || ver.empty())
+        return;
+    if (key_name(lang) == "neutral")
+        lang.clear();
+    std::string id = name + "~" + token + "~" + arch + "~" + lang + "~" + ver;
+    std::string mum_name = id + ".mum";
+    std::string mum_key = key_name(mum_name);
+    if (!files.contains(mum_key)) {
+        files.emplace(mum_key, update->second);
+        spelled.emplace(mum_key, mum_name);
+    }
+    if (auto cat = files.find("update.cat"); cat != files.end()) {
+        std::string cat_name = id + ".cat";
+        std::string cat_key = key_name(cat_name);
+        if (!files.contains(cat_key)) {
+            files.emplace(cat_key, cat->second);
+            spelled.emplace(cat_key, cat_name);
+        }
+    }
 }
 } // namespace
 PackageCabinet::PackageCabinet(int fd) {
@@ -41,6 +100,7 @@ PackageCabinet::PackageCabinet(int fd) {
         need(files.emplace(key, std::move(data)).second, "duplicate package cabinet member: " + name);
         spelled.emplace(key, slashed(name));
     }
+    ensure_update_identity_aliases(files, spelled);
 }
 PackageCabinet::PackageCabinet(std::map<std::string, std::vector<uint8_t>> members) {
     need(!members.empty() && members.size() <= 262144, "unsupported number of package members");
@@ -52,6 +112,7 @@ PackageCabinet::PackageCabinet(std::map<std::string, std::vector<uint8_t>> membe
         need(files.emplace(key, std::move(data)).second, "duplicate package member: " + name);
         spelled.emplace(key, slashed(name));
     }
+    ensure_update_identity_aliases(files, spelled);
 }
 bool PackageCabinet::contains(const std::string &name) const {
     return files.contains(key_name(name));

@@ -1650,10 +1650,19 @@ Json::Value content_graph(PackageMetadata &meta, const Versions &inventory, cons
                             pending["staged_metadata"].insert(name);
                     continue;
                 }
-                // A Feature on Demand root (OpenSSH-Server-Package) also names its
-                // capability, display strings and download size. The capability is
-                // indexed when the package is installed; the rest is display data.
-                if (feature_root && (localized_strings(n) || feature_size_metadata(n)))
+                // A Feature on Demand or Update (EKB) root also names its
+                // capability, display strings, servicing stack installer, PSFX
+                // package metadata, and advisory download size.
+                if (feature_root &&
+                    (localized_strings(n) || feature_size_metadata(n) || rollup_size_metadata(n)))
+                    continue;
+                if (feature_root && is(n, "customInformation") && !xmlChildElementCount(n) &&
+                    attributes(n, {"Version", "PackageFormat", "PSFXVersion", "PSFXDeltaFormat",
+                                   "ExpressType"}))
+                    continue;
+                if (feature_root && is(n, "installerAssembly") && !xmlChildElementCount(n) &&
+                    attr(n, "name") == "Microsoft-Windows-ServicingStack" &&
+                    attr(n, "publicKeyToken") == "31bf3856ad364e35")
                     continue;
                 // Any staged package may declare one (Client-Desktop-Required-
                 // WOW64's arm64.x86 satellite under a staged ProfessionalEdition).
@@ -2199,7 +2208,7 @@ Json::Value payload_graph(PackageMetadata &meta, const Versions &inventory, cons
     if (staged_payloads)
         for (const auto &p : *staged_payloads)
             staged_roots.insert(p.asString());
-    auto consider = [&](const Identity &i, bool other_package, bool new_hidden_edge) {
+    auto consider = [&](const Identity &i, bool other_package, bool new_hidden_edge, bool promote_staged = false) {
         auto key = i.str();
         if (same_state(i, true, 112)) {
             external.insert(key);
@@ -2213,7 +2222,8 @@ Json::Value payload_graph(PackageMetadata &meta, const Versions &inventory, cons
             // parent predicates and payload still have to pass independently.
             // A language pack supplies every package it names: each is new and
             // its own parents decide whether it is installed or staged.
-            if (supplied && (new_hidden_edge || new_roots) && !inventory.contains(i.family))
+            if (supplied && (new_hidden_edge || new_roots) &&
+                (!inventory.contains(i.family) || (promote_staged && same_state(i, false, 64))))
                 introduced.insert(key);
             else if (!supplied || !same_state(i, false, 112)) {
                 if (supplied && (same_state(i, true, 64) || same_state(i, false, 64)))
@@ -2391,7 +2401,8 @@ Json::Value payload_graph(PackageMetadata &meta, const Versions &inventory, cons
                 }
                 S feature;
                 std::optional<uint32_t> fixed_state;
-                bool detect_parent = false, staged_applicable = false, default_installed = false;
+                bool detect_parent = false, staged_applicable = false, default_installed = false,
+                     ekb_enabled = false;
                 // A language pack's new package: each conditional update follows
                 // the installed updates it detects (NetFx4-WCF ja-JP's
                 // WCF-HTTP-Activation45 detects its own WCF-Services45 and
@@ -2645,6 +2656,23 @@ Json::Value payload_graph(PackageMetadata &meta, const Versions &inventory, cons
                             retained["unchanged_conditional_effect"].insert(key + " / " +
                                                                             attr(n, "name"));
                     }
+                    // A staged applicability whose detection names a Version
+                    // Enablement update declared by an installed parent (e.g.
+                    // KB5073122/KB5054156 installed before the LCU) promotes
+                    // the gated EKB payload to installed (112).
+                    if (!state && !fixed_state && staged_applicable && detect_parent) {
+                        for (const S &name : staged_detects) {
+                            if (lower(name).find("enablement") == S::npos)
+                                continue;
+                            auto r = installed_feature(m.pkg, name, 0);
+                            if (r && installed_state(*r)) {
+                                fixed_state = 112;
+                                ekb_enabled = true;
+                                retained["installed_parent_feature"].insert(key + " / " + name);
+                                break;
+                            }
+                        }
+                    }
                     // A staged applicability whose detection names an update no
                     // installed or planned parent records (the Enablement package's,
                     // absent here) leaves the content staged: the reference keeps
@@ -2757,14 +2785,15 @@ Json::Value payload_graph(PackageMetadata &meta, const Versions &inventory, cons
                         }
                     }
                     const bool required_split =
-                        mode == "hidden" && (feature.empty() || default_installed) &&
-                        xmlChildElementCount(n) == (no_merge || fixed_required || default_installed ? 2U : 1U) &&
-                        (same_state(m.identity, false, 112) || introduced.contains(key));
+                        mode == "hidden" && (feature.empty() || default_installed || ekb_enabled) &&
+                        xmlChildElementCount(n) ==
+                            (no_merge || fixed_required || default_installed || ekb_enabled ? 2U : 1U) &&
+                        (same_state(m.identity, false, 112) || introduced.contains(key) || ekb_enabled);
                     upgrades.edge(i.str(), m.identity, mode,
                                   contained.empty() && xmlChildElementCount(n) == 1 ? attr(n, "name")
                                                                                     : S{});
                     edge(action, exact, mode == "hidden" ? 3 : mode == "visible" ? 2 : 4, 112);
-                    consider(i, contained == "false", required_split);
+                    consider(i, contained == "false", required_split, ekb_enabled);
                 }
             }
             it = waiting.erase(it);

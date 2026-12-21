@@ -123,6 +123,7 @@ OffsetMap OffsetMap::window(const OffsetMap &from, const OffsetMap &changes, con
     // both ends. Keep the first source span covering each target interval.
     std::sort(events.begin(), events.end());
     std::set<int> active;
+    int current_id = -1;
     for (size_t i = 0; i < events.size();) {
         auto at = events[i].first;
         do {
@@ -132,8 +133,15 @@ OffsetMap OffsetMap::window(const OffsetMap &from, const OffsetMap &changes, con
             else
                 active.insert(id);
         } while (i < events.size() && events[i].first == at);
-        if (!active.empty())
-            result.add(at, shifts[*active.begin()]);
+        if (!active.empty()) {
+            const int id = *active.begin();
+            if (id != current_id) {
+                result.add(at, shifts[id]);
+                current_id = id;
+            }
+        } else {
+            current_id = -1;
+        }
     }
     result.order();
     return result;
@@ -561,8 +569,12 @@ struct PE {
                     if (v & ordinal)
                         continue;
                     auto [str, n] = extent(uint32_t(v));
-                    if (n >= 4 && memchr(b.data() + str + 2, 0, n - 2))
-                        put(p + i, 4, m.map(uint32_t(v)));
+                    if (n >= 4) {
+                        if (auto *nul = static_cast<const uint8_t *>(memchr(b.data() + str + 2, 0, n - 2))) {
+                            mark(str, size_t(nul - (b.data() + str)) + 1, 3);
+                            put(p + i, 4, m.map(uint32_t(v)));
+                        }
+                    }
                 }
             }
             for (auto field : {0, 12, 16})

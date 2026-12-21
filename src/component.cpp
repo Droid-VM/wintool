@@ -2235,19 +2235,59 @@ std::array<uint8_t, 32> declarations_hash(std::span<const uint8_t> manifest, con
     need(root && reference_identity(unique(root, asm3, "assemblyIdentity")).store_name() == owner.store_name(),
          "manifest belongs to another component");
     std::vector<xmlNode *> hashes;
+    std::set<S> reg_sds, other_sds;
+    auto collect_sds = [&](auto &self, xmlNode *n, std::set<S> &dst, unsigned depth) -> void {
+        need(depth < 64, "excessive declaration depth");
+        for (auto c = xmlFirstElementChild(n); c; c = xmlNextElementSibling(c)) {
+            if (is(c, asm3, "securityDescriptor")) {
+                if (auto nm = attr(c, "name"); !nm.empty())
+                    dst.insert(nm);
+            }
+            self(self, c, dst, depth + 1);
+        }
+    };
     auto visit = [&](auto &self, xmlNode *n, unsigned depth) -> void {
         need(depth < 64, "excessive declaration depth");
         for (auto c = xmlFirstElementChild(n); c; c = xmlNextElementSibling(c))
             if (is(c, asm2, "hash") || (without_localization && depth == 0 && is(c, asm3, "localization")) ||
-                (without_registry && depth == 0 && is(c, asm3, "registryKeys")))
+                (without_registry && depth == 0 && is(c, asm3, "registryKeys"))) {
+                if (without_registry && depth == 0 && is(c, asm3, "registryKeys"))
+                    collect_sds(collect_sds, c, reg_sds, depth + 1);
                 hashes.push_back(c);
-            else
+            } else {
+                if (without_registry && is(c, asm3, "securityDescriptor")) {
+                    if (auto nm = attr(c, "name"); !nm.empty())
+                        other_sds.insert(nm);
+                }
                 self(self, c, depth + 1);
+            }
     };
     visit(visit, root, 0);
     for (auto h : hashes) {
         xmlUnlinkNode(h);
         xmlFreeNode(h);
+    }
+    if (without_registry && !reg_sds.empty()) {
+        std::vector<xmlNode *> drop_defs;
+        auto walk_trust = [&](auto &self, xmlNode *n, unsigned depth) -> void {
+            need(depth < 64, "excessive declaration depth");
+            for (auto c = xmlFirstElementChild(n); c; c = xmlNextElementSibling(c)) {
+                if (is(c, asm3, "securityDescriptorDefinition")) {
+                    auto nm = attr(c, "name");
+                    if (reg_sds.contains(nm) && !other_sds.contains(nm)) {
+                        drop_defs.push_back(c);
+                        continue;
+                    }
+                }
+                self(self, c, depth + 1);
+            }
+        };
+        if (auto t = unique(root, asm3, "trustInfo", false))
+            walk_trust(walk_trust, t, 1);
+        for (auto d : drop_defs) {
+            xmlUnlinkNode(d);
+            xmlFreeNode(d);
+        }
     }
     return alias_hash(root, owner);
 }
@@ -2799,9 +2839,10 @@ RegistryDeclarationUpdate registry_declaration_update(std::span<const uint8_t> p
         return p;
     };
     std::map<S, xmlNode *> before;
-    for (auto k = xmlFirstElementChild(unique(prior, asm3, "registryKeys")); k; k = xmlNextElementSibling(k))
-        need(is(k, asm3, "registryKey") && before.emplace(lower(attr(k, "keyName")), k).second,
-             "ambiguous previous registry key");
+    if (auto prior_reg = unique(prior, asm3, "registryKeys", false))
+        for (auto k = xmlFirstElementChild(prior_reg); k; k = xmlNextElementSibling(k))
+            need(is(k, asm3, "registryKey") && before.emplace(lower(attr(k, "keyName")), k).second,
+                 "ambiguous previous registry key");
     RegistryDeclarationUpdate out;
     std::set<S> seen;
     bool changed = false;
