@@ -2660,16 +2660,26 @@ Json::Value payload_graph(PackageMetadata &meta, const Versions &inventory, cons
                     // Enablement update declared by an installed parent (e.g.
                     // KB5073122/KB5054156 installed before the LCU) promotes
                     // the gated EKB payload to installed (112).
-                    if (!state && !fixed_state && staged_applicable && detect_parent) {
-                        for (const S &name : staged_detects) {
-                            if (lower(name).find("enablement") == S::npos)
-                                continue;
-                            auto r = installed_feature(m.pkg, name, 0);
-                            if (r && installed_state(*r)) {
-                                fixed_state = 112;
-                                ekb_enabled = true;
-                                retained["installed_parent_feature"].insert(key + " / " + name);
-                                break;
+                    if (staged_applicable && detect_parent) {
+                        if (!state && !fixed_state) {
+                            for (const S &name : staged_detects) {
+                                if (lower(name).find("enablement") == S::npos)
+                                    continue;
+                                auto r = installed_feature(m.pkg, name, 0);
+                                if (r && installed_state(*r)) {
+                                    fixed_state = 112;
+                                    ekb_enabled = true;
+                                    retained["installed_parent_feature"].insert(key + " / " + name);
+                                    break;
+                                }
+                            }
+                        } else if ((state && installed_state(*state)) ||
+                                   (fixed_state && installed_state(*fixed_state))) {
+                            for (const S &name : staged_detects) {
+                                if (lower(name).find("enablement") != S::npos) {
+                                    ekb_enabled = true;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -2784,10 +2794,14 @@ Json::Value payload_graph(PackageMetadata &meta, const Versions &inventory, cons
                             continue;
                         }
                     }
+                    const size_t expected_children =
+                        (no_merge ? 1U : 0U) +
+                        (fixed_required || default_installed ? 1U : 0U) +
+                        (ekb_enabled ? children(n, "applicable").size() : 0U) +
+                        (ekb_enabled ? children(n, "package").size() : 1U);
                     const bool required_split =
                         mode == "hidden" && (feature.empty() || default_installed || ekb_enabled) &&
-                        xmlChildElementCount(n) ==
-                            (no_merge || fixed_required || default_installed || ekb_enabled ? 2U : 1U) &&
+                        xmlChildElementCount(n) == expected_children &&
                         (same_state(m.identity, false, 112) || introduced.contains(key) || ekb_enabled);
                     upgrades.edge(i.str(), m.identity, mode,
                                   contained.empty() && xmlChildElementCount(n) == 1 ? attr(n, "name")
