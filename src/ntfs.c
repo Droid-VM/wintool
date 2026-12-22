@@ -831,6 +831,100 @@ int wt_remove_store_entry(int kind, const char *name) {
         errno = saved;
     return rc;
 }
+// C:\Users: the directories that hold a registry of their own, as the disk
+// spells them. "Default User" and "All Users" are junctions, "Public" has none.
+struct profile_names {
+    char **name;
+    int count;
+};
+static int collect_profile(void *opaque, const ntfschar *name, const int len, const int name_type, const s64 pos,
+                           const MFT_REF ref, const unsigned type) {
+    (void)pos;
+    (void)ref;
+    struct profile_names *l = opaque;
+    if (type != NTFS_DT_DIR || name_type == FILE_NAME_DOS || len <= 0 || len > 255 || l->count >= 256)
+        return 0;
+    char *label = NULL;
+    if (ntfs_ucstombs(name, len, &label, 0) < 0 || !label)
+        return 0; // not a name this side can spell
+    if (!strcmp(label, ".") || !strcmp(label, "..")) {
+        free(label);
+        return 0;
+    }
+    char **grown = realloc(l->name, sizeof *grown * (size_t)(l->count + 1));
+    if (!grown) {
+        free(label);
+        return -1;
+    }
+    l->name = grown;
+    l->name[l->count++] = label;
+    return 0;
+}
+int wt_visit_user_profiles(int (*visit)(const char *, void *), void *ctx) {
+    ntfs_volume *v = wt_mount_windows();
+    if (!v)
+        return -1;
+    struct profile_names l = {0};
+    ntfs_inode *d = ntfs_pathname_to_inode(v, NULL, "/Users");
+    s64 pos = 0;
+    int saved = d ? 0 : errno;
+    int rc = d ? ntfs_readdir(d, &pos, &l, collect_profile) : saved == ENOENT ? 0 : -1; // Windows PE has no profiles
+    if (rc && !saved)
+        saved = errno ? errno : EIO;
+    if (d && ntfs_inode_close(d))
+        rc = -1;
+    for (int i = 0; i < l.count; ++i) {
+        char path[1100];
+        snprintf(path, sizeof path, "/Users/%s", l.name[i]);
+        ntfs_inode *dir = rc ? NULL : ntfs_pathname_to_inode(v, NULL, path);
+        const int own = dir && !(dir->flags & FILE_ATTR_REPARSE_POINT);
+        if (dir)
+            ntfs_inode_close(dir);
+        strcat(path, "/NTUSER.DAT");
+        ntfs_inode *hive = own ? ntfs_pathname_to_inode(v, NULL, path) : NULL;
+        if (hive) {
+            ntfs_inode_close(hive);
+            rc = visit(path, ctx);
+        }
+        free(l.name[i]);
+    }
+    free(l.name);
+    if (wt_umount_windows(v))
+        rc = -1;
+    else if (rc)
+        errno = saved ? saved : EIO;
+    return rc;
+}
+// C:\hiberfil.sys. A volume whose file holds a session is never mounted for
+// writing, so the one removed here is only taking up space.
+int wt_hibernation_file(uint64_t *size, int remove) {
+    if (!size || (remove && wt_readonly())) {
+        errno = EINVAL;
+        return -1;
+    }
+    *size = 0;
+    ntfs_volume *v = wt_mount_windows();
+    if (!v)
+        return -1;
+    int rc = 0, saved = 0;
+    ntfs_inode *i = ntfs_pathname_to_inode(v, NULL, "/hiberfil.sys");
+    if (i) {
+        *size = (uint64_t)i->allocated_size;
+        ntfs_inode_close(i);
+        if (remove && delete_repo_entry(v, "/", "hiberfil.sys")) {
+            rc = -1;
+            saved = errno;
+        }
+    } else if (errno != ENOENT) {
+        rc = -1;
+        saved = errno;
+    }
+    if (wt_umount_windows(v))
+        rc = -1;
+    else if (rc)
+        errno = saved;
+    return rc;
+}
 // \Windows\System32\OEMDefaultAssociations.xml, the default application
 // associations DISM imports (a new file each time) and removes.
 int wt_remove_default_associations(void) {
@@ -1395,7 +1489,6 @@ static int collect_walk_entry(void *opaque, const ntfschar *name, const int len,
     char *u = NULL;
     if (len <= 0 || len > 255 || ntfs_ucstombs(name, len, &u, 0) < 0 || strchr(u, '/')) {
         free(u);
-        l->failed = 1;
         return -1;
     }
     if (l->n == l->cap) {
@@ -1403,8 +1496,7 @@ static int collect_walk_entry(void *opaque, const ntfschar *name, const int len,
         struct walk_entry *p = realloc(l->e, cap * sizeof *p);
         if (!p) {
             free(u);
-            l->failed = 1;
-            return -1;
+                return -1;
         }
         l->e = p;
         l->cap = cap;
@@ -2853,8 +2945,9 @@ static int wt_fd_slice_read_cb(void *ctx, uint64_t off, void *dst, size_t n) {
 }
 int wt_replace_hive_cb(const char *name, wt_read_cb before_cb, void *before_ctx, size_t old_size,
                        wt_read_cb after_cb, void *after_ctx, size_t new_size) {
+    const int profile = name && !strncmp(name, "/Users/", 7); // a path from wt_visit_user_profiles()
     if (wt_readonly() || !name ||
-        (strcmp(name, "COMPONENTS") && strcmp(name, "SOFTWARE") && strcmp(name, "SYSTEM") &&
+        (!profile && strcmp(name, "COMPONENTS") && strcmp(name, "SOFTWARE") && strcmp(name, "SYSTEM") &&
          strcmp(name, "DRIVERS") && strcmp(name, "SCHEMA") && strcmp(name, "DEFAULT") &&
          strcmp(name, "NTUSER")) ||
         !before_cb || !after_cb || old_size < 4096 || new_size < 4096 || old_size > (256U << 20) ||
@@ -2862,8 +2955,10 @@ int wt_replace_hive_cb(const char *name, wt_read_cb before_cb, void *before_ctx,
         errno = EINVAL;
         return -1;
     }
-    char path[80];
-    if (!strcmp(name, "SCHEMA"))
+    char path[1100];
+    if (profile)
+        snprintf(path, sizeof path, "%s", name);
+    else if (!strcmp(name, "SCHEMA"))
         strcpy(path, "/Windows/System32/SMI/Store/Machine/SCHEMA.DAT");
     else if (!strcmp(name, "NTUSER"))
         strcpy(path, "/Users/Default/NTUSER.DAT");

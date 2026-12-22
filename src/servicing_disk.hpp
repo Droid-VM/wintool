@@ -124,6 +124,12 @@ class ServicingDisk {
     void remove_driver_binary(const std::string &name);
     // Windows\System32\OEMDefaultAssociations.xml (default app associations).
     void remove_default_associations();
+    // The NTUSER.DAT of every profile under \Users, each a name hive() and
+    // replace_hive() take; "NTUSER", the default profile's, comes first.
+    std::vector<std::string> user_profile_hives() const;
+    // Bytes \hiberfil.sys takes up, 0 without one.
+    uint64_t hibernation_file_size() const;
+    void remove_hibernation_file();
     // A purged store entry: 0 servicing\Packages file, 1 WinSxS payload folder,
     // 2 WinSxS\Manifests\<name>.manifest, 3 WinSxS\Catalogs\<name>.cat.
     void remove_store_entry(int kind, const std::string &name);

@@ -1914,6 +1914,37 @@ void ServicingDisk::remove_default_associations() {
             throw std::runtime_error("OEMDefaultAssociations.xml still present after removal");
     }
 }
+namespace {
+std::string ascii_lower(std::string s);
+}
+std::vector<std::string> ServicingDisk::user_profile_hives() const {
+    std::vector<std::string> names;
+    TargetScope scope(impl->layout, true);
+    auto collect = [](const char *path, void *p) {
+        auto &out = *static_cast<std::vector<std::string> *>(p);
+        if (ascii_lower(path) == "/users/default/ntuser.dat")
+            out.insert(out.begin(), "NTUSER");
+        else
+            out.emplace_back(path);
+        return 0;
+    };
+    if (wt_visit_user_profiles(collect, &names))
+        throw std::system_error(errno, std::generic_category(), "list the profiles under \\Users");
+    return names;
+}
+uint64_t ServicingDisk::hibernation_file_size() const {
+    TargetScope scope(impl->layout, true);
+    uint64_t size = 0;
+    if (wt_hibernation_file(&size, 0))
+        throw std::system_error(errno, std::generic_category(), "read hiberfil.sys");
+    return size;
+}
+void ServicingDisk::remove_hibernation_file() {
+    TargetScope scope(impl->layout, false);
+    uint64_t size = 0;
+    if (wt_hibernation_file(&size, 1))
+        throw std::system_error(errno, std::generic_category(), "remove hiberfil.sys");
+}
 void ServicingDisk::remove_driver_repository(const std::string &repository) {
     const auto dir = "/Windows/System32/DriverStore/FileRepository/" + repository;
     if (!has_directory(dir))
@@ -3060,10 +3091,12 @@ static std::string offline_hive_file(const std::string &name) {
         return "/Users/Default/NTUSER.DAT";
     if (name == "SCHEMA")
         return "/Windows/System32/SMI/Store/Machine/SCHEMA.DAT";
+    if (name.starts_with("/Users/")) // a user_profile_hives() entry
+        return name;
     return "/Windows/System32/config/" + name;
 }
 static bool user_hive(const std::string &name) {
-    return name == "DEFAULT" || name == "NTUSER";
+    return name == "DEFAULT" || name == "NTUSER" || name.starts_with("/Users/");
 }
 static HiveDigest digest_blob(const wt_spill::SpillBlob &blob) {
     HiveDigest d;
@@ -4662,6 +4695,11 @@ static int usage(bool requested = false) {
            "                                        add the payload marks (p!) it left out of component\n"
            "                                        deployments; for an image not booted yet\n"
            "                                        (--check: report only)\n"
+           "  image get-tweaks DISK                named switches (Windows Update, Defender, Remote\n"
+           "                                        Desktop, ...) as the registry has them (JSON)\n"
+           "  image set-tweaks DISK [--delete-hiberfil] ID=on|off [ID=on|off ...]\n"
+           "                                        turn switches on, or back to Windows' defaults,\n"
+           "                                        all of them together or none\n"
            "  image add-certificate DISK CERT STORE [STORE ...]\n"
            "                                        certutil -addstore for LocalMachine ROOT, CA,\n"
            "                                        TrustedPublisher, TrustedPeople or Disallowed (DER or PEM)\n"

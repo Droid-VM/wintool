@@ -147,6 +147,10 @@ wintool image add-package win11.qcow2 windows11.0-kb5043080-arm64.msu
 # 查询与修改离线注册表
 wintool image reg-list win11.qcow2 'HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
 wintool image set-registry win11.qcow2 'HKLM\SYSTEM\CurrentControlSet\Services\MySvc' Start REG_DWORD 3
+
+# 读回系统开关的真实状态，并一次性打开或恢复 Windows 默认值
+wintool image get-tweaks win11.qcow2
+wintool image set-tweaks win11.qcow2 device-encryption-off=on hibernation-off=on rdp=on
 ```
 
 ### 分区文件操作与 BCD 编辑

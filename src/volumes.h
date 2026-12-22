@@ -49,6 +49,8 @@ int wt_remove_oem_inf(const char *name);
 int wt_remove_oem_catalog(const char *name);
 int wt_remove_driver_binary(const char *name);
 int wt_remove_default_associations(void);
+int wt_visit_user_profiles(int (*visit)(const char *, void *), void *ctx);
+int wt_hibernation_file(uint64_t *size, int remove);
 int wt_remove_store_entry(int kind, const char *name);
 int wt_remove_appx_dir(const char *name);
 int wt_remove_appx_custom_data(const char *package);

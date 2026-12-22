@@ -159,6 +159,10 @@ wintool image add-package win11.qcow2 windows11.0-kb5043080-arm64.msu
 # Query and edit offline registry hives
 wintool image reg-list win11.qcow2 'HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
 wintool image set-registry win11.qcow2 'HKLM\SYSTEM\CurrentControlSet\Services\MySvc' Start REG_DWORD 3
+
+# Read named switches back, and turn them on or back to Windows' defaults in one step
+wintool image get-tweaks win11.qcow2
+wintool image set-tweaks win11.qcow2 device-encryption-off=on hibernation-off=on rdp=on
 ```
 
 ### Partition Filesystem & BCD

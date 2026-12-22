@@ -11,6 +11,7 @@
 #include "driver_store.hpp"
 #include "driver_inf.hpp"
 #include "servicing_disk.hpp"
+#include "tweaks.hpp"
 #include "wmi_baseline.hpp"
 #include "task_registration.hpp"
 #include "registry_txn.hpp"
@@ -11820,6 +11821,8 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"disable-feature", image_disable_feature},
         {"retire-superseded", image_retire_superseded},
         {"set-registry", image_set_registry},
+        {"get-tweaks", image_get_tweaks},
+        {"set-tweaks", image_set_tweaks},
         {"reg-list", image_reg_list},
         {"repair-hives", image_repair_hives},
         {"reg-create-key", image_reg_create_key},
