@@ -2937,6 +2937,10 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             } else if (std::any_of(c.event_providers.begin(), c.event_providers.end(),
                             [](const auto &p) { return !p.control_guid.empty(); })) {
                 publisher_changes = changed_controlled_publishers(xml, current, old, c);
+            } else if (!install && differences == std::vector<S>{"memberships"}) {
+                // A staged-only component (e.g. IIS-ManagementConsole on client
+                // editions) is not projected to the live OS; its updated signed
+                // manifest is simply staged in WinSxS.
             } else if (install && differences == std::vector<S>{"memberships"} &&
                        (memberships_only_add_services(xml, old, current, c.assembly) ||
                         memberships_only_change_service_settings(xml, old, current, c.assembly) ||

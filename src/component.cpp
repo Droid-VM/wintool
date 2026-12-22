@@ -5608,6 +5608,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
     // the whole component file set there (the Microsoft-serviced image has every
     // ConfigCI policy file next to Microsoft.ConfigCI.Commands.dll).
     S native_gac_dir;
+    bool multiple_native_gac_dirs = false;
     for (auto f = root->children; f; f = f->next) {
         if (f->type != XML_ELEMENT_NODE)
             continue;
@@ -7079,7 +7080,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             // A native component can install a managed module with clrarch
             // "msil" (Microsoft.ConfigCI.Commands); it lands in GAC_MSIL.
             const bool msil_module = is(child, asm3, "gac") && attr(child, "clrarch") == "msil" &&
-                                     native_arch(out.assembly.arch);
+                                     (native_arch(out.assembly.arch) || wow_arch(out.assembly.arch));
             if (is(child, asm3, "gac") && attr(child, "clrversion") == "2.0")
                 out.clr2_gac = true;
             // A CLR 2 GAC member of a native component (Microsoft.Ink: no
@@ -7278,9 +7279,13 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                                                                              : "x86")] = true;
             // Every file of a satellite is linked into its GAC directory as well
             // (the reference keeps Appx.psd1 beside Commands.Resources.dll).
+            // A native component may also carry several distinct MSIL GAC modules
+            // (e.g. ConfigCI 26100.10068), each already placed in its own GAC dir above.
             if (gac_msil || !gac_culture.empty()) {
-                need(native_gac_dir.empty(), "several GAC modules in a native component");
-                native_gac_dir = dir;
+                if (native_gac_dir.empty())
+                    native_gac_dir = dir;
+                else if (lower(native_gac_dir) != lower(dir))
+                    multiple_native_gac_dirs = true;
             }
             if (file.destination.empty())
                 file.destination = dir;
@@ -7336,7 +7341,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         std::copy_n(data.begin(), 32, file.digest.begin());
         need(out.files.emplace(key, std::move(file)).second, "ambiguous component filename");
     }
-    if (!native_gac_dir.empty())
+    if (!native_gac_dir.empty() && !multiple_native_gac_dirs)
         for (auto &[key, file] : out.files)
             // A file with its own destination already links into the GAC directory
             // (IpamApi.Resources zh-CN 8457: System32\zh-HANS plus GAC_MSIL).
