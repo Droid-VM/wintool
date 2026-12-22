@@ -7040,13 +7040,35 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 if (!family.has_value() || !sw.has_key(root + "\\" + leaf))
                     throw std::runtime_error("new inbox application entry missing: " + leaf +
                                              (family ? " (not written)" : " (unparsed family)"));
+                std::optional<S> new_manifest_path;
+                if (auto pv = sw.read(root + "\\" + leaf, "Path"); pv && (pv->type == 1 || pv->type == 2))
+                    new_manifest_path = folded(reg_text(*pv));
                 bool conflict = false;
-                for (const auto &other : existing)
-                    if (folded(other) != folded(leaf) &&
-                        inbox_package_family(other, c.assembly.version, true) == family) {
+                for (const auto &other : existing) {
+                    if (folded(other) == folded(leaf))
+                        continue;
+                    // If an existing InboxApplications entry points to the exact same
+                    // AppxManifest.xml path (e.g. Microsoft.WindowsAppRuntime.CBS_5001...
+                    // superseded on disk by Microsoft.WindowsAppRuntime.CBS.1.6_6000...),
+                    // retire the stale registration so AppX deployment does not fail with
+                    // 0x80073CF3 on the overwritten manifest.
+                    if (new_manifest_path && sw.has_key(root + "\\" + other) &&
+                        sw.children(root + "\\" + other).empty()) {
+                        if (auto opv = sw.read(root + "\\" + other, "Path");
+                            opv && (opv->type == 1 || opv->type == 2) &&
+                            folded(reg_text(*opv)) == *new_manifest_path) {
+                            std::set<S> old_names;
+                            for (const auto &vn : sw.values(root + "\\" + other))
+                                old_names.insert(folded(vn));
+                            sw.retire_versioned_key(root + "\\" + other, old_names);
+                            continue;
+                        }
+                    }
+                    if (inbox_package_family(other, c.assembly.version, true) == family) {
                         conflict = true;
                         break;
                     }
+                }
                 if (conflict) {
                     if (deferred_inbox_checks.has_value())
                         deferred_inbox_checks->push_back({leaf, c.assembly.version, *family});
@@ -7128,8 +7150,10 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                     if (own && next_own) {
                         if (own->first == next_own->first && own->second < next_own->second)
                             family = own->first;
-                        else if (own->first.starts_with("Microsoft.WindowsAppRuntime.CBS.") &&
-                                 next_own->first.starts_with("Microsoft.WindowsAppRuntime.CBS.") &&
+                        else if ((own->first.starts_with("Microsoft.WindowsAppRuntime.CBS.") ||
+                                  own->first.starts_with("Microsoft.WindowsAppRuntime.CBS_")) &&
+                                 (next_own->first.starts_with("Microsoft.WindowsAppRuntime.CBS.") ||
+                                  next_own->first.starts_with("Microsoft.WindowsAppRuntime.CBS_")) &&
                                  own->first.substr(own->first.find("_*_")) ==
                                      next_own->first.substr(next_own->first.find("_*_")))
                             family = next_own->first;
