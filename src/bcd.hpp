@@ -1,10 +1,15 @@
 #pragma once
 #include "disk.hpp"
 #include <json/json.h>
+#include <optional>
+#include <string>
 #include <vector>
 using Bytes = std::vector<uint8_t>;
 Bytes make_bcd(const Bytes &source, const Layout &layout, const std::string &description);
 Json::Value verify_bcd(const Bytes &, const Layout &);
+// Enumerated BCD element lookup helpers (used by both bcd_command and unit tests).
+std::optional<uint64_t> bcd_enum_value(uint32_t id, const std::string &name);
+std::optional<std::string> bcd_enum_name(uint32_t id, uint64_t value);
 // The identifiers a BCD partition device names (disk GPT GUID, partition GUIDs).
 struct BcdDiskIds {
     std::array<uint8_t, 16> disk_id{}, esp_id{}, os_id{};

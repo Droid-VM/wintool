@@ -85,6 +85,11 @@ target_link_libraries(wintool PRIVATE wt_cab wt_disk wt_udf "${W}/.libs/libwim.a
 install(TARGETS wintool RUNTIME DESTINATION bin)
 
 enable_testing()
+add_executable(bcd_debugtype_test tests/bcd_debugtype_test.cpp src/bcd.cpp)
+add_dependencies(bcd_debugtype_test prepare_libs)
+target_include_directories(bcd_debugtype_test PRIVATE src "${libs}/hivex/include")
+target_link_libraries(bcd_debugtype_test PRIVATE wt_disk "${H}/lib/.libs/libhivex.a" wt_json)
+add_test(NAME bcd_debugtype_regression COMMAND bcd_debugtype_test)
 add_executable(hive_compact_test tests/hive_compact_test.cpp src/hive_edit.cpp src/file_security.cpp)
 add_dependencies(hive_compact_test prepare_libs)
 target_include_directories(hive_compact_test PRIVATE src "${libs}/hivex/include")

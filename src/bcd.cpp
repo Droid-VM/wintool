@@ -219,6 +219,23 @@ const EnumName enum_names[] = {
     {0x250000a6, "enhanced", 2}, {0x250000c1, "useerrorcontrol", 0}, {0x250000c1, "allowall", 1},
     {0x25000071, "default", 0}, {0x25000071, "forcedisable", 1},
 };
+} // namespace
+
+std::optional<uint64_t> bcd_enum_value(uint32_t id, const std::string &name) {
+    for (const auto &e : enum_names)
+        if (e.id == id && name == e.name)
+            return e.value;
+    return std::nullopt;
+}
+
+std::optional<std::string> bcd_enum_name(uint32_t id, uint64_t value) {
+    for (const auto &e : enum_names)
+        if (e.id == id && e.value == value)
+            return e.name;
+    return std::nullopt;
+}
+
+namespace {
 const std::pair<const char *, const char *> aliases[] = {
     {"{bootmgr}", "{9dea862c-5cdd-4e70-acc1-f32b344d4795}"},
     {"{fwbootmgr}", "{a5a30fa2-3d06-4e9f-b5f4-a01df9d1fcba}"},
@@ -945,9 +962,8 @@ Json::Value decode(const Store &s, const Target &t, uint32_t id, hive_type type,
             uint64_t v = 0;
             for (int i = int(b.size()) - 1; i >= 0; i--)
                 v = v << 8 | b[i];
-            for (const auto &e : enum_names)
-                if (e.id == id && e.value == v)
-                    return e.name;
+            if (auto name = bcd_enum_name(id, v))
+                return *name;
             if (id == 0x1500001a || id == 0x250000fd)
                 return ipv4(v);
             return Json::UInt64(v);
@@ -1025,9 +1041,8 @@ std::pair<hive_type, Bytes> encode(const Store &s, const Target &t, uint32_t id,
             return {hive_t_binary, Bytes{0}};
         throw std::runtime_error("expected on|off for a boolean BCD element: " + value);
     case integer_fmt: {
-        for (const auto &e : enum_names)
-            if (e.id == id && v == e.name)
-                return {hive_t_binary, integer(e.value)};
+        if (auto ev = bcd_enum_value(id, v))
+            return {hive_t_binary, integer(*ev)};
         if ((id == 0x1500001a || id == 0x250000fd) && std::count(v.begin(), v.end(), '.') == 3) {
             uint64_t ip = 0;
             size_t pos = 0;
