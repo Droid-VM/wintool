@@ -141,6 +141,7 @@ enum {
 int wt_ntfs_refused_write_state(void);
 const char *wt_ntfs_refused_write_reason(void);
 int wt_ntfs_clear_dirty(int *previous_state, int *hiberfil_removed, int *journal_reset);
+int wt_ntfs_zero_free(uint64_t *clusters_zeroed, uint64_t *bytes_zeroed);
 int wt_verify_ntfs_file_range(const char *path, int expected_fd, uint64_t expected_off, size_t expected_size);
 int wt_verify_ntfs_file_mem(const char *path, const void *expected, size_t expected_size);
 int wt_store_metadata_fd(const char *dir, const char *name, int src_fd, uint64_t src_off, size_t size);

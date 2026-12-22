@@ -5059,8 +5059,80 @@ int main(int argc, char **argv) {
             return wmi::wmi_command(argc - 1, argv + 1);
         if (cmd == "driver")
             return wt_driver_sig::driver_command(argc - 1, argv + 1);
-        if (cmd == "disk")
+        if (cmd == "disk") {
+            if (argc >= 4 && std::string_view(argv[2]) == "zero-free") {
+                const std::string disk_path = argv[3];
+                int fd = open(disk_path.c_str(), O_RDWR | O_CLOEXEC);
+                if (fd < 0)
+                    throw std::system_error(errno, std::generic_category(), "open " + disk_path);
+                auto disk = open_writable_disk(fd);
+                auto layout = read_layout(*disk);
+                uint64_t clusters = 0, bytes = 0;
+                int scanned = 0;
+                {
+                    TargetScope scope(layout, false);
+                    if (layout.windows.size > 0) {
+                        if (wt_ntfs_zero_free(&clusters, &bytes) != 0)
+                            throw std::system_error(errno ? errno : EIO, std::generic_category(), "ntfs zero-free");
+                        scanned++;
+                    }
+                }
+                // Also zero free clusters on FAT32 ESP if present (skip already-zero clusters).
+                if (layout.esp.size >= 4096) {
+                    uint8_t bpb[512]{};
+                    disk->read(layout.esp.start, bpb, sizeof(bpb));
+                    uint16_t bps = uint16_t(bpb[11]) | (uint16_t(bpb[12]) << 8);
+                    uint8_t spc = bpb[13];
+                    uint16_t rsvd = uint16_t(bpb[14]) | (uint16_t(bpb[15]) << 8);
+                    uint8_t nfats = bpb[16];
+                    uint32_t fatsz32 = uint32_t(bpb[36]) | (uint32_t(bpb[37]) << 8) |
+                                       (uint32_t(bpb[38]) << 16) | (uint32_t(bpb[39]) << 24);
+                    if (bps >= 512 && spc > 0 && nfats > 0 && fatsz32 > 0 &&
+                        std::memcmp(bpb + 82, "FAT32", 5) == 0) {
+                        uint64_t fat_off = layout.esp.start + uint64_t(rsvd) * bps;
+                        uint64_t data_off = fat_off + uint64_t(nfats) * fatsz32 * bps;
+                        uint64_t csize = uint64_t(spc) * bps;
+                        uint64_t data_bytes = (layout.esp.start + layout.esp.size > data_off)
+                            ? (layout.esp.start + layout.esp.size - data_off) : 0;
+                        uint64_t max_c = data_bytes / csize;
+                        uint64_t fat_entries = (uint64_t(fatsz32) * bps) / 4;
+                        if (max_c + 2 < fat_entries) fat_entries = max_c + 2;
+                        std::vector<uint8_t> fat_buf(65536), cbuf(csize), zeros(csize, 0);
+                        for (uint64_t c = 2; c < fat_entries; ) {
+                            uint64_t byte_off = c * 4;
+                            size_t chunk = std::min<size_t>(fat_buf.size(), size_t((fat_entries - c) * 4));
+                            disk->read(fat_off + byte_off, fat_buf.data(), chunk);
+                            size_t n = chunk / 4;
+                            for (size_t i = 0; i < n; ++i, ++c) {
+                                uint32_t e = uint32_t(fat_buf[i*4]) | (uint32_t(fat_buf[i*4+1]) << 8) |
+                                             (uint32_t(fat_buf[i*4+2]) << 16) | (uint32_t(fat_buf[i*4+3]) << 24);
+                                if ((e & 0x0FFFFFFFu) != 0) continue;
+                                uint64_t coff = data_off + (c - 2) * csize;
+                                disk->read(coff, cbuf.data(), csize);
+                                bool nz = false;
+                                for (uint8_t v : cbuf) if (v) { nz = true; break; }
+                                if (!nz) continue;
+                                disk->write(coff, zeros.data(), csize);
+                                clusters++;
+                                bytes += csize;
+                            }
+                        }
+                        scanned++;
+                    }
+                }
+                close(fd);
+                Json::Value out(Json::objectValue);
+                out["ok"] = true;
+                out["partitionsScanned"] = scanned;
+                out["clustersZeroed"] = Json::UInt64(clusters);
+                out["bytesZeroed"] = Json::UInt64(bytes);
+                Json::StreamWriterBuilder w;
+                w["indentation"] = "";
+                std::cout << Json::writeString(w, out) << '\n';
+                return 0;
+            }
             return wt_disk_ops::disk_command(argc - 1, argv + 1);
+        }
         bool uup_build = cmd == "uup" && argc > 2 && std::string_view(argv[2]) == "build";
         bool background = (cmd == "--worker" || cmd == "--inspect-worker" || cmd == "--plan-worker" ||
                            cmd == "--uup-worker");

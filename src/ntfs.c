@@ -4284,3 +4284,64 @@ int wt_ntfs_fs_mv(const char *src, const char *dst) {
         errno = saved ? saved : EIO;
     return rc;
 }
+
+
+int wt_ntfs_zero_free(uint64_t *clusters_zeroed, uint64_t *bytes_zeroed) {
+    if (clusters_zeroed) *clusters_zeroed = 0;
+    if (bytes_zeroed) *bytes_zeroed = 0;
+    ntfs_volume *v = wt_mount_target();
+    if (!v) return -1;
+    if (!v->lcnbmp_na || v->cluster_size == 0) {
+        (void)wt_umount_windows(v);
+        errno = EINVAL;
+        return -1;
+    }
+    const uint64_t csize = (uint64_t)v->cluster_size;
+    const uint64_t nr_clusters = (uint64_t)v->nr_clusters;
+    const uint64_t bmp_bytes = (nr_clusters + 7) / 8;
+    uint8_t *bmp = (uint8_t *)malloc(65536);
+    uint8_t *buf = (uint8_t *)malloc((size_t)csize);
+    uint8_t *zeros = (uint8_t *)calloc(1, (size_t)csize);
+    if (!bmp || !buf || !zeros) {
+        free(bmp); free(buf); free(zeros);
+        (void)wt_umount_windows(v);
+        errno = ENOMEM;
+        return -1;
+    }
+    uint64_t zeroed_c = 0, zeroed_b = 0;
+    int rc = 0;
+    uint64_t pos = 0;
+    while (pos < bmp_bytes && rc == 0) {
+        size_t chunk = (size_t)((bmp_bytes - pos > 65536) ? 65536 : (bmp_bytes - pos));
+        s64 got = ntfs_attr_pread(v->lcnbmp_na, (s64)pos, (s64)chunk, bmp);
+        if (got <= 0) { rc = -1; break; }
+        for (s64 i = 0; i < got && rc == 0; ++i) {
+            uint8_t b = bmp[i];
+            if (b == 0xFF) continue;
+            for (int bit = 0; bit < 8; ++bit) {
+                if (b & (1u << bit)) continue;
+                uint64_t lcn = (pos + (uint64_t)i) * 8u + (uint64_t)bit;
+                if (lcn >= nr_clusters) break;
+                uint64_t off = lcn * csize;
+                if (wt_read(WT_NTFS, off, buf, (size_t)csize) != 0) { rc = -1; break; }
+                int nonzero = 0;
+                for (uint64_t k = 0; k < csize; ++k) {
+                    if (buf[k] != 0) { nonzero = 1; break; }
+                }
+                if (!nonzero) continue;
+                if (wt_write(WT_NTFS, off, zeros, (size_t)csize) != 0) { rc = -1; break; }
+                zeroed_c++;
+                zeroed_b += csize;
+            }
+        }
+        pos += (uint64_t)got;
+    }
+    free(bmp);
+    free(buf);
+    free(zeros);
+    if (wt_umount_windows(v) && rc == 0) rc = -1;
+    if (rc == 0 && wt_sync()) rc = -1;
+    if (clusters_zeroed) *clusters_zeroed = zeroed_c;
+    if (bytes_zeroed) *bytes_zeroed = zeroed_b;
+    return rc;
+}
