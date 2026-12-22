@@ -98,8 +98,8 @@ static bool plain_qcow_header(const uint8_t *h, bool writable) {
         memcpy(&x, h + o, 8);
         return be64toh(x);
     };
-    // Magic, no encryption (32), no snapshots (60).
-    if (b32(0) != 0x514649fb || b32(32) || b32(60))
+    // Magic, no encryption (32). Internal snapshots (60) are supported via CoW + refcount tracking.
+    if (b32(0) != 0x514649fb || b32(32))
         return false;
     const uint32_t ver = b32(4);
     const uint32_t cbits = b32(20);
@@ -346,11 +346,27 @@ class Qcow final : public Disk {
         dirty_refs[k / R] = true;
         return k * C;
     }
+    void adj_ref(u64 host_off, int delta) {
+        if (!host_off || (host_off % C) != 0) return;
+        const u64 idx = host_off / C;
+        if (idx >= refs.size()) return;
+        uint16_t cur = be16toh(refs[idx]);
+        if (delta > 0) {
+            if (cur == UINT16_MAX) throw std::runtime_error("QCOW2 refcount overflow");
+            cur = static_cast<uint16_t>(cur + delta);
+        } else if (delta < 0) {
+            const uint16_t dec = static_cast<uint16_t>(-delta);
+            cur = cur > dec ? static_cast<uint16_t>(cur - dec) : 0;
+        }
+        refs[idx] = htobe16(cur);
+        dirty_refs[idx / R] = true;
+    }
     // Returns {host_offset, explicit_zero}. When host_offset == 0 and
     // explicit_zero == false, the cluster is unallocated (reads from backing).
     std::pair<u64, bool> addr_info(u64 index, bool create) {
         const u64 i = index / N, j = index % N;
-        u64 table = be64toh(l1.at(i)) & ~COPIED;
+        const u64 raw_l1 = be64toh(l1.at(i));
+        u64 table = raw_l1 & ~COPIED;
         if (!table && !create)
             return {0, false};
         bool fresh_l2 = false;
@@ -358,6 +374,28 @@ class Qcow final : public Disk {
             table = alloc();
             l1[i] = htobe64(COPIED | table);
             fresh_l2 = true;
+        } else if (create && !(raw_l1 & COPIED)) {
+            // CoW shared L2 table (e.g. referenced by a QCOW2 internal snapshot).
+            const u64 old_table = table;
+            auto &old_slot = load_l2(old_table, false);
+            std::vector<u64> copied = old_slot.data;
+            for (u64 &e : copied) {
+                const u64 v = be64toh(e);
+                if (v & (1ULL << 62)) continue;
+                const u64 d = v & ~COPIED;
+                if (d && !(d & 1)) {
+                    // Snapshot L2 and new active L2 still hold the exact same 2 references;
+                    // just ensure COPIED is cleared so future writes CoW the data cluster.
+                    e = htobe64(d);
+                }
+            }
+            table = alloc();
+            put(fd, table, copied.data(), C);
+            adj_ref(old_table, -1);
+            l1[i] = htobe64(COPIED | table);
+            auto &new_slot = load_l2(table, true);
+            new_slot.data = std::move(copied);
+            new_slot.dirty = true;
         }
         auto &slot = load_l2(table, fresh_l2);
         const u64 raw = be64toh(slot.data[j]);
@@ -375,6 +413,16 @@ class Qcow final : public Disk {
         }
         if (!data && create) {
             data = alloc();
+            slot.data[j] = htobe64(COPIED | data);
+            slot.dirty = true;
+        } else if (data && create && !(raw & COPIED)) {
+            // CoW shared data cluster (referenced by a QCOW2 internal snapshot).
+            const u64 old_data = data;
+            std::vector<uint8_t> buf(C);
+            io(fd, old_data, buf.data(), C, false);
+            data = alloc();
+            put(fd, data, buf.data(), C);
+            adj_ref(old_data, -1);
             slot.data[j] = htobe64(COPIED | data);
             slot.dirty = true;
         }
@@ -536,7 +584,10 @@ class Qcow final : public Disk {
                     cow_from_backing = (len != C);
                 }
             }
-            // In-place servicing never writes a shared (snapshot) cluster.
+            // CoW any cluster shared with an internal snapshot (refcount > 1).
+            if (a && be16toh(refs.at(a / C)) != 1) {
+                a = addr_info(o / C, true).first;
+            }
             if (a && be16toh(refs.at(a / C)) != 1)
                 throw std::runtime_error("QCOW2 cluster is shared");
             if (a) {
