@@ -10320,7 +10320,24 @@ J registry_value_json(const S &name, const HiveValue &v) {
 // `reg query KEY` on an offline image: the key's subkey names and its values
 // (type, decoded data where the type has a text or number form, raw hex).
 J image_reg_list(const std::vector<S> &a) {
-    require(a.size() == 3, "usage: wintool image reg-list DISK KEY");
+    bool with_subkey_values = false;
+    std::set<S> filter_names;
+    if (a.size() == 4 && a[3] == "--subkey-values") {
+        with_subkey_values = true;
+    } else if (a.size() == 4 && a[3].rfind("--subkey-values=", 0) == 0) {
+        with_subkey_values = true;
+        S list = a[3].substr(16);
+        size_t pos = 0;
+        while (pos <= list.size()) {
+            size_t comma = list.find(',', pos);
+            S item = list.substr(pos, comma == S::npos ? S::npos : comma - pos);
+            if (!item.empty()) filter_names.insert(lowercase(item));
+            if (comma == S::npos) break;
+            pos = comma + 1;
+        }
+    } else {
+        require(a.size() == 3, "usage: wintool image reg-list DISK KEY [--subkey-values[=Name1,Name2]]");
+    }
     const auto key = offline_key(a[2]);
     Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
     require(disk.n >= 0, "cannot open " + a[1]);
@@ -10340,6 +10357,22 @@ J image_reg_list(const std::vector<S> &a) {
     for (const auto &name : h.values(values_path(path)))
         if (auto v = h.read(values_path(path), name))
             out["values"].append(registry_value_json(name, *v));
+    if (with_subkey_values) {
+        out["subkey_values"] = J(Json::objectValue);
+        for (const auto &s : subkeys) {
+            const S child_path = path.empty() ? s : (path + "\\" + s);
+            J vals(Json::arrayValue);
+            for (const auto &name : h.values(child_path)) {
+                if (!filter_names.empty() && !filter_names.count(lowercase(name))) continue;
+                if (auto v = h.read(child_path, name)) {
+                    J entry = registry_value_json(name, *v);
+                    if (!filter_names.empty()) entry.removeMember("hex");
+                    vals.append(std::move(entry));
+                }
+            }
+            out["subkey_values"][s] = std::move(vals);
+        }
+    }
     return out;
 }
 // Undo what earlier wintool versions got wrong in an image, as long as it has
