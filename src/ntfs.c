@@ -3796,6 +3796,80 @@ int wt_ntfs_fs_get(const char *path, int out_fd, uint64_t *bytes_out) {
     return wt_ntfs_fs_get_cb(path, wt_ntfs_write_fd_cb, &out_fd, bytes_out);
 }
 
+int wt_ntfs_fs_pread(const char *path, uint64_t offset, uint64_t length, int out_fd, uint64_t *bytes_out) {
+    if (!path || path[0] != '/') {
+        errno = EINVAL;
+        return -1;
+    }
+    ntfs_volume *v = wt_mount_windows();
+    if (!v)
+        return -1;
+    ntfs_inode *ni = ntfs_pathname_to_inode(v, NULL, path);
+    ntfs_attr *a = NULL;
+    uint8_t *buf = NULL;
+    int rc = -1, saved = 0;
+    uint64_t total = 0;
+    if (!ni) {
+        saved = errno ? errno : ENOENT;
+        goto done;
+    }
+    if (ni->mrec->flags & MFT_RECORD_IS_DIRECTORY) {
+        saved = EISDIR;
+        goto done;
+    }
+    a = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
+    if (!a) {
+        saved = errno ? errno : EIO;
+        goto done;
+    }
+    if (offset >= (uint64_t)a->data_size || length == 0) {
+        rc = 0;
+        goto done;
+    }
+    uint64_t remain = (uint64_t)a->data_size - offset;
+    if (length < remain) remain = length;
+    const size_t chunk = 262144;
+    buf = malloc(chunk);
+    if (!buf) {
+        saved = ENOMEM;
+        goto done;
+    }
+    s64 off = (s64)offset;
+    while (remain > 0) {
+        s64 want = remain < (uint64_t)chunk ? (s64)remain : (s64)chunk;
+        s64 got = ntfs_attr_pread(a, off, want, buf);
+        if (got <= 0) {
+            saved = errno ? errno : EIO;
+            goto done;
+        }
+        if (wt_ntfs_write_fd_cb(&out_fd, buf, (size_t)got)) {
+            saved = errno ? errno : EIO;
+            goto done;
+        }
+        off += got;
+        total += (uint64_t)got;
+        remain -= (uint64_t)got;
+    }
+    rc = 0;
+done:
+    free(buf);
+    if (a)
+        ntfs_attr_close(a);
+    if (ni && ntfs_inode_close(ni) && !rc) {
+        rc = -1;
+        saved = errno ? errno : EIO;
+    }
+    if (wt_umount_windows(v) && !rc) {
+        rc = -1;
+        saved = errno ? errno : EIO;
+    }
+    if (!rc && bytes_out)
+        *bytes_out = total;
+    if (rc)
+        errno = saved ? saved : EIO;
+    return rc;
+}
+
 int wt_ntfs_fs_put(const char *path, int in_fd, int overwrite, int *overwritten_out, uint64_t *bytes_out) {
     if (wt_readonly()) {
         errno = EROFS;

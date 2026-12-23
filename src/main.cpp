@@ -5189,6 +5189,31 @@ static int run_fs_command(const std::vector<std::string> &args) {
         }
         return 0;
     }
+    if (op == "pread") {
+        if (args.size() != 7)
+            throw std::runtime_error("usage: wintool fs pread DISK PART SRC OFFSET LENGTH DEST");
+        std::string src = normalize_fs_path(args[3]);
+        uint64_t offset = std::stoull(args[4]);
+        uint64_t length = std::stoull(args[5]);
+        const std::string &dest = args[6];
+        FdGuard out_guard;
+        out_guard.fd = open(dest.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (out_guard.fd < 0)
+            throw std::system_error(errno, std::generic_category(), "open " + dest);
+        uint64_t bytes = 0;
+        int rc = (part == WT_NTFS) ? wt_ntfs_fs_pread(src.c_str(), offset, length, out_guard.fd, &bytes)
+                                   : wt_fat_fs_pread(src.c_str(), offset, length, out_guard.fd, &bytes);
+        if (rc)
+            throw std::system_error(errno, std::generic_category(), "fs pread " + src);
+        Json::Value out(Json::objectValue);
+        out["partition"] = part_name;
+        out["path"] = src;
+        out["offset"] = Json::UInt64(offset);
+        out["bytes"] = Json::UInt64(bytes);
+        out["dest"] = dest;
+        std::cout << json(out) << '\n';
+        return 0;
+    }
     if (op == "put") {
         if (args.size() < 5 || args.size() > 6)
             throw std::runtime_error("usage: wintool fs put DISK PART SRC DEST [--overwrite]");

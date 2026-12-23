@@ -401,6 +401,93 @@ int wt_fat_fs_get(const char *path, int out_fd, uint64_t *bytes_out) {
     return rc;
 }
 
+int wt_fat_fs_pread(const char *path, uint64_t offset, uint64_t length, int out_fd, uint64_t *bytes_out) {
+    char fp[1024];
+    int err = fat_make_path(path, fp, sizeof fp);
+    if (err) {
+        errno = err;
+        return -1;
+    }
+    FRESULT r = wt_fat_open();
+    if (r) {
+        errno = fat_to_errno(r);
+        return -1;
+    }
+    FILINFO fi;
+    r = f_stat(fp, &fi);
+    if (r) {
+        wt_fat_close();
+        errno = fat_to_errno(r);
+        return -1;
+    }
+    if (fi.fattrib & AM_DIR) {
+        wt_fat_close();
+        errno = EISDIR;
+        return -1;
+    }
+    if (offset >= (uint64_t)fi.fsize || length == 0) {
+        wt_fat_close();
+        if (bytes_out) *bytes_out = 0;
+        return 0;
+    }
+    uint64_t remain = (uint64_t)fi.fsize - offset;
+    if (length < remain) remain = length;
+    FIL f;
+    r = f_open(&f, fp, FA_READ);
+    if (r) {
+        wt_fat_close();
+        errno = fat_to_errno(r);
+        return -1;
+    }
+    r = f_lseek(&f, (FSIZE_t)offset);
+    if (r) {
+        f_close(&f);
+        wt_fat_close();
+        errno = fat_to_errno(r);
+        return -1;
+    }
+    BYTE *buf = malloc(65536);
+    if (!buf) {
+        f_close(&f);
+        wt_fat_close();
+        errno = ENOMEM;
+        return -1;
+    }
+    uint64_t total = 0;
+    int rc = 0;
+    while (remain > 0) {
+        UINT want = remain < 65536u ? (UINT)remain : 65536u;
+        UINT got = 0;
+        r = f_read(&f, buf, want, &got);
+        if (r) {
+            err = fat_to_errno(r);
+            rc = -1;
+            break;
+        }
+        if (got == 0) break;
+        size_t off = 0;
+        while (off < got) {
+            ssize_t w = write(out_fd, buf + off, got - off);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                err = errno;
+                rc = -1;
+                break;
+            }
+            off += (size_t)w;
+        }
+        if (rc) break;
+        total += got;
+        remain -= got;
+    }
+    free(buf);
+    f_close(&f);
+    wt_fat_close();
+    if (!rc && bytes_out) *bytes_out = total;
+    if (rc) errno = err ? err : EIO;
+    return rc;
+}
+
 int wt_fat_fs_put(const char *path, int in_fd, int overwrite, int *overwritten_out, uint64_t *bytes_out) {
     if (wt_readonly()) {
         errno = EROFS;
