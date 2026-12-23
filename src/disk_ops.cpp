@@ -225,7 +225,8 @@ struct FsProbe {
     int64_t ntfs_min_bytes = -1;
 };
 
-FsProbe probe_fs(Disk &d, u64 offset, u64 size) {
+// Without [measure] an NTFS volume is only recognized: looking into it reads the whole bitmap and MFT.
+FsProbe probe_fs(Disk &d, u64 offset, u64 size, bool measure = true) {
     FsProbe p;
     if (size < 4096 || offset + 4096 > d.size) return p;
     uint8_t sec[4096]{};
@@ -239,6 +240,7 @@ FsProbe probe_fs(Disk &d, u64 offset, u64 size) {
         p.fs = "ntfs";
         const uint16_t bps = rd16(sec + 11);
         p.sector_size = (bps == 4096) ? 4096u : 512u;
+        if (!measure) return p;
         const auto np = probe_slice_ntfs(d, offset, size, p.sector_size);
         p.ntfs_dirty = np.is_dirty;
         p.ntfs_hibernated = np.is_hibernated;
@@ -354,7 +356,7 @@ Json::Value compute_unallocated_regions(u64 first_usable, u64 last_usable, uint3
 Json::Value available_formatters();
 u64 compute_min_shrink_bytes(const FsProbe &fs, u64 size_bytes);
 
-Json::Value inspect_partitions(Disk &d) {
+Json::Value inspect_partitions(Disk &d, bool measure = true) {
     Json::Value root(Json::objectValue);
     root["virtualSize"] = Json::UInt64(d.size);
     Json::Value parts(Json::arrayValue);
@@ -401,7 +403,7 @@ Json::Value inspect_partitions(Disk &d) {
                     const std::string tguid = format_guid(e);
                     const u64 start_bytes = first * ss;
                     const u64 size_bytes = (last - first + 1) * ss;
-                    const auto fs = probe_fs(d, start_bytes, size_bytes);
+                    const auto fs = probe_fs(d, start_bytes, size_bytes, measure);
                     Json::Value p(Json::objectValue);
                     p["index"] = static_cast<int>(i + 1);
                     p["startLba"] = Json::UInt64(first);
@@ -459,7 +461,7 @@ Json::Value inspect_partitions(Disk &d) {
                 spans.emplace_back(first, last);
                 const u64 start_bytes = first * 512;
                 const u64 size_bytes = secs * 512;
-                const auto fs = probe_fs(d, start_bytes, size_bytes);
+                const auto fs = probe_fs(d, start_bytes, size_bytes, measure);
                 Json::Value p(Json::objectValue);
                 p["index"] = i + 1;
                 p["startLba"] = Json::UInt64(first);
@@ -2411,7 +2413,7 @@ int disk_command(int argc, char **argv) {
 
 bool resolve_partition_slice(Disk &disk, int index, PartitionSlice &out, std::string &err) {
     if (index == 0) {
-        const auto fs = probe_fs(disk, 0, disk.size);
+        const auto fs = probe_fs(disk, 0, disk.size, false);
         out.offset = 0;
         out.size = disk.size;
         out.sector_size = disk.logical_sector ? disk.logical_sector : 512u;
@@ -2422,7 +2424,7 @@ bool resolve_partition_slice(Disk &disk, int index, PartitionSlice &out, std::st
         }
         return true;
     }
-    const Json::Value info = inspect_partitions(disk);
+    const Json::Value info = inspect_partitions(disk, false);
     const uint32_t ss = info["sectorSize"].asUInt() ? info["sectorSize"].asUInt() : 512u;
     const auto &parts = info["partitions"];
     if (!parts.isArray()) {

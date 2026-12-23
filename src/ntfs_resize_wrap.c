@@ -221,6 +221,11 @@ int wt_ntfs_resize_info(int64_t *used_bytes, int64_t *min_bytes,
                         char *err, size_t err_cap) {
     char *args[] = {"ntfsresize", "-i", "-P", "wintool:windows", NULL};
     int rc = wt_nr_invoke(4, args);
+    /* ntfsresize looks at the dirty flag only, and resizing empties the journal. */
+    switch (wt_ntfs_in_use()) {
+    case WT_NTFS_JOURNAL_OPEN: wt_nr_dirty = 1; break;
+    case WT_NTFS_HIBERNATED: wt_nr_hibernated = 1; break;
+    }
     if (used_bytes) *used_bytes = wt_nr_used_bytes;
     if (min_bytes) *min_bytes = wt_nr_min_bytes;
     if (is_dirty) *is_dirty = wt_nr_dirty;
@@ -244,7 +249,8 @@ int wt_ntfs_resize(uint64_t new_bytes, char *err, size_t err_cap) {
     }
     if (dirty) {
         if (err && err_cap > 0)
-            snprintf(err, err_cap, "NTFS volume is dirty; run chkdsk /f in Windows before resizing");
+            snprintf(err, err_cap, "NTFS volume is dirty or was still in use when Windows stopped; "
+                     "shut Windows down fully (or run chkdsk /f in it) before resizing");
         return -1;
     }
     if (prc != 0) {

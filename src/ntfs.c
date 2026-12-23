@@ -192,18 +192,59 @@ static void explain_refused_write(void) {
     static int told;
     if (told)
         return;
+int wt_ntfs_in_use(void) {
     struct ntfs_device *d = wt_ntfs_device();
     if (!d)
-        return;
+        return WT_NTFS_CLOSED;
     ntfs_volume *v = ntfs_device_mount(d, NTFS_MNT_RDONLY);
     if (!v) {
         ntfs_device_free(d);
-        return;
+        return WT_NTFS_CLOSED;
     }
     const char *why = NULL;
     int state = inspect_ntfs_write_state(v, &why);
     ntfs_umount(v, FALSE);
     if (state == WT_NTFS_CLOSED || !why)
+    int state = WT_NTFS_CLOSED;
+    if (ntfs_volume_check_hiberfile(v, 0) < 0)
+        state = WT_NTFS_HIBERNATED;
+    else {
+        ntfs_inode *ni = ntfs_inode_open(v, FILE_LogFile);
+        ntfs_attr *na = ni ? ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0) : NULL;
+        RESTART_PAGE_HEADER *rp = NULL;
+        if (na) {
+            const BOOL clean = ntfs_check_logfile(na, &rp) && ntfs_is_logfile_clean(na, rp);
+            const BOOL cached = rp && rp->major_ver == const_cpu_to_le16(2) && rp->minor_ver == const_cpu_to_le16(0);
+            if (!clean || cached)
+                state = WT_NTFS_JOURNAL_OPEN;
+        }
+        free(rp);
+        if (na)
+            ntfs_attr_close(na);
+        if (ni)
+            ntfs_inode_close(ni);
+    }
+    ntfs_umount(v, FALSE);
+    return state;
+}
+static void explain_refused_write(void) {
+    static int told;
+    if (told)
+        return;
+    const char *why = NULL;
+    switch (wt_ntfs_in_use()) {
+    case WT_NTFS_HIBERNATED:
+        why = "Windows on it is hibernated or was shut down with fast startup (hiberfil.sys is active). "
+              "Boot Windows and shut it down fully (fast startup off), then run again";
+        break;
+    case WT_NTFS_JOURNAL_OPEN:
+        why = "its NTFS journal ($LogFile) is unclean: Windows did not shut down cleanly (a hard reset, "
+              "power loss, or fast startup) and metadata changes may still be only in the journal. "
+              "wintool does not reset NTFS journals: shut Windows down cleanly (fast startup off), or "
+              "save $LogFile (ntfscat) and reset the journal with ntfsfix at your own risk, then run again";
+        break;
+    }
+    if (!why)
         return;
     refused_write_state = state;
     refused_write_reason = why;
