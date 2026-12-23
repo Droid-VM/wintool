@@ -7,6 +7,7 @@
 // Stubs for main.cpp symbols referenced by bcd.cpp (not exercised by enum tests).
 Bytes read_esp_file(const std::string &, const std::string &, BcdDiskIds *) { return {}; }
 void write_esp_file(const std::string &, const std::string &, const Bytes &) {}
+Json::Value rebuild_esp_bcd(const std::string &, const std::string &) { return {}; }
 
 static void check(bool ok, const char *expr) {
     if (!ok) {

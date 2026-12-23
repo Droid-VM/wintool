@@ -4732,6 +4732,80 @@ void write_esp_file(const std::string &disk, const std::string &path, const Byte
     }
     d->sync();
 }
+Json::Value rebuild_esp_bcd(const std::string &disk, const std::string &description) {
+    int f = open(disk.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK);
+    if (f < 0)
+        throw std::system_error(errno, std::generic_category(), "open disk for BCD rebuild");
+    struct Close {
+        int fd;
+        ~Close() { close(fd); }
+    } closefd{f};
+    auto d = open_writable_disk(f);
+    auto l = read_layout(*d);
+    bool backed_up = false;
+    uint64_t backup_bytes = 0;
+    std::string backup_path;
+    Json::Value verified;
+    size_t bcd_bytes = 0;
+    {
+        TargetScope scope(l, false);
+        auto tpl = file_from_windows("/Windows/System32/config/BCD-Template");
+        auto bcd = make_bcd(tpl, l, description.empty() ? "Windows" : description);
+        verified = verify_bcd(bcd, l);
+        bcd_bytes = bcd.size();
+        fatok(wt_fat_open());
+        try {
+            void *old_raw = nullptr;
+            size_t old_sz = 0;
+            int grc = wt_fat_get("EFI/Microsoft/Boot/BCD", &old_raw, &old_sz, 64U << 20);
+            std::unique_ptr<void, decltype(&free)> old_hold(old_raw, free);
+            if (grc == 0) {
+                for (auto p : {"EFI", "EFI/Microsoft", "EFI/Microsoft/Boot"})
+                    fatok(wt_fat_dir(p));
+                // Never overwrite an existing BCD.bak: pick BCD.bak, BCD.bak2, BCD.bak3, ...
+                constexpr int fat_no_file = 4; // FR_NO_FILE
+                for (int n = 1; n <= 99; ++n) {
+                    std::string cand = (n == 1)
+                        ? "EFI/Microsoft/Boot/BCD.bak"
+                        : ("EFI/Microsoft/Boot/BCD.bak" + std::to_string(n));
+                    void *probe = nullptr;
+                    size_t probe_sz = 0;
+                    int prc = wt_fat_get(cand.c_str(), &probe, &probe_sz, 64U << 20);
+                    free(probe);
+                    if (prc == fat_no_file) {
+                        backup_path = cand;
+                        break;
+                    }
+                }
+                if (backup_path.empty()) {
+                    backup_path = "EFI/Microsoft/Boot/BCD.bak99";
+                }
+                fatok(wt_fat_sync(backup_path.c_str(), old_raw, old_sz));
+                backed_up = true;
+                backup_bytes = old_sz;
+            }
+            for (auto p : {"EFI", "EFI/Microsoft", "EFI/Microsoft/Boot"})
+                fatok(wt_fat_dir(p));
+            fatok(wt_fat_sync("EFI/Microsoft/Boot/BCD", bcd.data(), bcd.size()));
+            fatok(wt_fat_close());
+        } catch (...) {
+            wt_fat_close();
+            throw;
+        }
+    }
+    d->sync();
+    Json::Value out(Json::objectValue);
+    out["rebuilt"] = true;
+    out["backed_up"] = backed_up;
+    if (backed_up) {
+        out["backup_path"] = backup_path;
+        out["backup_bytes"] = Json::UInt64(backup_bytes);
+    }
+    out["bcd_bytes"] = Json::UInt64(bcd_bytes);
+    out["default_loader"] = verified["default_loader"];
+    out["loader_description"] = verified["loader_description"];
+    return out;
+}
 static Json::Value verify_file(const char *path, bool boot, bool verify_resources) {
     int f = open(path, O_RDONLY | O_CLOEXEC);
     if (f < 0)

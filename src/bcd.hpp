@@ -17,5 +17,6 @@ struct BcdDiskIds {
 // main.cpp: one ESP file of a disk image (reading: raw or QCOW2; writing: raw).
 Bytes read_esp_file(const std::string &disk, const std::string &path, BcdDiskIds *ids = nullptr);
 void write_esp_file(const std::string &disk, const std::string &path, const Bytes &data);
+Json::Value rebuild_esp_bcd(const std::string &disk, const std::string &description);
 // `wintool bcd ...`: bcdedit-style editing of a BCD hive file or a disk's ESP store.
 int bcd_command(int argc, char **argv);

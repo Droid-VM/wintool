@@ -18,6 +18,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <set>
 #include <unistd.h>
 
 namespace {
@@ -1119,25 +1120,28 @@ void unlist(Store &s, const std::string &guid) {
         s.set(mgr, id, hive_t_multiple_strings, out);
     }
 }
-void copy_key(hive_h *h, hive_node_h src, hive_node_h dst) {
-    std::unique_ptr<hive_value_h, decltype(&free)> values(hivex_node_values(h, src), free);
+void copy_key_across(hive_h *src_h, hive_node_h src, hive_h *dst_h, hive_node_h dst) {
+    std::unique_ptr<hive_value_h, decltype(&free)> values(hivex_node_values(src_h, src), free);
     check(bool(values), "read BCD values");
     std::vector<hive_set_value> set;
     std::vector<std::unique_ptr<char, decltype(&free)>> keep;
     for (auto v = values.get(); *v; v++) {
         hive_type t;
         size_t n;
-        keep.emplace_back(hivex_value_key(h, *v), free);
+        keep.emplace_back(hivex_value_key(src_h, *v), free);
         char *key = keep.back().get();
-        keep.emplace_back(hivex_value_value(h, *v, &t, &n), free);
+        keep.emplace_back(hivex_value_value(src_h, *v, &t, &n), free);
         check(key && keep.back(), "read BCD value");
         set.push_back({key, t, n, keep.back().get()});
     }
-    check(hivex_node_set_values(h, dst, set.size(), set.data(), 0) == 0, "copy BCD values");
-    Names kids{hivex_node_children(h, src)};
+    check(hivex_node_set_values(dst_h, dst, set.size(), set.data(), 0) == 0, "copy BCD values");
+    Names kids{hivex_node_children(src_h, src)};
     check(kids.ptr, "read BCD keys");
     for (auto k = kids.ptr; *k; k++)
-        copy_key(h, *k, child(h, dst, name_of(h, *k).c_str(), true));
+        copy_key_across(src_h, *k, dst_h, child(dst_h, dst, name_of(src_h, *k).c_str(), true));
+}
+void copy_key(hive_h *h, hive_node_h src, hive_node_h dst) {
+    copy_key_across(h, src, h, dst);
 }
 std::string new_guid() {
     uint8_t b[16];
@@ -1160,7 +1164,8 @@ int bcd_usage() {
                  "  timeout TARGET SECONDS\n"
                  "  displayorder TARGET OBJECT[,OBJECT...] [--addfirst|--addlast|--remove]\n"
                  "  export TARGET NEW_FILE\n"
-                 "  import TARGET FILE\n";
+                 "  import TARGET FILE\n"
+                 "  rebuild DISK [DESCRIPTION]\n";
     return 2;
 }
 } // namespace
@@ -1171,6 +1176,117 @@ int bcd_command(int argc, char **argv) {
         return bcd_usage();
     const std::string cmd = argv[1];
     std::vector<std::string> a(argv + 2, argv + argc);
+    if (cmd == "rebuild" && (a.size() == 1 || a.size() == 2)) {
+        // Inspect existing BCD (if readable) before rebuilding so we can preserve
+        // testsigning, nointegritychecks, and recoverysequence (+ its referenced objects),
+        // and report any extra boot entries that will be dropped.
+        bool old_readable = false;
+        bool old_testsigning = false;
+        bool old_nointegritychecks = false;
+        Bytes old_raw;
+        std::vector<std::string> preserved_rec_guids;
+        Json::Value dropped_entries(Json::arrayValue);
+        try {
+            Target ot{a[0]};
+            old_raw = load(ot);
+            Store os(old_raw, false);
+            old_readable = true;
+            auto old_def = os.resolve("{default}");
+            std::string old_def_guid = lower(name_of(os.h(), old_def));
+            if (auto ts = os.element(old_def, 0x16000049u); ts && !ts->second.empty() && ts->second[0] != 0) {
+                old_testsigning = true;
+            }
+            if (auto ni = os.element(old_def, 0x16000048u); ni && !ni->second.empty() && ni->second[0] != 0) {
+                old_nointegritychecks = true;
+            }
+            if (auto rs = os.element(old_def, 0x14000008u); rs) {
+                for (const auto &g : Store::texts(rs->second)) {
+                    if (!g.empty()) preserved_rec_guids.push_back(g);
+                }
+            }
+            // Collect extra osloader / boot entries (other than {default} and preserved recoverysequence).
+            std::set<std::string> rec_set;
+            for (const auto &g : preserved_rec_guids) rec_set.insert(lower(g));
+            for (auto obj : os.object_nodes()) {
+                const auto g = name_of(os.h(), obj);
+                const auto gl = lower(g);
+                const uint32_t tp = type_of(os.h(), obj);
+                if (tp == 0x10200003u && gl != old_def_guid && !rec_set.count(gl)) {
+                    Json::Value item(Json::objectValue);
+                    item["id"] = g;
+                    if (auto d = os.element(obj, 0x12000004u)) {
+                        item["description"] = Store::text(d->second);
+                    }
+                    dropped_entries.append(std::move(item));
+                }
+            }
+        } catch (...) {
+            old_readable = false;
+            old_raw.clear();
+        }
+
+        Json::Value out = rebuild_esp_bcd(a[0], a.size() == 2 ? a[1] : "Windows");
+        // Apply safe rescue boot flags + preserved signing & WinRE recoverysequence on the rebuilt BCD.
+        Target rt{a[0]};
+        auto rbytes = load(rt);
+        Store rs(rbytes, true);
+        auto def = rs.resolve("{default}");
+        const uint32_t dtype = type_of(rs.h(), def);
+        std::vector<std::pair<std::string, std::string>> to_set = {
+            {"bootmenupolicy", "standard"},
+            {"recoveryenabled", "yes"},
+            {"bootstatuspolicy", "ignoreallfailures"},
+        };
+        if (old_testsigning) to_set.emplace_back("testsigning", "yes");
+        if (old_nointegritychecks) to_set.emplace_back("nointegritychecks", "yes");
+        for (const auto &[el, val] : to_set) {
+            const uint32_t eid = element_id(el, dtype);
+            auto [ht, hdata] = encode(rs, rt, eid, val);
+            rs.set(def, eid, ht, hdata);
+        }
+
+        bool preserved_recovery = false;
+        if (old_readable && !old_raw.empty() && !preserved_rec_guids.empty()) {
+            try {
+                Store os(old_raw, false);
+                Bytes seq_multi;
+                size_t copied = 0;
+                for (const auto &g : preserved_rec_guids) {
+                    auto src_obj = hivex_node_get_child(os.h(), os.objects(), g.c_str());
+                    if (!src_obj) continue;
+                    auto dst_obj = child(rs.h(), rs.objects(), g.c_str(), true);
+                    copy_key_across(os.h(), src_obj, rs.h(), dst_obj);
+                    auto w = wide(g);
+                    seq_multi.insert(seq_multi.end(), w.begin(), w.end());
+                    ++copied;
+                }
+                // Also preserve {ramdiskoptions} if present in old store and not already in new store.
+                constexpr const char *kRamdiskGuid = "{ae5534e0-a924-466c-b836-758539a3ee3a}";
+                if (auto src_ram = hivex_node_get_child(os.h(), os.objects(), kRamdiskGuid)) {
+                    if (!hivex_node_get_child(rs.h(), rs.objects(), kRamdiskGuid)) {
+                        copy_key_across(os.h(), src_ram, rs.h(), child(rs.h(), rs.objects(), kRamdiskGuid, true));
+                    }
+                }
+                if (copied > 0) {
+                    seq_multi.resize(seq_multi.size() + 2);
+                    rs.set(def, 0x14000008u, hive_t_multiple_strings, seq_multi);
+                    preserved_recovery = true;
+                }
+            } catch (...) {
+                preserved_recovery = false;
+            }
+        }
+
+        save(rt, rs.save());
+        out["safe_flags_applied"] = true;
+        out["test_signing_preserved"] = old_testsigning;
+        out["no_integrity_checks_preserved"] = old_nointegritychecks;
+        out["test_signing_unknown"] = !old_readable;
+        out["recovery_sequence_preserved"] = preserved_recovery;
+        out["dropped_entries"] = dropped_entries;
+        std::cout << Json::writeString(Json::StreamWriterBuilder{}, out) << '\n';
+        return 0;
+    }
     Target t{a[0]};
     auto bytes = load(t);
     Json::Value out;
