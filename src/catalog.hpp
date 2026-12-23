@@ -52,3 +52,5 @@ DriverCatalog read_driver_catalog(std::span<const uint8_t> catalog,
 // Whether the catalog lists the file: its Authenticode digest for a PE image,
 // else its flat digest, with SHA-1 or SHA-256.
 bool driver_catalog_lists(const DriverCatalog &catalog, std::span<const uint8_t> file);
+// Compute the PE Authenticode digest (SHA-256 when sha256=true, else SHA-1). Empty if not a valid PE.
+std::vector<uint8_t> pe_authenticode_digest(std::span<const uint8_t> file, bool sha256);

@@ -600,3 +600,7 @@ bool driver_catalog_lists(const DriverCatalog &catalog, View file) {
     }
     return false;
 }
+
+std::vector<uint8_t> pe_authenticode_digest(View file, bool sha256) {
+    return authenticode_digest(file, sha256 ? EVP_sha256() : EVP_sha1());
+}
