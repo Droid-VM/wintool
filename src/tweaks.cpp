@@ -391,6 +391,20 @@ struct File {
 };
 } // namespace
 
+J image_tweak_presets(const std::vector<S> &a) {
+    require(a.size() == 1, "usage: wintool image tweak-presets");
+    J out;
+    out["presets"] = J(Json::arrayValue);
+    for (const auto &[id, ids] : kPresets) {
+        J row;
+        row["id"] = id;
+        row["tweaks"] = J(Json::arrayValue);
+        for (const auto *tweak : ids)
+            row["tweaks"].append(tweak);
+        out["presets"].append(std::move(row));
+    }
+    return out;
+}
 J image_get_tweaks(const std::vector<S> &a) {
     require(a.size() == 2, "usage: wintool image get-tweaks DISK");
     File disk(a[1], O_RDONLY);

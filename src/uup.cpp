@@ -11855,6 +11855,7 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"disable-feature", image_disable_feature},
         {"retire-superseded", image_retire_superseded},
         {"set-registry", image_set_registry},
+        {"tweak-presets", image_tweak_presets},
         {"get-tweaks", image_get_tweaks},
         {"set-tweaks", image_set_tweaks},
         {"sipolicy-status", image_sipolicy_status},

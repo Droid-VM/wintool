@@ -5134,6 +5134,7 @@ static int usage(bool requested = false) {
            "                                        add the payload marks (p!) it left out of component\n"
            "                                        deployments; for an image not booted yet\n"
            "                                        (--check: report only)\n"
+           "  image tweak-presets                   named tweak presets (mobile, quiet, rdp) as JSON\n"
            "  image get-tweaks DISK                named switches (Windows Update, Defender, Remote\n"
            "                                        Desktop, ...) as the registry has them (JSON)\n"
            "  image set-tweaks DISK [--delete-hiberfil] ID=on|off [ID=on|off ...]\n"
