@@ -249,6 +249,8 @@ errcode_t resolve_path(ext2_filsys fs, const std::string &rel, ext2_ino_t *out_i
 }
 
 errcode_t link_with_expand(ext2_filsys fs, ext2_ino_t dir, const char *name, ext2_ino_t ino, int flags) {
+    // libext2fs keeps only the low byte of the length.
+    if (std::strlen(name) > EXT2_NAME_LEN) return ENAMETOOLONG;
     errcode_t rc = ext2fs_link(fs, dir, name, ino, flags);
     if (rc == EXT2_ET_DIR_NO_SPACE) {
         rc = ext2fs_expand_dir(fs, dir);
@@ -258,6 +260,7 @@ errcode_t link_with_expand(ext2_filsys fs, ext2_ino_t dir, const char *name, ext
 }
 
 errcode_t mkdir_with_expand(ext2_filsys fs, ext2_ino_t parent, const char *name) {
+    if (std::strlen(name) > EXT2_NAME_LEN) return ENAMETOOLONG;
     errcode_t rc = ext2fs_mkdir(fs, parent, 0, name);
     if (rc == EXT2_ET_DIR_NO_SPACE) {
         rc = ext2fs_expand_dir(fs, parent);
@@ -507,15 +510,14 @@ errcode_t create_and_write_file(ext2_filsys fs, ext2_ino_t parent_ino, const std
     inode.i_atime = inode.i_ctime = inode.i_mtime = now;
     if (ext2fs_has_feature_extents(fs->super)) {
         inode.i_flags |= EXT4_EXTENTS_FL;
-    }
-    rc = ext2fs_write_new_inode(fs, ino, &inode);
-    if (rc) return rc;
-    if (ext2fs_has_feature_extents(fs->super)) {
+        // Puts an empty extent tree in the inode. Without it an empty file is corrupt.
         ext2_extent_handle_t handle = nullptr;
         rc = ext2fs_extent_open2(fs, ino, &inode, &handle);
         if (rc) return rc;
-        if (handle) ext2fs_extent_free(handle);
+        ext2fs_extent_free(handle);
     }
+    rc = ext2fs_write_new_inode(fs, ino, &inode);
+    if (rc) return rc;
     ext2fs_inode_alloc_stats2(fs, ino, +1, 0);
 
     rc = link_with_expand(fs, parent_ino, name.c_str(), ino, EXT2_FT_REG_FILE);

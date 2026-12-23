@@ -5267,33 +5267,54 @@ static int usage(bool requested = false) {
            "  help, --help, -h                      show this text\n";
     return requested ? 0 : 2;
 }
-static std::string normalize_fs_path(std::string_view raw) {
+enum class FsBackend { ntfs, fat, ext2 };
+
+// Windows file systems have no ':' and so on in names, and "a:b" would be a stream of "a".
+// Linux allows everything but '/'.
+static std::string normalize_fs_path(std::string_view raw, FsBackend backend) {
+    const bool windows = backend != FsBackend::ext2;
+    auto separator = [&](char c) { return c == '/' || (windows && c == '\\'); };
     std::string out;
     out.reserve(raw.size() + 1);
     size_t i = 0;
-    while (i < raw.size() && (raw[i] == '/' || raw[i] == '\\'))
+    while (i < raw.size() && separator(raw[i]))
         ++i;
     while (i < raw.size()) {
         size_t j = i;
-        while (j < raw.size() && raw[j] != '/' && raw[j] != '\\')
+        while (j < raw.size() && !separator(raw[j]))
             ++j;
         std::string_view seg = raw.substr(i, j - i);
         if (seg == "." || seg == "..")
             throw std::runtime_error("invalid path segment: " + std::string(seg));
         for (unsigned char c : seg) {
-            if (c < 32 || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|')
+            if (!c || (windows && (c < 32 || std::strchr(":*?\"<>|", c))))
                 throw std::runtime_error("invalid character in path");
         }
         out.push_back('/');
         out.append(seg);
         i = j;
-        while (i < raw.size() && (raw[i] == '/' || raw[i] == '\\'))
+        while (i < raw.size() && separator(raw[i]))
             ++i;
     }
     return out.empty() ? "/" : out;
 }
 
-enum class FsBackend { ntfs, fat, ext2 };
+// Files that Windows itself could neither open nor delete.
+static void check_new_fs_name(const std::string &path, FsBackend backend) {
+    if (backend == FsBackend::ext2)
+        return;
+    const std::string name = path.substr(path.rfind('/') + 1);
+    std::string base = name.substr(0, name.find('.'));
+    while (!base.empty() && base.back() == ' ')
+        base.pop_back();
+    for (char &c : base)
+        c = char(std::toupper(static_cast<unsigned char>(c)));
+    const bool numbered = base.size() == 4 && (base.compare(0, 3, "COM") == 0 || base.compare(0, 3, "LPT") == 0) &&
+                          base[3] >= '1' && base[3] <= '9';
+    if (numbered || base == "CON" || base == "PRN" || base == "AUX" || base == "NUL" ||
+        (!name.empty() && (name.back() == '.' || name.back() == ' ')))
+        throw std::runtime_error("Windows cannot use the file name \"" + name + "\"");
+}
 
 struct FsTargetSpec {
     bool by_index = false;
@@ -5388,7 +5409,7 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
             backend = FsBackend::ntfs;
             layout = std::make_unique<Layout>(Layout{Slice{*disk, 0, 0}, Slice{*disk, slice.offset, slice.size}, {}, {}, {}, slice.sector_size});
             scope = std::make_unique<TargetScope>(*layout, !write_op);
-        } else if (slice.fs == "fat32" || slice.fs == "fat" || slice.fs == "fat16" || slice.fs == "fat12") {
+        } else if (slice.fs == "fat32" || slice.fs == "exfat" || slice.fs == "fat" || slice.fs == "fat16" || slice.fs == "fat12") {
             backend = FsBackend::fat;
             layout = std::make_unique<Layout>(Layout{Slice{*disk, slice.offset, slice.size}, Slice{*disk, 0, 0}, {}, {}, {}, slice.sector_size});
             scope = std::make_unique<TargetScope>(*layout, !write_op);
@@ -5403,7 +5424,7 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
     if (op == "ls") {
         if (args.size() > 4)
             throw std::runtime_error("usage: wintool fs ls DISK PART [PATH]");
-        std::string path = normalize_fs_path(args.size() == 4 ? args[3] : "/");
+        std::string path = normalize_fs_path(args.size() == 4 ? args[3] : "/", backend);
         struct Entry {
             std::string name;
             bool is_dir;
@@ -5445,7 +5466,7 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
     if (op == "get") {
         if (args.size() != 5)
             throw std::runtime_error("usage: wintool fs get DISK PART SRC DEST");
-        std::string src = normalize_fs_path(args[3]);
+        std::string src = normalize_fs_path(args[3], backend);
         const std::string &dest = args[4];
         bool to_stdout = (dest == "-");
         FdGuard out_guard;
@@ -5475,7 +5496,7 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
     if (op == "pread") {
         if (args.size() != 7)
             throw std::runtime_error("usage: wintool fs pread DISK PART SRC OFFSET LENGTH DEST");
-        std::string src = normalize_fs_path(args[3]);
+        std::string src = normalize_fs_path(args[3], backend);
         uint64_t offset = std::stoull(args[4]);
         uint64_t length = std::stoull(args[5]);
         const std::string &dest = args[6];
@@ -5508,7 +5529,8 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
             overwrite = true;
         }
         const std::string &src_host = args[3];
-        std::string dst = normalize_fs_path(args[4]);
+        std::string dst = normalize_fs_path(args[4], backend);
+        check_new_fs_name(dst, backend);
         if (dst == "/")
             throw std::runtime_error("destination must be a file path");
         FdGuard in_guard;
@@ -5543,7 +5565,8 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
                 throw std::runtime_error("unknown option: " + args[4]);
             parents = true;
         }
-        std::string path = normalize_fs_path(args[3]);
+        std::string path = normalize_fs_path(args[3], backend);
+        check_new_fs_name(path, backend);
         int created = 0;
         int rc = (backend == FsBackend::ntfs) ? wt_ntfs_fs_mkdir(path.c_str(), parents ? 1 : 0, &created)
                : (backend == FsBackend::fat)  ? wt_fat_fs_mkdir(path.c_str(), parents ? 1 : 0, &created)
@@ -5566,7 +5589,7 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
                 throw std::runtime_error("unknown option: " + args[4]);
             recursive = true;
         }
-        std::string path = normalize_fs_path(args[3]);
+        std::string path = normalize_fs_path(args[3], backend);
         if (path == "/")
             throw std::runtime_error("refusing to remove partition root");
         uint64_t removed = 0;
@@ -5585,10 +5608,11 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
     if (op == "mv") {
         if (args.size() != 5)
             throw std::runtime_error("usage: wintool fs mv DISK PART SRC DST");
-        std::string src = normalize_fs_path(args[3]);
-        std::string dst = normalize_fs_path(args[4]);
+        std::string src = normalize_fs_path(args[3], backend);
+        std::string dst = normalize_fs_path(args[4], backend);
         if (src == "/" || dst == "/")
             throw std::runtime_error("cannot move partition root");
+        check_new_fs_name(dst, backend);
         if (fs_path_is_prefix_ci(src, dst))
             throw std::runtime_error("cannot move directory into itself");
         int rc = (backend == FsBackend::ntfs) ? wt_ntfs_fs_mv(src.c_str(), dst.c_str())
@@ -5636,7 +5660,7 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
         if (args.size() != 6)
             throw std::runtime_error("usage: wintool fs pwrite DISK PART SRC DEST OFFSET");
         const std::string &src_host = args[3];
-        std::string dst = normalize_fs_path(args[4]);
+        std::string dst = normalize_fs_path(args[4], backend);
         if (dst == "/")
             throw std::runtime_error("destination must be a file path");
         uint64_t offset = std::stoull(args[5]);
@@ -5666,7 +5690,7 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
     if (op == "truncate") {
         if (args.size() != 5)
             throw std::runtime_error("usage: wintool fs truncate DISK PART PATH SIZE");
-        std::string path = normalize_fs_path(args[3]);
+        std::string path = normalize_fs_path(args[3], backend);
         if (path == "/")
             throw std::runtime_error("destination must be a file path");
         uint64_t new_size = std::stoull(args[4]);
