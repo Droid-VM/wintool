@@ -19,7 +19,8 @@ struct IsoFileEntry {
 
 Json::Value export_wim_or_esd(WIMStruct *src_wim, unsigned index, const std::string &output,
                               const std::string &format, Json::Value origin,
-                              ExportProgressFn progress, volatile sig_atomic_t *stop_flag);
+                              ExportProgressFn progress, volatile sig_atomic_t *stop_flag,
+                              bool force_bootable = false);
 
 Json::Value export_iso_from_wim(Source *source, WIMStruct *src_wim, unsigned index,
                                 const std::string &output, Json::Value origin,

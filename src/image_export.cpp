@@ -174,17 +174,32 @@ void wim_check(int rc, const char *where) {
                                  wimlib_get_error_string(static_cast<wimlib_error_code>(rc)));
 }
 
+bool is_bootable_wim_image(WIMStruct *src_wim, unsigned index, bool force_bootable) {
+    if (force_bootable)
+        return true;
+    wimlib_wim_info info{};
+    if (wimlib_get_wim_info(src_wim, &info) == 0 && info.boot_index == index)
+        return true;
+    const char *inst = wimlib_get_image_property(src_wim, int(index), "WINDOWS/INSTALLATIONTYPE");
+    if (inst && strcasecmp(inst, "WindowsPE") == 0)
+        return true;
+    return false;
+}
+
 void export_wim_file(WIMStruct *src_wim, unsigned index, const std::string &tmp_path,
                      const std::string &format, const char *phase_name,
-                     ExportProgressFn progress, volatile sig_atomic_t *stop_flag) {
+                     ExportProgressFn progress, volatile sig_atomic_t *stop_flag,
+                     bool force_bootable = false) {
     const bool solid = (format == "esd");
+    const bool bootable = is_bootable_wim_image(src_wim, index, force_bootable);
     WIMStruct *dst = nullptr;
     wim_check(wimlib_create_new_wim(solid ? WIMLIB_COMPRESSION_TYPE_LZMS : WIMLIB_COMPRESSION_TYPE_LZX, &dst),
               "create output WIM");
     std::unique_ptr<WIMStruct, decltype(&wimlib_free)> hold(dst, wimlib_free);
     WimExportProgressCtx pctx{phase_name, progress, stop_flag, {}};
     wimlib_register_progress_function(dst, wim_export_progress, &pctx);
-    wim_check(wimlib_export_image(src_wim, int(index), dst, nullptr, nullptr, 0), "export image");
+    const int export_flags = bootable ? WIMLIB_EXPORT_FLAG_BOOT : 0;
+    wim_check(wimlib_export_image(src_wim, int(index), dst, nullptr, nullptr, export_flags), "export image");
     int flags = solid ? WIMLIB_WRITE_FLAG_SOLID : 0;
     if (solid)
         wim_check(wimlib_set_output_pack_chunk_size(dst, 16U << 20), "set ESD solid chunk size");
@@ -764,7 +779,8 @@ void write_bootable_iso(const std::vector<IsoFileEntry> &raw_entries, const std:
 
 Json::Value export_wim_or_esd(WIMStruct *src_wim, unsigned index, const std::string &output,
                               const std::string &format, Json::Value origin,
-                              ExportProgressFn progress, volatile sig_atomic_t *stop_flag) {
+                              ExportProgressFn progress, volatile sig_atomic_t *stop_flag,
+                              bool force_bootable) {
     auto begin = std::chrono::steady_clock::now();
     struct stat st{};
     if (lstat(output.c_str(), &st) == 0)
@@ -779,8 +795,9 @@ Json::Value export_wim_or_esd(WIMStruct *src_wim, unsigned index, const std::str
         }
     } guard{tmp_path, false};
 
+    const bool bootable = is_bootable_wim_image(src_wim, index, force_bootable);
     const char *phase_name = (format == "esd") ? "write_esd" : "write_wim";
-    export_wim_file(src_wim, index, tmp_path, format, phase_name, progress, stop_flag);
+    export_wim_file(src_wim, index, tmp_path, format, phase_name, progress, stop_flag, bootable);
     if (rename(tmp_path.c_str(), output.c_str()) < 0)
         throw std::system_error(errno, std::generic_category(), "publish " + output);
     guard.commit = true;
@@ -791,6 +808,7 @@ Json::Value export_wim_or_esd(WIMStruct *src_wim, unsigned index, const std::str
     v["phase"] = "complete";
     v["output"] = output;
     v["format"] = format;
+    v["bootable"] = bootable;
     v["bytes"] = Json::UInt64(out_st.st_size > 0 ? out_st.st_size : 0);
     v["elapsed_ms"] = Json::Int64(
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count());

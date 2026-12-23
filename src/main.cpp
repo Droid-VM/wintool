@@ -849,7 +849,7 @@ struct Options {
     bool boot = true;
     // --output is a block device: it is repartitioned whole, and its size and
     // sector size are the disk's (--size-mib and --sector-size must agree).
-    bool overwrite_device = false, mib_given = false, sector_given = false, format_given = false;
+    bool overwrite_device = false, mib_given = false, sector_given = false, format_given = false, bootable = false;
 };
 static Options options(int argc, char **argv, int start) {
     if (start >= argc)
@@ -864,6 +864,10 @@ static Options options(int argc, char **argv, int start) {
         }
         if (k == "--overwrite-device") {
             o.overwrite_device = true;
+            continue;
+        }
+        if (k == "--bootable") {
+            o.bootable = true;
             continue;
         }
         if (i + 1 >= argc)
@@ -4243,7 +4247,7 @@ static void build(const Options &o) {
     if (o.format == "wim" || o.format == "esd") {
         if (o.out.empty())
             throw std::runtime_error("missing --output");
-        std::cout << json(export_wim_or_esd(w.w, o.index, o.out, o.format, {}, phase, &stop_requested)) << '\n';
+        std::cout << json(export_wim_or_esd(w.w, o.index, o.out, o.format, {}, phase, &stop_requested, o.bootable)) << '\n';
         return;
     }
     if (o.format == "iso") {
