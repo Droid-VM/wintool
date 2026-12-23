@@ -8112,6 +8112,8 @@ class StagedContents final : public PackageMetadata {
     // Component files, read on the calling thread before the restore pipeline
     // hands them to its workers: the NTFS layer is not reentrant.
     mutable std::map<S, std::vector<uint8_t>> files;
+    // resolve_payload reads the manifests of a package from several threads.
+    mutable std::mutex reading;
     static bool plain(const S &s) {
         return !s.empty() && s.size() <= 255 && s != "." && s != ".." &&
                s.find_first_of("/\\:*?\"<>|") == S::npos;
@@ -8188,6 +8190,7 @@ class StagedContents final : public PackageMetadata {
         }
         auto p = path(name);
         require(!p.empty(), "unknown staged member: " + name);
+        std::lock_guard lock(reading);
         auto key = lowercase(name);
         std::vector<uint8_t> data;
         try {
