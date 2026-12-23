@@ -208,6 +208,19 @@ static int fat_to_errno(FRESULT r) {
     }
 }
 
+#if FF_FS_NORTC
+#error "libs/fatfs has an old patch: git -C libs/fatfs checkout source/ffconf.h"
+#endif
+
+DWORD get_fattime(void) {
+    time_t now = time(NULL);
+    struct tm tm;
+    if (!localtime_r(&now, &tm) || tm.tm_year < 80 || tm.tm_year > 207)
+        return (DWORD)(1u << 21 | 1u << 16); /* 1980-01-01 */
+    return (DWORD)(tm.tm_year - 80) << 25 | (DWORD)(tm.tm_mon + 1) << 21 | (DWORD)tm.tm_mday << 16
+        | (DWORD)tm.tm_hour << 11 | (DWORD)tm.tm_min << 5 | (DWORD)(tm.tm_sec > 59 ? 59 : tm.tm_sec) >> 1;
+}
+
 static uint64_t fat_mtime_epoch(WORD fdate, WORD ftime) {
     if (!fdate)
         return 0;
@@ -219,7 +232,9 @@ static uint64_t fat_mtime_epoch(WORD fdate, WORD ftime) {
     tm.tm_hour = (ftime >> 11) & 0x1f;
     tm.tm_min = (ftime >> 5) & 0x3f;
     tm.tm_sec = (ftime & 0x1f) * 2;
-    time_t t = timegm(&tm);
+    /* FAT keeps local time; get_fattime() below writes it. */
+    tm.tm_isdst = -1;
+    time_t t = mktime(&tm);
     return t > 0 ? (uint64_t)t : 0;
 }
 
