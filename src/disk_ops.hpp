@@ -23,4 +23,6 @@ void format_slice_ntfs(Disk &disk, uint64_t start_bytes, uint64_t size_bytes, ui
                        const std::string &label);
 NtfsResizeProbe probe_slice_ntfs(Disk &disk, uint64_t start_bytes, uint64_t size_bytes, uint32_t sector_size);
 void resize_slice_ntfs(Disk &disk, uint64_t start_bytes, uint64_t layout_size_bytes, uint64_t target_size_bytes, uint32_t sector_size);
+bool update_reagent_xml_offset(Disk &disk, const std::string &work_dir, uint64_t ntfs_start, uint64_t ntfs_size,
+                               uint32_t sector_size, uint64_t old_rec_offset, uint64_t new_rec_offset);
 }

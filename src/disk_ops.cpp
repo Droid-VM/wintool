@@ -12,6 +12,7 @@
 #include <fstream>
 #include <iostream>
 #include <json/json.h>
+#include <openssl/evp.h>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -1146,34 +1147,169 @@ bool try_expand_fat32_case_a(Disk &d, u64 start_bytes, u64 old_size_bytes, u64 n
     return true;
 }
 
-void copy_disk_range_overlap_safe(Disk &d, u64 src_off, u64 dst_off, u64 len) {
-    if (len == 0 || src_off == dst_off) return;
-    if (src_off + len > d.size || dst_off + len > d.size)
-        throw std::runtime_error("partition relocation out of disk bounds");
-    const size_t kChunk = 1u << 20;
-    std::vector<uint8_t> src_buf(kChunk);
-    std::vector<uint8_t> dst_buf(kChunk);
-    const bool backwards = (dst_off > src_off && dst_off < src_off + len);
-    if (backwards) {
-        u64 rem = len;
-        while (rem > 0) {
-            const size_t n = static_cast<size_t>(std::min<u64>(kChunk, rem));
-            rem -= n;
-            d.read(src_off + rem, src_buf.data(), n);
-            d.read(dst_off + rem, dst_buf.data(), n);
-            if (std::memcmp(src_buf.data(), dst_buf.data(), n) != 0)
-                d.write(dst_off + rem, src_buf.data(), n);
-        }
-    } else {
-        for (u64 off = 0; off < len; off += kChunk) {
-            const size_t n = static_cast<size_t>(std::min<u64>(kChunk, len - off));
-            d.read(src_off + off, src_buf.data(), n);
-            d.read(dst_off + off, dst_buf.data(), n);
-            if (std::memcmp(src_buf.data(), dst_buf.data(), n) != 0)
-                d.write(dst_off + off, src_buf.data(), n);
+std::string sha256_hex(const uint8_t digest[32]) {
+    static const char kHex[] = "0123456789abcdef";
+    std::string out(64, '0');
+    for (int i = 0; i < 32; ++i) {
+        out[i * 2] = kHex[digest[i] >> 4];
+        out[i * 2 + 1] = kHex[digest[i] & 0x0f];
+    }
+    return out;
+}
+
+std::string sha256_disk_range(Disk &d, u64 off, u64 len) {
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    if (!ctx) throw std::runtime_error("EVP_MD_CTX_new failed");
+    if (EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) != 1) {
+        EVP_MD_CTX_free(ctx);
+        throw std::runtime_error("EVP_DigestInit_ex failed");
+    }
+    std::vector<uint8_t> buf(1u << 20);
+    for (u64 p = 0; p < len; p += buf.size()) {
+        const size_t n = static_cast<size_t>(std::min<u64>(buf.size(), len - p));
+        d.read(off + p, buf.data(), n);
+        if (EVP_DigestUpdate(ctx, buf.data(), n) != 1) {
+            EVP_MD_CTX_free(ctx);
+            throw std::runtime_error("EVP_DigestUpdate failed");
         }
     }
-    d.sync();
+    uint8_t digest[32]{};
+    unsigned dlen = 0;
+    if (EVP_DigestFinal_ex(ctx, digest, &dlen) != 1 || dlen != 32) {
+        EVP_MD_CTX_free(ctx);
+        throw std::runtime_error("EVP_DigestFinal_ex failed");
+    }
+    EVP_MD_CTX_free(ctx);
+    return sha256_hex(digest);
+}
+
+void fsync_parent_dir(const std::string &path) {
+    const auto slash = path.find_last_of('/');
+    const std::string dir = (slash == std::string::npos) ? "." : (slash == 0 ? "/" : path.substr(0, slash));
+    int dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd >= 0) {
+        fsync(dfd);
+        close(dfd);
+    }
+}
+
+void relocate_winre_safely(Disk &d, const std::string &work_dir, u64 src_off, u64 dst_off, u64 len,
+                           std::string &sha256_out, const std::string &backup_path_override) {
+    if (len == 0 || src_off == dst_off) return;
+    if (src_off + len > d.size || dst_off + len > d.size)
+        throw std::runtime_error("WinRE relocation out of disk bounds");
+
+    std::string bpath = backup_path_override;
+    const bool owns_backup = bpath.empty();
+    if (owns_backup) {
+        const std::string base = work_dir.empty() ? "/tmp" : work_dir;
+        bpath = base + "/.dvm-winre-reloc-" + std::to_string(getpid()) + ".bin";
+    }
+
+    int bfd = open(bpath.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (bfd < 0) throw std::runtime_error("cannot create WinRE backup file: " + bpath);
+
+    const size_t kChunk = 1u << 20;
+    std::vector<uint8_t> buf(kChunk);
+    std::vector<uint8_t> dst_buf(kChunk);
+
+    auto cleanup_owned = [&]() {
+        if (bfd >= 0) { close(bfd); bfd = -1; }
+        if (owns_backup) unlink(bpath.c_str());
+    };
+
+    try {
+        // 1. Copy source WinRE to backup file while computing SHA-256.
+        EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+        if (!ctx || EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) != 1) {
+            if (ctx) EVP_MD_CTX_free(ctx);
+            throw std::runtime_error("EVP_sha256 init failed");
+        }
+        for (u64 off = 0; off < len; off += kChunk) {
+            const size_t n = static_cast<size_t>(std::min<u64>(kChunk, len - off));
+            d.read(src_off + off, buf.data(), n);
+            EVP_DigestUpdate(ctx, buf.data(), n);
+            size_t written = 0;
+            while (written < n) {
+                const ssize_t w = pwrite(bfd, buf.data() + written, n - written, static_cast<off_t>(off + written));
+                if (w <= 0) {
+                    if (w < 0 && errno == EINTR) continue;
+                    EVP_MD_CTX_free(ctx);
+                    throw std::runtime_error("failed writing WinRE backup file");
+                }
+                written += static_cast<size_t>(w);
+            }
+        }
+        uint8_t src_digest[32]{};
+        unsigned dlen = 0;
+        EVP_DigestFinal_ex(ctx, src_digest, &dlen);
+        EVP_MD_CTX_free(ctx);
+        const std::string src_hash = sha256_hex(src_digest);
+
+        if (fsync(bfd) != 0) throw std::runtime_error("fsync failed on WinRE backup file");
+        fsync_parent_dir(bpath);
+
+        // 2. Verify backup file SHA-256 on disk before mutating destination LBA.
+        ctx = EVP_MD_CTX_new();
+        if (!ctx || EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) != 1) {
+            if (ctx) EVP_MD_CTX_free(ctx);
+            throw std::runtime_error("EVP_sha256 verify init failed");
+        }
+        for (u64 off = 0; off < len; off += kChunk) {
+            const size_t n = static_cast<size_t>(std::min<u64>(kChunk, len - off));
+            size_t got = 0;
+            while (got < n) {
+                const ssize_t r = pread(bfd, buf.data() + got, n - got, static_cast<off_t>(off + got));
+                if (r <= 0) {
+                    if (r < 0 && errno == EINTR) continue;
+                    EVP_MD_CTX_free(ctx);
+                    throw std::runtime_error("failed reading back WinRE backup file");
+                }
+                got += static_cast<size_t>(r);
+            }
+            EVP_DigestUpdate(ctx, buf.data(), n);
+        }
+        uint8_t bak_digest[32]{};
+        EVP_DigestFinal_ex(ctx, bak_digest, &dlen);
+        EVP_MD_CTX_free(ctx);
+        if (sha256_hex(bak_digest) != src_hash)
+            throw std::runtime_error("WinRE backup SHA-256 verification failed");
+
+        // 3. Write verified backup to destination LBA (read-compare-write to avoid QCOW2 bloat).
+        for (u64 off = 0; off < len; off += kChunk) {
+            const size_t n = static_cast<size_t>(std::min<u64>(kChunk, len - off));
+            size_t got = 0;
+            while (got < n) {
+                const ssize_t r = pread(bfd, buf.data() + got, n - got, static_cast<off_t>(off + got));
+                if (r <= 0) {
+                    if (r < 0 && errno == EINTR) continue;
+                    throw std::runtime_error("failed reading WinRE backup for destination write");
+                }
+                got += static_cast<size_t>(r);
+            }
+            d.read(dst_off + off, dst_buf.data(), n);
+            if (std::memcmp(buf.data(), dst_buf.data(), n) != 0) {
+                d.write(dst_off + off, buf.data(), n);
+            }
+        }
+        d.sync();
+
+        // 4. Verify destination SHA-256 matches source before updating GPT.
+        const std::string dst_hash = sha256_disk_range(d, dst_off, len);
+        if (dst_hash != src_hash)
+            throw std::runtime_error("WinRE destination SHA-256 mismatch after relocation");
+
+        sha256_out = src_hash;
+        close(bfd);
+        bfd = -1;
+        if (owns_backup) unlink(bpath.c_str());
+    } catch (...) {
+        if (bfd >= 0) { close(bfd); bfd = -1; }
+        // Keep owned backup file on error only? No, if destination was untouched or partially written
+        // and caller owns backup_path_override, caller keeps it; if owned, clean up temp file.
+        if (owns_backup) unlink(bpath.c_str());
+        throw;
+    }
 }
 
 bool is_recovery_gpt_entry(const uint8_t *e) {
@@ -1240,7 +1376,7 @@ ResizeOutcome prepare_partition_resize(Disk &d, const std::string &work_dir, u64
 }
 
 Json::Value op_part_resize(Disk &d, const std::string &work_dir, int part_num, u64 target_size_lba, bool expand_to_max,
-                           bool relocate_trailing_recovery = false) {
+                           bool relocate_trailing_recovery = false, const std::string &winre_backup_file = "") {
     auto st = read_table_state(d);
     u64 start_lba = 0, old_end_lba = 0, max_end_lba = 0;
     if (st.is_gpt) {
@@ -1264,8 +1400,10 @@ Json::Value op_part_resize(Disk &d, const std::string &work_dir, int part_num, u
         if (start_lba == 0 || old_end_lba < start_lba) throw std::runtime_error("target partition slot is empty");
 
         bool relocated_recovery = false;
+        bool reagent_xml_updated = false;
         int recovery_part = 0;
-        u64 rec_new_start = 0, rec_new_end = 0;
+        u64 rec_old_start = 0, rec_new_start = 0, rec_new_end = 0;
+        std::string winre_sha256;
         if (expand_to_max && relocate_trailing_recovery) {
             int after_count = 0;
             int rec_idx = -1;
@@ -1291,14 +1429,21 @@ Json::Value op_part_resize(Disk &d, const std::string &work_dir, int part_num, u
                     if (aligned > r_start) nr_start = aligned;
                     const u64 nr_end = nr_start + r_secs - 1;
                     if (nr_start > r_start && nr_end <= disk_last_usable) {
-                        copy_disk_range_overlap_safe(d, r_start * st.ss, nr_start * st.ss, r_secs * st.ss);
+                        relocate_winre_safely(d, work_dir, r_start * st.ss, nr_start * st.ss, r_secs * st.ss,
+                                              winre_sha256, winre_backup_file);
                         wr64(re + 32, nr_start);
                         wr64(re + 40, nr_end);
                         write_gpt_headers(d, st.ss, st.disk_id, st.gpt_entries, st.gpt_count);
                         relocated_recovery = true;
                         recovery_part = rec_idx + 1;
+                        rec_old_start = r_start;
                         rec_new_start = nr_start;
                         rec_new_end = nr_end;
+                        // Update ReAgent.xml on the clean NTFS partition BEFORE ntfsresize marks it dirty.
+                        const u64 old_p_bytes = (old_end_lba - start_lba + 1) * st.ss;
+                        reagent_xml_updated = update_reagent_xml_offset(
+                            d, work_dir, start_lba * st.ss, old_p_bytes, st.ss,
+                            r_start * st.ss, nr_start * st.ss);
                     }
                 }
             }
@@ -1330,10 +1475,13 @@ Json::Value op_part_resize(Disk &d, const std::string &work_dir, int part_num, u
         out["fsResized"] = ro.fs_resized;
         out["dataMutated"] = ro.data_mutated || relocated_recovery;
         out["relocatedRecovery"] = relocated_recovery;
+        out["reagentXmlUpdated"] = reagent_xml_updated;
         if (relocated_recovery) {
             out["recoveryPartition"] = recovery_part;
+            out["recoveryOldStartLba"] = Json::UInt64(rec_old_start);
             out["recoveryNewStartLba"] = Json::UInt64(rec_new_start);
             out["recoveryNewEndLba"] = Json::UInt64(rec_new_end);
+            out["winreBackupSha256"] = winre_sha256;
         }
         if (!ro.fs_name.empty()) out["fs"] = ro.fs_name;
         if (!ro.note_code.empty()) out["noteCode"] = ro.note_code;
@@ -1392,7 +1540,8 @@ Json::Value op_part_resize(Disk &d, const std::string &work_dir, int part_num, u
 }
 
 Json::Value op_shrink_partition(Disk &d, const std::string &work_dir, int part_num,
-                                u64 target_disk_bytes, u64 target_part_bytes, bool relocate_trailing_recovery) {
+                                u64 target_disk_bytes, u64 target_part_bytes, bool relocate_trailing_recovery,
+                                const std::string &winre_backup_file = "") {
     if (target_disk_bytes == 0 && target_part_bytes == 0)
         throw std::runtime_error("shrink-partition requires --target-disk-bytes or --target-bytes");
     auto st = read_table_state(d);
@@ -1484,6 +1633,14 @@ Json::Value op_shrink_partition(Disk &d, const std::string &work_dir, int part_n
 
         const u64 old_p_bytes = (p_end - p_start + 1) * st.ss;
         const u64 new_p_bytes = (new_p_end - p_start + 1) * st.ss;
+        bool reagent_xml_updated = false;
+        if (has_rec && new_r_start != r_start) {
+            // Update ReAgent.xml on the clean NTFS volume BEFORE ntfsresize marks it dirty.
+            reagent_xml_updated = update_reagent_xml_offset(
+                d, work_dir, p_start * st.ss, old_p_bytes, st.ss,
+                r_start * st.ss, new_r_start * st.ss);
+        }
+
         ResizeOutcome ro;
         if (new_p_end < p_end) {
             ro = prepare_partition_resize(d, work_dir, p_start * st.ss, old_p_bytes, new_p_bytes);
@@ -1493,8 +1650,10 @@ Json::Value op_shrink_partition(Disk &d, const std::string &work_dir, int part_n
         }
 
         bool relocated_recovery = false;
+        std::string winre_sha256;
         if (has_rec && new_r_start != r_start) {
-            copy_disk_range_overlap_safe(d, r_start * st.ss, new_r_start * st.ss, r_secs * st.ss);
+            relocate_winre_safely(d, work_dir, r_start * st.ss, new_r_start * st.ss, r_secs * st.ss,
+                                  winre_sha256, winre_backup_file);
             uint8_t *re = st.gpt_entries.data() + u64(rec_idx) * 128;
             wr64(re + 32, new_r_start);
             wr64(re + 40, new_r_end);
@@ -1511,10 +1670,13 @@ Json::Value op_shrink_partition(Disk &d, const std::string &work_dir, int part_n
         out["newDiskBytes"] = Json::UInt64(new_disk_bytes);
         out["fsResized"] = ro.fs_resized;
         out["relocatedRecovery"] = relocated_recovery;
+        out["reagentXmlUpdated"] = reagent_xml_updated;
         if (relocated_recovery) {
             out["recoveryPartition"] = rec_idx + 1;
+            out["recoveryOldStartLba"] = Json::UInt64(r_start);
             out["recoveryNewStartLba"] = Json::UInt64(new_r_start);
             out["recoveryNewEndLba"] = Json::UInt64(new_r_end);
+            out["winreBackupSha256"] = winre_sha256;
         }
         if (!ro.fs_name.empty()) out["fs"] = ro.fs_name;
         if (!ro.note_code.empty()) out["noteCode"] = ro.note_code;
@@ -1808,15 +1970,216 @@ int cmd_part_apply(const std::string &path, const std::string &plan_path, int fa
     return 0;
 }
 
+Json::Value op_verify_winre_backup(Disk &d, const std::string &backup_path) {
+    Json::Value out(Json::objectValue);
+    TableState st = read_table_state(d);
+    if (!st.is_gpt) {
+        out["status"] = "no_recovery";
+        return out;
+    }
+    int rec_idx = -1;
+    u64 rec_start = 0, rec_end = 0;
+    for (uint32_t i = 0; i < st.gpt_count; ++i) {
+        const uint8_t *e = st.gpt_entries.data() + u64(i) * 128;
+        const u64 s = rd64(e + 32), en = rd64(e + 40);
+        if (s == 0 || en < s) continue;
+        if (is_recovery_gpt_entry(e) && s >= rec_start) {
+            rec_idx = static_cast<int>(i);
+            rec_start = s;
+            rec_end = en;
+        }
+    }
+    if (rec_idx < 0) {
+        out["status"] = "no_recovery";
+        return out;
+    }
+    const u64 r_off = rec_start * st.ss;
+    const u64 r_bytes = (rec_end - rec_start + 1) * st.ss;
+    if (r_off + r_bytes > d.size) {
+        out["status"] = "mismatch";
+        out["error"] = "recovery partition out of disk bounds";
+        return out;
+    }
+    uint8_t bs[512]{};
+    bool boot_valid = false;
+    if (r_bytes >= 512) {
+        d.read(r_off, bs, 512);
+        const bool sig = (bs[510] == 0x55 && bs[511] == 0xAA);
+        const bool is_ntfs = std::memcmp(bs + 3, "NTFS    ", 8) == 0;
+        const bool is_fat = std::memcmp(bs + 54, "FAT", 3) == 0 || std::memcmp(bs + 82, "FAT32", 5) == 0;
+        const bool is_exfat = std::memcmp(bs + 3, "EXFAT   ", 8) == 0;
+        boot_valid = sig && (is_ntfs || is_fat || is_exfat);
+    }
+
+    int bfd = open(backup_path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (bfd < 0) throw std::runtime_error("cannot open WinRE backup file: " + backup_path);
+    struct stat bst{};
+    if (fstat(bfd, &bst) != 0 || !S_ISREG(bst.st_mode)) {
+        close(bfd);
+        throw std::runtime_error("WinRE backup is not a regular file: " + backup_path);
+    }
+    const u64 bak_bytes = static_cast<u64>(bst.st_size);
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    if (!ctx || EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) != 1) {
+        if (ctx) EVP_MD_CTX_free(ctx);
+        close(bfd);
+        throw std::runtime_error("EVP_sha256 init failed");
+    }
+    std::vector<uint8_t> buf(1u << 20);
+    u64 off = 0;
+    while (off < bak_bytes) {
+        const size_t n = static_cast<size_t>(std::min<u64>(buf.size(), bak_bytes - off));
+        const ssize_t r = pread(bfd, buf.data(), n, static_cast<off_t>(off));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            EVP_MD_CTX_free(ctx);
+            close(bfd);
+            throw std::runtime_error("failed reading WinRE backup file");
+        }
+        if (r == 0) break;
+        EVP_DigestUpdate(ctx, buf.data(), static_cast<size_t>(r));
+        off += static_cast<u64>(r);
+    }
+    close(bfd);
+    uint8_t bak_digest[32]{};
+    unsigned dlen = 0;
+    EVP_DigestFinal_ex(ctx, bak_digest, &dlen);
+    EVP_MD_CTX_free(ctx);
+    const std::string bak_hash = sha256_hex(bak_digest);
+    const std::string part_hash = sha256_disk_range(d, r_off, r_bytes);
+
+    std::string status = "mismatch";
+    if (bak_bytes == r_bytes && bak_hash == part_hash) {
+        status = "match";
+    } else if (bak_bytes < r_bytes && boot_valid) {
+        status = "truncated_backup";
+    }
+    out["status"] = status;
+    out["partition"] = rec_idx + 1;
+    out["partitionBytes"] = Json::UInt64(r_bytes);
+    out["backupBytes"] = Json::UInt64(bak_bytes);
+    out["partitionSha256"] = part_hash;
+    out["backupSha256"] = bak_hash;
+    out["bootSectorValid"] = boot_valid;
+    return out;
+}
+
+Json::Value op_restore_winre_backup(Disk &d, const std::string &backup_path) {
+    TableState st = read_table_state(d);
+    if (!st.is_gpt) throw std::runtime_error("disk does not have a GPT partition table");
+    int rec_idx = -1;
+    u64 rec_start = 0, rec_end = 0;
+    for (uint32_t i = 0; i < st.gpt_count; ++i) {
+        const uint8_t *e = st.gpt_entries.data() + u64(i) * 128;
+        const u64 s = rd64(e + 32), en = rd64(e + 40);
+        if (s == 0 || en < s) continue;
+        if (is_recovery_gpt_entry(e) && s >= rec_start) {
+            rec_idx = static_cast<int>(i);
+            rec_start = s;
+            rec_end = en;
+        }
+    }
+    if (rec_idx < 0) throw std::runtime_error("no trailing recovery partition found in GPT");
+    const u64 r_off = rec_start * st.ss;
+    const u64 r_bytes = (rec_end - rec_start + 1) * st.ss;
+    if (r_off + r_bytes > d.size) throw std::runtime_error("recovery partition out of disk bounds");
+
+    int bfd = open(backup_path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (bfd < 0) throw std::runtime_error("cannot open WinRE backup file: " + backup_path);
+    struct stat bst{};
+    if (fstat(bfd, &bst) != 0 || !S_ISREG(bst.st_mode)) {
+        close(bfd);
+        throw std::runtime_error("WinRE backup is not a regular file: " + backup_path);
+    }
+    const u64 bak_bytes = static_cast<u64>(bst.st_size);
+    if (bak_bytes != r_bytes) {
+        close(bfd);
+        throw std::runtime_error("WinRE backup size does not match recovery partition size");
+    }
+
+    const size_t kChunk = 1u << 20;
+    std::vector<uint8_t> buf(kChunk);
+    std::vector<uint8_t> dst_buf(kChunk);
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    if (!ctx || EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) != 1) {
+        if (ctx) EVP_MD_CTX_free(ctx);
+        close(bfd);
+        throw std::runtime_error("EVP_sha256 init failed");
+    }
+    try {
+        for (u64 off = 0; off < r_bytes; off += kChunk) {
+            const size_t n = static_cast<size_t>(std::min<u64>(kChunk, r_bytes - off));
+            size_t got = 0;
+            while (got < n) {
+                const ssize_t r = pread(bfd, buf.data() + got, n - got, static_cast<off_t>(off + got));
+                if (r <= 0) {
+                    if (r < 0 && errno == EINTR) continue;
+                    throw std::runtime_error("failed reading WinRE backup file");
+                }
+                got += static_cast<size_t>(r);
+            }
+            EVP_DigestUpdate(ctx, buf.data(), n);
+            d.read(r_off + off, dst_buf.data(), n);
+            if (std::memcmp(buf.data(), dst_buf.data(), n) != 0) {
+                d.write(r_off + off, buf.data(), n);
+            }
+        }
+        d.sync();
+    } catch (...) {
+        EVP_MD_CTX_free(ctx);
+        close(bfd);
+        throw;
+    }
+    close(bfd);
+    uint8_t bak_digest[32]{};
+    unsigned dlen = 0;
+    EVP_DigestFinal_ex(ctx, bak_digest, &dlen);
+    EVP_MD_CTX_free(ctx);
+    const std::string bak_hash = sha256_hex(bak_digest);
+    const std::string part_hash = sha256_disk_range(d, r_off, r_bytes);
+    if (part_hash != bak_hash) {
+        throw std::runtime_error("WinRE restore verification SHA-256 mismatch");
+    }
+    Json::Value out(Json::objectValue);
+    out["status"] = "restored";
+    out["partition"] = rec_idx + 1;
+    out["partitionBytes"] = Json::UInt64(r_bytes);
+    out["sha256"] = part_hash;
+    return out;
+}
+
 } // namespace
 
 int disk_command(int argc, char **argv) {
     if (argc < 3) {
-        std::cerr << "usage: wintool disk <list-partitions|resize-plan|init-table|part-create|part-delete|part-format|part-resize|part-edit|expand-partition|shrink-partition|part-apply> DISK ...\n";
+        std::cerr << "usage: wintool disk <list-partitions|resize-plan|init-table|part-create|part-delete|part-format|part-resize|part-edit|expand-partition|shrink-partition|part-apply|verify-winre-backup|restore-winre-backup> DISK ...\n";
         return 2;
     }
     const std::string sub = argv[1];
     const std::string disk_path = argv[2];
+
+    if (sub == "verify-winre-backup") {
+        if (argc < 4) throw std::runtime_error("usage: wintool disk verify-winre-backup DISK BACKUP_FILE");
+        int fd = open(disk_path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) throw std::runtime_error("cannot open disk: " + disk_path);
+        auto d = open_disk(fd);
+        Json::Value out = op_verify_winre_backup(*d, argv[3]);
+        d.reset();
+        close(fd);
+        std::cout << json_compact(out) << '\n';
+        return 0;
+    }
+    if (sub == "restore-winre-backup") {
+        if (argc < 4) throw std::runtime_error("usage: wintool disk restore-winre-backup DISK BACKUP_FILE");
+        int fd = open(disk_path.c_str(), O_RDWR | O_CLOEXEC);
+        if (fd < 0) throw std::runtime_error("cannot open disk for write: " + disk_path);
+        auto d = open_writable_disk(fd);
+        Json::Value out = op_restore_winre_backup(*d, argv[3]);
+        d.reset();
+        close(fd);
+        std::cout << json_compact(out) << '\n';
+        return 0;
+    }
 
     if (sub == "list-partitions" || sub == "resize-plan") {
         int fd = open(disk_path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -1989,17 +2352,19 @@ int disk_command(int argc, char **argv) {
         int part = 0;
         u64 size_lba = 0;
         bool relocate_recovery = false;
+        std::string winre_backup_file;
         for (int i = 3; i < argc; ++i) {
             const std::string_view k(argv[i]);
             if (k == "--partition" && i + 1 < argc) part = std::stoi(argv[++i]);
             else if (k == "--size-lba" && i + 1 < argc) size_lba = std::stoull(argv[++i]);
             else if (k == "--relocate-trailing-recovery") relocate_recovery = true;
+            else if (k == "--winre-backup-file" && i + 1 < argc) winre_backup_file = argv[++i];
         }
         int fd = open(disk_path.c_str(), O_RDWR | O_CLOEXEC);
         if (fd < 0) throw std::runtime_error("cannot open disk for write: " + disk_path);
         auto d = open_writable_disk(fd);
         Json::Value out = op_part_resize(*d, parent_dir_of(disk_path), part, size_lba,
-                                         sub == "expand-partition", relocate_recovery);
+                                         sub == "expand-partition", relocate_recovery, winre_backup_file);
         d.reset();
         close(fd);
         std::cout << json_compact(out) << '\n';
@@ -2009,18 +2374,20 @@ int disk_command(int argc, char **argv) {
         int part = 0;
         u64 target_disk_bytes = 0, target_part_bytes = 0;
         bool relocate_recovery = false;
+        std::string winre_backup_file;
         for (int i = 3; i < argc; ++i) {
             const std::string_view k(argv[i]);
             if (k == "--partition" && i + 1 < argc) part = std::stoi(argv[++i]);
             else if (k == "--target-disk-bytes" && i + 1 < argc) target_disk_bytes = std::stoull(argv[++i]);
             else if (k == "--target-bytes" && i + 1 < argc) target_part_bytes = std::stoull(argv[++i]);
             else if (k == "--relocate-trailing-recovery") relocate_recovery = true;
+            else if (k == "--winre-backup-file" && i + 1 < argc) winre_backup_file = argv[++i];
         }
         int fd = open(disk_path.c_str(), O_RDWR | O_CLOEXEC);
         if (fd < 0) throw std::runtime_error("cannot open disk for write: " + disk_path);
         auto d = open_writable_disk(fd);
         Json::Value out = op_shrink_partition(*d, parent_dir_of(disk_path), part,
-                                              target_disk_bytes, target_part_bytes, relocate_recovery);
+                                              target_disk_bytes, target_part_bytes, relocate_recovery, winre_backup_file);
         d.reset();
         close(fd);
         std::cout << json_compact(out) << '\n';

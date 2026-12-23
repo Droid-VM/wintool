@@ -1150,6 +1150,65 @@ void resize_slice_ntfs(Disk &disk, uint64_t start_bytes, uint64_t layout_size_by
         throw std::runtime_error(err[0] ? std::string(err) : std::string("NTFS resize failed"));
     disk.sync();
 }
+bool update_reagent_xml_offset(Disk &disk, const std::string &work_dir, uint64_t ntfs_start, uint64_t ntfs_size,
+                               uint32_t sector_size, uint64_t old_rec_offset, uint64_t new_rec_offset) {
+    if (old_rec_offset == new_rec_offset || ntfs_size < 4096) return false;
+    Layout l{{disk, 0, 0}, {disk, ntfs_start, ntfs_size}, {}, {}, {}, sector_size ? sector_size : 512u};
+    TargetScope scope(l, false);
+    void *raw = nullptr;
+    size_t sz = 0;
+    const char *kPath = "/Windows/System32/Recovery/ReAgent.xml";
+    if (wt_get_ntfs_file(kPath, &raw, &sz, 1u << 20) != 0 || !raw || sz == 0) {
+        free(raw);
+        return false;
+    }
+    std::string xml(static_cast<const char *>(raw), sz);
+    free(raw);
+
+    const std::string old_dec = std::to_string(old_rec_offset);
+    const std::string new_dec = std::to_string(new_rec_offset);
+    bool changed = false;
+    for (const std::string &q : {std::string("\""), std::string("'")}) {
+        const std::string needle = "offset=" + q + old_dec + q;
+        const std::string repl = "offset=" + q + new_dec + q;
+        size_t pos = 0;
+        while ((pos = xml.find(needle, pos)) != std::string::npos) {
+            xml.replace(pos, needle.size(), repl);
+            pos += repl.size();
+            changed = true;
+        }
+    }
+    if (!changed) return false;
+
+    int tfd = -1;
+    std::vector<std::string> dirs;
+    if (!work_dir.empty()) dirs.push_back(work_dir);
+    dirs.push_back("/data/local/tmp");
+    dirs.push_back("/tmp");
+    for (const auto &dir : dirs) {
+        std::string tmpl = dir + "/.wt_reagent_XXXXXX";
+        tfd = mkstemp(tmpl.data());
+        if (tfd >= 0) {
+            unlink(tmpl.c_str());
+            break;
+        }
+    }
+    if (tfd < 0) return false;
+    size_t off = 0;
+    while (off < xml.size()) {
+        const ssize_t w = write(tfd, xml.data() + off, xml.size() - off);
+        if (w <= 0) { close(tfd); return false; }
+        off += static_cast<size_t>(w);
+    }
+    if (lseek(tfd, 0, SEEK_SET) != 0) { close(tfd); return false; }
+    int overwritten = 0;
+    uint64_t written = 0;
+    const int rc = wt_ntfs_fs_put(kPath, tfd, 1, &overwritten, &written);
+    close(tfd);
+    if (rc != 0) return false;
+    disk.sync();
+    return true;
+}
 } // namespace wt_disk_ops
 template <class F> static Bytes on_readonly_disk(int fd, F read) {
     auto disk = open_disk(fd);
