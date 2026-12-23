@@ -108,10 +108,14 @@ void collect_infs(const fs::path &p, std::vector<fs::path> &out) {
         return;
     }
     if (fs::is_directory(p, ec)) {
-        for (const auto &entry : fs::recursive_directory_iterator(p, ec)) {
-            if (entry.is_regular_file(ec) && lower_str(entry.path().extension().string()) == ".inf") {
-                out.push_back(entry.path());
+        fs::recursive_directory_iterator it(p, fs::directory_options::skip_permission_denied, ec);
+        fs::recursive_directory_iterator end;
+        while (!ec && it != end) {
+            std::error_code entry_ec;
+            if (it->is_regular_file(entry_ec) && lower_str(it->path().extension().string()) == ".inf") {
+                out.push_back(it->path());
             }
+            it.increment(ec);
         }
     }
 }
