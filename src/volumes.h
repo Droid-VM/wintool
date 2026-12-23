@@ -77,6 +77,8 @@ int wt_pending_servicing_xml(void);
 int wt_regular_file_state(const char *parent, const char *leaf);
 int wt_csi_file_attributes(const char *path, uint32_t *flags, int set);
 int wt_file_descriptor(const char *path, void *buf, size_t limit);
+// The descriptor of a WinSxS file that nothing links to yet.
+int wt_set_store_file_security(const char *path, const void *security, size_t size);
 int wt_check_recovery_stream(const char *path, size_t size);
 int wt_same_ntfs_inode(const char *a, const char *b);
 int wt_read_files(const char *const *paths, size_t count, size_t limit,

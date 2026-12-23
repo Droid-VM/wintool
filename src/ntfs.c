@@ -1803,6 +1803,38 @@ int wt_make_csi_dir(const char *path, const void *security, size_t size, int unc
         errno = saved ? saved : EIO;
     return rc;
 }
+int wt_set_store_file_security(const char *path, const void *security, size_t size) {
+    if (wt_readonly() || !security || !size || size > 65536) {
+        errno = EINVAL;
+        return -1;
+    }
+    ntfs_volume *v = wt_mount_windows();
+    if (!v)
+        return -1;
+    int rc = -1, saved = 0;
+    ntfs_inode *i = wt_open_path(v, path);
+    if (i) {
+        struct SECURITY_CONTEXT ctx = {.vol = v};
+        if ((i->mrec->flags & MFT_RECORD_IS_DIRECTORY) || (i->flags & FILE_ATTR_REPARSE_POINT) ||
+            long_name_links(i) != 1)
+            errno = EEXIST;
+        else if (!ntfs_set_ntfs_acl(&ctx, i, security, size, 0))
+            rc = 0;
+    }
+    if (rc)
+        saved = errno;
+    if (i && ntfs_inode_close(i) && !rc) {
+        rc = -1;
+        saved = errno;
+    }
+    if (wt_umount_windows(v) && !rc) {
+        rc = -1;
+        saved = errno;
+    }
+    if (rc)
+        errno = saved;
+    return rc;
+}
 int wt_file_descriptor(const char *path, void *buf, size_t limit) {
     if (!wt_readonly() || !buf || !limit) {
         errno = EINVAL;

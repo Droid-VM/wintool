@@ -36,6 +36,9 @@ std::vector<uint8_t> registry_security_descriptor(std::string_view sddl,
                                                   std::span<const uint8_t> new_key_parent = {},
                                                   bool split_generic = true);
 bool same_file_security(std::span<const uint8_t> a, std::span<const uint8_t> b);
+// Windows stages a component's files without the audit SACL their manifest declares
+// and adds it when the component is installed: `stored` is `declared` but for that.
+bool staged_file_security(std::span<const uint8_t> stored, std::span<const uint8_t> declared);
 // A directory descriptor read back after writing: *_AUTO_INHERIT_REQ bits are not
 // stored, and NTFS appends inherited ACEs to an unprotected DACL.
 bool stored_directory_security(std::span<const uint8_t> written, std::span<const uint8_t> stored);

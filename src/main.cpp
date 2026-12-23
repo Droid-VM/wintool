@@ -3560,6 +3560,19 @@ size_t ServicingDisk::edit_migration_manifests(const std::vector<std::string> &n
         throw std::runtime_error("WinSxS migration.xml readback mismatch");
     return n;
 }
+// A staged store file gets its whole declared descriptor before it is projected.
+static void complete_staged_security(const std::string &path, std::span<const uint8_t> security) {
+    uint8_t actual[65536];
+    const int n = wt_file_descriptor(path.c_str(), actual, sizeof(actual));
+    if (n < 0 || !staged_file_security(std::span<const uint8_t>(actual, size_t(n)), security))
+        return;
+    readonly = false;
+    const int rc = wt_set_store_file_security(path.c_str(), security.data(), security.size());
+    const int saved = errno;
+    readonly = true;
+    if (rc)
+        throw std::system_error(saved, std::generic_category(), "NTFS set manifest file security: " + path);
+}
 void ServicingDisk::put(const std::string &component, const std::string &member, const std::string &dir,
                         std::span<const uint8_t> data, std::span<const uint8_t> security,
                         const std::string &target_name, std::span<const uint8_t> known_sha256) {
@@ -3676,8 +3689,12 @@ void ServicingDisk::put(const std::string &component, const std::string &member,
                 }
             }
         }
-        if (!security.empty())
+        if (!security.empty()) {
+            complete_staged_security(a, security);
             verify_security();
+        }
+    } else {
+        complete_staged_security(a, security);
     }
     readonly = false;
     const char *step = nullptr;
@@ -3765,8 +3782,12 @@ void ServicingDisk::put_blob(const std::string &component, const std::string &me
             impl->staged.try_emplace(digest, a);
             return;
         }
-        if (!security.empty())
+        if (!security.empty()) {
+            complete_staged_security(a, security);
             verify_security();
+        }
+    } else {
+        complete_staged_security(a, security);
     }
     readonly = false;
     const char *step = nullptr;

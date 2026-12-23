@@ -806,6 +806,17 @@ bool same_file_security(std::span<const uint8_t> a, std::span<const uint8_t> b) 
             return false;
     return true;
 }
+bool staged_file_security(std::span<const uint8_t> stored, std::span<const uint8_t> declared) {
+    // SE_SACL_PRESENT; the other two SACL bits are SE_SACL_AUTO_INHERITED and _PROTECTED.
+    if (stored.size() < 20 || declared.size() < 20 || stored[0] != 1 || declared[0] != 1 ||
+        (stored[2] & 0x10) || !(declared[2] & 0x10) || !sd_piece(stored, 12).empty() ||
+        stored[2] != (declared[2] & ~0x10) || (stored[3] & ~0x28) != (declared[3] & ~0x28))
+        return false;
+    for (int f : {4, 8, 16})
+        if (!std::ranges::equal(sd_piece(stored, f), sd_piece(declared, f)))
+            return false;
+    return true;
+}
 bool stored_directory_security(std::span<const uint8_t> written, std::span<const uint8_t> stored) {
     const auto &a = written;
     const auto &b = stored;
