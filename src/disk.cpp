@@ -120,7 +120,7 @@ static bool plain_qcow_header(const uint8_t *h, bool writable) {
     const uint32_t rorder = b32(96);
     const uint32_t hlen = b32(100);
     const uint8_t ctype = hlen >= 105 ? h[104] : 0;
-    const bool zstd_ok = !writable && ctype == 1;
+    const bool zstd_ok = ctype == 1;
 #ifdef WT_HAVE_ZSTD
     const u64 allowed_incf = zstd_ok ? (1ULL << 3) : 0ULL; // QCOW2_INCOMPAT_COMPRESSION_TYPE
 #else
@@ -211,8 +211,52 @@ static void read_from_backing(Disk &backing, u64 off, uint8_t *dst, size_t len) 
         memset(dst + take, 0, len - take);
 }
 // Creator for standalone QCOW2 v3 (crosvm, which DroidVM runs, opens no v2),
+// Where a compressed cluster lies: the L2 entry has its offset and 512-byte sectors.
+struct Packed {
+    u64 offset, bytes;
+    Packed(u64 entry, uint32_t cluster_bits) {
+        const unsigned shift = 62 - (cluster_bits - 8);
+        const u64 x = entry & ((1ULL << 62) - 1);
+        offset = x & ((1ULL << shift) - 1);
+        bytes = ((x >> shift) + 1) * 512 - (offset & 511);
+    }
+};
+// The data is followed by padding, or by the next compressed cluster. `end`: size of
+// the file, which may stop inside the last sector.
+static void unpack_cluster(int fd, const Packed &at, u64 end, uint8_t type, uint8_t *out, size_t cluster) {
+    if (at.offset >= end)
+        throw std::runtime_error("compressed QCOW2 cluster out of bounds");
+    std::vector<uint8_t> comp(size_t(std::min<u64>(at.bytes, end - at.offset)));
+    io(fd, at.offset, comp.data(), comp.size(), false);
+    if (type == 1) {
+#ifdef WT_HAVE_ZSTD
+        size_t n = ZSTD_findFrameCompressedSize(comp.data(), comp.size());
+        if (!ZSTD_isError(n))
+            n = ZSTD_decompress(out, cluster, comp.data(), n);
+        if (ZSTD_isError(n))
+            throw std::runtime_error(std::string("failed to zstd-decompress QCOW2 cluster: ") + ZSTD_getErrorName(n));
+        if (n != cluster)
+            throw std::runtime_error("short zstd-compressed QCOW2 cluster");
+#else
+        throw std::runtime_error("zstd-compressed QCOW2 cluster not supported in this build");
+#endif
+        return;
+    }
+    z_stream zs{};
+    zs.next_in = comp.data();
+    zs.avail_in = uInt(comp.size());
+    zs.next_out = out;
+    zs.avail_out = uInt(cluster);
+    if (inflateInit2(&zs, -15) != Z_OK)
+        throw std::runtime_error("zlib inflateInit2 failed for QCOW2 cluster");
+    const int rc = inflate(&zs, Z_FINISH);
+    inflateEnd(&zs);
+    if ((rc != Z_STREAM_END && rc != Z_BUF_ERROR) || zs.avail_out)
+        throw std::runtime_error("failed to decompress QCOW2 cluster");
+}
 // 64 KiB clusters, 16-bit refcounts, no feature bits. Reopens v2/v3 standalone
 // and backing-file overlay images as well (COW writes allocate in the overlay).
+// New clusters are never compressed; a write to a compressed one unpacks it first.
 class Qcow final : public Disk {
     static constexpr u64 C = 65536, N = C / 8, R = C / 2, COPIED = 1ULL << 63;
     static constexpr size_t kMaxL2Slots = 128; // 128 * 64 KiB = 8 MiB max (covers 64 GiB)
@@ -231,6 +275,10 @@ class Qcow final : public Disk {
     int fd;
     u64 next = 0, file_clusters = 0, l1off = 0, rtoff = 0, rt_clusters = 0, l2_clock = 0, data_clock = 0;
     bool dirty_rt = false;
+    u64 host_end = 0; // size of the file when opened: compressed clusters lie before it
+    uint8_t compression_type = 0;
+    u64 unpacked_entry = 0; // the compressed cluster in `unpacked`
+    std::vector<uint8_t> unpacked;
     std::unique_ptr<Disk> backing;
     std::vector<u64> l1;
     std::unordered_map<u64, L2Slot> l2_cache;
@@ -361,14 +409,29 @@ class Qcow final : public Disk {
         refs[idx] = htobe16(cur);
         dirty_refs[idx / R] = true;
     }
-    // Returns {host_offset, explicit_zero}. When host_offset == 0 and
-    // explicit_zero == false, the cluster is unallocated (reads from backing).
-    std::pair<u64, bool> addr_info(u64 index, bool create) {
+    // Contents of a compressed cluster. Small reads come one after another.
+    const uint8_t *unpack(u64 entry) {
+        if (unpacked_entry != entry) {
+            unpacked_entry = 0;
+            unpacked.resize(C);
+            unpack_cluster(fd, Packed(entry, 16), host_end, compression_type, unpacked.data(), C);
+            unpacked_entry = entry;
+        }
+        return unpacked.data();
+    }
+    struct Mapped {
+        u64 data;           // host offset, or 0
+        bool explicit_zero; // reads as zeros, not from backing
+        u64 packed;         // L2 entry of a compressed cluster, or 0
+    };
+    // All members 0: the cluster is unallocated (reads from backing). `create` always
+    // returns a host offset, of a cluster with the old contents if it had any.
+    Mapped addr_info(u64 index, bool create) {
         const u64 i = index / N, j = index % N;
         const u64 raw_l1 = be64toh(l1.at(i));
         u64 table = raw_l1 & ~COPIED;
         if (!table && !create)
-            return {0, false};
+            return {0, false, 0};
         bool fresh_l2 = false;
         if (!table) {
             table = alloc();
@@ -399,15 +462,26 @@ class Qcow final : public Disk {
         }
         auto &slot = load_l2(table, fresh_l2);
         const u64 raw = be64toh(slot.data[j]);
-        if (raw & (1ULL << 62))
-            throw std::runtime_error("compressed QCOW2 cluster");
+        if (raw & (1ULL << 62)) {
+            if (!create)
+                return {0, false, raw};
+            const uint8_t *old = unpack(raw);
+            const u64 host = alloc();
+            memcpy(load_data(host, true).data.get(), old, C);
+            slot.data[j] = htobe64(COPIED | host);
+            slot.dirty = true;
+            const Packed at(raw, 16);
+            for (u64 k = at.offset / C; k <= (at.offset + at.bytes - 1) / C; k++)
+                adj_ref(k * C, -1);
+            return {host, false, 0};
+        }
         u64 data = raw & ~COPIED;
         bool explicit_zero = false;
         if (data & 1) {
             // v3 "reads as zeros" (qemu-img amend/convert may write it): must not
             // fall through to backing; a write gets a fresh cluster.
             if (!create)
-                return {0, true};
+                return {0, true, 0};
             data = 0;
             explicit_zero = true;
         }
@@ -426,7 +500,7 @@ class Qcow final : public Disk {
             slot.data[j] = htobe64(COPIED | data);
             slot.dirty = true;
         }
-        return {data, explicit_zero};
+        return {data, explicit_zero, 0};
     }
 
   public:
@@ -499,7 +573,9 @@ class Qcow final : public Disk {
             sysfail("stat image");
         const u64 host = u64(st.st_size);
         if (!plain_qcow_header(h, true))
-            throw std::runtime_error("in-place servicing supports uncompressed QCOW2 v2/v3 (standalone or backing overlay)");
+            throw std::runtime_error("in-place servicing supports QCOW2 v2/v3 with 64 KiB clusters (standalone or backing overlay)");
+        host_end = host;
+        compression_type = b32(4) == 3 && b32(100) >= 105 ? h[104] : 0;
         if (const u64 boff = b64(8); boff)
             backing = open_backing_disk(fd, boff, b32(16), 1);
         if (b32(36) > max_l1_entries)
@@ -541,8 +617,10 @@ class Qcow final : public Disk {
         while (n) {
             size_t off = size_t(o % C);
             size_t len = std::min<size_t>(n, size_t(C) - off);
-            auto [a, explicit_zero] = addr_info(o / C, false);
-            if (!a) {
+            auto [a, explicit_zero, packed] = addr_info(o / C, false);
+            if (packed) {
+                memcpy(p, unpack(packed) + off, len);
+            } else if (!a) {
                 if (!explicit_zero && backing)
                     read_from_backing(*backing, o, p, len);
                 else
@@ -566,27 +644,29 @@ class Qcow final : public Disk {
         while (n) {
             size_t off = size_t(o % C);
             size_t len = std::min<size_t>(n, size_t(C) - off);
-            auto [a, explicit_zero] = addr_info(o / C, false);
+            auto [a, explicit_zero, packed] = addr_info(o / C, false);
             bool fresh = false;
             bool cow_from_backing = false;
-            if (!a) {
+            if (packed) {
+                a = addr_info(o / C, true).data;
+            } else if (!a) {
                 if (!backing || explicit_zero) {
                     const bool nonzero = std::any_of(p, p + len, [](uint8_t v) { return v != 0; });
                     if (nonzero) {
-                        a = addr_info(o / C, true).first;
+                        a = addr_info(o / C, true).data;
                         fresh = true;
                     }
                 } else {
                     // Overlay write over a backing cluster: always allocate so
                     // even zero writes shadow the backing image.
-                    a = addr_info(o / C, true).first;
+                    a = addr_info(o / C, true).data;
                     fresh = true;
                     cow_from_backing = (len != C);
                 }
             }
             // CoW any cluster shared with an internal snapshot (refcount > 1).
             if (a && be16toh(refs.at(a / C)) != 1) {
-                a = addr_info(o / C, true).first;
+                a = addr_info(o / C, true).data;
             }
             if (a && be16toh(refs.at(a / C)) != 1)
                 throw std::runtime_error("QCOW2 cluster is shared");
@@ -809,38 +889,8 @@ class ReadDisk final : public Disk {
                 raw = be64toh(raw);
             }
             if (raw & (1ULL << 62)) {
-                // Compressed cluster (zlib raw deflate).
-                const u64 x = raw & ((1ULL << 62) - 1);
-                const unsigned csize_shift = 62 - (cluster_bits - 8);
-                const u64 host_off = x & ((1ULL << csize_shift) - 1);
-                const u64 nb_csectors = (x >> csize_shift) + 1;
-                if (host_off >= phys)
-                    throw std::runtime_error("compressed QCOW2 cluster out of bounds");
-                const u64 cbytes = std::min<u64>(nb_csectors * 512 - (host_off & 511), phys - host_off);
-                std::vector<uint8_t> comp(static_cast<size_t>(cbytes));
-                std::vector<uint8_t> out(static_cast<size_t>(cluster), 0);
-                io(fd, host_off, comp.data(), comp.size(), false);
-                if (compression_type == 1) {
-#ifdef WT_HAVE_ZSTD
-                    const size_t dz = ZSTD_decompress(out.data(), out.size(), comp.data(), comp.size());
-                    if (ZSTD_isError(dz))
-                        throw std::runtime_error(std::string("failed to zstd-decompress QCOW2 cluster: ") + ZSTD_getErrorName(dz));
-#else
-                    throw std::runtime_error("zstd-compressed QCOW2 cluster not supported in this build");
-#endif
-                } else {
-                    z_stream zs{};
-                    zs.next_in = comp.data();
-                    zs.avail_in = uInt(comp.size());
-                    zs.next_out = out.data();
-                    zs.avail_out = uInt(out.size());
-                    if (inflateInit2(&zs, -15) != Z_OK)
-                        throw std::runtime_error("zlib inflateInit2 failed for QCOW2 cluster");
-                    int rc = inflate(&zs, Z_FINISH);
-                    inflateEnd(&zs);
-                    if (rc != Z_STREAM_END && rc != Z_OK && rc != Z_BUF_ERROR)
-                        throw std::runtime_error("failed to decompress QCOW2 cluster");
-                }
+                std::vector<uint8_t> out(static_cast<size_t>(cluster));
+                unpack_cluster(fd, Packed(raw, cluster_bits), phys, compression_type, out.data(), out.size());
                 memcpy(p, out.data() + in_cluster, len);
             } else {
                 const u64 x = raw & ~(1ULL << 63);
