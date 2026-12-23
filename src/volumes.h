@@ -17,6 +17,7 @@ int wt_ntfs_cache_flush(void);
 void wt_ntfs_cache_end(void);
 int wt_format_ntfs(void);
 int wt_format_esp(void);
+int wt_format_fat(void);
 int wt_fat_open(void);
 int wt_fat_dir(const char *name);
 int wt_fat_put(const char *name, const void *data, size_t size);

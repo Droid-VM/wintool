@@ -55,6 +55,19 @@ int wt_format_esp(void) {
     BYTE work[16384];
     return f_mkfs("0:", &opts, work, sizeof work);
 }
+int wt_format_fat(void) {
+    MKFS_PARM opts = {0};
+    opts.fmt = FM_FAT32 | FM_SFD;
+    opts.n_fat = 2;
+    opts.au_size = 0;
+    BYTE work[16384];
+    FRESULT r = f_mkfs("0:", &opts, work, sizeof work);
+    if (r == FR_MKFS_ABORTED) {
+        opts.fmt = FM_FAT | FM_SFD;
+        r = f_mkfs("0:", &opts, work, sizeof work);
+    }
+    return r;
+}
 int wt_fat_open(void) {
     return f_mount(&fs, "0:", 1);
 }

@@ -978,6 +978,62 @@ struct NtfsCacheGuard {
         wt_ntfs_cache_end();
     }
 };
+namespace wt_disk_ops {
+void format_slice_fat32(Disk &disk, uint64_t start_bytes, uint64_t size_bytes, uint32_t sector_size) {
+    // Scrub the reserved-sector area first so stale bytes on a previously-used partition
+    // never linger in FSInfo or backup boot sectors (which triggers fsck_msdos errors).
+    const size_t wipe_sz = static_cast<size_t>(std::min<uint64_t>(size_bytes, 65536ULL));
+    if (wipe_sz > 0) {
+        std::vector<uint8_t> zeros(wipe_sz, 0);
+        disk.write(start_bytes, zeros.data(), zeros.size());
+    }
+    Layout layout{{disk, start_bytes, size_bytes}, {disk, start_bytes, size_bytes}, {}, {}, {}, sector_size};
+    TargetScope scope(layout, false);
+    if (wt_format_fat() != 0)
+        throw std::runtime_error("FAT32 format failed" + (failure.empty() ? "" : (": " + failure)));
+    // Ensure FSInfo (and backup boot/FSInfo sectors if present) carry valid 0x55AA signatures.
+    const uint32_t ss = sector_size >= 512 ? sector_size : 512;
+    if (size_bytes >= uint64_t(ss) * 8ULL) {
+        std::vector<uint8_t> bpb(ss, 0);
+        disk.read(start_bytes, bpb.data(), ss);
+        const uint16_t reserved = uint16_t(bpb[14]) | (uint16_t(bpb[15]) << 8);
+        const uint16_t fsinfo_sec = uint16_t(bpb[48]) | (uint16_t(bpb[49]) << 8);
+        const uint16_t backup_sec = uint16_t(bpb[50]) | (uint16_t(bpb[51]) << 8);
+        auto ensure_fsinfo = [&](uint16_t sec) {
+            if (sec == 0 || sec >= reserved || uint64_t(sec + 1) * ss > size_bytes) return;
+            std::vector<uint8_t> fsi(ss, 0);
+            disk.read(start_bytes + uint64_t(sec) * ss, fsi.data(), ss);
+            const bool lead_ok = fsi[0] == 0x52 && fsi[1] == 0x52 && fsi[2] == 0x61 && fsi[3] == 0x41;
+            const bool struct_ok = fsi[484] == 0x72 && fsi[485] == 0x72 && fsi[486] == 0x41 && fsi[487] == 0x61;
+            const bool trail_ok = fsi[508] == 0x00 && fsi[509] == 0x00 && fsi[510] == 0x55 && fsi[511] == 0xAA;
+            if (!lead_ok || !struct_ok || !trail_ok) {
+                if (!lead_ok || !struct_ok) {
+                    std::fill(fsi.begin(), fsi.end(), 0);
+                    fsi[0] = 0x52; fsi[1] = 0x52; fsi[2] = 0x61; fsi[3] = 0x41; // "RRaA"
+                    fsi[484] = 0x72; fsi[485] = 0x72; fsi[486] = 0x41; fsi[487] = 0x61; // "rrAa"
+                    fsi[488] = 0xFF; fsi[489] = 0xFF; fsi[490] = 0xFF; fsi[491] = 0xFF; // unknown free count
+                    fsi[492] = 0xFF; fsi[493] = 0xFF; fsi[494] = 0xFF; fsi[495] = 0xFF; // unknown next free
+                }
+                fsi[508] = 0x00; fsi[509] = 0x00; fsi[510] = 0x55; fsi[511] = 0xAA;
+                disk.write(start_bytes + uint64_t(sec) * ss, fsi.data(), ss);
+            }
+        };
+        ensure_fsinfo(fsinfo_sec);
+        if (backup_sec > 0 && backup_sec + 1 < reserved && uint64_t(backup_sec + 2) * ss <= size_bytes) {
+            disk.write(start_bytes + uint64_t(backup_sec) * ss, bpb.data(), ss);
+            if (fsinfo_sec == 1) ensure_fsinfo(uint16_t(backup_sec + 1));
+        }
+    }
+    disk.sync();
+}
+void format_slice_ntfs(Disk &disk, uint64_t start_bytes, uint64_t size_bytes, uint32_t sector_size) {
+    Layout layout{{disk, start_bytes, size_bytes}, {disk, start_bytes, size_bytes}, {}, {}, {}, sector_size};
+    TargetScope scope(layout, false);
+    if (wt_format_ntfs() != 0)
+        throw std::runtime_error("NTFS format failed" + (failure.empty() ? "" : (": " + failure)));
+    disk.sync();
+}
+} // namespace wt_disk_ops
 template <class F> static Bytes on_readonly_disk(int fd, F read) {
     auto disk = open_disk(fd);
     auto layout = read_layout(*disk);
