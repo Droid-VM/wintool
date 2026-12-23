@@ -12,6 +12,7 @@
 #include "driver_inf.hpp"
 #include "servicing_disk.hpp"
 #include "tweaks.hpp"
+#include "sipolicy.hpp"
 #include "wmi_baseline.hpp"
 #include "task_registration.hpp"
 #include "registry_txn.hpp"
@@ -11856,6 +11857,9 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"set-registry", image_set_registry},
         {"get-tweaks", image_get_tweaks},
         {"set-tweaks", image_set_tweaks},
+        {"sipolicy-status", image_sipolicy_status},
+        {"deploy-sipolicy", image_deploy_sipolicy},
+        {"remove-sipolicy", image_remove_sipolicy},
         {"reg-list", image_reg_list},
         {"repair-hives", image_repair_hives},
         {"reg-create-key", image_reg_create_key},

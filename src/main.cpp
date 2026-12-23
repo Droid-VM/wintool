@@ -4732,6 +4732,144 @@ void write_esp_file(const std::string &disk, const std::string &path, const Byte
     }
     d->sync();
 }
+std::optional<Bytes> read_esp_file_opt(const std::string &disk, const std::string &path) {
+    int f = open(disk.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (f < 0)
+        throw std::system_error(errno, std::generic_category(), "open disk");
+    struct Close {
+        int fd;
+        ~Close() { close(fd); }
+    } closefd{f};
+    auto d = open_disk(f);
+    auto l = read_layout(*d);
+    TargetScope scope(l, true);
+    fatok(wt_fat_open());
+    void *raw = nullptr;
+    size_t size = 0;
+    int rc = wt_fat_get(path.c_str(), &raw, &size, 64U << 20);
+    std::unique_ptr<void, decltype(&free)> hold(raw, free);
+    wt_fat_close();
+    if (rc == 4 || rc == 5) // FatFs FR_NO_FILE / FR_NO_PATH
+        return std::nullopt;
+    fatok(rc);
+    return Bytes(static_cast<uint8_t *>(raw), static_cast<uint8_t *>(raw) + size);
+}
+bool remove_esp_file(const std::string &disk, const std::string &path) {
+    int f = open(disk.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK);
+    if (f < 0)
+        throw std::system_error(errno, std::generic_category(), "open disk for writing");
+    struct Close {
+        int fd;
+        ~Close() { close(fd); }
+    } closefd{f};
+    auto d = open_writable_disk(f);
+    auto l = read_layout(*d);
+    uint64_t removed = 0;
+    int rc = 0;
+    {
+        TargetScope scope(l, false);
+        std::string norm = path;
+        std::replace(norm.begin(), norm.end(), '\\', '/');
+        if (!norm.empty() && norm[0] != '/')
+            norm.insert(norm.begin(), '/');
+        rc = wt_fat_fs_rm(norm.c_str(), 0, &removed);
+    }
+    if (rc == ENOENT || (rc < 0 && errno == ENOENT))
+        return false;
+    if (rc != 0)
+        throw std::system_error(rc < 0 ? errno : rc, std::generic_category(), "remove ESP file " + path);
+    d->sync();
+    return removed > 0;
+}
+std::optional<Bytes> read_ntfs_file_opt(const std::string &disk, const std::string &path) {
+    int f = open(disk.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (f < 0)
+        throw std::system_error(errno, std::generic_category(), "open disk");
+    struct Close {
+        int fd;
+        ~Close() { close(fd); }
+    } closefd{f};
+    auto d = open_disk(f);
+    auto l = read_layout(*d);
+    TargetScope scope(l, true);
+    Bytes out;
+    auto cb = [](void *ctx, const void *buf, size_t n) -> int {
+        auto *dst = static_cast<Bytes *>(ctx);
+        if (dst->size() + n > (64U << 20))
+            return EFBIG;
+        const auto *p = static_cast<const uint8_t *>(buf);
+        dst->insert(dst->end(), p, p + n);
+        return 0;
+    };
+    uint64_t total = 0;
+    int rc = wt_ntfs_fs_get_cb(path.c_str(), cb, &out, &total);
+    if (rc == ENOENT || (rc < 0 && errno == ENOENT))
+        return std::nullopt;
+    if (rc != 0)
+        throw std::system_error(rc < 0 ? errno : rc, std::generic_category(), "read NTFS file " + path);
+    return out;
+}
+void write_ntfs_file(const std::string &disk, const std::string &path, const Bytes &data) {
+    int f = open(disk.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK);
+    if (f < 0)
+        throw std::system_error(errno, std::generic_category(), "open disk for writing");
+    struct Close {
+        int fd;
+        ~Close() { close(fd); }
+    } closefd{f};
+    FILE *tmp = std::tmpfile();
+    if (!tmp)
+        throw std::system_error(errno, std::generic_category(), "tmpfile");
+    struct TmpClose {
+        FILE *fp;
+        ~TmpClose() { std::fclose(fp); }
+    } tmp_guard{tmp};
+    if (!data.empty() && std::fwrite(data.data(), 1, data.size(), tmp) != data.size())
+        throw std::runtime_error("failed writing temp buffer for " + path);
+    std::fflush(tmp);
+    std::rewind(tmp);
+    auto d = open_writable_disk(f);
+    auto l = read_layout(*d);
+    {
+        TargetScope scope(l, false);
+        auto slash = path.rfind('/');
+        if (slash != std::string::npos && slash > 0) {
+            int created = 0;
+            int mrc = wt_ntfs_fs_mkdir(path.substr(0, slash).c_str(), 1, &created);
+            if (mrc != 0 && mrc != EEXIST)
+                throw std::system_error(mrc, std::generic_category(), "mkdir NTFS " + path.substr(0, slash));
+        }
+        int overwritten = 0;
+        uint64_t written = 0;
+        int rc = wt_ntfs_fs_put(path.c_str(), fileno(tmp), 1, &overwritten, &written);
+        if (rc != 0)
+            throw std::system_error(rc, std::generic_category(), "write NTFS file " + path);
+    }
+    d->sync();
+}
+bool remove_ntfs_file(const std::string &disk, const std::string &path) {
+    int f = open(disk.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK);
+    if (f < 0)
+        throw std::system_error(errno, std::generic_category(), "open disk for writing");
+    struct Close {
+        int fd;
+        ~Close() { close(fd); }
+    } closefd{f};
+    auto d = open_writable_disk(f);
+    auto l = read_layout(*d);
+    uint64_t removed = 0;
+    int rc = 0;
+    {
+        TargetScope scope(l, false);
+        rc = wt_ntfs_fs_rm(path.c_str(), 0, &removed);
+    }
+    if (rc == ENOENT || (rc < 0 && errno == ENOENT))
+        return false;
+    if (rc != 0)
+        throw std::system_error(rc < 0 ? errno : rc, std::generic_category(), "remove NTFS file " + path);
+    d->sync();
+    return removed > 0;
+}
 Json::Value rebuild_esp_bcd(const std::string &disk, const std::string &description) {
     int f = open(disk.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK);
     if (f < 0)
@@ -5001,6 +5139,11 @@ static int usage(bool requested = false) {
            "  image set-tweaks DISK [--delete-hiberfil] ID=on|off [ID=on|off ...]\n"
            "                                        turn switches on, or back to Windows' defaults,\n"
            "                                        all of them together or none\n"
+           "  image sipolicy-status DISK           inspect Secure Boot SiPolicy.p7b + ssde + CKS status (JSON)\n"
+           "  image deploy-sipolicy DISK --policy FILE --ssde-dir DIR [--keep-testsigning] [--no-product-policy]\n"
+           "                                        deploy PKCS#7 v1 SiPolicy.p7b + ssde.sys + CKS offline\n"
+           "  image remove-sipolicy DISK [--no-testsigning]\n"
+           "                                        safely remove SiPolicy.p7b + ssde and restore testsigning\n"
            "  image add-certificate DISK CERT STORE [STORE ...]\n"
            "                                        certutil -addstore for LocalMachine ROOT, CA,\n"
            "                                        TrustedPublisher, TrustedPeople or Disallowed (DER or PEM)\n"
