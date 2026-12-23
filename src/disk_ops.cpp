@@ -2409,4 +2409,37 @@ int disk_command(int argc, char **argv) {
     throw std::runtime_error("unknown disk subcommand: " + sub);
 }
 
+bool resolve_partition_slice(Disk &disk, int index, PartitionSlice &out, std::string &err) {
+    if (index == 0) {
+        const auto fs = probe_fs(disk, 0, disk.size);
+        out.offset = 0;
+        out.size = disk.size;
+        out.sector_size = disk.logical_sector ? disk.logical_sector : 512u;
+        out.fs = fs.fs;
+        if (out.fs.empty() || out.fs == "unknown") {
+            err = "no recognized filesystem at offset 0 of unpartitioned disk";
+            return false;
+        }
+        return true;
+    }
+    const Json::Value info = inspect_partitions(disk);
+    const uint32_t ss = info["sectorSize"].asUInt() ? info["sectorSize"].asUInt() : 512u;
+    const auto &parts = info["partitions"];
+    if (!parts.isArray()) {
+        err = "disk has no partition table";
+        return false;
+    }
+    for (const auto &p : parts) {
+        if (p["index"].asInt() == index) {
+            out.offset = p["startBytes"].asUInt64();
+            out.size = p["sizeBytes"].asUInt64();
+            out.sector_size = ss;
+            out.fs = p["fsType"].asString();
+            return true;
+        }
+    }
+    err = "partition " + std::to_string(index) + " not found";
+    return false;
+}
+
 } // namespace wt_disk_ops

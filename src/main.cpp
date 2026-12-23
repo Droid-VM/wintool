@@ -3,6 +3,7 @@
 #include "bcd.hpp"
 #include "driver_sig.hpp"
 #include "disk_ops.hpp"
+#include "ext2_fs.hpp"
 #include "volumes.h"
 #include "jobs.hpp"
 #include "uup.hpp"
@@ -5075,13 +5076,33 @@ static std::string normalize_fs_path(std::string_view raw) {
     return out.empty() ? "/" : out;
 }
 
-static int parse_fs_partition(const std::string &part) {
+enum class FsBackend { ntfs, fat, ext2 };
+
+struct FsTargetSpec {
+    bool by_index = false;
+    int part_index = -1; // >=0 when by_index (0 = raw unpartitioned disk)
+    int legacy_part = WT_NTFS;
+    std::string canonical_name;
+};
+
+static FsTargetSpec parse_fs_partition(const std::string &part) {
     std::string p = member_key(part);
     if (p == "windows" || p == "ntfs" || p == "os")
-        return WT_NTFS;
+        return {false, -1, WT_NTFS, "windows"};
     if (p == "efi" || p == "esp" || p == "fat" || p == "fat32")
-        return WT_ESP;
-    throw std::runtime_error("unknown partition: " + part + " (expected windows or efi)");
+        return {false, -1, WT_ESP, "efi"};
+    if (p.size() > 5 && p.compare(0, 5, "part:") == 0) {
+        const std::string num = p.substr(5);
+        for (char c : num) {
+            if (c < '0' || c > '9')
+                throw std::runtime_error("invalid partition index: " + part);
+        }
+        int idx = std::stoi(num);
+        if (idx < 0 || idx > 256)
+            throw std::runtime_error("partition index out of range: " + part);
+        return {true, idx, WT_NTFS, "part:" + std::to_string(idx)};
+    }
+    throw std::runtime_error("unknown partition: " + part + " (expected windows, efi, or part:<N>)");
 }
 
 static bool fs_path_is_prefix_ci(const std::string &prefix, const std::string &path) {
@@ -5101,6 +5122,9 @@ static int run_fs_command(const std::vector<std::string> &args) {
     const int part = parse_fs_partition(args[2]);
     const std::string part_name = part == WT_NTFS ? "windows" : "efi";
     const bool write_op = (op == "put" || op == "mkdir" || op == "rm" || op == "mv" || op == "clear-dirty");
+    const FsTargetSpec spec = parse_fs_partition(args[2]);
+    const std::string part_name = spec.canonical_name;
+    const bool write_op = (op == "put" || op == "mkdir" || op == "rm" || op == "mv");
 
     struct FdGuard {
         int fd = -1;
@@ -5115,10 +5139,38 @@ static int run_fs_command(const std::vector<std::string> &args) {
     if (disk_fd.fd < 0)
         throw std::system_error(errno, std::generic_category(), "open " + disk_path);
     auto disk = write_op ? open_writable_disk(disk_fd.fd) : open_disk(disk_fd.fd);
-    auto layout = read_layout(*disk);
-    if (part == WT_ESP && !layout.esp.size)
-        throw std::runtime_error("disk has no EFI system partition");
-    TargetScope scope(layout, !write_op);
+
+    FsBackend backend = FsBackend::ntfs;
+    std::unique_ptr<Layout> layout;
+    std::unique_ptr<TargetScope> scope;
+    std::unique_ptr<wt_ext2_fs::Ext2Volume> ext2_vol;
+
+    if (!spec.by_index) {
+        layout = std::make_unique<Layout>(read_layout(*disk));
+        if (spec.legacy_part == WT_ESP && !layout->esp.size)
+            throw std::runtime_error("disk has no EFI system partition");
+        backend = (spec.legacy_part == WT_NTFS) ? FsBackend::ntfs : FsBackend::fat;
+        scope = std::make_unique<TargetScope>(*layout, !write_op);
+    } else {
+        wt_disk_ops::PartitionSlice slice{};
+        std::string slice_err;
+        if (!wt_disk_ops::resolve_partition_slice(*disk, spec.part_index, slice, slice_err))
+            throw std::runtime_error(slice_err);
+        if (slice.fs == "ntfs") {
+            backend = FsBackend::ntfs;
+            layout = std::make_unique<Layout>(Layout{Slice{*disk, 0, 0}, Slice{*disk, slice.offset, slice.size}, {}, {}, {}, slice.sector_size});
+            scope = std::make_unique<TargetScope>(*layout, !write_op);
+        } else if (slice.fs == "fat32" || slice.fs == "fat" || slice.fs == "fat16" || slice.fs == "fat12") {
+            backend = FsBackend::fat;
+            layout = std::make_unique<Layout>(Layout{Slice{*disk, slice.offset, slice.size}, Slice{*disk, 0, 0}, {}, {}, {}, slice.sector_size});
+            scope = std::make_unique<TargetScope>(*layout, !write_op);
+        } else if (slice.fs == "ext4" || slice.fs == "ext3" || slice.fs == "ext2") {
+            backend = FsBackend::ext2;
+            ext2_vol = std::make_unique<wt_ext2_fs::Ext2Volume>(*disk, slice.offset, slice.size, write_op);
+        } else {
+            throw std::runtime_error("unsupported filesystem '" + (slice.fs.empty() ? std::string("unknown") : slice.fs) + "' on " + part_name);
+        }
+    }
 
     if (op == "ls") {
         if (args.size() > 4)
@@ -5135,7 +5187,9 @@ static int run_fs_command(const std::vector<std::string> &args) {
             static_cast<std::vector<Entry> *>(ctx)->push_back({name, is_dir != 0, size, mtime});
             return 0;
         };
-        int rc = (part == WT_NTFS) ? wt_ntfs_fs_ls(path.c_str(), cb, &list) : wt_fat_fs_ls(path.c_str(), cb, &list);
+        int rc = (backend == FsBackend::ntfs) ? wt_ntfs_fs_ls(path.c_str(), cb, &list)
+               : (backend == FsBackend::fat)  ? wt_fat_fs_ls(path.c_str(), cb, &list)
+                                              : ext2_vol->ls(path.c_str(), cb, &list);
         if (rc)
             throw std::system_error(errno, std::generic_category(), "fs ls " + path);
         std::sort(list.begin(), list.end(), [](const Entry &a, const Entry &b) {
@@ -5175,8 +5229,9 @@ static int run_fs_command(const std::vector<std::string> &args) {
             out_fd = out_guard.fd;
         }
         uint64_t bytes = 0;
-        int rc = (part == WT_NTFS) ? wt_ntfs_fs_get(src.c_str(), out_fd, &bytes)
-                                   : wt_fat_fs_get(src.c_str(), out_fd, &bytes);
+        int rc = (backend == FsBackend::ntfs) ? wt_ntfs_fs_get(src.c_str(), out_fd, &bytes)
+               : (backend == FsBackend::fat)  ? wt_fat_fs_get(src.c_str(), out_fd, &bytes)
+                                              : ext2_vol->get(src.c_str(), out_fd, &bytes);
         if (rc)
             throw std::system_error(errno, std::generic_category(), "fs get " + src);
         if (!to_stdout) {
@@ -5201,8 +5256,9 @@ static int run_fs_command(const std::vector<std::string> &args) {
         if (out_guard.fd < 0)
             throw std::system_error(errno, std::generic_category(), "open " + dest);
         uint64_t bytes = 0;
-        int rc = (part == WT_NTFS) ? wt_ntfs_fs_pread(src.c_str(), offset, length, out_guard.fd, &bytes)
-                                   : wt_fat_fs_pread(src.c_str(), offset, length, out_guard.fd, &bytes);
+        int rc = (backend == FsBackend::ntfs) ? wt_ntfs_fs_pread(src.c_str(), offset, length, out_guard.fd, &bytes)
+               : (backend == FsBackend::fat)  ? wt_fat_fs_pread(src.c_str(), offset, length, out_guard.fd, &bytes)
+                                              : ext2_vol->pread(src.c_str(), offset, length, out_guard.fd, &bytes);
         if (rc)
             throw std::system_error(errno, std::generic_category(), "fs pread " + src);
         Json::Value out(Json::objectValue);
@@ -5237,8 +5293,9 @@ static int run_fs_command(const std::vector<std::string> &args) {
         }
         int overwritten = 0;
         uint64_t bytes = 0;
-        int rc = (part == WT_NTFS) ? wt_ntfs_fs_put(dst.c_str(), in_fd, overwrite ? 1 : 0, &overwritten, &bytes)
-                                   : wt_fat_fs_put(dst.c_str(), in_fd, overwrite ? 1 : 0, &overwritten, &bytes);
+        int rc = (backend == FsBackend::ntfs) ? wt_ntfs_fs_put(dst.c_str(), in_fd, overwrite ? 1 : 0, &overwritten, &bytes)
+               : (backend == FsBackend::fat)  ? wt_fat_fs_put(dst.c_str(), in_fd, overwrite ? 1 : 0, &overwritten, &bytes)
+                                              : ext2_vol->put(dst.c_str(), in_fd, overwrite ? 1 : 0, &overwritten, &bytes);
         if (rc)
             throw std::system_error(errno, std::generic_category(), "fs put " + dst);
         Json::Value out(Json::objectValue);
@@ -5260,8 +5317,9 @@ static int run_fs_command(const std::vector<std::string> &args) {
         }
         std::string path = normalize_fs_path(args[3]);
         int created = 0;
-        int rc = (part == WT_NTFS) ? wt_ntfs_fs_mkdir(path.c_str(), parents ? 1 : 0, &created)
-                                   : wt_fat_fs_mkdir(path.c_str(), parents ? 1 : 0, &created);
+        int rc = (backend == FsBackend::ntfs) ? wt_ntfs_fs_mkdir(path.c_str(), parents ? 1 : 0, &created)
+               : (backend == FsBackend::fat)  ? wt_fat_fs_mkdir(path.c_str(), parents ? 1 : 0, &created)
+                                              : ext2_vol->mkdir(path.c_str(), parents ? 1 : 0, &created);
         if (rc)
             throw std::system_error(errno, std::generic_category(), "fs mkdir " + path);
         Json::Value out(Json::objectValue);
@@ -5284,8 +5342,9 @@ static int run_fs_command(const std::vector<std::string> &args) {
         if (path == "/")
             throw std::runtime_error("refusing to remove partition root");
         uint64_t removed = 0;
-        int rc = (part == WT_NTFS) ? wt_ntfs_fs_rm(path.c_str(), recursive ? 1 : 0, &removed)
-                                   : wt_fat_fs_rm(path.c_str(), recursive ? 1 : 0, &removed);
+        int rc = (backend == FsBackend::ntfs) ? wt_ntfs_fs_rm(path.c_str(), recursive ? 1 : 0, &removed)
+               : (backend == FsBackend::fat)  ? wt_fat_fs_rm(path.c_str(), recursive ? 1 : 0, &removed)
+                                              : ext2_vol->rm(path.c_str(), recursive ? 1 : 0, &removed);
         if (rc)
             throw std::system_error(errno, std::generic_category(), "fs rm " + path);
         Json::Value out(Json::objectValue);
@@ -5304,8 +5363,9 @@ static int run_fs_command(const std::vector<std::string> &args) {
             throw std::runtime_error("cannot move partition root");
         if (fs_path_is_prefix_ci(src, dst))
             throw std::runtime_error("cannot move directory into itself");
-        int rc = (part == WT_NTFS) ? wt_ntfs_fs_mv(src.c_str(), dst.c_str())
-                                   : wt_fat_fs_mv(src.c_str(), dst.c_str());
+        int rc = (backend == FsBackend::ntfs) ? wt_ntfs_fs_mv(src.c_str(), dst.c_str())
+               : (backend == FsBackend::fat)  ? wt_fat_fs_mv(src.c_str(), dst.c_str())
+                                              : ext2_vol->mv(src.c_str(), dst.c_str());
         if (rc)
             throw std::system_error(errno, std::generic_category(), "fs mv " + src + " -> " + dst);
         Json::Value out(Json::objectValue);

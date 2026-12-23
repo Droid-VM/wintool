@@ -15,6 +15,13 @@ struct NtfsResizeProbe {
     bool is_hibernated = false;
     std::string error;
 };
+struct PartitionSlice {
+    uint64_t offset = 0;
+    uint64_t size = 0;
+    uint32_t sector_size = 512;
+    std::string fs;
+};
+bool resolve_partition_slice(Disk &disk, int index, PartitionSlice &out, std::string &err);
 int disk_command(int argc, char **argv);
 // `label` must have passed check_volume_label(); empty for none.
 void format_slice_fat32(Disk &disk, uint64_t start_bytes, uint64_t size_bytes, uint32_t sector_size,
