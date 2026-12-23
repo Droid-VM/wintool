@@ -14,7 +14,7 @@ namespace wt_ext2_fs {
 
 class Ext2Volume {
   public:
-    Ext2Volume(Disk &disk, uint64_t part_offset, uint64_t part_size, bool writable);
+    Ext2Volume(Disk &disk, uint64_t part_offset, uint64_t part_size, bool writable, bool no_symlinks = false);
     ~Ext2Volume();
 
     Ext2Volume(const Ext2Volume &) = delete;
@@ -27,6 +27,9 @@ class Ext2Volume {
     int mkdir(const char *path, int parents, int *created_out);
     int rm(const char *path, int recursive, uint64_t *removed_out);
     int mv(const char *src, const char *dst);
+    int df(uint64_t *total_out, uint64_t *free_out);
+    int pwrite(const char *path, uint64_t offset, int in_fd, uint64_t *bytes_out, uint64_t *size_out);
+    int truncate(const char *path, uint64_t new_size, uint64_t *size_out);
 
   private:
     struct Impl;

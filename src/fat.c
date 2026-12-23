@@ -585,6 +585,184 @@ int wt_fat_fs_put(const char *path, int in_fd, int overwrite, int *overwritten_o
     return rc;
 }
 
+int wt_fat_fs_df(uint64_t *total_out, uint64_t *free_out) {
+    FRESULT r = wt_fat_open();
+    if (r) {
+        errno = fat_to_errno(r);
+        return -1;
+    }
+    DWORD free_clust = 0;
+    FATFS *fs = NULL;
+    r = f_getfree("0:", &free_clust, &fs);
+    int err = r ? fat_to_errno(r) : 0;
+    uint64_t total_bytes = 0, free_bytes = 0;
+    if (!r && fs && fs->n_fatent >= 2) {
+        uint64_t clust_bytes = (uint64_t)fs->csize * 512ULL;
+        total_bytes = (uint64_t)(fs->n_fatent - 2) * clust_bytes;
+        free_bytes = (uint64_t)free_clust * clust_bytes;
+    }
+    wt_fat_close();
+    if (r) {
+        errno = err ? err : EIO;
+        return -1;
+    }
+    if (total_out) *total_out = total_bytes;
+    if (free_out) *free_out = free_bytes;
+    return 0;
+}
+
+static int fat_zero_extend(FIL *f, uint64_t target_size) {
+    uint64_t cur = (uint64_t)f_size(f);
+    if (target_size <= cur) return 0;
+    FRESULT r = f_lseek(f, (FSIZE_t)cur);
+    if (r) return fat_to_errno(r);
+    static const BYTE zeros[16384] = {0};
+    while (cur < target_size) {
+        uint64_t rem = target_size - cur;
+        UINT chunk = (UINT)(rem > sizeof(zeros) ? sizeof(zeros) : rem);
+        UINT written = 0;
+        r = f_write(f, zeros, chunk, &written);
+        if (r || written != chunk) return r ? fat_to_errno(r) : ENOSPC;
+        cur += written;
+    }
+    return 0;
+}
+
+int wt_fat_fs_pwrite(const char *path, uint64_t offset, int in_fd, uint64_t *bytes_out, uint64_t *size_out) {
+    if (wt_readonly()) {
+        errno = EROFS;
+        return -1;
+    }
+    char fp[1024];
+    int err = fat_make_path(path, fp, sizeof fp);
+    if (err) {
+        errno = err;
+        return -1;
+    }
+    FRESULT r = wt_fat_open();
+    if (r) {
+        errno = fat_to_errno(r);
+        return -1;
+    }
+    FILINFO fi;
+    r = f_stat(fp, &fi);
+    if (r == FR_OK && (fi.fattrib & AM_DIR)) {
+        wt_fat_close();
+        errno = EISDIR;
+        return -1;
+    }
+    FIL f;
+    r = f_open(&f, fp, FA_READ | FA_WRITE | FA_OPEN_ALWAYS);
+    if (r) {
+        wt_fat_close();
+        errno = fat_to_errno(r);
+        return -1;
+    }
+    int rc = 0;
+    err = fat_zero_extend(&f, offset);
+    if (err) {
+        rc = -1;
+    } else {
+        r = f_lseek(&f, (FSIZE_t)offset);
+        if (r) {
+            err = fat_to_errno(r);
+            rc = -1;
+        }
+    }
+    BYTE *buf = rc ? NULL : malloc(65536);
+    if (!rc && !buf) {
+        err = ENOMEM;
+        rc = -1;
+    }
+    uint64_t total = 0;
+    while (!rc) {
+        ssize_t n = read(in_fd, buf, 65536);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) {
+            err = errno ? errno : EIO;
+            rc = -1;
+            break;
+        }
+        if (n == 0) break;
+        UINT written = 0;
+        r = f_write(&f, buf, (UINT)n, &written);
+        if (r || written != (UINT)n) {
+            err = r ? fat_to_errno(r) : ENOSPC;
+            rc = -1;
+            break;
+        }
+        total += (uint64_t)written;
+    }
+    uint64_t final_size = rc ? 0 : (uint64_t)f_size(&f);
+    free(buf);
+    FRESULT cr = f_close(&f);
+    FRESULT ur = wt_fat_close();
+    if (!rc && cr) { err = fat_to_errno(cr); rc = -1; }
+    if (!rc && ur) { err = fat_to_errno(ur); rc = -1; }
+    if (!rc && wt_sync()) { err = EIO; rc = -1; }
+    if (!rc) {
+        if (bytes_out) *bytes_out = total;
+        if (size_out) *size_out = final_size;
+    } else {
+        errno = err ? err : EIO;
+    }
+    return rc;
+}
+
+int wt_fat_fs_truncate(const char *path, uint64_t new_size, uint64_t *size_out) {
+    if (wt_readonly()) {
+        errno = EROFS;
+        return -1;
+    }
+    char fp[1024];
+    int err = fat_make_path(path, fp, sizeof fp);
+    if (err) {
+        errno = err;
+        return -1;
+    }
+    FRESULT r = wt_fat_open();
+    if (r) {
+        errno = fat_to_errno(r);
+        return -1;
+    }
+    FILINFO fi;
+    r = f_stat(fp, &fi);
+    if (r == FR_OK && (fi.fattrib & AM_DIR)) {
+        wt_fat_close();
+        errno = EISDIR;
+        return -1;
+    }
+    FIL f;
+    r = f_open(&f, fp, FA_READ | FA_WRITE | FA_OPEN_ALWAYS);
+    if (r) {
+        wt_fat_close();
+        errno = fat_to_errno(r);
+        return -1;
+    }
+    int rc = 0;
+    uint64_t cur = (uint64_t)f_size(&f);
+    if (new_size < cur) {
+        r = f_lseek(&f, (FSIZE_t)new_size);
+        if (!r) r = f_truncate(&f);
+        if (r) { err = fat_to_errno(r); rc = -1; }
+    } else if (new_size > cur) {
+        err = fat_zero_extend(&f, new_size);
+        if (err) rc = -1;
+    }
+    uint64_t final_size = rc ? 0 : (uint64_t)f_size(&f);
+    FRESULT cr = f_close(&f);
+    FRESULT ur = wt_fat_close();
+    if (!rc && cr) { err = fat_to_errno(cr); rc = -1; }
+    if (!rc && ur) { err = fat_to_errno(ur); rc = -1; }
+    if (!rc && wt_sync()) { err = EIO; rc = -1; }
+    if (!rc) {
+        if (size_out) *size_out = final_size;
+    } else {
+        errno = err ? err : EIO;
+    }
+    return rc;
+}
+
 int wt_fat_fs_mkdir(const char *path, int parents, int *created_out) {
     if (wt_readonly()) {
         errno = EROFS;

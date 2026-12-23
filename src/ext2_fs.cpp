@@ -23,7 +23,7 @@ namespace wt_ext2_fs {
 
 struct Ext2Volume::Impl {};
 
-Ext2Volume::Ext2Volume(Disk &, uint64_t, uint64_t, bool) {
+Ext2Volume::Ext2Volume(Disk &, uint64_t, uint64_t, bool, bool) {
     throw std::runtime_error("ext2/ext3/ext4 support was not compiled into wintool (missing libext2fs)");
 }
 Ext2Volume::~Ext2Volume() = default;
@@ -34,6 +34,9 @@ int Ext2Volume::put(const char *, int, int, int *, uint64_t *) { errno = ENOSYS;
 int Ext2Volume::mkdir(const char *, int, int *) { errno = ENOSYS; return -1; }
 int Ext2Volume::rm(const char *, int, uint64_t *) { errno = ENOSYS; return -1; }
 int Ext2Volume::mv(const char *, const char *) { errno = ENOSYS; return -1; }
+int Ext2Volume::df(uint64_t *, uint64_t *) { errno = ENOSYS; return -1; }
+int Ext2Volume::pwrite(const char *, uint64_t, int, uint64_t *, uint64_t *) { errno = ENOSYS; return -1; }
+int Ext2Volume::truncate(const char *, uint64_t, uint64_t *) { errno = ENOSYS; return -1; }
 
 #else
 
@@ -213,12 +216,36 @@ void split_parent_leaf(const std::string &rel, std::string &parent, std::string 
     }
 }
 
-errcode_t resolve_path(ext2_filsys fs, const std::string &rel, ext2_ino_t *out_ino) {
+errcode_t resolve_path(ext2_filsys fs, const std::string &rel, ext2_ino_t *out_ino, bool no_symlinks) {
     if (rel.empty()) {
         *out_ino = EXT2_ROOT_INO;
         return 0;
     }
-    return ext2fs_namei(fs, EXT2_ROOT_INO, EXT2_ROOT_INO, rel.c_str(), out_ino);
+    if (!no_symlinks) {
+        return ext2fs_namei(fs, EXT2_ROOT_INO, EXT2_ROOT_INO, rel.c_str(), out_ino);
+    }
+    ext2_ino_t cur = EXT2_ROOT_INO;
+    size_t i = 0;
+    while (i < rel.size()) {
+        size_t j = rel.find('/', i);
+        if (j == std::string::npos) j = rel.size();
+        std::string seg = rel.substr(i, j - i);
+        const bool has_more = (j < rel.size());
+        i = j + 1;
+        if (seg.empty() || seg == ".") continue;
+        if (seg == "..") return EINVAL;
+        ext2_ino_t next = 0;
+        errcode_t rc = ext2fs_lookup(fs, cur, seg.c_str(), int(seg.size()), nullptr, &next);
+        if (rc) return rc;
+        struct ext2_inode st {};
+        rc = ext2fs_read_inode(fs, next, &st);
+        if (rc) return rc;
+        if (LINUX_S_ISLNK(st.i_mode)) return ELOOP;
+        if (has_more && !LINUX_S_ISDIR(st.i_mode)) return EXT2_ET_NO_DIRECTORY;
+        cur = next;
+    }
+    *out_ino = cur;
+    return 0;
 }
 
 errcode_t link_with_expand(ext2_filsys fs, ext2_ino_t dir, const char *name, ext2_ino_t ino, int flags) {
@@ -515,7 +542,7 @@ errcode_t create_and_write_file(ext2_filsys fs, ext2_ino_t parent_ino, const std
 
     std::vector<uint8_t> buf(65536);
     uint64_t total = 0;
-    for (;;) {
+    if (in_fd >= 0) for (;;) {
         ssize_t r = ::read(in_fd, buf.data(), buf.size());
         if (r < 0) {
             if (errno == EINTR) continue;
@@ -577,11 +604,13 @@ errcode_t create_and_write_file(ext2_filsys fs, ext2_ino_t parent_ino, const std
 struct Ext2Volume::Impl {
     ext2_filsys fs = nullptr;
     bool writable = false;
+    bool no_symlinks = false;
 };
 
-Ext2Volume::Ext2Volume(Disk &disk, uint64_t part_offset, uint64_t part_size, bool writable)
+Ext2Volume::Ext2Volume(Disk &disk, uint64_t part_offset, uint64_t part_size, bool writable, bool no_symlinks)
     : impl_(new Impl()) {
     impl_->writable = writable;
+    impl_->no_symlinks = no_symlinks;
     g_pending_io = WtIoContext{&disk, part_offset, part_size, writable};
     int flags = EXT2_FLAG_64BITS | (writable ? EXT2_FLAG_RW : 0);
     errcode_t rc = ext2fs_open2("wt_ext2", nullptr, flags, 0, 0, &g_wt_io_manager, &impl_->fs);
@@ -630,7 +659,7 @@ Ext2Volume::~Ext2Volume() {
 int Ext2Volume::ls(const char *path, wt_fs_entry_cb cb, void *ctx) {
     const std::string rel = strip_leading_slash(path);
     ext2_ino_t ino = 0;
-    errcode_t rc = resolve_path(impl_->fs, rel, &ino);
+    errcode_t rc = resolve_path(impl_->fs, rel, &ino, impl_->no_symlinks);
     if (rc) { errno = errcode_to_errno(rc); return -1; }
     struct ext2_inode dir_inode {};
     rc = ext2fs_read_inode(impl_->fs, ino, &dir_inode);
@@ -673,7 +702,7 @@ int Ext2Volume::get(const char *path, int out_fd, uint64_t *bytes_out) {
     if (bytes_out) *bytes_out = 0;
     const std::string rel = strip_leading_slash(path);
     ext2_ino_t ino = 0;
-    errcode_t rc = resolve_path(impl_->fs, rel, &ino);
+    errcode_t rc = resolve_path(impl_->fs, rel, &ino, impl_->no_symlinks);
     if (rc) { errno = errcode_to_errno(rc); return -1; }
     struct ext2_inode inode {};
     rc = ext2fs_read_inode(impl_->fs, ino, &inode);
@@ -714,7 +743,7 @@ int Ext2Volume::pread(const char *path, uint64_t offset, uint64_t length, int ou
     if (bytes_out) *bytes_out = 0;
     const std::string rel = strip_leading_slash(path);
     ext2_ino_t ino = 0;
-    errcode_t rc = resolve_path(impl_->fs, rel, &ino);
+    errcode_t rc = resolve_path(impl_->fs, rel, &ino, impl_->no_symlinks);
     if (rc) { errno = errcode_to_errno(rc); return -1; }
     struct ext2_inode inode {};
     rc = ext2fs_read_inode(impl_->fs, ino, &inode);
@@ -775,7 +804,7 @@ int Ext2Volume::put(const char *path, int in_fd, int overwrite, int *overwritten
     if (leaf.empty()) { errno = EINVAL; return -1; }
 
     ext2_ino_t parent_ino = 0;
-    errcode_t rc = resolve_path(impl_->fs, parent_rel, &parent_ino);
+    errcode_t rc = resolve_path(impl_->fs, parent_rel, &parent_ino, impl_->no_symlinks);
     if (rc) { errno = errcode_to_errno(rc); return -1; }
 
     ext2_ino_t existing_ino = 0;
@@ -790,7 +819,7 @@ int Ext2Volume::put(const char *path, int in_fd, int overwrite, int *overwritten
         if (LINUX_S_ISDIR(existing->i_mode)) { errno = EISDIR; return -1; }
         if (!LINUX_S_ISREG(existing->i_mode)) {
             // Refuse to overwrite symlinks, device nodes, FIFOs, or sockets.
-            errno = EINVAL;
+            errno = (impl_->no_symlinks && LINUX_S_ISLNK(existing->i_mode)) ? ELOOP : EINVAL;
             return -1;
         }
         if ((existing->i_flags & (EXT2_IMMUTABLE_FL | EXT2_APPEND_FL)) != 0) {
@@ -908,7 +937,7 @@ int Ext2Volume::mkdir(const char *path, int parents, int *created_out) {
         std::string parent_rel, leaf;
         split_parent_leaf(rel, parent_rel, leaf);
         ext2_ino_t parent_ino = 0;
-        errcode_t rc = resolve_path(impl_->fs, parent_rel, &parent_ino);
+        errcode_t rc = resolve_path(impl_->fs, parent_rel, &parent_ino, impl_->no_symlinks);
         if (rc) { errno = errcode_to_errno(rc); return -1; }
         ext2_ino_t existing = 0;
         if (ext2fs_lookup(impl_->fs, parent_ino, leaf.c_str(), int(leaf.size()), nullptr, &existing) == 0) {
@@ -936,7 +965,15 @@ int Ext2Volume::mkdir(const char *path, int parents, int *created_out) {
         errcode_t rc = ext2fs_lookup(impl_->fs, cur, seg.c_str(), int(seg.size()), nullptr, &next);
         if (rc == 0) {
             struct ext2_inode st {};
-            if (ext2fs_read_inode(impl_->fs, next, &st) != 0 || !LINUX_S_ISDIR(st.i_mode)) {
+            if (ext2fs_read_inode(impl_->fs, next, &st) != 0) {
+                errno = EIO;
+                return -1;
+            }
+            if (impl_->no_symlinks && LINUX_S_ISLNK(st.i_mode)) {
+                errno = ELOOP;
+                return -1;
+            }
+            if (!LINUX_S_ISDIR(st.i_mode)) {
                 errno = ENOTDIR;
                 return -1;
             }
@@ -971,7 +1008,7 @@ int Ext2Volume::rm(const char *path, int recursive, uint64_t *removed_out) {
     split_parent_leaf(rel, parent_rel, leaf);
 
     ext2_ino_t parent_ino = 0, target_ino = 0;
-    errcode_t rc = resolve_path(impl_->fs, parent_rel, &parent_ino);
+    errcode_t rc = resolve_path(impl_->fs, parent_rel, &parent_ino, impl_->no_symlinks);
     if (rc) { errno = errcode_to_errno(rc); return -1; }
     rc = ext2fs_lookup(impl_->fs, parent_ino, leaf.c_str(), int(leaf.size()), nullptr, &target_ino);
     if (rc) { errno = errcode_to_errno(rc); return -1; }
@@ -995,9 +1032,9 @@ int Ext2Volume::mv(const char *src, const char *dst) {
     split_parent_leaf(drel, dparent_rel, dleaf);
 
     ext2_ino_t sparent = 0, dparent = 0, sino = 0, existing = 0;
-    errcode_t rc = resolve_path(impl_->fs, sparent_rel, &sparent);
+    errcode_t rc = resolve_path(impl_->fs, sparent_rel, &sparent, impl_->no_symlinks);
     if (rc) { errno = errcode_to_errno(rc); return -1; }
-    rc = resolve_path(impl_->fs, dparent_rel, &dparent);
+    rc = resolve_path(impl_->fs, dparent_rel, &dparent, impl_->no_symlinks);
     if (rc) { errno = errcode_to_errno(rc); return -1; }
     rc = ext2fs_lookup(impl_->fs, sparent, sleaf.c_str(), int(sleaf.size()), nullptr, &sino);
     if (rc) { errno = errcode_to_errno(rc); return -1; }
@@ -1040,6 +1077,172 @@ int Ext2Volume::mv(const char *src, const char *dst) {
     }
     rc = ext2fs_flush(impl_->fs);
     if (rc) { errno = errcode_to_errno(rc); return -1; }
+    return 0;
+}
+
+int Ext2Volume::df(uint64_t *total_out, uint64_t *free_out) {
+    const uint64_t bsize = uint64_t(impl_->fs->blocksize);
+    const uint64_t total_blocks = uint64_t(ext2fs_blocks_count(impl_->fs->super));
+    const uint64_t free_blocks = uint64_t(ext2fs_free_blocks_count(impl_->fs->super));
+    if (total_out) *total_out = total_blocks * bsize;
+    if (free_out) *free_out = free_blocks * bsize;
+    return 0;
+}
+
+int Ext2Volume::pwrite(const char *path, uint64_t offset, int in_fd, uint64_t *bytes_out, uint64_t *size_out) {
+    if (bytes_out) *bytes_out = 0;
+    if (size_out) *size_out = 0;
+    if (!impl_->writable) { errno = EROFS; return -1; }
+
+    const std::string rel = strip_leading_slash(path);
+    if (rel.empty()) { errno = EISDIR; return -1; }
+    std::string parent_rel, leaf;
+    split_parent_leaf(rel, parent_rel, leaf);
+    if (leaf.empty()) { errno = EINVAL; return -1; }
+
+    ext2_ino_t parent_ino = 0;
+    errcode_t rc = resolve_path(impl_->fs, parent_rel, &parent_ino, impl_->no_symlinks);
+    if (rc) { errno = errcode_to_errno(rc); return -1; }
+
+    ext2_ino_t target_ino = 0;
+    errcode_t lrc = ext2fs_lookup(impl_->fs, parent_ino, leaf.c_str(), int(leaf.size()), nullptr, &target_ino);
+    if (lrc == EXT2_ET_FILE_NOT_FOUND) {
+        rc = create_and_write_file(impl_->fs, parent_ino, leaf, -1, &target_ino, nullptr);
+        if (rc) { errno = errcode_to_errno(rc); return -1; }
+    } else if (lrc != 0) {
+        errno = errcode_to_errno(lrc);
+        return -1;
+    } else {
+        struct ext2_inode existing {};
+        rc = ext2fs_read_inode(impl_->fs, target_ino, &existing);
+        if (rc) { errno = errcode_to_errno(rc); return -1; }
+        if (LINUX_S_ISDIR(existing.i_mode)) { errno = EISDIR; return -1; }
+        if (!LINUX_S_ISREG(existing.i_mode)) {
+            errno = (impl_->no_symlinks && LINUX_S_ISLNK(existing.i_mode)) ? ELOOP : EINVAL;
+            return -1;
+        }
+        if ((existing.i_flags & (EXT2_IMMUTABLE_FL | EXT2_APPEND_FL)) != 0) {
+            errno = EPERM;
+            return -1;
+        }
+    }
+
+    ext2_file_t ef = nullptr;
+    rc = ext2fs_file_open(impl_->fs, target_ino, EXT2_FILE_WRITE, &ef);
+    if (rc) { errno = errcode_to_errno(rc); return -1; }
+    rc = ext2fs_file_llseek(ef, offset, EXT2_SEEK_SET, nullptr);
+    if (rc) {
+        ext2fs_file_close(ef);
+        errno = errcode_to_errno(rc);
+        return -1;
+    }
+
+    std::vector<uint8_t> buf(65536);
+    uint64_t total = 0;
+    for (;;) {
+        ssize_t r = ::read(in_fd, buf.data(), buf.size());
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            int saved = errno;
+            ext2fs_file_close(ef);
+            errno = saved;
+            return -1;
+        }
+        if (r == 0) break;
+        size_t off = 0;
+        while (off < size_t(r)) {
+            unsigned int written = 0;
+            rc = ext2fs_file_write(ef, buf.data() + off, static_cast<unsigned int>(size_t(r) - off), &written);
+            if (rc) {
+                ext2fs_file_close(ef);
+                errno = errcode_to_errno(rc);
+                return -1;
+            }
+            if (written == 0) {
+                ext2fs_file_close(ef);
+                errno = ENOSPC;
+                return -1;
+            }
+            off += written;
+            total += written;
+        }
+    }
+    rc = ext2fs_file_close(ef);
+    if (rc) { errno = errcode_to_errno(rc); return -1; }
+
+    struct ext2_inode updated {};
+    rc = ext2fs_read_inode(impl_->fs, target_ino, &updated);
+    if (rc) { errno = errcode_to_errno(rc); return -1; }
+    const uint32_t now = uint32_t(std::time(nullptr));
+    updated.i_mtime = now;
+    updated.i_ctime = now;
+    rc = ext2fs_write_inode(impl_->fs, target_ino, &updated);
+    if (rc) { errno = errcode_to_errno(rc); return -1; }
+    rc = ext2fs_flush(impl_->fs);
+    if (rc) { errno = errcode_to_errno(rc); return -1; }
+
+    if (bytes_out) *bytes_out = total;
+    if (size_out) *size_out = uint64_t(EXT2_I_SIZE(&updated));
+    return 0;
+}
+
+int Ext2Volume::truncate(const char *path, uint64_t new_size, uint64_t *size_out) {
+    if (size_out) *size_out = 0;
+    if (!impl_->writable) { errno = EROFS; return -1; }
+
+    const std::string rel = strip_leading_slash(path);
+    if (rel.empty()) { errno = EISDIR; return -1; }
+    std::string parent_rel, leaf;
+    split_parent_leaf(rel, parent_rel, leaf);
+    if (leaf.empty()) { errno = EINVAL; return -1; }
+
+    ext2_ino_t parent_ino = 0;
+    errcode_t rc = resolve_path(impl_->fs, parent_rel, &parent_ino, impl_->no_symlinks);
+    if (rc) { errno = errcode_to_errno(rc); return -1; }
+
+    ext2_ino_t target_ino = 0;
+    errcode_t lrc = ext2fs_lookup(impl_->fs, parent_ino, leaf.c_str(), int(leaf.size()), nullptr, &target_ino);
+    if (lrc == EXT2_ET_FILE_NOT_FOUND) {
+        rc = create_and_write_file(impl_->fs, parent_ino, leaf, -1, &target_ino, nullptr);
+        if (rc) { errno = errcode_to_errno(rc); return -1; }
+    } else if (lrc != 0) {
+        errno = errcode_to_errno(lrc);
+        return -1;
+    } else {
+        struct ext2_inode existing {};
+        rc = ext2fs_read_inode(impl_->fs, target_ino, &existing);
+        if (rc) { errno = errcode_to_errno(rc); return -1; }
+        if (LINUX_S_ISDIR(existing.i_mode)) { errno = EISDIR; return -1; }
+        if (!LINUX_S_ISREG(existing.i_mode)) {
+            errno = (impl_->no_symlinks && LINUX_S_ISLNK(existing.i_mode)) ? ELOOP : EINVAL;
+            return -1;
+        }
+        if ((existing.i_flags & (EXT2_IMMUTABLE_FL | EXT2_APPEND_FL)) != 0) {
+            errno = EPERM;
+            return -1;
+        }
+    }
+
+    ext2_file_t ef = nullptr;
+    rc = ext2fs_file_open(impl_->fs, target_ino, EXT2_FILE_WRITE, &ef);
+    if (rc) { errno = errcode_to_errno(rc); return -1; }
+    rc = ext2fs_file_set_size2(ef, new_size);
+    errcode_t crc = ext2fs_file_close(ef);
+    if (rc) { errno = errcode_to_errno(rc); return -1; }
+    if (crc) { errno = errcode_to_errno(crc); return -1; }
+
+    struct ext2_inode updated {};
+    rc = ext2fs_read_inode(impl_->fs, target_ino, &updated);
+    if (rc) { errno = errcode_to_errno(rc); return -1; }
+    const uint32_t now = uint32_t(std::time(nullptr));
+    updated.i_mtime = now;
+    updated.i_ctime = now;
+    rc = ext2fs_write_inode(impl_->fs, target_ino, &updated);
+    if (rc) { errno = errcode_to_errno(rc); return -1; }
+    rc = ext2fs_flush(impl_->fs);
+    if (rc) { errno = errcode_to_errno(rc); return -1; }
+
+    if (size_out) *size_out = uint64_t(EXT2_I_SIZE(&updated));
     return 0;
 }
 

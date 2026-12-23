@@ -5186,9 +5186,20 @@ static bool fs_path_is_prefix_ci(const std::string &prefix, const std::string &p
     return b.size() > a.size() && b.compare(0, a.size(), a) == 0 && b[a.size()] == '/';
 }
 
-static int run_fs_command(const std::vector<std::string> &args) {
-    if (args.empty() || args[0] == "--help" || args[0] == "-h")
-        return usage(args.size() == 1 && (args[0] == "--help" || args[0] == "-h"));
+static int run_fs_command(const std::vector<std::string> &raw_args) {
+    if (raw_args.empty() || raw_args[0] == "--help" || raw_args[0] == "-h")
+        return usage(raw_args.size() == 1 && (raw_args[0] == "--help" || raw_args[0] == "-h"));
+    bool no_symlinks = false;
+    std::vector<std::string> args;
+    args.reserve(raw_args.size());
+    args.push_back(raw_args[0]);
+    for (size_t i = 1; i < raw_args.size(); ++i) {
+        if (raw_args[i] == "--no-symlinks") {
+            no_symlinks = true;
+        } else {
+            args.push_back(raw_args[i]);
+        }
+    }
     const std::string &op = args[0];
     if (args.size() < 3)
         throw std::runtime_error("fs " + op + " requires DISK and PART");
@@ -5198,7 +5209,7 @@ static int run_fs_command(const std::vector<std::string> &args) {
     const bool write_op = (op == "put" || op == "mkdir" || op == "rm" || op == "mv" || op == "clear-dirty");
     const FsTargetSpec spec = parse_fs_partition(args[2]);
     const std::string part_name = spec.canonical_name;
-    const bool write_op = (op == "put" || op == "mkdir" || op == "rm" || op == "mv");
+    const bool write_op = (op == "put" || op == "pwrite" || op == "truncate" || op == "mkdir" || op == "rm" || op == "mv");
 
     struct FdGuard {
         int fd = -1;
@@ -5240,7 +5251,7 @@ static int run_fs_command(const std::vector<std::string> &args) {
             scope = std::make_unique<TargetScope>(*layout, !write_op);
         } else if (slice.fs == "ext4" || slice.fs == "ext3" || slice.fs == "ext2") {
             backend = FsBackend::ext2;
-            ext2_vol = std::make_unique<wt_ext2_fs::Ext2Volume>(*disk, slice.offset, slice.size, write_op);
+            ext2_vol = std::make_unique<wt_ext2_fs::Ext2Volume>(*disk, slice.offset, slice.size, write_op, no_symlinks);
         } else {
             throw std::runtime_error("unsupported filesystem '" + (slice.fs.empty() ? std::string("unknown") : slice.fs) + "' on " + part_name);
         }
@@ -5462,6 +5473,70 @@ static int run_fs_command(const std::vector<std::string> &args) {
                                                                      : "clean";
         out["hiberfil_removed"] = hiberfil_removed != 0;
         out["journal_reset"] = journal_reset != 0;
+    if (op == "df") {
+        if (args.size() != 3)
+            throw std::runtime_error("usage: wintool fs df DISK PART");
+        uint64_t total_bytes = 0, free_bytes = 0;
+        int rc = (backend == FsBackend::ntfs) ? wt_ntfs_fs_df(&total_bytes, &free_bytes)
+               : (backend == FsBackend::fat)  ? wt_fat_fs_df(&total_bytes, &free_bytes)
+                                              : ext2_vol->df(&total_bytes, &free_bytes);
+        if (rc)
+            throw std::system_error(errno, std::generic_category(), "fs df " + part_name);
+        Json::Value out(Json::objectValue);
+        out["partition"] = part_name;
+        out["total_bytes"] = Json::UInt64(total_bytes);
+        out["free_bytes"] = Json::UInt64(free_bytes);
+        std::cout << json(out) << '\n';
+        return 0;
+    }
+    if (op == "pwrite") {
+        if (args.size() != 6)
+            throw std::runtime_error("usage: wintool fs pwrite DISK PART SRC DEST OFFSET");
+        const std::string &src_host = args[3];
+        std::string dst = normalize_fs_path(args[4]);
+        if (dst == "/")
+            throw std::runtime_error("destination must be a file path");
+        uint64_t offset = std::stoull(args[5]);
+        FdGuard in_guard;
+        int in_fd = STDIN_FILENO;
+        if (src_host != "-") {
+            in_guard.fd = open(src_host.c_str(), O_RDONLY | O_CLOEXEC);
+            if (in_guard.fd < 0)
+                throw std::system_error(errno, std::generic_category(), "open " + src_host);
+            in_fd = in_guard.fd;
+        }
+        uint64_t bytes = 0, final_size = 0;
+        int rc = (backend == FsBackend::ntfs) ? wt_ntfs_fs_pwrite(dst.c_str(), offset, in_fd, &bytes, &final_size)
+               : (backend == FsBackend::fat)  ? wt_fat_fs_pwrite(dst.c_str(), offset, in_fd, &bytes, &final_size)
+                                              : ext2_vol->pwrite(dst.c_str(), offset, in_fd, &bytes, &final_size);
+        if (rc)
+            throw std::system_error(errno, std::generic_category(), "fs pwrite " + dst);
+        Json::Value out(Json::objectValue);
+        out["partition"] = part_name;
+        out["path"] = dst;
+        out["offset"] = Json::UInt64(offset);
+        out["bytes"] = Json::UInt64(bytes);
+        out["size"] = Json::UInt64(final_size);
+        std::cout << json(out) << '\n';
+        return 0;
+    }
+    if (op == "truncate") {
+        if (args.size() != 5)
+            throw std::runtime_error("usage: wintool fs truncate DISK PART PATH SIZE");
+        std::string path = normalize_fs_path(args[3]);
+        if (path == "/")
+            throw std::runtime_error("destination must be a file path");
+        uint64_t new_size = std::stoull(args[4]);
+        uint64_t final_size = 0;
+        int rc = (backend == FsBackend::ntfs) ? wt_ntfs_fs_truncate(path.c_str(), new_size, &final_size)
+               : (backend == FsBackend::fat)  ? wt_fat_fs_truncate(path.c_str(), new_size, &final_size)
+                                              : ext2_vol->truncate(path.c_str(), new_size, &final_size);
+        if (rc)
+            throw std::system_error(errno, std::generic_category(), "fs truncate " + path);
+        Json::Value out(Json::objectValue);
+        out["partition"] = part_name;
+        out["path"] = path;
+        out["size"] = Json::UInt64(final_size);
         std::cout << json(out) << '\n';
         return 0;
     }
