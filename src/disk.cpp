@@ -19,6 +19,8 @@
 #include <unistd.h>
 
 using u64 = uint64_t;
+// qemu's own limit (32 MiB). An image it shrank keeps its longer L1 table, so more entries than needed are valid.
+static constexpr uint32_t max_l1_entries = (32U << 20) / 8;
 static void sysfail(const char *msg) {
     throw std::system_error(errno, std::generic_category(), msg);
 }
@@ -425,11 +427,13 @@ class Qcow final : public Disk {
             throw std::runtime_error("in-place servicing supports uncompressed QCOW2 v2/v3 (standalone or backing overlay)");
         if (const u64 boff = b64(8); boff)
             backing = open_backing_disk(fd, boff, b32(16), 1);
+        if (b32(36) > max_l1_entries)
+            throw std::runtime_error("invalid QCOW2 geometry");
         l1.resize(b32(36));
         l1off = b64(40);
         rtoff = b64(48);
         rt_clusters = b32(56);
-        if (b64(24) != size || !size || size > (256ULL << 30) || l1.size() != ceil(size, C * N) || l1off % C ||
+        if (b64(24) != size || !size || size > (256ULL << 30) || l1.size() < ceil(size, C * N) || l1off % C ||
             l1off + l1.size() * 8 > host || rtoff % C || !rt_clusters || rt_clusters > 16 ||
             rtoff + rt_clusters * C > host)
             throw std::runtime_error("invalid QCOW2 geometry");
@@ -847,7 +851,7 @@ static std::unique_ptr<Disk> open_disk_impl(int fd, bool owns_fd, int depth) {
     const auto v = big64(24);
     const auto count = big32(36);
     const auto table = big64(40);
-    if (!v || v > (256ULL << 30) || count != (v + l2_span - 1) / l2_span || table % cluster)
+    if (!v || v > (256ULL << 30) || count < (v + l2_span - 1) / l2_span || count > max_l1_entries || table % cluster)
         throw std::runtime_error("invalid QCOW2 geometry");
     std::unique_ptr<Disk> backing;
     if (const u64 boff = big64(8); boff)
