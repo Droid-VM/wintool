@@ -5104,60 +5104,171 @@ int main(int argc, char **argv) {
                 if (fd < 0)
                     throw std::system_error(errno, std::generic_category(), "open " + disk_path);
                 auto disk = open_writable_disk(fd);
-                auto layout = read_layout(*disk);
                 uint64_t clusters = 0, bytes = 0;
                 int scanned = 0;
-                {
-                    TargetScope scope(layout, false);
-                    if (layout.windows.size > 0) {
-                        if (wt_ntfs_zero_free(&clusters, &bytes) != 0)
-                            throw std::system_error(errno ? errno : EIO, std::generic_category(), "ntfs zero-free");
-                        scanned++;
+                auto rd16le = [](const uint8_t *p) -> uint16_t {
+                    return uint16_t(p[0]) | (uint16_t(p[1]) << 8);
+                };
+                auto rd32le = [](const uint8_t *p) -> uint32_t {
+                    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+                };
+                auto rd64le = [&](const uint8_t *p) -> uint64_t {
+                    return uint64_t(rd32le(p)) | (uint64_t(rd32le(p + 4)) << 32);
+                };
+                auto zero_ext_slice = [&](uint64_t part_start, uint64_t part_size) {
+                    if (part_size < 4096 || part_start + part_size > disk->size) return;
+                    uint8_t sb[1024]{};
+                    disk->read(part_start + 1024, sb, sizeof(sb));
+                    if (rd16le(sb + 56) != 0xEF53u) return;
+                    const uint32_t incompat = rd32le(sb + 96);
+                    if (incompat & 0x0004u) return; // EXT3_FEATURE_INCOMPAT_RECOVER (dirty journal)
+                    const uint32_t log_bs = rd32le(sb + 24);
+                    if (log_bs > 6) return;
+                    const uint64_t bsize = 1024ULL << log_bs;
+                    const bool is64 = (incompat & 0x0080u) != 0;
+                    uint64_t total_blocks = rd32le(sb + 4);
+                    if (is64) total_blocks |= (uint64_t(rd32le(sb + 336)) << 32);
+                    const uint64_t first_data = rd32le(sb + 20);
+                    const uint64_t bpg = rd32le(sb + 32);
+                    if (bpg == 0 || total_blocks <= first_data || total_blocks * bsize > part_size) return;
+                    uint16_t desc_size = is64 ? rd16le(sb + 254) : 32;
+                    if (desc_size < 32) desc_size = 32;
+                    if (desc_size > 1024) return;
+                    const uint64_t num_groups = (total_blocks - first_data + bpg - 1) / bpg;
+                    const uint64_t gdt_off = part_start + ((bsize == 1024 ? 2ULL : 1ULL) * bsize);
+                    std::vector<uint8_t> gdesc(desc_size), bmap(bsize), bbuf(bsize), zeros(bsize, 0);
+                    for (uint64_t g = 0; g < num_groups; ++g) {
+                        if (gdt_off + (g + 1) * desc_size > part_start + part_size) break;
+                        disk->read(gdt_off + g * desc_size, gdesc.data(), desc_size);
+                        const uint16_t bg_flags = rd16le(gdesc.data() + 18);
+                        if (bg_flags & 0x0002u) continue; // EXT4_BG_BLOCK_UNINIT
+                        uint64_t bitmap_blk = rd32le(gdesc.data());
+                        if (is64 && desc_size >= 64) bitmap_blk |= (uint64_t(rd32le(gdesc.data() + 32)) << 32);
+                        if (bitmap_blk >= total_blocks) continue;
+                        disk->read(part_start + bitmap_blk * bsize, bmap.data(), bsize);
+                        const uint64_t grp_start = first_data + g * bpg;
+                        const uint64_t grp_blocks = std::min<uint64_t>(bpg, total_blocks - grp_start);
+                        for (uint64_t b = 0; b < grp_blocks; ++b) {
+                            if (bmap[b >> 3] & (1u << (b & 7))) continue; // allocated
+                            const uint64_t blk = grp_start + b;
+                            if (blk == 0) continue; // never touch boot/superblock area
+                            const uint64_t off = part_start + blk * bsize;
+                            if (off + bsize > part_start + part_size) break;
+                            disk->read(off, bbuf.data(), bsize);
+                            bool nz = false;
+                            for (uint8_t v : bbuf) if (v) { nz = true; break; }
+                            if (!nz) continue;
+                            disk->write(off, zeros.data(), bsize);
+                            clusters++;
+                            bytes += bsize;
+                        }
                     }
+                    scanned++;
+                };
+
+                // 1. Windows GPT layout (NTFS + FAT32 ESP) if present.
+                try {
+                    auto layout = read_layout(*disk);
+                    {
+                        TargetScope scope(layout, false);
+                        if (layout.windows.size > 0) {
+                            if (wt_ntfs_zero_free(&clusters, &bytes) != 0)
+                                throw std::system_error(errno ? errno : EIO, std::generic_category(), "ntfs zero-free");
+                            scanned++;
+                        }
+                    }
+                    // Also zero free clusters on FAT32 ESP if present (skip already-zero clusters).
+                    if (layout.esp.size >= 4096) {
+                        uint8_t bpb[512]{};
+                        disk->read(layout.esp.start, bpb, sizeof(bpb));
+                        uint16_t bps = rd16le(bpb + 11);
+                        uint8_t spc = bpb[13];
+                        uint16_t rsvd = rd16le(bpb + 14);
+                        uint8_t nfats = bpb[16];
+                        uint32_t fatsz32 = rd32le(bpb + 36);
+                        if (bps >= 512 && spc > 0 && nfats > 0 && fatsz32 > 0 &&
+                            std::memcmp(bpb + 82, "FAT32", 5) == 0) {
+                            uint64_t fat_off = layout.esp.start + uint64_t(rsvd) * bps;
+                            uint64_t data_off = fat_off + uint64_t(nfats) * fatsz32 * bps;
+                            uint64_t csize = uint64_t(spc) * bps;
+                            uint64_t data_bytes = (layout.esp.start + layout.esp.size > data_off)
+                                ? (layout.esp.start + layout.esp.size - data_off) : 0;
+                            uint64_t max_c = data_bytes / csize;
+                            uint64_t fat_entries = (uint64_t(fatsz32) * bps) / 4;
+                            if (max_c + 2 < fat_entries) fat_entries = max_c + 2;
+                            std::vector<uint8_t> fat_buf(65536), cbuf(csize), zeros(csize, 0);
+                            for (uint64_t c = 2; c < fat_entries; ) {
+                                uint64_t byte_off = c * 4;
+                                size_t chunk = std::min<size_t>(fat_buf.size(), size_t((fat_entries - c) * 4));
+                                disk->read(fat_off + byte_off, fat_buf.data(), chunk);
+                                size_t n = chunk / 4;
+                                for (size_t i = 0; i < n; ++i, ++c) {
+                                    uint32_t e = rd32le(fat_buf.data() + i * 4);
+                                    if ((e & 0x0FFFFFFFu) != 0) continue;
+                                    uint64_t coff = data_off + (c - 2) * csize;
+                                    disk->read(coff, cbuf.data(), csize);
+                                    bool nz = false;
+                                    for (uint8_t v : cbuf) if (v) { nz = true; break; }
+                                    if (!nz) continue;
+                                    disk->write(coff, zeros.data(), csize);
+                                    clusters++;
+                                    bytes += csize;
+                                }
+                            }
+                            scanned++;
+                        }
+                    }
+                } catch (const std::exception &) {
+                    // Non-Windows or non-GPT image: fall through to Linux ext2/3/4 partition scan.
                 }
-                // Also zero free clusters on FAT32 ESP if present (skip already-zero clusters).
-                if (layout.esp.size >= 4096) {
-                    uint8_t bpb[512]{};
-                    disk->read(layout.esp.start, bpb, sizeof(bpb));
-                    uint16_t bps = uint16_t(bpb[11]) | (uint16_t(bpb[12]) << 8);
-                    uint8_t spc = bpb[13];
-                    uint16_t rsvd = uint16_t(bpb[14]) | (uint16_t(bpb[15]) << 8);
-                    uint8_t nfats = bpb[16];
-                    uint32_t fatsz32 = uint32_t(bpb[36]) | (uint32_t(bpb[37]) << 8) |
-                                       (uint32_t(bpb[38]) << 16) | (uint32_t(bpb[39]) << 24);
-                    if (bps >= 512 && spc > 0 && nfats > 0 && fatsz32 > 0 &&
-                        std::memcmp(bpb + 82, "FAT32", 5) == 0) {
-                        uint64_t fat_off = layout.esp.start + uint64_t(rsvd) * bps;
-                        uint64_t data_off = fat_off + uint64_t(nfats) * fatsz32 * bps;
-                        uint64_t csize = uint64_t(spc) * bps;
-                        uint64_t data_bytes = (layout.esp.start + layout.esp.size > data_off)
-                            ? (layout.esp.start + layout.esp.size - data_off) : 0;
-                        uint64_t max_c = data_bytes / csize;
-                        uint64_t fat_entries = (uint64_t(fatsz32) * bps) / 4;
-                        if (max_c + 2 < fat_entries) fat_entries = max_c + 2;
-                        std::vector<uint8_t> fat_buf(65536), cbuf(csize), zeros(csize, 0);
-                        for (uint64_t c = 2; c < fat_entries; ) {
-                            uint64_t byte_off = c * 4;
-                            size_t chunk = std::min<size_t>(fat_buf.size(), size_t((fat_entries - c) * 4));
-                            disk->read(fat_off + byte_off, fat_buf.data(), chunk);
-                            size_t n = chunk / 4;
-                            for (size_t i = 0; i < n; ++i, ++c) {
-                                uint32_t e = uint32_t(fat_buf[i*4]) | (uint32_t(fat_buf[i*4+1]) << 8) |
-                                             (uint32_t(fat_buf[i*4+2]) << 16) | (uint32_t(fat_buf[i*4+3]) << 24);
-                                if ((e & 0x0FFFFFFFu) != 0) continue;
-                                uint64_t coff = data_off + (c - 2) * csize;
-                                disk->read(coff, cbuf.data(), csize);
-                                bool nz = false;
-                                for (uint8_t v : cbuf) if (v) { nz = true; break; }
-                                if (!nz) continue;
-                                disk->write(coff, zeros.data(), csize);
-                                clusters++;
-                                bytes += csize;
+
+                // 2. Linux ext2/3/4 free-block zeroing across GPT, MBR, or unpartitioned disks (#24).
+                std::vector<std::pair<uint64_t, uint64_t>> ext_candidates;
+                if (disk->size >= 4096) {
+                    uint8_t mbr[512]{};
+                    disk->read(0, mbr, sizeof(mbr));
+                    bool parsed_gpt = false;
+                    if (disk->size >= 1024) {
+                        uint8_t gpt[512]{};
+                        disk->read(512, gpt, sizeof(gpt));
+                        if (std::memcmp(gpt, "EFI PART", 8) == 0) {
+                            const uint64_t ent_lba = rd64le(gpt + 72);
+                            const uint32_t num_ent = std::min<uint32_t>(rd32le(gpt + 80), 256u);
+                            const uint32_t ent_sz = rd32le(gpt + 84);
+                            if (ent_sz >= 128 && ent_sz <= 512 && ent_lba * 512 + uint64_t(num_ent) * ent_sz <= disk->size) {
+                                parsed_gpt = true;
+                                std::vector<uint8_t> ent(ent_sz);
+                                for (uint32_t i = 0; i < num_ent; ++i) {
+                                    disk->read(ent_lba * 512 + uint64_t(i) * ent_sz, ent.data(), ent_sz);
+                                    bool zero_guid = true;
+                                    for (int j = 0; j < 16; ++j) if (ent[j]) { zero_guid = false; break; }
+                                    if (zero_guid) continue;
+                                    const uint64_t first = rd64le(ent.data() + 32);
+                                    const uint64_t last = rd64le(ent.data() + 40);
+                                    if (last >= first && (last + 1) * 512 <= disk->size) {
+                                        ext_candidates.emplace_back(first * 512, (last - first + 1) * 512);
+                                    }
+                                }
                             }
                         }
-                        scanned++;
                     }
+                    if (!parsed_gpt && mbr[510] == 0x55 && mbr[511] == 0xAA) {
+                        for (int i = 0; i < 4; ++i) {
+                            const uint8_t *pe = mbr + 446 + i * 16;
+                            if (pe[4] == 0 || pe[4] == 0xEE) continue;
+                            const uint64_t start = uint64_t(rd32le(pe + 8)) * 512;
+                            const uint64_t len = uint64_t(rd32le(pe + 12)) * 512;
+                            if (len >= 4096 && start + len <= disk->size) ext_candidates.emplace_back(start, len);
+                        }
+                    }
+                    if (ext_candidates.empty()) ext_candidates.emplace_back(0, disk->size);
                 }
+                for (const auto &[pstart, psize] : ext_candidates) {
+                    zero_ext_slice(pstart, psize);
+                }
+
+                disk->sync();
+                disk.reset();
                 close(fd);
                 Json::Value out(Json::objectValue);
                 out["ok"] = true;
