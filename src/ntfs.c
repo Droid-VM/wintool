@@ -332,13 +332,14 @@ ntfs_volume *wt_mount_target(void) {
     return v;
 }
 extern int wt_mkntfs(int argc, char **argv);
-int wt_format_ntfs(void) {
+int wt_format_ntfs(const char *label) {
     char sectors[32], start[32], sector_size[8];
     const unsigned ss = wt_sector_size();
     snprintf(sectors, sizeof sectors, "%llu", (unsigned long long)(wt_size(WT_NTFS) / ss));
     snprintf(start, sizeof start, "%llu", (unsigned long long)(wt_start(WT_NTFS) / ss));
     snprintf(sector_size, sizeof sector_size, "%u", ss);
-    // mkntfs has process-global state. Each job execs a fresh worker, exactly once.
+    // Without a label the arguments end at the sector count.
+    const int labelled = label && *label;
     char *args[] = {"mkntfs",
                     "-Q",
                     "-F",
@@ -353,12 +354,12 @@ int wt_format_ntfs(void) {
                     "63",
                     "-p",
                     start,
-                    "-L",
-                    "Windows",
                     "wintool:windows",
                     sectors,
+                    labelled ? "-L" : NULL,
+                    labelled ? (char *)label : NULL,
                     NULL};
-    return wt_mkntfs((int)(sizeof(args) / sizeof(args[0])) - 1, args);
+    return wt_mkntfs((int)(sizeof(args) / sizeof(args[0])) - (labelled ? 1 : 3), args);
 }
 /* CBS identities are normalized independently of the spelling stored in NTFS.
  * Resolve both existing files and new hardlinks with the volume's own upcase

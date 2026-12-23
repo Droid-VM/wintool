@@ -28,6 +28,7 @@
 #include <atomic>
 #include <map>
 #include <set>
+#include <array>
 #include <cctype>
 #include "delta.hpp"
 #include "reversal.hpp"
@@ -50,6 +51,7 @@
 #include <chrono>
 #include <clocale>
 #include <cstring>
+#include <sys/random.h>
 #include <filesystem>
 #include <vector>
 #include <tuple>
@@ -978,8 +980,15 @@ struct NtfsCacheGuard {
         wt_ntfs_cache_end();
     }
 };
+namespace {
+using ReplayedHiveMap = std::map<
+    std::string, std::pair<std::shared_ptr<const wt_spill::SpillBlob>, std::shared_ptr<const wt_spill::SpillBlob>>>;
+bool config_hive_path(const std::string &path);
+Bytes config_hive_file(const std::string &path, size_t limit, ReplayedHiveMap &replayed);
+} // namespace
 namespace wt_disk_ops {
-void format_slice_fat32(Disk &disk, uint64_t start_bytes, uint64_t size_bytes, uint32_t sector_size) {
+void format_slice_fat32(Disk &disk, uint64_t start_bytes, uint64_t size_bytes, uint32_t sector_size,
+                        const std::string &label) {
     // Scrub the reserved-sector area first so stale bytes on a previously-used partition
     // never linger in FSInfo or backup boot sectors (which triggers fsck_msdos errors).
     const size_t wipe_sz = static_cast<size_t>(std::min<uint64_t>(size_bytes, 65536ULL));
@@ -999,6 +1008,30 @@ void format_slice_fat32(Disk &disk, uint64_t start_bytes, uint64_t size_bytes, u
         const uint16_t reserved = uint16_t(bpb[14]) | (uint16_t(bpb[15]) << 8);
         const uint16_t fsinfo_sec = uint16_t(bpb[48]) | (uint16_t(bpb[49]) << 8);
         const uint16_t backup_sec = uint16_t(bpb[50]) | (uint16_t(bpb[51]) << 8);
+        const uint32_t fat16_secs = uint32_t(bpb[22]) | (uint32_t(bpb[23]) << 8);
+        // FatFs has no clock here and gives every volume the same serial number, which is its UUID.
+        uint32_t serial = 0;
+        if (getrandom(&serial, sizeof serial, 0) == ssize_t(sizeof serial))
+            std::memcpy(bpb.data() + (fat16_secs ? 39 : 67), &serial, sizeof serial);
+        if (!label.empty()) {
+            // FatFs is built without label support. A label is a boot sector field plus the
+            // first entry of the root directory, which is still empty here.
+            std::array<uint8_t, 32> entry{};
+            std::fill_n(entry.begin(), 11, uint8_t(' '));
+            for (size_t i = 0; i < std::min<size_t>(label.size(), 11); ++i)
+                entry[i] = uint8_t(std::toupper(uint8_t(label[i])));
+            entry[11] = 0x08; // volume label attribute
+            entry[24] = 0x21; // 1980-01-01, the first valid date
+            const uint32_t fat32_secs = uint32_t(bpb[36]) | (uint32_t(bpb[37]) << 8) | (uint32_t(bpb[38]) << 16) |
+                                        (uint32_t(bpb[39]) << 24);
+            // f_mkfs puts the FAT32 root directory in the first data cluster, where FAT12/16 keep theirs too.
+            const uint64_t root = (reserved + uint64_t(bpb[16]) * (fat16_secs ? fat16_secs : fat32_secs)) * ss;
+            if (root + entry.size() > size_bytes)
+                throw std::runtime_error("FAT32 format failed: root directory outside the partition");
+            std::copy_n(entry.begin(), 11, bpb.begin() + (fat16_secs ? 43 : 71));
+            disk.write(start_bytes + root, entry.data(), entry.size());
+        }
+        disk.write(start_bytes, bpb.data(), ss);
         auto ensure_fsinfo = [&](uint16_t sec) {
             if (sec == 0 || sec >= reserved || uint64_t(sec + 1) * ss > size_bytes) return;
             std::vector<uint8_t> fsi(ss, 0);
@@ -1006,7 +1039,10 @@ void format_slice_fat32(Disk &disk, uint64_t start_bytes, uint64_t size_bytes, u
             const bool lead_ok = fsi[0] == 0x52 && fsi[1] == 0x52 && fsi[2] == 0x61 && fsi[3] == 0x41;
             const bool struct_ok = fsi[484] == 0x72 && fsi[485] == 0x72 && fsi[486] == 0x41 && fsi[487] == 0x61;
             const bool trail_ok = fsi[508] == 0x00 && fsi[509] == 0x00 && fsi[510] == 0x55 && fsi[511] == 0xAA;
-            if (!lead_ok || !struct_ok || !trail_ok) {
+            // FatFs names cluster 2 as the next free one, which the root directory already uses.
+            const bool stale_hint = !fat16_secs && fsi[492] == 2 && !fsi[493] && !fsi[494] && !fsi[495];
+            if (stale_hint) fsi[492] = 3;
+            if (!lead_ok || !struct_ok || !trail_ok || stale_hint) {
                 if (!lead_ok || !struct_ok) {
                     std::fill(fsi.begin(), fsi.end(), 0);
                     fsi[0] = 0x52; fsi[1] = 0x52; fsi[2] = 0x61; fsi[3] = 0x41; // "RRaA"
@@ -1023,14 +1059,95 @@ void format_slice_fat32(Disk &disk, uint64_t start_bytes, uint64_t size_bytes, u
             disk.write(start_bytes + uint64_t(backup_sec) * ss, bpb.data(), ss);
             if (fsinfo_sec == 1) ensure_fsinfo(uint16_t(backup_sec + 1));
         }
+        // A FAT32 boot record is three sectors long and Windows signs each of them; without
+        // the third, Android's fsck_msdos reports an invalid FSInfo block.
+        if (!fat16_secs && fsinfo_sec == 1) {
+            const std::array<uint8_t, 2> signature{0x55, 0xAA};
+            for (const uint32_t sec : {2u, backup_sec + 2u})
+                if ((sec == 2 || backup_sec > 2) && sec < reserved && uint64_t(sec + 1) * ss <= size_bytes)
+                    disk.write(start_bytes + uint64_t(sec) * ss + 510, signature.data(), signature.size());
+        }
     }
     disk.sync();
 }
-void format_slice_ntfs(Disk &disk, uint64_t start_bytes, uint64_t size_bytes, uint32_t sector_size) {
+void format_slice_ntfs(Disk &disk, uint64_t start_bytes, uint64_t size_bytes, uint32_t sector_size,
+                       const std::string &label) {
     Layout layout{{disk, start_bytes, size_bytes}, {disk, start_bytes, size_bytes}, {}, {}, {}, sector_size};
     TargetScope scope(layout, false);
-    if (wt_format_ntfs() != 0)
+    if (wt_format_ntfs(label.c_str()) != 0)
         throw std::runtime_error("NTFS format failed" + (failure.empty() ? "" : (": " + failure)));
+    disk.sync();
+}
+// Free space a Windows system volume needs to stay usable. Windows 10 1903 and
+// later keep "reserved storage" (about 7 GiB) that ordinary writes cannot use:
+// with less than that free, every write fails as if the disk were full, and the
+// user gets an empty desktop. 0 for a volume without Windows. Needs a target.
+static int64_t windows_free_space_needed() {
+    using ::config_hive_file;
+    constexpr int64_t gib = 1LL << 30;
+    const std::string hive = "/Windows/System32/config/SOFTWARE";
+    if (wt_regular_file_state("/Windows/System32/config", "SOFTWARE") == 0)
+        return 0;
+    int64_t reserved = 0;
+    try {
+        ReplayedHiveMap replayed;
+        const Bytes raw = config_hive_file(hive, 512U << 20, replayed);
+        const HiveEdit software{std::span<const uint8_t>(raw)};
+        const std::string key = "Microsoft\\Windows\\CurrentVersion\\ReserveManager";
+        auto number = [&](const char *name) -> int64_t {
+            const auto v = software.has_key(key) ? software.read(key, name) : std::nullopt;
+            if (!v || (v->bytes.size() != 4 && v->bytes.size() != 8))
+                return 0;
+            uint64_t n = 0;
+            std::memcpy(&n, v->bytes.data(), v->bytes.size());
+            // Nothing plausible is larger; a damaged value must not overflow the sum.
+            return static_cast<int64_t>(std::min<uint64_t>(n, 64ULL << 30));
+        };
+        if (number("ShippedWithReserves") != 0)
+            reserved = number("BaseHardReserveSize") + number("BaseSoftReserveSize");
+    } catch (const std::exception &e) {
+        fprintf(stderr, "wintool: cannot read the reserved storage settings, assuming 8 GiB: %s\n", e.what());
+        reserved = 8 * gib;
+    }
+    // Tried with Windows 11 26100, hard + soft = 6.5 GiB: 6.5 GiB free gives a
+    // normal desktop, 2.3 GiB an empty one. Without a reserve, leave room for
+    // the page file and logs.
+    return std::max(reserved, 4 * gib);
+}
+NtfsResizeProbe probe_slice_ntfs(Disk &disk, uint64_t start_bytes, uint64_t size_bytes, uint32_t sector_size) {
+    NtfsResizeProbe out;
+    Layout layout{{disk, start_bytes, size_bytes}, {disk, start_bytes, size_bytes}, {}, {}, {}, sector_size};
+    TargetScope scope(layout, true);
+    int dirty = 0, hib = 0;
+    char err[512] = {0};
+    int rc = wt_ntfs_resize_info(&out.used_bytes, &out.min_bytes, &dirty, &hib, err, sizeof(err));
+    if (rc == 0 && out.min_bytes >= 0)
+        out.min_bytes += out.windows_free_bytes = windows_free_space_needed();
+    out.ok = (rc == 0);
+    out.is_dirty = (dirty != 0);
+    out.is_hibernated = (hib != 0);
+    out.error = err;
+    return out;
+}
+void resize_slice_ntfs(Disk &disk, uint64_t start_bytes, uint64_t layout_size_bytes, uint64_t target_size_bytes, uint32_t sector_size) {
+    Layout layout{{disk, start_bytes, layout_size_bytes}, {disk, start_bytes, layout_size_bytes}, {}, {}, {}, sector_size};
+    uint8_t boot[512];
+    disk.read(start_bytes, boot, sizeof(boot));
+    uint64_t sectors = 0;
+    std::memcpy(&sectors, boot + 0x28, sizeof(sectors));
+    const uint64_t bytes_per_sector = boot[11] | boot[12] << 8;
+    if (target_size_bytes / std::max<uint64_t>(bytes_per_sector, 1) < sectors) {
+        const auto probe = probe_slice_ntfs(disk, start_bytes, layout_size_bytes, sector_size);
+        if (probe.ok && probe.min_bytes > 0 && target_size_bytes < static_cast<uint64_t>(probe.min_bytes))
+            throw std::runtime_error("target size (" + std::to_string(target_size_bytes) +
+                                     " bytes) is below the smallest safe size (" + std::to_string(probe.min_bytes) +
+                                     " bytes)" + (probe.windows_free_bytes > 0
+                                                      ? ": Windows needs free space for its reserved storage" : ""));
+    }
+    TargetScope scope(layout, false);
+    char err[512] = {0};
+    if (wt_ntfs_resize(target_size_bytes, err, sizeof(err)) != 0)
+        throw std::runtime_error(err[0] ? std::string(err) : std::string("NTFS resize failed"));
     disk.sync();
 }
 } // namespace wt_disk_ops
@@ -1040,12 +1157,6 @@ template <class F> static Bytes on_readonly_disk(int fd, F read) {
     TargetScope scope(layout, true);
     return read();
 }
-namespace {
-using ReplayedHiveMap = std::map<
-    std::string, std::pair<std::shared_ptr<const wt_spill::SpillBlob>, std::shared_ptr<const wt_spill::SpillBlob>>>;
-bool config_hive_path(const std::string &path);
-Bytes config_hive_file(const std::string &path, size_t limit, ReplayedHiveMap &replayed);
-} // namespace
 Bytes read_disk_basis(int fd, const std::string &path) {
     if (path.empty() || path.front() != '/')
         throw std::runtime_error("expected absolute path inside Windows partition");
@@ -4337,7 +4448,7 @@ static Json::Value build_disk(Wim &w, const Options &o, Json::Value origin = Jso
         TargetScope disk_scope(layout, false);
         phase("format");
         fatok(wt_format_esp());
-        if (wt_format_ntfs())
+        if (wt_format_ntfs("Windows"))
             throw std::runtime_error("NTFS quick format failed: " + failure);
         phase("apply_windows");
         wimlib_register_progress_function(w.w, progress, nullptr);

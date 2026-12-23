@@ -15,7 +15,12 @@ int wt_sync(void);
 void wt_ntfs_cache_begin(void);
 int wt_ntfs_cache_flush(void);
 void wt_ntfs_cache_end(void);
-int wt_format_ntfs(void);
+/* `label` is the UTF-8 volume label; NULL or "" for none. */
+int wt_format_ntfs(const char *label);
+int wt_ntfs_resize_info(int64_t *used_bytes, int64_t *min_bytes,
+                        int *is_dirty, int *is_hibernated,
+                        char *err, size_t err_cap);
+int wt_ntfs_resize(uint64_t new_bytes, char *err, size_t err_cap);
 int wt_format_esp(void);
 int wt_format_fat(void);
 int wt_fat_open(void);

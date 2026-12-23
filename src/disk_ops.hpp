@@ -1,11 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <cstdint>
+#include <string>
 
 class Disk;
 
 namespace wt_disk_ops {
+struct NtfsResizeProbe {
+    bool ok = false;
+    int64_t used_bytes = -1;
+    int64_t min_bytes = -1; // includes windows_free_bytes
+    int64_t windows_free_bytes = 0; // free space kept because the volume holds Windows
+    bool is_dirty = false;
+    bool is_hibernated = false;
+    std::string error;
+};
 int disk_command(int argc, char **argv);
-void format_slice_fat32(Disk &disk, uint64_t start_bytes, uint64_t size_bytes, uint32_t sector_size);
-void format_slice_ntfs(Disk &disk, uint64_t start_bytes, uint64_t size_bytes, uint32_t sector_size);
+// `label` must have passed check_volume_label(); empty for none.
+void format_slice_fat32(Disk &disk, uint64_t start_bytes, uint64_t size_bytes, uint32_t sector_size,
+                        const std::string &label);
+void format_slice_ntfs(Disk &disk, uint64_t start_bytes, uint64_t size_bytes, uint32_t sector_size,
+                       const std::string &label);
+NtfsResizeProbe probe_slice_ntfs(Disk &disk, uint64_t start_bytes, uint64_t size_bytes, uint32_t sector_size);
+void resize_slice_ntfs(Disk &disk, uint64_t start_bytes, uint64_t layout_size_bytes, uint64_t target_size_bytes, uint32_t sector_size);
 }

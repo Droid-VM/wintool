@@ -66,7 +66,11 @@ target_compile_definitions(wt_udf PRIVATE HAVE_FCNTL_H=1 HAVE_UNISTD_H=1 HAVE_PT
 target_include_directories(wt_udf PUBLIC "${U}")
 add_library(wt_fat STATIC src/fat.c "${F}/ff.c" "${F}/ffunicode.c")
 target_include_directories(wt_fat PRIVATE "${F}")
-add_library(wt_ntfs STATIC src/ntfs.c ${ntfs_files})
+# src/mkntfs_wrap.c includes mkntfs.c, as src/ntfs_resize_wrap.c does ntfsresize.c.
+set(ntfs_sources ${ntfs_files})
+list(REMOVE_ITEM ntfs_sources "${N}/ntfsprogs/mkntfs.c")
+add_library(wt_ntfs STATIC src/ntfs.c src/ntfs_resize_wrap.c src/mkntfs_wrap.c ${ntfs_sources})
+set_source_files_properties(src/mkntfs_wrap.c PROPERTIES OBJECT_DEPENDS "${N}/ntfsprogs/mkntfs.c")
 target_compile_definitions(wt_ntfs PRIVATE HAVE_CONFIG_H=1)
 target_include_directories(wt_ntfs PRIVATE "${N}" "${N}/include" "${N}/include/ntfs-3g" "${N}/ntfsprogs")
 # Only the CAB decoder and its three compressed folder formats are required.

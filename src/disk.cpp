@@ -905,6 +905,25 @@ static u64 claim_block_device(int fd, bool writable, uint32_t &sector) {
     sector = ss;
     return bytes;
 }
+// Only RAW and QCOW2 are understood. Any other container must not pass for RAW:
+// an edit would land on its own header or footer and destroy the image.
+static void refuse_foreign_container(int fd, u64 bytes) {
+    uint8_t head[512], end[512];
+    io(fd, 0, head, sizeof head, false);
+    io(fd, bytes / 512 * 512 - 512, end, sizeof end, false);
+    const char *kind = nullptr;
+    if (!memcmp(head, "vhdxfile", 8))
+        kind = "VHDX";
+    else if (!memcmp(head, "conectix", 8) || !memcmp(end, "conectix", 8))
+        kind = "VHD"; // dynamic images start with a copy of the footer, fixed ones only end with it
+    else if (!memcmp(head, "KDMV", 4) || !memcmp(head, "# Disk DescriptorFile", 21))
+        kind = "VMDK";
+    else if (!memcmp(head + 64, "\x7f\x10\xda\xbe", 4))
+        kind = "VDI";
+    if (kind)
+        throw std::runtime_error(std::string("unsupported disk image format ") + kind +
+                                 ": convert it to QCOW2 or RAW first");
+}
 static std::unique_ptr<Disk> open_disk_impl(int fd, bool owns_fd, int depth) {
     struct stat st{};
     if (fstat(fd, &st))
@@ -920,8 +939,10 @@ static std::unique_ptr<Disk> open_disk_impl(int fd, bool owns_fd, int depth) {
         throw std::runtime_error("invalid disk file");
     uint8_t b[112]{};
     io(fd, 0, b, std::min<size_t>(size_t(st.st_size), sizeof b), false);
-    if (memcmp(b, "QFI\xfb", 4))
+    if (memcmp(b, "QFI\xfb", 4)) {
+        refuse_foreign_container(fd, u64(st.st_size));
         return std::make_unique<ReadDisk>(fd, owns_fd, st.st_size, st.st_size, 0, 0, 0);
+    }
     auto big32 = [&](int o) {
         uint32_t v;
         memcpy(&v, b + o, 4);
@@ -1002,6 +1023,7 @@ std::unique_ptr<Disk> open_writable_disk(int fd) {
     io(fd, 0, magic, sizeof magic, false);
     if (!memcmp(magic, "QFI\xfb", 4))
         return std::make_unique<Qcow>(fd, Qcow::Existing{});
+    refuse_foreign_container(fd, u64(st.st_size));
     if (st.st_size % 512)
         throw std::runtime_error("invalid disk file");
     return std::make_unique<RawDisk>(fd, st.st_size);
