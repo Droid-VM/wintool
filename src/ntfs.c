@@ -935,6 +935,30 @@ size_t wt_sxs_created(const char *const **names) {
     *names = (const char *const *)sxs_created;
     return sxs_created_lost ? (size_t)-1 : sxs_created_count;
 }
+/* A new directory belongs to SYSTEM and has what its parent propagates, not a
+ * copy of the parent's own descriptor: with \Windows' copy, in which SYSTEM may
+ * not change permissions, ServiceProfiles\LocalService never became usable for
+ * its account at first boot, and CDPSvc failed. */
+static int inherit_directory_security(ntfs_volume *v, ntfs_inode *parent, ntfs_inode *dir) {
+    struct SECURITY_CONTEXT ctx = {.vol = v};
+    enum { limit = 65536 };
+    char *buf = malloc(2 * limit);
+    if (!buf)
+        return -1;
+    int rc = -1, n = ntfs_get_ntfs_acl(&ctx, parent, buf, limit);
+    if (n > 0 && n <= limit) {
+        int m = wt_inherited_directory_security(buf, (size_t)n, buf + limit, limit);
+        if (m > 0)
+            rc = ntfs_set_ntfs_acl(&ctx, dir, buf + limit, (size_t)m, 0);
+        else
+            errno = EINVAL;
+    }
+    int saved = errno;
+    free(buf);
+    if (rc)
+        errno = saved ? saved : EIO;
+    return rc;
+}
 static ntfs_inode *projection_dir(ntfs_volume *v, const char *path, int create) {
     if (!path || *path != '/') {
         errno = EINVAL;
@@ -1007,6 +1031,15 @@ static ntfs_inode *projection_dir(ntfs_volume *v, const char *path, int create) 
             int l = ntfs_mbstoucs(part, &u);
             if (l > 0 && l <= 255)
                 next = ntfs_create(cur, cur->security_id, u, (u8)l, S_IFDIR);
+            /* The component store's folders are given their security by the caller. */
+            if (next && strncasecmp(path, "/Windows/WinSxS/", 16) && inherit_directory_security(v, cur, next)) {
+                int saved = errno;
+                ntfs_inode_close(next);
+                ntfs_inode_close(cur);
+                free(u);
+                errno = saved;
+                return NULL;
+            }
             if (next) {
                 ntfs_inode_update_mbsname(cur, part, next->mft_no);
                 if (s - path == 16 && !strncasecmp(path, "/Windows/WinSxS/", 16))

@@ -73,6 +73,8 @@ int wt_replace_wmi_checked_cb(const char *leaf, size_t old_size, wt_write_cb ver
                               size_t new_size);
 int wt_make_csi_dir(const char *path, const void *security, size_t size,int uncompressed, uint32_t attributes);
 int wt_check_csi_dir(const char *path,int uncompressed, uint32_t attributes);
+// The descriptor of a new directory in a parent with this one; its size, or -1.
+int wt_inherited_directory_security(const void *parent, size_t size, void *out, size_t limit);
 int wt_pending_servicing_xml(void);
 int wt_regular_file_state(const char *parent, const char *leaf);
 int wt_csi_file_attributes(const char *path, uint32_t *flags, int set);

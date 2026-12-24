@@ -1,4 +1,5 @@
 #include "file_security.hpp"
+#include "volumes.h"
 #include <array>
 #include <algorithm>
 #include <charconv>
@@ -1105,6 +1106,17 @@ std::vector<uint8_t> inherited_security_descriptor(std::span<const uint8_t> pare
     put(out, 8, out.size(), 4);
     out.insert(out.end(), group.begin(), group.end());
     return out;
+}
+int wt_inherited_directory_security(const void *parent, size_t size, void *out, size_t limit) {
+    try {
+        const auto d = inherited_security_descriptor({static_cast<const uint8_t *>(parent), size}, true, "SY");
+        if (d.size() > limit)
+            return -1;
+        std::copy(d.begin(), d.end(), static_cast<uint8_t *>(out));
+        return int(d.size());
+    } catch (const std::exception &) {
+        return -1; // the caller, in C, reports the directory
+    }
 }
 std::vector<uint8_t> device_security_descriptor(std::string_view text) {
     // A device's DEVPKEY_Device_Security as PnP stores it from an INF's
