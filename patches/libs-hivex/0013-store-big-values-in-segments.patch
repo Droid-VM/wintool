@@ -1,0 +1,124 @@
+--- a/lib/write.c
++++ b/lib/write.c
+@@ -259,6 +259,87 @@
+   BITMAP_CLR (h->bitmap, offset);
+ }
+ 
++/* From version 1.4 on, a value of more than 16344 bytes is a "db" record
++ * with a list of segments.  Windows takes such a value in one block for
++ * damage and deletes it when it loads the hive.
++ */
++#define DB_SEGMENT_LEN 16344
++
++/* Write the data of a big value.  Every segment block has its full
++ * size, the last one too: Windows drops the value otherwise.
++ *
++ * Returns the offset of the "db" record, or 0 on error (errno set).
++ */
++static size_t
++new_db_record (hive_h *h, const char *data, size_t len)
++{
++  static const char db_id[2] = { 'd', 'b' };
++  static const char nul_id[2] = { 0, 0 };
++
++  if (len > HIVEX_MAX_VALUE_LEN) {
++    SET_ERRNO (ERANGE, "data length > HIVEX_MAX_VALUE_LEN (%zu > %d)",
++               len, HIVEX_MAX_VALUE_LEN);
++    return 0;
++  }
++
++  size_t nr_blocks = (len + DB_SEGMENT_LEN - 1) / DB_SEGMENT_LEN;
++  size_t db_offs = allocate_block (h, sizeof (struct ntreg_db_record), db_id);
++  if (db_offs == 0)
++    return 0;
++  size_t list_offs = allocate_block (h, 4 + nr_blocks * 4, nul_id);
++  if (list_offs == 0)
++    return 0;
++
++  struct ntreg_db_record *db =
++    (struct ntreg_db_record *) ((char *) h->addr + db_offs);
++  db->nr_blocks = htole16 (nr_blocks);
++  db->blocklist_offset = htole32 (list_offs - 0x1000);
++
++  size_t i;
++  for (i = 0; i < nr_blocks; ++i) {
++    size_t offs = allocate_block (h, DB_SEGMENT_LEN + 8, nul_id);
++    if (offs == 0)
++      return 0;
++    size_t done = i * DB_SEGMENT_LEN;
++    size_t n = len - done < DB_SEGMENT_LEN ? len - done : DB_SEGMENT_LEN;
++    memcpy ((char *) h->addr + offs + 4, data + done, n);
++
++    /* allocate_block may have moved the memory. */
++    struct ntreg_value_list *list =
++      (struct ntreg_value_list *) ((char *) h->addr + list_offs);
++    list->offset[i] = htole32 (offs - 0x1000);
++  }
++
++  return db_offs;
++}
++
++/* Mark the list and the segments of a "db" record unused, not the
++ * record itself.
++ */
++static void
++delete_db_segments (hive_h *h, size_t db_offs)
++{
++  struct ntreg_db_record *db =
++    (struct ntreg_db_record *) ((char *) h->addr + db_offs);
++  size_t list_offs = le32toh (db->blocklist_offset);
++  list_offs += 0x1000;
++  if (!IS_VALID_BLOCK (h, list_offs))
++    return;
++
++  struct ntreg_value_list *list =
++    (struct ntreg_value_list *) ((char *) h->addr + list_offs);
++  size_t nr_blocks = le16toh (db->nr_blocks);
++  size_t room = block_len (h, list_offs, NULL) / 4 - 1;
++  size_t i;
++  for (i = 0; i < nr_blocks && i < room; ++i) {
++    size_t offs = le32toh (list->offset[i]);
++    offs += 0x1000;
++    if (IS_VALID_BLOCK (h, offs))
++      mark_block_unused (h, offs);
++  }
++  mark_block_unused (h, list_offs);
++}
++
+ /* Delete all existing values at this node. */
+ static int
+ delete_values (hive_h *h, hive_node_h node)
+@@ -288,6 +369,10 @@
+     if (!is_inline) {           /* non-inline, so remove data block */
+       size_t data_offset = le32toh (vk->data_offset);
+       data_offset += 0x1000;
++      if (len > DB_SEGMENT_LEN && IS_VALID_BLOCK (h, data_offset) &&
++          len > block_len (h, data_offset, NULL) - 4 &&
++          block_id_eq (h, data_offset, "db"))
++        delete_db_segments (h, data_offset);
+       mark_block_unused (h, data_offset);
+     }
+ 
+@@ -1239,7 +1324,11 @@
+     if (values[i].len <= 4)     /* store it inline */
+       memcpy (&vk->data_offset, values[i].value, values[i].len);
+     else {
+-      size_t offs = allocate_block (h, values[i].len + 4, nul_id);
++      struct ntreg_header *hdr = (struct ntreg_header *) h->addr;
++      int big = values[i].len > DB_SEGMENT_LEN && le32toh (hdr->minor_ver) > 3;
++      size_t offs = big
++        ? new_db_record (h, values[i].value, values[i].len)
++        : allocate_block (h, values[i].len + 4, nul_id);
+       if (offs == 0)
+         return -1;
+ 
+@@ -1250,7 +1339,8 @@
+       /* vallist could be invalid here */
+       vk = (struct ntreg_vk_record *) ((char *) h->addr + vk_offs);
+ 
+-      memcpy ((char *) h->addr + offs + 4, values[i].value, values[i].len);
++      if (!big)
++        memcpy ((char *) h->addr + offs + 4, values[i].value, values[i].len);
+       vk->data_offset = htole32 (offs - 0x1000);
+     }
+ 

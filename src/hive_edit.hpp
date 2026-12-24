@@ -110,6 +110,14 @@ class HiveEdit {
     void end_transaction();
     void verify_open() const;
 };
+// Values of more than 16344 bytes in one cell, which Windows deletes when it
+// loads the hive (wintool before 2026-12-25 wrote them so). compact_hive()
+// splits them; nothing is lost while Windows has not loaded the hive.
+struct UnsplitValue {
+    std::string key, name;
+    uint32_t size;
+};
+std::vector<UnsplitValue> unsplit_big_values(std::span<const uint8_t> image);
 // The same hive with only the cells reachable from its root (hivex never reuses
 // freed cells).
 std::vector<uint8_t> compact_hive(std::span<const uint8_t> image);

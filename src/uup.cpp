@@ -9995,6 +9995,54 @@ J image_reg_list(const std::vector<S> &a) {
             out["values"].append(registry_value_json(name, *v));
     return out;
 }
+// Split the big values earlier wintool versions wrote as one cell, in every hive
+// wintool writes (unsplit_big_values() says why). Windows deletes such a value
+// when it loads the hive, so this saves an image that has not booted yet. A hive
+// that cannot be read is reported and the others are still done.
+J image_repair_hives(const std::vector<S> &a) {
+    require(a.size() == 2 || (a.size() == 3 && a[2] == "--check"),
+            "usage: wintool image repair-hives DISK [--check]");
+    const bool check = a.size() == 3;
+    Fd disk(open(a[1].c_str(), (check ? O_RDONLY : O_RDWR) | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + a[1] + (check ? "" : " for writing"));
+    auto raw = check ? open_disk(disk.n) : open_writable_disk(disk.n);
+    const auto layout = read_layout(*raw);
+    ServicingDisk image(layout);
+    // An image that has not booted has no profile but the default one (NTUSER).
+    const std::vector<S> names{"SYSTEM", "SOFTWARE", "SCHEMA", "COMPONENTS", "DRIVERS", "DEFAULT", "NTUSER"};
+    J out;
+    out["values"] = J(Json::arrayValue);
+    bool changed = false;
+    for (const auto &name : names) {
+        std::vector<uint8_t> before;
+        std::vector<UnsplitValue> found;
+        try {
+            before = image.hive(name);
+            found = unsplit_big_values(before);
+        } catch (const std::exception &e) {
+            out["errors"][name] = e.what();
+            continue;
+        }
+        if (found.empty())
+            continue;
+        if (!check) {
+            image.replace_hive(name, before, compact_hive(before));
+            changed = true;
+        }
+        for (const auto &v : found) {
+            J item;
+            item["hive"] = name;
+            item["key"] = v.key;
+            item["name"] = v.name;
+            item["size"] = v.size;
+            out["values"].append(item);
+        }
+    }
+    if (changed)
+        raw->sync();
+    out["changed"] = changed;
+    return out;
+}
 // `reg add KEY /f` without a value: create the key (and missing parents).
 J image_reg_create_key(const std::vector<S> &a) {
     require(a.size() == 3, "usage: wintool image reg-create-key DISK KEY");
@@ -11415,6 +11463,7 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"disable-feature", image_disable_feature},
         {"set-registry", image_set_registry},
         {"reg-list", image_reg_list},
+        {"repair-hives", image_repair_hives},
         {"reg-create-key", image_reg_create_key},
         {"reg-delete-key", image_reg_delete_key},
         {"reg-delete-value", image_reg_delete_value},

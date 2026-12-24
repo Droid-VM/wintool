@@ -1342,15 +1342,28 @@ class HiveBlobReader {
 // Rebuild a registry hive with only the cells reachable from its root key.
 // hivex never reuses freed cells: after a large update the DRIVERS hive grew
 // from 1 MiB to 184 MiB. Cells keep their sizes; every offset is translated.
+// The one exception is a big value: hivex writes it as one cell, but in a hive
+// of version 1.4 or later Windows wants more than 16344 bytes in segments
+// behind a "db" cell. It takes one cell for damage, deletes the value when it
+// loads the hive and logs Kernel-General event 5 (SYSTEM's ProductPolicy).
 class HiveCompactor {
     std::span<const uint8_t> in_span;
     std::optional<HiveBlobReader> in_reader;
     size_t in_size = 0;
-    enum Role : uint8_t { NK, SK, VALUE_LIST, VK, DATA, DB, DB_LIST, LEAF_LIST, INDEX_ROOT, CLASS };
+    // The NEW_ roles have no cell in the input: old_off is their split_values index.
+    enum Role : uint8_t { NK, SK, VALUE_LIST, VK, DATA, DB, DB_LIST, LEAF_LIST, INDEX_ROOT, CLASS,
+                          NEW_DB, NEW_DB_LIST, NEW_SEGMENT };
     struct Cell {
         uint32_t old_off, new_off, size;
         Role role;
     };
+    // A value split here: its cells follow each other as "db", list, segments.
+    struct SplitValue {
+        uint32_t source, length, first_segment, key, value; // the last two: old nk and vk offsets
+    };
+    static constexpr uint32_t segment_size = 16344;
+    std::vector<SplitValue> split_values;
+    bool big_data = false; // the hive's version has "db" cells
     std::vector<Cell> cells;
     FlatOffsetMap seen;                        // old offset -> cells index
     std::vector<uint32_t> sk_order;            // old sk offsets, first-use order
@@ -1402,12 +1415,7 @@ class HiveCompactor {
     // least room that still holds it (best fit), else a new bin. Filling only
     // the newest bin left the tail of every earlier one free (COMPONENTS after
     // the ja-JP language pack: 794 KB free in bins against DISM's 101 KB).
-    size_t take(uint32_t off, Role role) {
-        if (uint32_t idx = seen.find(off); idx != none) {
-            need(cells[idx].role == role, "registry cell reused in another role");
-            return idx;
-        }
-        uint32_t size = cell_size(off);
+    uint32_t place(uint32_t off, uint32_t size, Role role) {
         size_t bin;
         if (auto hole = holes.lower_bound(size); hole != holes.end()) {
             bin = hole->second;
@@ -1426,10 +1434,28 @@ class HiveCompactor {
         if (uint32_t left = bins[bin].first + bins[bin].second - cursors[bin])
             holes.emplace(left, bin);
         need(cells.size() < none, "too many registry cells");
-        uint32_t idx = uint32_t(cells.size());
         cells.push_back({off, at, size, role});
-        seen.emplace(off, idx);
-        return idx;
+        return uint32_t(cells.size() - 1);
+    }
+    void take(uint32_t off, Role role) {
+        if (uint32_t idx = seen.find(off); idx != none) {
+            need(cells[idx].role == role, "registry cell reused in another role");
+            return;
+        }
+        seen.emplace(off, place(off, cell_size(off), role));
+    }
+    // Lay a big value out as Windows does. Every segment cell is full size: the
+    // value is dropped as well when the last one is only as long as its data.
+    void split(uint32_t source, uint32_t length, uint32_t key, uint32_t value) {
+        need(!seen.contains(source), "registry cell reused in another role");
+        const uint32_t count = (length - 1) / segment_size + 1;
+        need(count <= UINT16_MAX, "registry value too large");
+        const auto id = uint32_t(split_values.size());
+        seen.emplace(source, place(id, 16, NEW_DB));
+        place(id, (4 + 4 * count + 7) & ~7U, NEW_DB_LIST);
+        split_values.push_back({source, length, uint32_t(cells.size()), key, value});
+        for (uint32_t i = 0; i < count; ++i)
+            place(id, segment_size + 8, NEW_SEGMENT);
     }
     void list(uint32_t off) {
         auto d = data(off);
@@ -1470,7 +1496,12 @@ class HiveCompactor {
                 uint32_t len = rd32(data(vk) + 4), where = rd32(data(vk) + 8);
                 if ((len & 0x80000000U) || !len || where == none)
                     continue;
-                if (len > 16344 && rd16(data(where)) == 0x6264) { // "db"
+                if (len <= cell_size(where) - 4) { // all of it in this cell
+                    if (len > segment_size && big_data)
+                        split(where, len, off, vk);
+                    else
+                        take(where, DATA);
+                } else if (len > segment_size && rd16(data(where)) == 0x6264) { // "db"
                     take(where, DB);
                     uint16_t segments = rd16(data(where) + 2);
                     auto seglist = rd32(data(where) + 4);
@@ -1551,20 +1582,44 @@ class HiveCompactor {
             uint32_t max_end = start + 32;
             const uint32_t bin_end = start + size;
             while (pos < order.size() && cells[order[pos]].new_off < bin_end) {
-                const Cell &c = cells[order[pos++]];
+                const uint32_t index = order[pos++];
+                const Cell &c = cells[index];
                 const size_t dst = size_t(c.new_off - start);
-                read_in(4096 + size_t(c.old_off), hbin.data() + dst, c.size);
+                if (c.role < NEW_DB)
+                    read_in(4096 + size_t(c.old_off), hbin.data() + dst, c.size);
+                else {
+                    std::fill_n(hbin.begin() + ptrdiff_t(dst), c.size, uint8_t(0));
+                    wr32(hbin, dst, 0U - c.size);
+                }
                 const size_t d = dst + 4;
                 switch (c.role) {
+                case NEW_DB: {
+                    const auto &v = split_values[c.old_off];
+                    const uint32_t count = (v.length - 1) / segment_size + 1;
+                    wr32(hbin, d, 0x6264U | count << 16);
+                    wr32(hbin, d + 4, cells[index + 1].new_off);
+                    break;
+                }
+                case NEW_DB_LIST: {
+                    const auto &v = split_values[c.old_off];
+                    for (uint32_t i = 0; i * segment_size < v.length; ++i)
+                        wr32(hbin, d + 4 * i, cells[v.first_segment + i].new_off);
+                    break;
+                }
+                case NEW_SEGMENT: {
+                    const auto &v = split_values[c.old_off];
+                    const uint32_t at = (index - v.first_segment) * segment_size;
+                    read_in(data(v.source) + at, hbin.data() + d, std::min(segment_size, v.length - at));
+                    break;
+                }
                 case NK: {
                     auto parent = buf_rd32(hbin, d + 16);
                     if (uint32_t pidx = seen.find(parent); pidx != none)
                         wr32(hbin, d + 16, cells[pidx].new_off);
-                    if (buf_rd32(hbin, d + 20))
-                        wr32(hbin, d + 28, map(buf_rd32(hbin, d + 28)));
+                    // hivex leaves the list behind when it deletes the last subkey.
+                    wr32(hbin, d + 28, buf_rd32(hbin, d + 20) ? map(buf_rd32(hbin, d + 28)) : none);
                     wr32(hbin, d + 32, none);
-                    if (buf_rd32(hbin, d + 36))
-                        wr32(hbin, d + 40, map(buf_rd32(hbin, d + 40)));
+                    wr32(hbin, d + 40, buf_rd32(hbin, d + 36) ? map(buf_rd32(hbin, d + 40)) : none);
                     wr32(hbin, d + 44, map(buf_rd32(hbin, d + 44)));
                     if (auto cls = buf_rd32(hbin, d + 48); cls != none && buf_rd16(hbin, d + 74))
                         wr32(hbin, d + 48, map(cls));
@@ -1616,12 +1671,57 @@ class HiveCompactor {
   public:
     explicit HiveCompactor(std::span<const uint8_t> image) : in_span(image), in_size(image.size()) {}
     explicit HiveCompactor(const wt_spill::SpillBlob &blob) : in_reader(blob), in_size(blob.size()) {}
-    std::vector<uint8_t> run() {
+    // A key's or value's name as UTF-8: one byte or one UTF-16 unit a character.
+    std::string name_at(size_t p, uint16_t length, bool bytes) const {
+        std::string out;
+        for (size_t i = 0; i + (bytes ? 0 : 1) < length; i += bytes ? 1 : 2) {
+            uint32_t c = 0;
+            if (bytes) {
+                uint8_t b;
+                read_in(p + i, &b, 1);
+                c = b;
+            } else if (c = rd16(p + i); c >= 0xd800 && c < 0xdc00 && i + 3 < length) {
+                if (uint32_t low = rd16(p + i + 2); low >= 0xdc00 && low < 0xe000) {
+                    c = 0x10000 + ((c - 0xd800) << 10) + (low - 0xdc00);
+                    i += 2;
+                }
+            }
+            if (c >= 0xd800 && c < 0xe000)
+                c = 0xfffd;
+            if (c < 0x80)
+                out += char(c);
+            else if (c < 0x800)
+                (out += char(0xc0 | c >> 6)) += char(0x80 | (c & 63));
+            else if (c < 0x10000)
+                ((out += char(0xe0 | c >> 12)) += char(0x80 | (c >> 6 & 63))) += char(0x80 | (c & 63));
+            else
+                (((out += char(0xf0 | c >> 18)) += char(0x80 | (c >> 12 & 63))) += char(0x80 | (c >> 6 & 63))) +=
+                    char(0x80 | (c & 63));
+        }
+        return out;
+    }
+    std::string key_path(uint32_t off) const {
+        std::string path;
+        const uint32_t root = rd32(0x24);
+        for (unsigned depth = 0; off != root; off = rd32(data(off) + 16)) {
+            need(++depth <= 512 && seen.contains(off), "invalid registry key parent");
+            const auto d = data(off);
+            const auto name = name_at(d + 76, rd16(d + 72), rd16(d + 2) & 0x20);
+            path = path.empty() ? name : name + "\\" + path;
+        }
+        return path;
+    }
+    // Give every cell reachable from the root its new place.
+    void lay_out() {
         uint8_t magic[4];
         need(in_size >= 8192, "invalid registry hive");
         read_in(0, magic, 4);
         need(!memcmp(magic, "regf", 4), "invalid registry hive");
+        big_data = rd32(0x18) > 3; // minor version
         key(rd32(0x24));
+    }
+    std::vector<uint8_t> run() {
+        lay_out();
         const uint32_t total = total_end;
         std::vector<uint8_t> out;
         out.reserve(4096 + size_t(total));
@@ -1629,11 +1729,7 @@ class HiveCompactor {
         return out;
     }
     std::shared_ptr<const wt_spill::SpillBlob> run_to_blob() {
-        uint8_t magic[4];
-        need(in_size >= 8192, "invalid registry hive");
-        read_in(0, magic, 4);
-        need(!memcmp(magic, "regf", 4), "invalid registry hive");
-        key(rd32(0x24));
+        lay_out();
         const uint32_t total = total_end;
         wt_spill::SpillFile out;
         stream_compacted(total, [&](const uint8_t *p, size_t n) {
@@ -1641,8 +1737,20 @@ class HiveCompactor {
         });
         return wt_spill::SpillBlob::from_file(std::move(out));
     }
+    std::vector<UnsplitValue> unsplit() {
+        lay_out();
+        std::vector<UnsplitValue> out;
+        for (const auto &v : split_values) {
+            const auto d = data(v.value);
+            out.push_back({key_path(v.key), name_at(d + 20, rd16(d + 2), rd16(d + 16) & 1), v.length});
+        }
+        return out;
+    }
 };
 } // namespace
+std::vector<UnsplitValue> unsplit_big_values(std::span<const uint8_t> image) {
+    return HiveCompactor(image).unsplit();
+}
 std::vector<uint8_t> compact_hive(std::span<const uint8_t> image) {
     return HiveCompactor(image).run();
 }

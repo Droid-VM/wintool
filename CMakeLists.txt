@@ -68,3 +68,10 @@ target_include_directories(wintool PRIVATE "${libs}/wimlib/include" "${libs}/hiv
 target_link_libraries(wintool PRIVATE wt_cab wt_disk wt_udf "${W}/.libs/libwim.a" wt_ntfs
   "${N}/libntfs-3g/.libs/libntfs-3g.a" wt_fat "${H}/lib/.libs/libhivex.a" wt_json Threads::Threads CURL::libcurl OpenSSL::Crypto LibXml2::LibXml2 ZLIB::ZLIB)
 install(TARGETS wintool RUNTIME DESTINATION bin)
+
+enable_testing()
+add_executable(hive_compact_test tests/hive_compact_test.cpp src/hive_edit.cpp src/file_security.cpp)
+add_dependencies(hive_compact_test prepare_libs)
+target_include_directories(hive_compact_test PRIVATE src "${libs}/hivex/include")
+target_link_libraries(hive_compact_test PRIVATE "${H}/lib/.libs/libhivex.a" Threads::Threads ZLIB::ZLIB)
+add_test(NAME hive_compact COMMAND hive_compact_test)
