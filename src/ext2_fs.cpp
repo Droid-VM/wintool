@@ -37,6 +37,9 @@ int Ext2Volume::mv(const char *, const char *) { errno = ENOSYS; return -1; }
 int Ext2Volume::df(uint64_t *, uint64_t *) { errno = ENOSYS; return -1; }
 int Ext2Volume::pwrite(const char *, uint64_t, int, uint64_t *, uint64_t *) { errno = ENOSYS; return -1; }
 int Ext2Volume::truncate(const char *, uint64_t, uint64_t *) { errno = ENOSYS; return -1; }
+int Ext2Volume::setxattr(const char *, const char *, const void *, size_t, bool) { errno = ENOSYS; return -1; }
+int Ext2Volume::getxattr(const char *, const char *, std::string &) { errno = ENOSYS; return -1; }
+int Ext2Volume::flush() { errno = ENOSYS; return -1; }
 
 #else
 
@@ -1245,6 +1248,64 @@ int Ext2Volume::truncate(const char *path, uint64_t new_size, uint64_t *size_out
     if (rc) { errno = errcode_to_errno(rc); return -1; }
 
     if (size_out) *size_out = uint64_t(EXT2_I_SIZE(&updated));
+    return 0;
+}
+
+int Ext2Volume::setxattr(const char *path, const char *name, const void *value, size_t len, bool do_flush) {
+    if (!impl_->writable) { errno = EROFS; return -1; }
+    if (!path || !name || !*name) { errno = EINVAL; return -1; }
+    const std::string rel = strip_leading_slash(path);
+    ext2_ino_t ino = 0;
+    errcode_t rc = rel.empty() ? (ino = EXT2_ROOT_INO, 0) : resolve_path(impl_->fs, rel, &ino, impl_->no_symlinks);
+    if (rc) { errno = errcode_to_errno(rc); return -1; }
+
+    struct ext2_xattr_handle *h = nullptr;
+    rc = ext2fs_xattrs_open(impl_->fs, ino, &h);
+    if (rc) { errno = errcode_to_errno(rc); return -1; }
+    rc = ext2fs_xattrs_read(h);
+    if (!rc) rc = ext2fs_xattr_set(h, name, value, len);
+    if (!rc) rc = ext2fs_xattrs_write(h);
+    errcode_t crc = ext2fs_xattrs_close(&h);
+    if (rc) { errno = errcode_to_errno(rc); return -1; }
+    if (crc) { errno = errcode_to_errno(crc); return -1; }
+    if (do_flush) {
+        rc = ext2fs_flush(impl_->fs);
+        if (rc) { errno = errcode_to_errno(rc); return -1; }
+    }
+    return 0;
+}
+
+int Ext2Volume::getxattr(const char *path, const char *name, std::string &value_out) {
+    value_out.clear();
+    if (!path || !name || !*name) { errno = EINVAL; return -1; }
+    const std::string rel = strip_leading_slash(path);
+    ext2_ino_t ino = 0;
+    errcode_t rc = rel.empty() ? (ino = EXT2_ROOT_INO, 0) : resolve_path(impl_->fs, rel, &ino, impl_->no_symlinks);
+    if (rc) { errno = errcode_to_errno(rc); return -1; }
+
+    struct ext2_xattr_handle *h = nullptr;
+    rc = ext2fs_xattrs_open(impl_->fs, ino, &h);
+    if (rc) { errno = errcode_to_errno(rc); return -1; }
+    rc = ext2fs_xattrs_read(h);
+    void *val = nullptr;
+    size_t vlen = 0;
+    if (!rc) rc = ext2fs_xattr_get(h, name, &val, &vlen);
+    errcode_t crc = ext2fs_xattrs_close(&h);
+    if (rc) {
+        if (val) ext2fs_free_mem(&val);
+        errno = (rc == EXT2_ET_EA_KEY_NOT_FOUND) ? ENODATA : errcode_to_errno(rc);
+        return -1;
+    }
+    if (val && vlen > 0) value_out.assign(static_cast<const char *>(val), vlen);
+    if (val) ext2fs_free_mem(&val);
+    if (crc) { errno = errcode_to_errno(crc); return -1; }
+    return 0;
+}
+
+int Ext2Volume::flush() {
+    if (!impl_->writable) return 0;
+    errcode_t rc = ext2fs_flush(impl_->fs);
+    if (rc) { errno = errcode_to_errno(rc); return -1; }
     return 0;
 }
 

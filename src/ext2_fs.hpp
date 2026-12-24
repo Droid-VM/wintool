@@ -30,6 +30,9 @@ class Ext2Volume {
     int df(uint64_t *total_out, uint64_t *free_out);
     int pwrite(const char *path, uint64_t offset, int in_fd, uint64_t *bytes_out, uint64_t *size_out);
     int truncate(const char *path, uint64_t new_size, uint64_t *size_out);
+    int setxattr(const char *path, const char *name, const void *value, size_t len, bool do_flush = true);
+    int getxattr(const char *path, const char *name, std::string &value_out);
+    int flush();
 
   private:
     struct Impl;

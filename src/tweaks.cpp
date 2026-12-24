@@ -64,6 +64,15 @@ constexpr const char *kDefender = "Policies\\Microsoft\\Windows Defender";
 constexpr const char *kDefenderRealTime = "Policies\\Microsoft\\Windows Defender\\Real-Time Protection";
 constexpr const char *kTsPolicy = "Policies\\Microsoft\\Windows NT\\Terminal Services";
 
+// The first time somebody logs on, Explorer writes its default for each effect
+// this mark is missing for, over what the default profile holds. Taking the
+// mark away makes it write the defaults again. Every used profile has the
+// marks, so they say nothing about the state.
+#define EFFECT(name) "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VisualEffects\\" name
+Entry effect_applied(const char *key) {
+    return {Root::users, key, "DefaultApplied", kOne, {}, false, false};
+}
+
 const std::vector<Tweak> &tweaks() {
     static const std::vector<Tweak> table{
         {"device-encryption-off", "storage",
@@ -100,7 +109,12 @@ const std::vector<Tweak> &tweaks() {
           {Root::users, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced", "TaskbarAnimations", kZero,
            {}},
           {Root::users, "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "EnableTransparency",
-           kZero, kOne}}},
+           kZero, kOne},
+          effect_applied(EFFECT("AnimateMinMax")), effect_applied(EFFECT("ComboBoxAnimation")),
+          effect_applied(EFFECT("ControlAnimations")), effect_applied(EFFECT("CursorShadow")),
+          effect_applied(EFFECT("DropShadow")), effect_applied(EFFECT("ListBoxSmoothScrolling")),
+          effect_applied(EFFECT("MenuAnimation")), effect_applied(EFFECT("SelectionFade")),
+          effect_applied(EFFECT("TaskbarAnimations")), effect_applied(EFFECT("TooltipAnimation"))}},
         {"sysmain-off", "performance", {service("Services\\SysMain", 2)}},
         {"search-index-off", "performance", {service("Services\\WSearch", 2)}},
         {"telemetry-off", "performance",

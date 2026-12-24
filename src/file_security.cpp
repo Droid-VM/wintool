@@ -1107,9 +1107,9 @@ std::vector<uint8_t> inherited_security_descriptor(std::span<const uint8_t> pare
     out.insert(out.end(), group.begin(), group.end());
     return out;
 }
-int wt_inherited_directory_security(const void *parent, size_t size, void *out, size_t limit) {
+int wt_inherited_security(const void *parent, size_t size, int directory, void *out, size_t limit) {
     try {
-        const auto d = inherited_security_descriptor({static_cast<const uint8_t *>(parent), size}, true, "SY");
+        const auto d = inherited_security_descriptor({static_cast<const uint8_t *>(parent), size}, directory, "SY");
         if (d.size() > limit)
             return -1;
         std::copy(d.begin(), d.end(), static_cast<uint8_t *>(out));

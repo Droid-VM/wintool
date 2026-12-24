@@ -5375,6 +5375,7 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
     const FsTargetSpec spec = parse_fs_partition(args[2]);
     const std::string part_name = spec.canonical_name;
     const bool write_op = (op == "put" || op == "pwrite" || op == "truncate" || op == "mkdir" || op == "rm" || op == "mv");
+    const bool write_op = (op == "put" || op == "pwrite" || op == "truncate" || op == "mkdir" || op == "rm" || op == "mv" || op == "clear-dirty" || op == "setxattr" || op == "setxattr-batch");
 
     struct FdGuard {
         int fd = -1;
@@ -5470,6 +5471,15 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
         std::string src = normalize_fs_path(args[3], backend);
         const std::string &dest = args[4];
         bool to_stdout = (dest == "-");
+        if (!to_stdout) {
+            uint64_t probe_bytes = 0;
+            int probe_rc = (backend == FsBackend::ntfs) ? wt_ntfs_fs_pread(src.c_str(), 0, 0, -1, &probe_bytes)
+                         : (backend == FsBackend::fat)  ? wt_fat_fs_pread(src.c_str(), 0, 0, -1, &probe_bytes)
+                                                        : ext2_vol->pread(src.c_str(), 0, 0, -1, &probe_bytes);
+            if (probe_rc)
+                throw std::system_error(errno, std::generic_category(), "fs get " + src);
+        }
+        bool existed = !to_stdout && (::access(dest.c_str(), F_OK) == 0);
         FdGuard out_guard;
         int out_fd = STDOUT_FILENO;
         if (!to_stdout) {
@@ -5482,8 +5492,13 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
         int rc = (backend == FsBackend::ntfs) ? wt_ntfs_fs_get(src.c_str(), out_fd, &bytes)
                : (backend == FsBackend::fat)  ? wt_fat_fs_get(src.c_str(), out_fd, &bytes)
                                               : ext2_vol->get(src.c_str(), out_fd, &bytes);
-        if (rc)
-            throw std::system_error(errno, std::generic_category(), "fs get " + src);
+        if (rc) {
+            int saved = errno;
+            if (out_guard.fd >= 0) { ::close(out_guard.fd); out_guard.fd = -1; }
+            if (!to_stdout && !existed)
+                ::unlink(dest.c_str());
+            throw std::system_error(saved, std::generic_category(), "fs get " + src);
+        }
         if (!to_stdout) {
             Json::Value out(Json::objectValue);
             out["partition"] = part_name;
@@ -5501,6 +5516,15 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
         uint64_t offset = std::stoull(args[4]);
         uint64_t length = std::stoull(args[5]);
         const std::string &dest = args[6];
+        {
+            uint64_t probe_bytes = 0;
+            int probe_rc = (backend == FsBackend::ntfs) ? wt_ntfs_fs_pread(src.c_str(), 0, 0, -1, &probe_bytes)
+                         : (backend == FsBackend::fat)  ? wt_fat_fs_pread(src.c_str(), 0, 0, -1, &probe_bytes)
+                                                        : ext2_vol->pread(src.c_str(), 0, 0, -1, &probe_bytes);
+            if (probe_rc)
+                throw std::system_error(errno, std::generic_category(), "fs pread " + src);
+        }
+        bool existed = (::access(dest.c_str(), F_OK) == 0);
         FdGuard out_guard;
         out_guard.fd = open(dest.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         if (out_guard.fd < 0)
@@ -5509,8 +5533,13 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
         int rc = (backend == FsBackend::ntfs) ? wt_ntfs_fs_pread(src.c_str(), offset, length, out_guard.fd, &bytes)
                : (backend == FsBackend::fat)  ? wt_fat_fs_pread(src.c_str(), offset, length, out_guard.fd, &bytes)
                                               : ext2_vol->pread(src.c_str(), offset, length, out_guard.fd, &bytes);
-        if (rc)
-            throw std::system_error(errno, std::generic_category(), "fs pread " + src);
+        if (rc) {
+            int saved = errno;
+            if (out_guard.fd >= 0) { ::close(out_guard.fd); out_guard.fd = -1; }
+            if (!existed)
+                ::unlink(dest.c_str());
+            throw std::system_error(saved, std::generic_category(), "fs pread " + src);
+        }
         Json::Value out(Json::objectValue);
         out["partition"] = part_name;
         out["path"] = src;
@@ -5705,6 +5734,119 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
         out["partition"] = part_name;
         out["path"] = path;
         out["size"] = Json::UInt64(final_size);
+        std::cout << json(out) << '\n';
+        return 0;
+    }
+    if (op == "clear-dirty") {
+        if (args.size() != 3)
+            throw std::runtime_error("usage: wintool fs clear-dirty DISK PART");
+        int prev_state = WT_NTFS_CLOSED;
+        int hiber_removed = 0;
+        int journal_reset = 0;
+        if (backend == FsBackend::ntfs) {
+            if (wt_ntfs_clear_dirty(&prev_state, &hiber_removed, &journal_reset))
+                throw std::system_error(errno, std::generic_category(), "fs clear-dirty " + part_name);
+        }
+        Json::Value out(Json::objectValue);
+        out["partition"] = part_name;
+        out["previous_state"] = (prev_state == WT_NTFS_HIBERNATED)   ? "hibernated"
+                              : (prev_state == WT_NTFS_JOURNAL_OPEN) ? "journal_open"
+                                                                     : "clean";
+        out["hiberfil_removed"] = hiber_removed != 0;
+        out["journal_reset"] = journal_reset != 0;
+        std::cout << json(out) << '\n';
+        return 0;
+    }
+    if (op == "setxattr" || op == "setxattr-batch" || op == "getxattr") {
+        if (backend != FsBackend::ext2)
+            throw std::runtime_error("fs " + op + " is only supported on ext2/ext3/ext4 partitions");
+        auto decode_hex = [](const std::string &hex) -> std::string {
+            if (hex.size() % 2 != 0)
+                throw std::runtime_error("invalid hex xattr value length");
+            std::string out;
+            out.reserve(hex.size() / 2);
+            auto nibble = [](char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                return -1;
+            };
+            for (size_t i = 0; i < hex.size(); i += 2) {
+                int hi = nibble(hex[i]), lo = nibble(hex[i + 1]);
+                if (hi < 0 || lo < 0)
+                    throw std::runtime_error("invalid hex character in xattr value");
+                out.push_back(static_cast<char>((hi << 4) | lo));
+            }
+            return out;
+        };
+        auto encode_hex = [](const std::string &bytes) -> std::string {
+            static constexpr char kHex[] = "0123456789abcdef";
+            std::string out;
+            out.reserve(bytes.size() * 2);
+            for (unsigned char c : bytes) {
+                out.push_back(kHex[c >> 4]);
+                out.push_back(kHex[c & 0x0f]);
+            }
+            return out;
+        };
+        if (op == "setxattr") {
+            if (args.size() != 6)
+                throw std::runtime_error("usage: wintool fs setxattr DISK PART PATH NAME HEX_VALUE");
+            std::string path = normalize_fs_path(args[3], backend);
+            std::string bytes = decode_hex(args[5]);
+            if (ext2_vol->setxattr(path.c_str(), args[4].c_str(), bytes.data(), bytes.size(), true))
+                throw std::system_error(errno, std::generic_category(), "fs setxattr " + path);
+            Json::Value out(Json::objectValue);
+            out["partition"] = part_name;
+            out["path"] = path;
+            out["name"] = args[4];
+            out["size"] = Json::UInt64(bytes.size());
+            std::cout << json(out) << '\n';
+            return 0;
+        }
+        if (op == "getxattr") {
+            if (args.size() != 5)
+                throw std::runtime_error("usage: wintool fs getxattr DISK PART PATH NAME");
+            std::string path = normalize_fs_path(args[3], backend);
+            std::string bytes;
+            if (ext2_vol->getxattr(path.c_str(), args[4].c_str(), bytes))
+                throw std::system_error(errno, std::generic_category(), "fs getxattr " + path);
+            Json::Value out(Json::objectValue);
+            out["partition"] = part_name;
+            out["path"] = path;
+            out["name"] = args[4];
+            out["hex"] = encode_hex(bytes);
+            out["size"] = Json::UInt64(bytes.size());
+            std::cout << json(out) << '\n';
+            return 0;
+        }
+        // setxattr-batch DISK PART MANIFEST_JSON
+        if (args.size() != 4)
+            throw std::runtime_error("usage: wintool fs setxattr-batch DISK PART MANIFEST_JSON");
+        std::ifstream mf(args[3], std::ios::binary);
+        if (!mf)
+            throw std::system_error(errno, std::generic_category(), "open " + args[3]);
+        Json::Value manifest;
+        Json::CharReaderBuilder rb;
+        std::string errs;
+        if (!Json::parseFromStream(rb, mf, &manifest, &errs) || !manifest.isArray())
+            throw std::runtime_error("invalid xattr manifest JSON: " + errs);
+        uint64_t applied = 0;
+        for (const auto &entry : manifest) {
+            if (!entry.isObject() || !entry["path"].isString() || !entry["name"].isString() || !entry["hex"].isString())
+                throw std::runtime_error("xattr manifest entry requires path, name, hex strings");
+            std::string path = normalize_fs_path(entry["path"].asString(), backend);
+            std::string name = entry["name"].asString();
+            std::string bytes = decode_hex(entry["hex"].asString());
+            if (ext2_vol->setxattr(path.c_str(), name.c_str(), bytes.data(), bytes.size(), false))
+                throw std::system_error(errno, std::generic_category(), "fs setxattr " + path);
+            ++applied;
+        }
+        if (ext2_vol->flush())
+            throw std::system_error(errno, std::generic_category(), "fs setxattr-batch flush");
+        Json::Value out(Json::objectValue);
+        out["partition"] = part_name;
+        out["applied"] = Json::UInt64(applied);
         std::cout << json(out) << '\n';
         return 0;
     }
