@@ -118,12 +118,47 @@ bool class_flag(const HiveEdit &system, const S &control_set, const S &class_gui
     return v && v->type == 0xffff0011 && v->bytes.size() == 1 && v->bytes[0];
 }
 bool fold_equal(const S &a, const S &b) { return inf_fold(a) == inf_fold(b); }
-// A host directory entry, matched case-insensitively.
-fs::path host_file(const fs::path &dir, const S &name) {
-    for (const auto &e : fs::directory_iterator(dir))
-        if (e.is_regular_file() && inf_fold(e.path().filename().string()) == inf_fold(name))
+// A host directory entry, matched case-insensitively; empty if there is none.
+fs::path host_entry(const fs::path &dir, const S &name, bool folder = false) {
+    std::error_code ec;
+    for (const auto &e : fs::directory_iterator(dir, ec))
+        if ((folder ? e.is_directory(ec) : e.is_regular_file(ec)) &&
+            inf_fold(e.path().filename().string()) == inf_fold(name))
             return e.path();
-    throw std::runtime_error("driver: package file missing: " + name);
+    return {};
+}
+// The folder of a package file below its INF, "" for the INF's own: the path
+// of its disk in SourceDisksNames ("1000 = %Disk%,,,\serial\arm64"), then the
+// subdirectory in its own SourceDisksFiles line ("a.sys = 1000,sub").
+S source_folder(const Inf &inf, const S &arch, const InfLine &file) {
+    S path;
+    if (!file.fields.empty())
+        for (const S &sec : {"SourceDisksNames." + arch, S("SourceDisksNames")}) {
+            const InfLine *disk = nullptr;
+            if (auto *s = inf.section(sec))
+                for (const auto &l : *s)
+                    if (l.has_key && inf_fold(l.key) == inf_fold(file.fields[0]))
+                        disk = &l;
+            if (!disk)
+                continue;
+            if (disk->fields.size() > 3)
+                path = inf.expand(disk->fields[3]);
+            break;
+        }
+    if (file.fields.size() > 1)
+        path += "/" + inf.expand(file.fields[1]);
+    std::replace(path.begin(), path.end(), '\\', '/');
+    S out;
+    for (size_t p = 0; p <= path.size();) {
+        const auto end = std::min(path.find('/', p), path.size());
+        const S part = path.substr(p, end - p);
+        p = end + 1;
+        if (part.empty() || part == ".")
+            continue;
+        need(part != ".." && part.find(':') == S::npos, "unsupported source folder " + path);
+        out += (out.empty() ? "" : "/") + part;
+    }
+    return out;
 }
 // The image's architecture as INF decorations spell it: "ARM64" (NTARM64,
 // SourceDisksFiles.arm64), "AMD64" or "X86"; csi is the CSI/driver store name.
@@ -733,7 +768,7 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
                 }
             }
         }
-    need(any_models, "no " + arch.nt + " models in " + inf_name);
+    need(any_models, inf_name + " is not for the architecture of this Windows (no " + arch.nt + " models)");
 
     // Package files: the INF, its catalog and SourceDisksFiles.
     S catalog = inf.value("Version", "CatalogFile." + arch.nt);
@@ -742,21 +777,47 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
     if (catalog.empty())
         catalog = inf.value("Version", "CatalogFile");
     need(!catalog.empty(), "no CatalogFile in " + inf_name);
-    std::map<S, fs::path> files; // folded name -> host path
-    auto add_file = [&](const S &name) { files.emplace(inf_fold(name), host_file(dir, name)); };
-    add_file(inf_name);
-    add_file(catalog);
-    for (const S &sec : {S("SourceDisksFiles"), "SourceDisksFiles." + arch.csi})
+    // The store keeps the package's own folders. A package someone has unpacked
+    // into one folder is taken as it lies there.
+    struct PackageFile {
+        fs::path path;
+        S folder; // as the host spells it, "" beside the INF
+    };
+    std::map<S, PackageFile> files; // folded name -> file
+    auto add_file = [&](const S &name, const S &folder) {
+        if (files.contains(inf_fold(name)))
+            return;
+        PackageFile found{dir, ""};
+        for (const auto &part : fs::path(folder)) {
+            found.path = host_entry(found.path, part.string(), true);
+            if (found.path.empty())
+                break;
+            found.folder += (found.folder.empty() ? "" : "/") + found.path.filename().string();
+        }
+        if (!found.path.empty())
+            found.path = host_entry(found.path, name);
+        if (found.path.empty())
+            found = {host_entry(dir, name), ""};
+        need(!found.path.empty(), "package file missing: " + (folder.empty() ? "" : folder + "/") + name);
+        files.emplace(inf_fold(name), std::move(found));
+    };
+    add_file(inf_name, "");
+    add_file(catalog, "");
+    for (const S &sec : {"SourceDisksFiles." + arch.csi, S("SourceDisksFiles")})
         if (auto *s = inf.section(sec))
             for (const auto &l : *s)
-                add_file(l.has_key ? l.key : l.fields.at(0));
+                add_file(l.has_key ? l.key : l.fields.at(0), l.has_key ? source_folder(inf, arch.csi, l) : "");
 
     std::map<S, Bytes> data;
+    std::map<S, S> folders; // the files that are not beside the INF
     uint64_t total = 0;
-    for (const auto &[name, path] : files) {
-        auto b = read_host(path);
+    for (const auto &[name, file] : files) {
+        auto b = read_host(file.path);
         total += b.size();
-        data.emplace(path.filename().string(), std::move(b));
+        const S leaf = file.path.filename().string();
+        if (!file.folder.empty())
+            folders.emplace(leaf, file.folder);
+        data.emplace(leaf, std::move(b));
     }
     const S package = inf_fold(inf_name) + "_" + arch.csi + "_" + store_hash(inf_bytes);
 
@@ -973,8 +1034,20 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
     for (const auto &[folded, name] : system32_files)
         image.store_file(system32_dir, name, data.at(name), system32_sd);
     image.directory(repository + "/" + package, dir_sd);
-    for (const auto &[name, b] : data)
-        image.store_file(repository + "/" + package, name, b, file_sd);
+    std::set<S> made; // folded: Windows does not tell Serial from serial
+    for (const auto &[name, folder] : folders)
+        for (size_t p = folder.find('/');; p = folder.find('/', p + 1)) {
+            const S part = folder.substr(0, p);
+            if (made.insert(inf_fold(part)).second)
+                image.directory(repository + "/" + package + "/" + part, inherited_security_descriptor(dir_sd, true));
+            if (p == S::npos)
+                break;
+        }
+    for (const auto &[name, b] : data) {
+        const auto in = folders.find(name);
+        image.store_file(repository + "/" + package + (in == folders.end() ? "" : "/" + in->second), name, b,
+                         in == folders.end() ? file_sd : inherited_security_descriptor(dir_sd, false));
+    }
     image.store_file("/Windows/INF", published, inf_bytes, inf_sd);
     image.store_file(catroot, published_cat, cat_it->second, cat_sd);
 
@@ -1252,10 +1325,21 @@ Json::Value remove_driver_package(ServicingDisk &image, HiveEdit &system, HiveEd
     if (!service_images.empty()) {
         const S repo = "/Windows/System32/DriverStore/FileRepository/" + package;
         const S drivers = "/Windows/System32/drivers";
-        const auto in_repo = image.list_files(repo), installed = image.list_files(drivers);
+        const auto installed = image.list_files(drivers);
+        std::vector<S> in_repo; // paths below the package's folder
+        std::function<void(const S &, int)> walk = [&](const S &below, int depth) {
+            need(depth < 8, "driver package directory too deep: " + repo + below);
+            for (const auto &n : image.list_files(repo + below))
+                in_repo.push_back((below + "/" + n).substr(1));
+            for (const auto &n : image.list_files(repo + below, true))
+                if (n != "." && n != "..")
+                    walk(below + "/" + n, depth + 1);
+        };
+        walk("", 0);
         auto find = [](const std::vector<S> &names, const S &leaf) {
-            auto it = std::find_if(names.begin(), names.end(),
-                                   [&](const S &n) { return inf_fold(n) == inf_fold(leaf); });
+            auto it = std::find_if(names.begin(), names.end(), [&](const S &n) {
+                return inf_fold(n.substr(n.rfind('/') + 1)) == inf_fold(leaf); // npos + 1 is 0
+            });
             return it == names.end() ? S() : *it;
         };
         for (const auto &leaf : service_images) {

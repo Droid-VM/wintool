@@ -7663,15 +7663,16 @@ J image_export_driver(const std::vector<S> &a) {
         std::function<void(const S &, const fs::path &, int)> copy = [&](const S &dir, const fs::path &to, int depth) {
             require(depth < 8, "driver package directory too deep: " + dir);
             fs::create_directories(to);
-            for (const auto &entry : image.list_files(dir)) {
+            auto named = [&](const S &entry) {
                 require(entry.find_first_of("/\\") == S::npos && entry != "." && entry != "..",
                         "invalid file name in " + dir);
-                const S guest = dir + "/" + entry;
-                if (image.has_directory(guest)) {
-                    copy(guest, to / entry, depth + 1);
-                    continue;
-                }
-                const auto data = image.read(guest, 256U << 20);
+                return dir + "/" + entry;
+            };
+            for (const auto &entry : image.list_files(dir, true))
+                if (entry != "." && entry != "..")
+                    copy(named(entry), to / entry, depth + 1);
+            for (const auto &entry : image.list_files(dir)) {
+                const auto data = image.read(named(entry), 256U << 20);
                 std::ofstream f(to / entry, std::ios::binary | std::ios::trunc);
                 f.write(reinterpret_cast<const char *>(data.data()), std::streamsize(data.size()));
                 require(bool(f), "cannot write " + (to / entry).string());
