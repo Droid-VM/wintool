@@ -5440,8 +5440,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             if (!svc.display.empty())
                 sys.set(key, "DisplayName", reg_string(svc.display));
             else
-                need(existed && driver && svc.tag && svc.start == 0 && !sys.read(key, "DisplayName"),
-                     "unexpected display name on existing boot driver");
+                need(driver && !sys.read(key, "DisplayName"), "unexpected display name on driver");
             if (!svc.description.empty())
                 sys.set(key, "Description", reg_string(svc.description));
             if (svc.sid)

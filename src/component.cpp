@@ -698,6 +698,8 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
         while (start <= raw.size()) {
             auto end = raw.find(',', start);
             auto name = raw.substr(start, end - start);
+            // SCM gets the names without the blank after a comma (CDPSvc).
+            name.erase(0, name.find_first_not_of(' '));
             if (!service_name(name) || lower(name) == lower(v.name) ||
                 !seen.insert(lower(name)).second || seen.size() > 128)
                 return false;
@@ -713,14 +715,14 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
         constexpr std::string_view sys = "%systemroot%\\system32\\";
         const auto path = lower(v.command);
         const auto level = attr(n, "launchProtected");
-        if (!scm || !typed || !native_arch(out.assembly.arch) || v.account != "LocalSystem" ||
-            (level != "windowsLight" && level != "antimalwareLight"))
+        if (!scm || !typed || !native_arch(out.assembly.arch) ||
+            (level != "windows" && level != "windowsLight" && level != "antimalwareLight"))
             return false;
-        v.launch_protected = level == "windowsLight" ? 2 : 3;
+        v.launch_protected = level == "windows" ? 1 : level == "windowsLight" ? 2 : 3;
         // A protected executable of its own must stay the signed one that is
         // installed. A service in svchost.exe (AppXSvc, WaaSMedicSvc) or in
         // Defender's directory names no System32 file of this component.
-        if (level == "windowsLight" && attr(n, "type") == "win32OwnProcess" && path.starts_with(sys) &&
+        if (level != "antimalwareLight" && attr(n, "type") == "win32OwnProcess" && path.starts_with(sys) &&
             path.ends_with(".exe") && service_name(path.substr(sys.size())))
             v.protected_executable = path.substr(sys.size());
     }
@@ -760,8 +762,7 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
              "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 -_.") != S::npos))
         return false;
     if (!after.empty()) {
-        if (after == "synchronous" && !kernel && attr(n, "type") == "win32OwnProcess" &&
-            attr(n, "start") == "auto")
+        if (after == "synchronous" && !kernel && attr(n, "type") != "win32UserShareProcess")
             v.sync_start = true;
         else if (after == "asynchronous" &&
                  (kernel || attr(n, "start") == "auto" || attr(n, "start") == "delayedAuto" ||
@@ -789,8 +790,7 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
     if (!service_name(v.name) ||
         (!v.default_driver_path &&
          (v.display.empty() &&
-          (!v.retained_unnamed_driver && (!kernel || xmlHasProp(n, BAD_CAST "displayName") || !v.tag ||
-                                          attr(n, "start") != "boot")))) ||
+          (!v.retained_unnamed_driver && (!kernel || xmlHasProp(n, BAD_CAST "displayName"))))) ||
         (v.command.empty() && !v.default_driver_path) || v.command.find("$(") != S::npos)
         return false;
     if (kernel) {
@@ -803,17 +803,18 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
              (!cmd.starts_with(dir) || !service_name(cmd.substr(dir.size())) || !cmd.ends_with(".sys"))))
             return false;
     } else if (attr(n,"type") == "win32UserShareProcess") {
-        // A per-user template may name LocalSystem (WpnUserService, automatic);
-        // its instances still run as their user.
-        const bool system = lower(v.account) == "localsystem" && native_arch(out.assembly.arch) &&
-                            (attr(n, "start") == "demand" || attr(n, "start") == "auto");
-        if (!scm || !typed ||
-            (!system && (out.assembly.arch != "arm64" || attr(n, "start") != "demand" || !v.account.empty() ||
-                         xmlHasProp(n, BAD_CAST "objectName"))) ||
+        // A per-user template may name an account (WpnUserService LocalSystem,
+        // AarSvc LocalService); its instances still run as their user.
+        const auto account = lower(v.account);
+        const bool named = account == "localsystem" || account == "nt authority\\localservice" ||
+                           (account.empty() && !xmlHasProp(n, BAD_CAST "objectName"));
+        const auto begin = attr(n, "start");
+        if (!scm || !typed || !native_arch(out.assembly.arch) || !named ||
+            (begin != "demand" && begin != "auto" && begin != "delayedAuto") ||
             !lower(v.command).starts_with("%systemroot%\\system32\\svchost.exe -k "))
             return false;
     } else if (lower(v.account) != "localsystem" && lower(v.account) != "nt authority\\localservice" &&
-               lower(v.account) != "nt authority\\networkservice" &&
+               lower(v.account) != "nt authority\\networkservice" && lower(v.account) != "nt authority\\system" &&
                // Its own virtual account (McmSvc).
                lower(v.account) != "nt service\\" + lower(v.name))
         return false;
@@ -828,6 +829,7 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
     auto type = option(attr(n, "type"), {{"win32ShareProcess", 32},
                                          {"win32UserShareProcess", 0x60},
                                          {"win32OwnProcess", 16},
+                                         {"win32OwnInteractiveProcess", 0x110},
                                          {"kernelDriver", 1},
                                          {"fileSystemDriver", 2}}),
          start = option(attr(n, "start"), {{"auto", 2},
@@ -888,7 +890,9 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
             // several hardware IDs of a device class (TextInputManagementService).
             const bool rpc = attr(tr, "subtype") == "RPC_INTERFACE_EVENT" && attr(tr, "type") == "NetworkEndpointEvent";
             const bool device = attr(tr, "type") == "DeviceInterfaceArrival";
-            if (!only_attrs(tr, {"action", "subtype", "type"}) || xmlChildElementCount(tr) > (rpc || device ? 16u : 1u) ||
+            const bool ports = attr(tr, "type") == "FirewallPortEvent";
+            if (!only_attrs(tr, {"action", "subtype", "type"}) ||
+                xmlChildElementCount(tr) > (rpc || device || ports ? 16u : 1u) ||
                 v.triggers.size() >= 64)
                 return false;
             auto item = xmlFirstElementChild(tr);
@@ -906,11 +910,28 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
                 v.triggers.push_back({2, arrival ? 1U : 2U, 0, {id.begin(), id.end()}, {}});
                 continue;
             }
-            if (action_name != "start")
+            if (!item && attr(tr, "type") == "DomainAvailability") {
+                const auto subtype = attr(tr, "subtype");
+                const bool join = subtype == "DOMAIN_JOIN";
+                if ((!join && subtype != "DOMAIN_LEAVE") || (action_name != "start" && action_name != "stop"))
+                    return false;
+                std::array<uint8_t, 16> id{};
+                need(parse_windows_guid(join ? "{1ce20aba-9851-4421-9430-1ddeb766e809}"
+                                             : "{ddaf516e-58c2-4866-9574-c3b615d42ea1}", id),
+                     "invalid domain service trigger GUID");
+                v.triggers.push_back({3, action_name == "start" ? 1U : 2U, 0, {id.begin(), id.end()}, {}});
+                continue;
+            }
+            if (action_name != "start" && !(ports && action_name == "stop"))
                 return false;
             if (!item) {
                 std::array<uint8_t, 16> id;
                 auto kind = attr(tr, "type");
+                // An aggregate of other events (CDPSvc) names nothing but its GUID.
+                if (kind == "AggregateEvent" && parse_windows_guid(attr(tr, "subtype"), id)) {
+                    v.triggers.push_back({30, 1, 0, {id.begin(), id.end()}, {}});
+                    continue;
+                }
                 if (kind == "GroupPolicyChange") {
                     const auto scope = attr(tr, "subtype");
                     if (scope != "MACHINE_POLICY_PRESENT" && scope != "USER_POLICY_PRESENT")
@@ -977,6 +998,60 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
                 for (unsigned i = 0; i < 8; i++)
                     action.data.push_back(mask >> (8 * i));
                 action.subtype.assign(id.begin(), id.end());
+            } else if (attr(tr, "type") == "Custom" && attr(item, "type") == "string") {
+                std::array<uint8_t, 16> id{};
+                if (!parse_windows_guid(attr(tr, "subtype"), id) || label.empty() || label.size() > 512)
+                    return false;
+                action.type = 20;
+                action.data_type = 2;
+                action.data = reg_utf16(label);
+                action.subtype.assign(id.begin(), id.end());
+            } else if (attr(tr, "type") == "Custom" && attr(item, "type") == "binary") {
+                std::array<uint8_t, 16> id{};
+                if (!parse_windows_guid(attr(tr, "subtype"), id) || label.empty() || label.size() % 2 || label.size() > 2048)
+                    return false;
+                action.type = 20;
+                action.data_type = 1;
+                for (size_t i = 0; i < label.size(); i += 2) {
+                    unsigned b;
+                    auto [e, ec] = std::from_chars(label.data() + i, label.data() + i + 2, b, 16);
+                    if (ec != std::errc{} || e != label.data() + i + 2)
+                        return false;
+                    action.data.push_back(b);
+                }
+                action.subtype.assign(id.begin(), id.end());
+            } else if (ports) {
+                // "PORT;PROTOCOL[;IMAGE[;SERVICE]]" becomes a list of strings.
+                const auto subtype = attr(tr, "subtype");
+                if (subtype != "FIREWALL_PORT_OPEN" && subtype != "FIREWALL_PORT_CLOSE")
+                    return false;
+                std::array<uint8_t, 16> id{};
+                need(parse_windows_guid(subtype == "FIREWALL_PORT_OPEN" ? "{b7569e07-8421-4ee0-ad10-86915afdad09}"
+                                                                        : "{a144ed38-8e12-4de4-9d96-e64740b1a524}", id),
+                     "invalid firewall service trigger GUID");
+                action.type = 4;
+                action.action = action_name == "start" ? 1 : 2;
+                action.data_type = 2;
+                action.subtype.assign(id.begin(), id.end());
+                for (auto at = item; at; at = xmlNextElementSibling(at)) {
+                    auto text = attr(at, "value");
+                    if (!is(at, asm3, "triggerData") || !only_attrs(at, {"type", "value"}) ||
+                        xmlChildElementCount(at) || attr(at, "type") != "multistring" || text.empty() ||
+                        text.front() == ';' || text.back() == ';' || text.find(";;") != S::npos)
+                        return false;
+                    std::vector<uint8_t> list;
+                    for (size_t from = 0; from != S::npos;) {
+                        const auto end = text.find(';', from);
+                        const auto part = reg_utf16(text.substr(from, end - from));
+                        list.insert(list.end(), part.begin(), part.end());
+                        from = end == S::npos ? end : end + 1;
+                    }
+                    list.resize(list.size() + 2);
+                    if (at == item)
+                        action.data = std::move(list);
+                    else
+                        action.more.push_back(std::move(list));
+                }
             } else if (attr(tr, "subtype") == "NAMED_PIPE_EVENT" &&
                        attr(tr, "type") == "NetworkEndpointEvent" && attr(item, "type") == "string" &&
                        service_name(label)) {
