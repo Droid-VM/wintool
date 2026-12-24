@@ -8773,11 +8773,27 @@ namespace {
 // 26200 enablement build of a 26100 rollup), unlike a UUP build that starts
 // at the edge's exact OSVersion.
 bool psfx_msu(int fd) {
+    char magic[8]{}; // wimlib prints a complaint about anything else
+    if (pread(fd, magic, sizeof magic, 0) != ssize_t(sizeof magic) || memcmp(magic, "MSWIM\0\0\0", 8))
+        return false;
     try {
         return locate_msu(fd).psf.length != 0;
     } catch (const std::exception &) {
         return false;
     }
+}
+bool wrapped_msu(int fd) {
+    try {
+        struct stat st{};
+        if (fstat(fd, &st) || st.st_size <= 0)
+            return false;
+        Cabinet outer(fd, 0, uint64_t(st.st_size));
+        for (size_t i = 0; i < outer.count(); ++i)
+            if (lowercase(outer.name(i)) == "wsusscan.cab")
+                return true;
+    } catch (const std::exception &) { // not a cabinet
+    }
+    return false;
 }
 J install_psfx_msu(int fd, ServicingDisk &disk) {
     auto aggregate_range = msu_member(fd, "onepackage.AggregatedMetadata.cab");
@@ -8926,6 +8942,10 @@ J image_add_package(const std::vector<S> &a) {
         raw->sync();
         return out;
     }
+    // The other kind of .msu wraps one package cabinet (a .NET Framework rollup).
+    require(!wrapped_msu(cab.n), "this kind of update cannot be installed offline yet: "
+                                 "only Windows' own cumulative updates and single packages can (" +
+                                     fs::path(a[2]).filename().string() + ")");
     S root;
     auto install = [&](ServicingDisk &disk) {
         std::unique_ptr<PackageCabinet> contents = open_package_file(cab.n);
