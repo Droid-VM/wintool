@@ -5127,9 +5127,9 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             S key = S(control) + "\\Services\\" + svc.name;
             const bool existed = sys.has_key(key);
             const auto previous_type = sys.read(key, "Type");
-            if (svc.type == 0x60) {
+            if (svc.type & 0x40) {
                 const auto account = sys.read(key, "ObjectName");
-                need(existed && previous_type == reg_dword(0x60) &&
+                need(existed && previous_type == reg_dword(svc.type) &&
                          (svc.account.empty() ? !account : account == reg_string(svc.account)) &&
                          c.inherited_xml.contains("memberships") &&
                          // UdkUserSvc carries UserServiceFlags=3 in the base and the
@@ -5143,9 +5143,10 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             if(!svc.protected_executable.empty()){
                 auto path=sys.read(key,"ImagePath");
                 need(existed && c.inherited_xml.contains("memberships") && previous_type==reg_dword(svc.type) &&
-                     sys.read(key,"LaunchProtected")==reg_dword(2) && path && path->type==2 &&
+                     // sppsvc is protected as Windows (1), others as Windows light (2).
+                     sys.read(key,"LaunchProtected")==reg_dword(*svc.launch_protected) && path && path->type==2 &&
                      folded(reg_text(*path))==folded(svc.command) && sys.read(key,"ObjectName")==reg_string(svc.account),
-                     "installed Windows-light service protection or executable differs");
+                     "installed service protection or executable differs");
             }
             if (!svc.alias.empty())
                 need(existed && sys.read(key, "Alias") == reg_string(svc.alias) &&
@@ -5154,7 +5155,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             // A new service without a declared descriptor gets no Security subkey:
             // SCM then applies its default (122 of 251 Win32 services in the
             // reference 1742 image have none; AdpSvc, HotPatch monitor 9278).
-            bool driver = svc.type == 1 || svc.type == 2;
+            bool driver = svc.type == 1 || svc.type == 2 || svc.type == 8;
             if (svc.paired_display_driver) {
                 auto first = S(control) + "\\Services\\" + svc.group_sibling;
                 need(existed && c.inherited_xml.contains("memberships") && svc.tag &&
@@ -5431,11 +5432,14 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             }
             if (svc.launch_protected)
                 sys.set(key, "LaunchProtected", reg_dword(*svc.launch_protected));
-            sys.set(key, "ImagePath", {2, reg_utf16(svc.command)});
+            if (svc.no_image_path)
+                need(driver && !sys.read(key, "ImagePath"), "unexpected image path on driver");
+            else
+                sys.set(key, "ImagePath", {2, reg_utf16(svc.command)});
             if (!svc.account.empty())
                 sys.set(key, "ObjectName", reg_string(svc.account));
             else
-                need((driver || svc.type == 0x60) && !sys.read(key, "ObjectName"),
+                need((driver || (svc.type & 0x40)) && !sys.read(key, "ObjectName"),
                      "unexpected account on driver or per-user service template");
             if (!svc.display.empty())
                 sys.set(key, "DisplayName", reg_string(svc.display));
@@ -5454,6 +5458,19 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 names.resize(names.size() + 2);
                 sys.set(key, "DependOnService", {7, std::move(names)});
             }
+            if (!svc.group_dependencies.empty()) {
+                Bytes names;
+                for (const auto &dep : svc.group_dependencies) {
+                    auto n = reg_utf16(dep);
+                    names.insert(names.end(), n.begin(), n.end());
+                }
+                names.resize(names.size() + 2);
+                sys.set(key, "DependOnGroup", {7, std::move(names)});
+            }
+            if (!svc.failure_command.empty())
+                sys.set(key, "FailureCommand", reg_string(svc.failure_command));
+            if (!svc.reboot_message.empty())
+                sys.set(key, "RebootMessage", reg_string(svc.reboot_message));
             if (svc.recovery_on_non_crash)
                 sys.set(key, "FailureActionsOnNonCrashFailures", reg_dword(*svc.recovery_on_non_crash));
             if (!svc.privileges.empty()) {
@@ -5523,9 +5540,10 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                     for (unsigned i = 0; i < 4; i++)
                         data.push_back(v >> (8 * i));
                 };
+                // SCM stores whether a reboot message and a command are set.
                 dw(*svc.reset);
-                dw(0);
-                dw(0);
+                dw(!svc.reboot_message.empty());
+                dw(!svc.failure_command.empty());
                 dw(svc.recovery.size());
                 dw(20);
                 for (auto [type, delay] : svc.recovery) {

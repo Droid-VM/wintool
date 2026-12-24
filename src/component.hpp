@@ -83,8 +83,11 @@ struct ServiceTrigger {
 };
 struct ServiceEntry {
     std::string name, display, description, command, account, descriptor, group;
-    std::vector<std::string> dependencies;
-    bool async_start = false, sync_start = false, inherited_driver = false;
+    std::vector<std::string> dependencies, group_dependencies;
+    std::string failure_command, reboot_message; // FailureCommand, RebootMessage
+    // A driver without imagePath: the kernel loads System32\drivers\NAME.sys.
+    bool no_image_path = false;
+    bool async_start = false, inherited_driver = false;
     bool verify_existing_service = false;
     bool verify_legacy_acl = false;
     bool inherited_recovery_defaults = false;

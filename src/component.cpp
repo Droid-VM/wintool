@@ -611,6 +611,13 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
         out.service_groups.push_back(std::move(g));
         return true;
     }
+    xmlNode *first_service = nullptr;
+    unsigned service_count = 0;
+    for (auto k = xmlFirstElementChild(instance); k; k = xmlNextElementSibling(k))
+        if (is(k, asm3, "serviceData") && !service_count++)
+            first_service = k;
+    if (!first_service)
+        return false;
     const bool legacy =
         (only_attrs(id, {"name", "version", "publicKeyToken"}) ||
          (typed && attr(id, "typeName") == "BootCritical" && attr(n, "start") == "boot")) &&
@@ -621,7 +628,7 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
         attr(id, "typeName") == "Service" && attr(id, "version") == out.assembly.version &&
         attr(n,"type") == "win32ShareProcess" && attr(n,"start") == "demand" &&
         lower(attr(instance,"subcategory")) == lower(attr(n,"name"));
-    const bool scm =
+    const bool standard =
         (attr(id, "name") == "Microsoft.Windows.Categories.Services" || versioned_category) &&
         ((typed && attr(id, "typeName") == "Service") ||
          (qualified && !attr(instance, "subcategory").empty())) &&
@@ -635,15 +642,42 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
         attr(n, "type") == "win32ShareProcess" && !xmlChildElementCount(n) &&
         only_attrs(n, {"name", "displayName", "errorControl", "start", "type", "description",
                        "dependOnService", "group", "imagePath", "objectName"});
+    // Other spellings of the same category: either Microsoft key, no type
+    // (SerCx2), "BootCritical" (MsSecFlt), or the service's own name
+    // (SensorDataService). SCM gets the service declared inside; the category
+    // itself is stored nowhere (arm64 28000.4 image that Setup installs).
+    const auto category_name = attr(id, "name"), category_type = attr(id, "typeName");
+    const bool spelled =
+        !standard && !legacy && !existing &&
+        (category_name == "Microsoft.Windows.Categories" ||
+         category_name == "Microsoft.Windows.Categories.Services" ||
+         (service_count == 1 && lower(category_name) == lower(attr(first_service, "name")))) &&
+        (attr(id, "publicKeyToken") == "31bf3856ad364e35" ||
+         attr(id, "publicKeyToken") == "365143bb27e7ac8b") &&
+        (qualified || category_type.empty() || category_type == "Service" || category_type == "BootCritical") &&
+        (attr(id, "version") == "1.0.0.0" || attr(id, "version") == out.assembly.version ||
+         os_category_version(out.assembly, attr(id, "version")));
+    const bool scm = standard || spelled;
+    // A svchost group named next to the service (svsvc, wephostsvc) registers
+    // nothing: the group's list comes from a SvcHost category or registry value.
+    if (scm && service_count == 1 && is(n, asm3, "serviceGroup") &&
+        only_attrs(n, {"position", "serviceName"}) && !xmlChildElementCount(n) &&
+        lower(attr(n, "serviceName")) == lower(attr(first_service, "name")))
+        return true;
     auto category = attr(instance, "subcategory");
     // An instance of a svchost service may carry another label than the service's
     // name: its svchost group (WinHTTP 9457: WinHttpAutoProxySvc under
     // LocalServiceHttp) or its DLL (WSAIFabricSvc under WSAIFabricHost). The image
     // Setup installs (arm64 26300.9457) registers both services under their own
     // names and stores the label nowhere.
-    const bool group_label = scm && typed && xmlChildElementCount(instance) == 1 && service_name(category) &&
+    const bool group_label = scm && typed && service_count == 1 && service_name(category) &&
                              lower(attr(n, "imagePath")).starts_with("%systemroot%\\system32\\svchost.exe -k ");
-    bool alias = scm && typed && xmlChildElementCount(instance) == 1 && service_name(category) &&
+    // A driver may be filed under its library (GPIOClx0101 under msgpioclx,
+    // SerCx2 under SerCx) or feature (ReFSv1 under ReFS).
+    const bool kernel = attr(n, "type") == "kernelDriver" || attr(n, "type") == "fileSystemDriver" ||
+                        attr(n, "type") == "recognizerDriver";
+    const bool driver_label = scm && kernel && service_count == 1 && service_name(category);
+    bool alias = scm && typed && service_count == 1 && service_name(category) &&
                  lower(category) != lower(attr(n, "name")) && attr(n, "type") == "win32ShareProcess";
     if (alias) {
         // A subcategory alone is not an SCM alias. Other installers can
@@ -672,15 +706,18 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
     }
     if ((!scm && !legacy && !existing) ||
         (!only_attrs(instance, {"subcategory"}) ||
-         (!alias && !group_label && xmlHasProp(instance, BAD_CAST "subcategory") &&
-          lower(attr(instance, "subcategory")) !=
-              lower(attr(xmlFirstElementChild(instance), "name")))) ||
-        (n != xmlFirstElementChild(instance) &&
-         !(scm && typed && attr(n, "type") == "kernelDriver" &&
-           attr(xmlFirstElementChild(instance), "type") == "kernelDriver")) ||
+         (!alias && !group_label && !driver_label && xmlHasProp(instance, BAD_CAST "subcategory") &&
+          lower(attr(instance, "subcategory")) != lower(attr(first_service, "name")))) ||
+        (n != first_service &&
+         !(scm && typed &&
+           (attr(n, "type") == "kernelDriver"
+                ? attr(first_service, "type") == "kernelDriver"
+                // netprofm and nlasvc: two services of one svchost group.
+                : !kernel && attr(n, "type") == attr(first_service, "type") &&
+                      attr(n, "imagePath") == attr(first_service, "imagePath")))) ||
         !is(n, asm3, "serviceData") ||
         !only_attrs(n, {"name", "displayName", "errorControl", "start", "type", "description",
-                        "dependOnService", "imagePath", "objectName", "sidType", "group",
+                        "dependOnService", "dependOnGroup", "imagePath", "objectName", "sidType", "group",
                         "startAfterInstall", "failureActionsFlag", "requiredPrivileges", "tag","launchProtected"}) ||
         !only_children(n, asm3, {"securityDescriptor", "failureActions", "serviceTrigger"}))
         return false;
@@ -709,6 +746,23 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
             start = end + 1;
         }
     }
+    if (xmlHasProp(n, BAD_CAST "dependOnGroup")) {
+        // Load-order groups, whose names have blanks (cdfs: SCSI CDROM Class).
+        const auto raw = attr(n, "dependOnGroup");
+        for (size_t start = 0;;) {
+            const auto end = raw.find(',', start);
+            auto name = raw.substr(start, end - start);
+            if (!scm || name.empty() || name.size() > 128 || name.front() == ' ' || name.back() == ' ' ||
+                name.find_first_not_of(
+                    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 -_.") != S::npos ||
+                v.group_dependencies.size() >= 128)
+                return false;
+            v.group_dependencies.push_back(std::move(name));
+            if (end == S::npos)
+                break;
+            start = end + 1;
+        }
+    }
     v.command = attr(n, "imagePath");
     v.account = attr(n, "objectName");
     if (xmlHasProp(n, BAD_CAST "launchProtected")) {
@@ -726,7 +780,7 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
             path.ends_with(".exe") && service_name(path.substr(sys.size())))
             v.protected_executable = path.substr(sys.size());
     }
-    bool kernel = attr(n, "type") == "kernelDriver" || attr(n, "type") == "fileSystemDriver";
+    const bool per_user = attr(n, "type") == "win32UserShareProcess" || attr(n, "type") == "win32UserOwnProcess";
     if (xmlHasProp(n, BAD_CAST "tag")) {
         auto raw = attr(n, "tag");
         uint32_t value = 0;
@@ -738,8 +792,8 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
         v.tag = value;
     }
     v.group = attr(n, "group");
-    if (n != xmlFirstElementChild(instance)) {
-        auto first = xmlFirstElementChild(instance);
+    if (n != first_service && kernel) {
+        auto first = first_service;
         v.paired_display_driver = scm && typed && native_arch(out.assembly.arch) &&
                                   out.assembly.name == "Microsoft-Windows-LDDMCore" &&
                                   xmlChildElementCount(instance) == 2 && v.group == "Video Init" &&
@@ -762,15 +816,13 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
              "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 -_.") != S::npos))
         return false;
     if (!after.empty()) {
-        if (after == "synchronous" && !kernel && attr(n, "type") != "win32UserShareProcess")
-            v.sync_start = true;
-        else if (after == "asynchronous" &&
-                 (kernel || attr(n, "start") == "auto" || attr(n, "start") == "delayedAuto" ||
-                  // Started once by a live installation only (WSAIFabricSvc 1742).
-                  attr(n, "start") == "demand"))
-            v.async_start = true;
-        else
+        // Whether a live installation starts the service at once, and waits for
+        // it (synchronous: Spooler, and LPDSVC, which is disabled). Nothing of
+        // it is stored; from an offline image an automatic service starts at
+        // the next boot.
+        if (after != "asynchronous" && (after != "synchronous" || kernel || per_user))
             return false;
+        v.async_start = true;
     }
     v.default_driver_path = scm && typed && attr(n, "type") == "fileSystemDriver" &&
                             attr(n, "start") == "demand" && v.group == "Boot File System" &&
@@ -787,11 +839,12 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
         !v.group.empty() && !v.command.empty() &&
         only_attrs(n, {"name", "type", "start", "errorControl", "group", "imagePath"}) &&
         !xmlChildElementCount(n);
+    v.no_image_path = scm && kernel && !v.default_driver_path && !xmlHasProp(n, BAD_CAST "imagePath");
     if (!service_name(v.name) ||
         (!v.default_driver_path &&
          (v.display.empty() &&
           (!v.retained_unnamed_driver && (!kernel || xmlHasProp(n, BAD_CAST "displayName"))))) ||
-        (v.command.empty() && !v.default_driver_path) || v.command.find("$(") != S::npos)
+        (v.command.empty() && !v.default_driver_path && !v.no_image_path) || v.command.find("$(") != S::npos)
         return false;
     if (kernel) {
         constexpr std::string_view dir = "system32\\drivers\\";
@@ -799,10 +852,10 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
         if (cmd.starts_with("\\systemroot\\"))
             cmd.erase(0, 12);
         if (!v.account.empty() ||
-            (!v.default_driver_path && !v.paired_display_driver &&
+            (!v.default_driver_path && !v.no_image_path && !v.paired_display_driver &&
              (!cmd.starts_with(dir) || !service_name(cmd.substr(dir.size())) || !cmd.ends_with(".sys"))))
             return false;
-    } else if (attr(n,"type") == "win32UserShareProcess") {
+    } else if (per_user) {
         // A per-user template may name an account (WpnUserService LocalSystem,
         // AarSvc LocalService); its instances still run as their user.
         const auto account = lower(v.account);
@@ -811,7 +864,11 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
         const auto begin = attr(n, "start");
         if (!scm || !typed || !native_arch(out.assembly.arch) || !named ||
             (begin != "demand" && begin != "auto" && begin != "delayedAuto") ||
-            !lower(v.command).starts_with("%systemroot%\\system32\\svchost.exe -k "))
+            (attr(n, "type") == "win32UserShareProcess"
+                 ? !lower(v.command).starts_with("%systemroot%\\system32\\svchost.exe -k ")
+                 // CredentialEnrollmentManagerUserSvc
+                 : !lower(v.command).starts_with("%systemroot%\\system32\\") ||
+                       !service_name(v.command.substr(22)) || !lower(v.command).ends_with(".exe")))
             return false;
     } else if (lower(v.account) != "localsystem" && lower(v.account) != "nt authority\\localservice" &&
                lower(v.account) != "nt authority\\networkservice" && lower(v.account) != "nt authority\\system" &&
@@ -828,10 +885,12 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
     };
     auto type = option(attr(n, "type"), {{"win32ShareProcess", 32},
                                          {"win32UserShareProcess", 0x60},
+                                         {"win32UserOwnProcess", 0x50},
                                          {"win32OwnProcess", 16},
                                          {"win32OwnInteractiveProcess", 0x110},
                                          {"kernelDriver", 1},
-                                         {"fileSystemDriver", 2}}),
+                                         {"fileSystemDriver", 2},
+                                         {"recognizerDriver", 8}}),
          start = option(attr(n, "start"), {{"auto", 2},
                                            {"delayedAuto", 2},
                                            {"demand", 3},
@@ -1054,7 +1113,9 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
                 }
             } else if (attr(tr, "subtype") == "NAMED_PIPE_EVENT" &&
                        attr(tr, "type") == "NetworkEndpointEvent" && attr(item, "type") == "string" &&
-                       service_name(label)) {
+                       // A protected pipe is in a folder: ProtectedPrefix\Administrators\NAME.
+                       service_name(label.substr(label.rfind('\\') + 1)) &&
+                       (label.find('\\') == S::npos || lower(label).starts_with("protectedprefix\\"))) {
                 std::array<uint8_t,16> subtype{};
                 need(parse_windows_guid("{1f81d131-3fac-4537-9e0c-7e7b0c2f4b55}", subtype),
                      "invalid named-pipe service trigger GUID");
@@ -1091,9 +1152,11 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
     }
     if (auto f = unique(n, asm3, "failureActions", false)) {
         auto actions = unique(f, asm3, "actions", false);
-        if (!only_attrs(f, {"resetPeriod"}) || xmlChildElementCount(f) != 1 || !actions ||
+        if (!only_attrs(f, {"resetPeriod", "command", "rebootMessage"}) || xmlChildElementCount(f) != 1 || !actions ||
             !only_attrs(actions, {}) || !only_children(actions, asm3, {"action"}))
             return false;
+        v.failure_command = attr(f, "command");
+        v.reboot_message = attr(f, "rebootMessage");
         auto number = [](const S &s) -> std::optional<uint32_t> {
             uint32_t i = 0;
             auto [p, e] = std::from_chars(s.data(), s.data() + s.size(), i);
@@ -1155,13 +1218,13 @@ bool read_service_membership(xmlNode *entry, CbsComponent &out) {
         if (!instances.insert(dumped()).second)
             continue;
         for (auto n = xmlFirstElementChild(inst); n; n = xmlNextElementSibling(n)) {
-            if (parsed.services.size() + parsed.service_groups.size() >= 256 ||
-                !read_service_instance(id, inst, n, parsed))
+            const auto known_groups = parsed.service_groups.size();
+            if (parsed.services.size() + known_groups >= 256 || !read_service_instance(id, inst, n, parsed))
                 return false;
             if (is(n, asm3, "serviceData")) {
                 if (!services.insert(lower(parsed.services.back().name)).second)
                     return false;
-            } else {
+            } else if (parsed.service_groups.size() != known_groups) {
                 const auto &g = parsed.service_groups.back();
                 if (!groups.emplace(lower(g.group), lower(g.service)).second)
                     return false;
@@ -6265,11 +6328,8 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                     if ((attr(id,"name") == "Microsoft.Windows.Categories" &&
                          attr(id,"typeName")=="Service" && attr(id,"version")==out.assembly.version) ||
                         std::any_of(out.services.begin()+service_count,out.services.end(),
-                                    [](const auto &s){return s.type == 0x60;}))
+                                    [](const auto &s) { return s.type & 0x40; }))
                         retain_memberships();
-                    if (std::any_of(out.services.begin() + service_count, out.services.end(),
-                                    [](const auto &s) { return s.sync_start; }))
-                        staged_membership = true;
                     continue;
                 }
                 if (auto service = staged_port_service(m, out.assembly)) {
@@ -7992,8 +8052,8 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             out.inherited_policies.push_back({key, name, type});
     }
     for (auto &svc : out.services)
-        if (svc.type == 1 || svc.type == 2) {
-            auto name = svc.default_driver_path ? lower(svc.name) + ".sys"
+        if (svc.type == 1 || svc.type == 2 || svc.type == 8) {
+            auto name = svc.default_driver_path || svc.no_image_path ?lower(svc.name) + ".sys"
                                                 : lower(svc.command.substr(svc.command.rfind('\\') + 1));
             auto f = out.files.find(name);
             bool owned = f != out.files.end() &&
@@ -8012,7 +8072,8 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             const bool external_driver =
                 !owned && f == out.files.end() &&
                 (native_arch(out.assembly.arch) || wow_arch(out.assembly.arch)) && !svc.paired_display_driver &&
-                !svc.default_driver_path && lower(svc.command) == "system32\\drivers\\" + name &&
+                !svc.default_driver_path &&
+                (svc.no_image_path || lower(svc.command) == "system32\\drivers\\" + name) &&
                 name.ends_with(".sys") && service_name(name);
             if (external_driver)
                 out.external_modules[name] = "$(runtime.drivers)\\";
