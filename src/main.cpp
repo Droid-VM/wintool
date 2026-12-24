@@ -2573,6 +2573,10 @@ void ServicingDisk::task_rewritten(const std::string &uri) const {
     if (impl->task_baseline)
         impl->task_baseline->rewritten(uri);
 }
+void ServicingDisk::task_removed(const std::string &uri) const {
+    if (impl->task_baseline)
+        impl->task_baseline->removed(uri);
+}
 bool ServicingDisk::task_owned_elsewhere(const RegisteredTask &t) const {
     return impl->task_baseline &&
            (impl->task_baseline->was_rewritten(t.uri) || impl->task_baseline->retained_otherwise(t.uri, t.digest));

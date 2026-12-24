@@ -7723,10 +7723,11 @@ std::vector<S> installed_members(ServicingDisk &disk, std::span<const uint8_t> d
     return members;
 }
 } // namespace
-size_t RegistryTransaction::complete_deployment_owners(std::span<const uint8_t> dictionary) {
+std::vector<SupersededContent::Owner>
+RegistryTransaction::missing_deployment_owners(std::span<const uint8_t> dictionary) {
     // Microsoft's 26200.8037 store: the c! marks of its 3951 deployments are exactly the
     // transitive install dependencies, 46647 with 4989 of nested deployments' members.
-    auto &edit = impl->state("COMPONENTS").edit;
+    const auto &edit = impl->state("COMPONENTS").edit;
     const S components = "DerivedData\\Components", deployments = "CanonicalData\\Deployments";
     std::map<S, std::vector<S>> members; // of the components that install others
     {
@@ -7769,7 +7770,7 @@ size_t RegistryTransaction::complete_deployment_owners(std::span<const uint8_t> 
         for (const auto &owner : owners)
             holdings[folded(owner.substr(2))].insert(folded(name));
     }
-    size_t added = 0;
+    std::vector<SupersededContent::Owner> missing;
     for (const auto &deployment : edit.children(deployments)) {
         auto appid = edit.read(deployments + "\\" + deployment, "appid");
         auto held = holdings.find(folded(deployment));
@@ -7789,18 +7790,18 @@ size_t RegistryTransaction::complete_deployment_owners(std::span<const uint8_t> 
             if (!seen.insert(component).second)
                 continue;
             if (!held->second.contains(component)) {
+                // Windows scavenges components of an image that has booted: nothing to own.
                 auto key = stored.find(component);
                 if (key == stored.end())
-                    throw std::runtime_error("deployment member missing from COMPONENTS: " + component);
-                edit.set(components + "\\" + key->second, binding, *mark);
-                ++added;
+                    continue;
+                missing.push_back({key->second, binding, *mark});
             }
             if (auto next = members.find(component); next != members.end())
                 for (const auto &name : next->second)
                     pending.push_back(folded(name));
         }
     }
-    return added;
+    return missing;
 }
 void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std::map<S, S> &external,
                                             bool install, std::span<const uint8_t> dictionary) {
@@ -8265,6 +8266,9 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
                 auto found = external.find(dep);
                 need(found != external.end() || nested.contains(dep), "CSI external dependency is not verified");
                 target = found != external.end() ? found->second : folded(dep);
+                // Windows may have scavenged a member of an image that has booted.
+                if (found == external.end() && !edit.has_key(components + "\\" + target))
+                    continue;
                 // A deployment the update refers to without bringing it (UIRibbon-
                 // Deployment, WHEA-Feature 26100.1 in Package04111 9457): its members
                 // are this deployment's too.
@@ -8701,6 +8705,7 @@ size_t RegistryTransaction::uninstall_declarations(const CbsComponent &c, std::s
     for (const auto &t : c.tasks)
         if (sw.has_key(tree + t.uri) && !impl->spared.contains("task " + folded(t.uri))) {
             remove_task_registration(sw, t.uri);
+            impl->disk.task_removed(t.uri);
             ++n;
         }
     const S winevt = "Microsoft\\Windows\\CurrentVersion\\WINEVT\\";
@@ -9138,7 +9143,7 @@ unsigned RegistryTransaction::supersede_installed_packages() {
 // with an i! mark holds: 16691 families before, 16750 after. The 61 families that lost
 // their last holder lost their winner, files and registrations with it.
 SupersededContent RegistryTransaction::superseded_content(
-    const std::function<S(const SupersededContent::Component &)> &blocker) {
+    std::span<const uint8_t> dictionary, const std::function<S(const SupersededContent::Component &)> &blocker) {
     const auto &sw = impl->state("SOFTWARE").edit;
     const auto &edit = impl->state("COMPONENTS").edit;
     const S packages = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\Packages",
@@ -9148,6 +9153,11 @@ SupersededContent RegistryTransaction::superseded_content(
         if (sw.read(packages + "\\" + name, "CurrentState") == reg_dword(0x50))
             superseded.insert(folded(name));
     SupersededContent out;
+    // Without these a component an installed deployment needs could look unused.
+    out.owners = missing_deployment_owners(dictionary);
+    std::map<S, std::vector<S>> unmarked; // component -> the c! marks it lacks
+    for (const auto &o : out.owners)
+        unmarked[o.component].push_back(o.binding);
     std::set<S> staying;       // deployments with an installed mark left
     std::map<S, S> leaving;    // the others, lowercase to their spelling
     for (auto &[deployment, names] : edit.child_values(deployments, "i!")) {
@@ -9177,7 +9187,9 @@ SupersededContent RegistryTransaction::superseded_content(
     };
     std::vector<Stored> stored;
     std::set<S> affected; // families (without the hash) with a version to look at
-    for (const auto &[name, owners] : edit.child_values(components, "c!")) {
+    for (auto &[name, owners] : edit.child_values(components, "c!")) {
+        if (auto more = unmarked.find(name); more != unmarked.end())
+            owners.insert(owners.end(), more->second.begin(), more->second.end());
         Stored s{name, false, {}, {}, {}};
         for (const auto &owner : owners) {
             const auto deployment = folded(owner.substr(2));
@@ -9249,6 +9261,8 @@ SupersededContent RegistryTransaction::superseded_content(
 }
 size_t RegistryTransaction::retire_superseded_content(const SupersededContent &content) {
     auto &edit = impl->state("COMPONENTS").edit;
+    for (const auto &o : content.owners)
+        edit.set("DerivedData\\Components\\" + o.component, o.binding, o.mark);
     for (const auto &[deployment, names] : content.marks)
         for (const auto &name : names)
             (void)edit.retire_value("CanonicalData\\Deployments\\" + deployment, name, true);

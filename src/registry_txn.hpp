@@ -1,6 +1,7 @@
 #pragma once
 #include "component.hpp"
 #include "cbs_plan.hpp"
+#include "hive_edit.hpp"
 #include "servicing_disk.hpp"
 #include <functional>
 #include <json/json.h>
@@ -13,6 +14,13 @@ struct SupersededContent {
         std::string store_name;
         CsiIdentity assembly;
     };
+    // The c! marks missing from what the deployments install, through nested
+    // deployments too (an older wintool left those out).
+    struct Owner {
+        std::string component, binding;
+        HiveValue mark;
+    };
+    std::vector<Owner> owners;
     std::map<std::string, std::vector<std::string>> marks; // deployment -> its i! values to delete
     std::vector<Component> retired;     // every version that is no longer a winner
     std::vector<Component> uninstalled; // the version in use of a family with nothing left
@@ -22,6 +30,7 @@ struct SupersededContent {
 class RegistryTransaction {
     uint32_t record_package_state(const std::string &identity, bool self_update, uint32_t desired,
                                   bool visible = false);
+    std::vector<SupersededContent::Owner> missing_deployment_owners(std::span<const uint8_t> dictionary);
     // Retire several versions of one family at once; how many were winners.
     size_t retire_winners(const std::string &family_name, const std::vector<std::string> &versions);
     size_t retire_winner_branch(const std::string &family_name, const std::string &branch,
@@ -37,11 +46,12 @@ class RegistryTransaction {
     // Mark older installed versions of each package family Superseded (0x50),
     // and the packages all of whose owners are superseded.
     unsigned supersede_installed_packages();
-    // `blocker` names what prevents uninstalling a component (empty: nothing);
-    // the deployments that hold such a component keep their installed marks.
+    // Writes nothing. `blocker` names what prevents uninstalling a component (empty:
+    // nothing); the deployments that hold such a component keep their installed marks.
     SupersededContent
-    superseded_content(const std::function<std::string(const SupersededContent::Component &)> &blocker);
-    // Deletes the marks and the winner versions; returns the winners retired.
+    superseded_content(std::span<const uint8_t> dictionary,
+                       const std::function<std::string(const SupersededContent::Component &)> &blocker);
+    // Adds the owners, deletes the marks and the winner versions; returns the winners retired.
     size_t retire_superseded_content(const SupersededContent &content);
     // The live components with a file of these references (f! names).
     std::map<std::string, std::vector<std::string>>
@@ -59,9 +69,6 @@ class RegistryTransaction {
     // their manifests: a deployment owns the members of the deployments it installs.
     void stage_deployments(const CbsPayload &payload, const std::map<std::string, std::string> &external,
                            bool install = false, std::span<const uint8_t> dictionary = {});
-    // Gives every deployment the c! marks of everything it installs, through nested
-    // deployments too; returns how many were missing (an older wintool left them out).
-    size_t complete_deployment_owners(std::span<const uint8_t> dictionary);
     // Register a fully staged payload, without promoting OS/package install state.
     // relation: the owner mark's high word (3 hidden; 4 a rollup wrapper's
     // liberated payload, 0x40040 when the wrapper is staged).

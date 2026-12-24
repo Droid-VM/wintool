@@ -96,6 +96,8 @@ class TaskBaseline {
     // A later component registered this task anew: its earlier retention no
     // longer holds (Compatibility Appraiser within one update).
     void rewritten(const std::string &uri);
+    // The task went with its component: nothing is left to verify.
+    void removed(const std::string &uri);
     // Whether a component of this servicing chain registered the task anew.
     // Or retained it, verified against another declaration of the same task.
     bool retained_otherwise(const std::string &uri, const std::array<uint8_t, 32> &digest) const {

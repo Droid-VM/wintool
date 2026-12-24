@@ -8530,8 +8530,9 @@ std::vector<std::string> install_dependencies(std::span<const uint8_t> manifest)
             if (!is(d, asm3, "dependentAssembly") || attr(d, "dependencyType") != "install")
                 continue;
             auto id = unique(d, asm3, "assemblyIdentity");
-            need(attr(id, "language") != "*", "install dependency on any language");
-            names.push_back(store_reference(id));
+            // Language satellites: a deployment owns none of them through '*'.
+            if (attr(id, "language") != "*")
+                names.push_back(store_reference(id));
         }
     }
     return names;

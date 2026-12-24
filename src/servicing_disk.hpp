@@ -225,6 +225,7 @@ class ServicingDisk {
                               const std::vector<RegisteredTask> &incoming);
     std::string prove_task_retention(const HiveEdit &software, const RegisteredTask &task) const;
     void task_rewritten(const std::string &uri) const;
+    void task_removed(const std::string &uri) const;
     // Whether another component of this chain registered the task anew, or proved
     // it retained under a different declaration.
     bool task_owned_elsewhere(const RegisteredTask &task) const;

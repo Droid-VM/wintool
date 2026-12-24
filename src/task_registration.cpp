@@ -1938,7 +1938,7 @@ void same_task_subtree(const Base &base, const HiveEdit &installed, const S &roo
         auto k = keys[i];
         need(base.has_key(k) && installed.has_key(k) &&
                  same_file_security(base.security(k), installed.security(k)),
-             "task key or key security differs from the canonical registration");
+             ("task key or key security differs from the canonical registration: " + k).c_str());
         auto a = base.values(k), b = installed.values(k), dirs = base.children(k);
         need(a.size() == b.size() && a.size() <= 256 && dirs.size() == installed.children(k).size() &&
                  dirs.size() + keys.size() <= 64,
@@ -2352,6 +2352,13 @@ std::string TaskBaseline::verify(const HiveEdit &installed, const RegisteredTask
 void TaskBaseline::rewritten(const std::string &uri) {
     rewritten_uris.insert(uri);
     retained.erase(uri);
+}
+void TaskBaseline::removed(const std::string &uri) {
+    const auto gone = Snapshot::fold_str(uri);
+    auto same = [&](const auto &entry) { return Snapshot::fold_str(entry.first) == gone; };
+    std::erase_if(retained, same);
+    std::erase_if(modified, same);
+    std::erase_if(rewritten_uris, [&](const S &u) { return Snapshot::fold_str(u) == gone; });
 }
 void TaskBaseline::verify_reopened(const HiveEdit &installed) {
     if (retained.empty() && modified.empty())

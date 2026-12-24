@@ -72,7 +72,7 @@ static UupProgressJson g_uup_progress_json = nullptr;
 void set_uup_progress_json(UupProgressJson fn) { g_uup_progress_json = fn; }
 static Json::Value retire_superseded_content(ServicingDisk &disk, RegistryTransaction &registry,
                                              std::span<const uint8_t> dictionary,
-                                             std::vector<std::string> &migration, bool check = false);
+                                             std::vector<std::string> &migration);
 std::vector<uint8_t> installed_manifest_dictionary(ServicingDisk &disk);
 
 namespace {
@@ -8519,15 +8519,25 @@ static std::vector<std::pair<S, S>> component_projections(const ServicingDisk &d
 // What an update leaves behind when it supersedes packages, as DISM does it: their
 // installed marks go, and with them every component no installed package holds any more
 // (superseded_content()). A component that cannot be uninstalled stays installed, and
-// the receipt says so. `check`: only tell what would go.
-static J retire_superseded_content(ServicingDisk &disk, RegistryTransaction &registry,
-                                   std::span<const uint8_t> dictionary, std::vector<S> &migration, bool check) {
-    // Without them a component an installed deployment needs could look unused.
-    const auto owners_added = registry.complete_deployment_owners(dictionary);
+// the receipt says so.
+struct SupersededPlan {
+    J report;
+    SupersededContent content;
+    std::vector<CbsComponent> leaving;
+    std::vector<std::vector<std::pair<S, S>>> projections; // of each of them
+    std::set<S> going;
+    // Live paths, and references of files, that other live components declare.
+    std::set<S> taken, unclear;
+};
+// Writes nothing: if this fails, the image is as it was.
+static SupersededPlan plan_superseded_content(ServicingDisk &disk, RegistryTransaction &registry,
+                                              std::span<const uint8_t> dictionary) {
+    SupersededPlan plan;
+    auto &[result, content, leaving, projections, going, taken, unclear] = plan;
     StagedContents meta(disk);
     std::map<S, CbsComponent> parsed;
     std::set<S> drivers; // INFs of the drivers that stay
-    const auto content = registry.superseded_content([&](const SupersededContent::Component &c) -> S {
+    content = registry.superseded_content(dictionary, [&](const SupersededContent::Component &c) -> S {
         const auto name = lowercase(c.assembly.name);
         for (const S suffix : {".resources", "-languagepack"})
             if (name.ends_with(suffix) && drivers.contains(name.substr(0, name.size() - suffix.size())))
@@ -8544,16 +8554,13 @@ static J retire_superseded_content(ServicingDisk &disk, RegistryTransaction &reg
             drivers.insert(name.substr(5));
         return why;
     });
-    J result;
     size_t marks = 0;
     for (const auto &[_, names] : content.marks)
         marks += names.size();
-    result["deployment_owners_added"] = Json::UInt64(owners_added);
+    result["deployment_owners_added"] = Json::UInt64(content.owners.size());
     result["installed_marks"] = Json::UInt64(marks);
     result["retired_versions"] = Json::UInt64(content.retired.size());
     result["uninstalled"] = J(Json::arrayValue);
-    std::vector<CbsComponent> leaving;
-    std::set<S> going;
     for (const auto &c : content.uninstalled) {
         result["uninstalled"].append(c.store_name);
         going.insert(c.store_name);
@@ -8567,13 +8574,11 @@ static J retire_superseded_content(ServicingDisk &disk, RegistryTransaction &reg
         item["reason"] = why;
         result["kept"].append(std::move(item));
     }
-    if (check)
-        return result;
     // A path another live component declares as well (a file that moved to a new
     // component) is that component's now.
-    std::set<S> references, taken;
+    std::set<S> references;
     for (const auto &c : leaving)
-        for (const auto &[member, target] : component_projections(disk, c)) {
+        for (const auto &[member, target] : projections.emplace_back(component_projections(disk, c))) {
             references.insert(csi_file_reference(member));
             references.insert(csi_file_reference(target.substr(target.rfind('/') + 1)));
         }
@@ -8581,19 +8586,24 @@ static J retire_superseded_content(ServicingDisk &disk, RegistryTransaction &reg
     for (const auto &[reference, names] : registry.live_file_owners(content, references))
         for (const auto &name : names)
             owners[name].insert(reference);
-    std::set<S> unclear; // files of live components whose manifest is not modelled
     for (const auto &[name, shared] : owners)
         try {
             for (const auto &[_, target] : component_projections(disk, read_component(meta, dictionary, name)))
                 taken.insert(lowercase(target));
-        } catch (const std::runtime_error &) {
+        } catch (const std::runtime_error &) { // its manifest is not modelled
             unclear.insert(shared.begin(), shared.end());
         }
     registry.spare_live_declarations(leaving, dictionary, content);
+    return plan;
+}
+static J carry_out(SupersededPlan plan, ServicingDisk &disk, RegistryTransaction &registry,
+                   std::span<const uint8_t> dictionary, std::vector<S> &migration) {
+    auto &[result, content, leaving, projections, going, taken, unclear] = plan;
     result["winners"] = Json::UInt64(registry.retire_superseded_content(content));
     size_t files = 0, foreign = 0, registry_keys = 0, declarations = 0;
-    for (const auto &c : leaving) {
-        for (const auto &[member, target] : component_projections(disk, c)) {
+    for (size_t i = 0; i < leaving.size(); ++i) {
+        const auto &c = leaving[i];
+        for (const auto &[member, target] : projections[i]) {
             const auto slash = target.rfind('/');
             if (taken.contains(lowercase(target)) ||
                 unclear.contains(csi_file_reference(target.substr(slash + 1)))) {
@@ -8621,6 +8631,23 @@ static J retire_superseded_content(ServicingDisk &disk, RegistryTransaction &reg
     result["registrations_removed"] = Json::UInt64(declarations);
     return result;
 }
+// The image works with the old components installed, so an update whose cleanup cannot be
+// planned goes on without it, with a warning in the receipt. Once writing has begun a
+// failure is one of the update.
+static J retire_superseded_content(ServicingDisk &disk, RegistryTransaction &registry,
+                                   std::span<const uint8_t> dictionary, std::vector<S> &migration) {
+    std::optional<SupersededPlan> plan;
+    try {
+        plan = plan_superseded_content(disk, registry, dictionary);
+    } catch (const std::bad_alloc &) {
+        throw;
+    } catch (const std::exception &e) {
+        J skipped;
+        skipped["warning"] = S("superseded components stay installed: ") + e.what();
+        return skipped;
+    }
+    return carry_out(std::move(*plan), disk, registry, dictionary, migration);
+}
 // The same for an image an older wintool serviced, before it first boots. Such an image
 // kept the components of superseded packages installed, and packages without an owner.
 J image_retire_superseded(const std::vector<S> &a) {
@@ -8638,7 +8665,8 @@ J image_retire_superseded(const std::vector<S> &a) {
         RegistryTransaction registry(disk);
         std::vector<S> migration;
         const auto packages = registry.supersede_installed_packages();
-        J result = retire_superseded_content(disk, registry, dictionary, migration, check);
+        auto plan = plan_superseded_content(disk, registry, dictionary);
+        J result = check ? plan.report : carry_out(std::move(plan), disk, registry, dictionary, migration);
         result["superseded_packages"] = packages;
         if (check)
             return result;
