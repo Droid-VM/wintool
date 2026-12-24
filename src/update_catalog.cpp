@@ -381,7 +381,8 @@ S download_url(S url) {
     auto end = url.find_first_of("/?#", 8);
     auto host = lower(url.substr(8, end == S::npos ? S::npos : end - 8));
     check(host == "download.windowsupdate.com" || host.ends_with(".windowsupdate.com") ||
-              host.ends_with(".download.microsoft.com") || host == "download.microsoft.com",
+              host.ends_with(".delivery.mp.microsoft.com") || host.ends_with(".download.microsoft.com") ||
+              host == "download.microsoft.com",
           "download host outside Windows Update: " + host);
     return url;
 }
