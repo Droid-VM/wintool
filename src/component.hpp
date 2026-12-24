@@ -78,6 +78,8 @@ struct EventProvider {
 struct ServiceTrigger {
     uint32_t type{}, action{}, data_type{};
     std::vector<uint8_t> subtype, data;
+    // Further data items (DataType1/Data1 ...) of the same data_type.
+    std::vector<std::vector<uint8_t>> more;
 };
 struct ServiceEntry {
     std::string name, display, description, command, account, descriptor, group;
@@ -89,6 +91,9 @@ struct ServiceEntry {
     bool default_driver_path = false;
     bool retained_unnamed_driver = false;
     std::string protected_executable;
+    // start="delayedAuto": Start 2 with DelayedAutoStart 1.
+    bool delayed_start = false;
+    std::optional<uint32_t> launch_protected; // LaunchProtected
     bool paired_display_driver = false;
     std::string group_sibling, alias;
     std::optional<bool> recovery_on_non_crash;
@@ -165,6 +170,9 @@ struct CbsComponent {
     std::optional<WinsockApp> winsock_application;
     std::vector<ServiceEntry> services;
     std::vector<ServiceGroup> service_groups;
+    // Services (lowercase) declared in a form this parser does not know. They
+    // can only stay as an unchanged predecessor registered them.
+    std::set<std::string> unmodelled_services;
     std::string retained_network_provider;
     std::string retained_security_provider;
     std::set<std::string> registered_mofs;
@@ -387,6 +395,11 @@ bool trust_only_changes_definitions(std::span<const uint8_t> previous, const Csi
 std::vector<ShortcutChange> memberships_shortcut_changes(std::span<const uint8_t> previous, const CsiIdentity &old,
                                                          std::span<const uint8_t> manifest,
                                                          const CsiIdentity &next);
+// Services (lowercase names) whose declaration is new or changed although the
+// parser did not understand it (it is not in updated.services). The service
+// projection would leave them as the predecessor registered them.
+std::vector<std::string> unmodelled_service_changes(std::span<const uint8_t> previous, const CsiIdentity &old,
+                                                    std::span<const uint8_t> manifest, const CbsComponent &updated);
 std::vector<ServiceGroupMove> memberships_move_service_groups(std::span<const uint8_t> previous, const CsiIdentity &old,
                                                               std::span<const uint8_t> manifest,
                                                               const CsiIdentity &next);

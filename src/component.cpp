@@ -520,6 +520,14 @@ bool winhttp_version(const CsiIdentity &owner, const S &version, std::string_vie
            owner.version.starts_with("5.1.") && version.starts_with(prefix) &&
            version.substr(prefix.size()) == owner.version.substr(4);
 }
+// A component that keeps its own major and minor version (WinHTTP 5.1,
+// WindowsSearchEngine 7.0) names its SCM category with the OS version.
+bool os_category_version(const CsiIdentity &owner, const S &version) {
+    const auto minor = owner.version.find('.');
+    const auto build = minor == S::npos ? S::npos : owner.version.find('.', minor + 1);
+    return build != S::npos && owner.token == "31bf3856ad364e35" && !owner.version.starts_with("10.0.") &&
+           version == "10.0" + owner.version.substr(build);
+}
 bool os_loader_membership(xmlNode *entry, const CsiIdentity &component) {
     if (!is(entry, asm3, "categoryMembership") || !only_attrs(entry, {}) ||
         xmlChildElementCount(entry) != 1)
@@ -618,7 +626,7 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
         ((typed && attr(id, "typeName") == "Service") ||
          (qualified && !attr(instance, "subcategory").empty())) &&
         (attr(id, "version") == out.assembly.version || (typed && attr(id, "version") == "1.0.0.0") ||
-         (typed && winhttp_version(out.assembly, attr(id, "version"), "10.0."))) &&
+         (typed && os_category_version(out.assembly, attr(id, "version")))) &&
         attr(id, "publicKeyToken") == "31bf3856ad364e35";
     const bool existing =
         typed && attr(id, "name") == "Microsoft.Windows.Categories" &&
@@ -628,6 +636,13 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
         only_attrs(n, {"name", "displayName", "errorControl", "start", "type", "description",
                        "dependOnService", "group", "imagePath", "objectName"});
     auto category = attr(instance, "subcategory");
+    // An instance of a svchost service may carry another label than the service's
+    // name: its svchost group (WinHTTP 9457: WinHttpAutoProxySvc under
+    // LocalServiceHttp) or its DLL (WSAIFabricSvc under WSAIFabricHost). The image
+    // Setup installs (arm64 26300.9457) registers both services under their own
+    // names and stores the label nowhere.
+    const bool group_label = scm && typed && xmlChildElementCount(instance) == 1 && service_name(category) &&
+                             lower(attr(n, "imagePath")).starts_with("%systemroot%\\system32\\svchost.exe -k ");
     bool alias = scm && typed && xmlChildElementCount(instance) == 1 && service_name(category) &&
                  lower(category) != lower(attr(n, "name")) && attr(n, "type") == "win32ShareProcess";
     if (alias) {
@@ -649,12 +664,15 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
                         ++matches;
             }
         }
-        if (matches != 1)
-            return false;
+        if (matches != 1) {
+            if (!group_label)
+                return false;
+            alias = false;
+        }
     }
     if ((!scm && !legacy && !existing) ||
         (!only_attrs(instance, {"subcategory"}) ||
-         (!alias && xmlHasProp(instance, BAD_CAST "subcategory") &&
+         (!alias && !group_label && xmlHasProp(instance, BAD_CAST "subcategory") &&
           lower(attr(instance, "subcategory")) !=
               lower(attr(xmlFirstElementChild(instance), "name")))) ||
         (n != xmlFirstElementChild(instance) &&
@@ -694,12 +712,17 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
     if (xmlHasProp(n, BAD_CAST "launchProtected")) {
         constexpr std::string_view sys = "%systemroot%\\system32\\";
         const auto path = lower(v.command);
-        if (!scm || !typed || !native_arch(out.assembly.arch) ||
-            attr(n, "launchProtected") != "windowsLight" || attr(n, "type") != "win32OwnProcess" ||
-            v.account != "LocalSystem" || !path.starts_with(sys) || !path.ends_with(".exe") ||
-            !service_name(path.substr(sys.size())))
+        const auto level = attr(n, "launchProtected");
+        if (!scm || !typed || !native_arch(out.assembly.arch) || v.account != "LocalSystem" ||
+            (level != "windowsLight" && level != "antimalwareLight"))
             return false;
-        v.protected_executable = path.substr(sys.size());
+        v.launch_protected = level == "windowsLight" ? 2 : 3;
+        // A protected executable of its own must stay the signed one that is
+        // installed. A service in svchost.exe (AppXSvc, WaaSMedicSvc) or in
+        // Defender's directory names no System32 file of this component.
+        if (level == "windowsLight" && attr(n, "type") == "win32OwnProcess" && path.starts_with(sys) &&
+            path.ends_with(".exe") && service_name(path.substr(sys.size())))
+            v.protected_executable = path.substr(sys.size());
     }
     bool kernel = attr(n, "type") == "kernelDriver" || attr(n, "type") == "fileSystemDriver";
     if (xmlHasProp(n, BAD_CAST "tag")) {
@@ -740,7 +763,10 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
         if (after == "synchronous" && !kernel && attr(n, "type") == "win32OwnProcess" &&
             attr(n, "start") == "auto")
             v.sync_start = true;
-        else if (after == "asynchronous" && (kernel || attr(n, "start") == "auto"))
+        else if (after == "asynchronous" &&
+                 (kernel || attr(n, "start") == "auto" || attr(n, "start") == "delayedAuto" ||
+                  // Started once by a live installation only (WSAIFabricSvc 1742).
+                  attr(n, "start") == "demand"))
             v.async_start = true;
         else
             return false;
@@ -777,12 +803,19 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
              (!cmd.starts_with(dir) || !service_name(cmd.substr(dir.size())) || !cmd.ends_with(".sys"))))
             return false;
     } else if (attr(n,"type") == "win32UserShareProcess") {
-        if (!scm || !typed || out.assembly.arch!="arm64" || attr(n,"start")!="demand" ||
-            !v.account.empty() || xmlHasProp(n, BAD_CAST "objectName") ||
+        // A per-user template may name LocalSystem (WpnUserService, automatic);
+        // its instances still run as their user.
+        const bool system = lower(v.account) == "localsystem" && native_arch(out.assembly.arch) &&
+                            (attr(n, "start") == "demand" || attr(n, "start") == "auto");
+        if (!scm || !typed ||
+            (!system && (out.assembly.arch != "arm64" || attr(n, "start") != "demand" || !v.account.empty() ||
+                         xmlHasProp(n, BAD_CAST "objectName"))) ||
             !lower(v.command).starts_with("%systemroot%\\system32\\svchost.exe -k "))
             return false;
     } else if (lower(v.account) != "localsystem" && lower(v.account) != "nt authority\\localservice" &&
-               lower(v.account) != "nt authority\\networkservice")
+               lower(v.account) != "nt authority\\networkservice" &&
+               // Its own virtual account (McmSvc).
+               lower(v.account) != "nt service\\" + lower(v.name))
         return false;
     auto option =
         [](const S &key,
@@ -797,14 +830,21 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
                                          {"win32OwnProcess", 16},
                                          {"kernelDriver", 1},
                                          {"fileSystemDriver", 2}}),
-         start = option(attr(n, "start"),
-                        {{"auto", 2}, {"demand", 3}, {"disabled", 4}, {"boot", 0}, {"system", 1}}),
+         start = option(attr(n, "start"), {{"auto", 2},
+                                           {"delayedAuto", 2},
+                                           {"demand", 3},
+                                           {"disabled", 4},
+                                           {"boot", 0},
+                                           {"system", 1}}),
          err = option(attr(n, "errorControl"),
                       {{"ignore", 0}, {"normal", 1}, {"severe", 2}, {"critical", 3}});
     if (!type || !start || !err || (!kernel && *start < 2))
         return false;
     v.type = *type;
     v.start = *start;
+    v.delayed_start = attr(n, "start") == "delayedAuto";
+    if (v.delayed_start && kernel)
+        return false;
     v.error = *err;
     if (auto raw = attr(n, "sidType"); !raw.empty()) {
         v.sid = option(raw, {{"none", 0}, {"unrestricted", 1}, {"restricted", 3}});
@@ -844,7 +884,11 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
     }
     for (auto tr = xmlFirstElementChild(n); tr; tr = xmlNextElementSibling(tr))
         if (is(tr, asm3, "serviceTrigger")) {
-            if (!only_attrs(tr, {"action", "subtype", "type"}) || xmlChildElementCount(tr) > 1 ||
+            // One trigger can watch several RPC interfaces (camsvc has two) or
+            // several hardware IDs of a device class (TextInputManagementService).
+            const bool rpc = attr(tr, "subtype") == "RPC_INTERFACE_EVENT" && attr(tr, "type") == "NetworkEndpointEvent";
+            const bool device = attr(tr, "type") == "DeviceInterfaceArrival";
+            if (!only_attrs(tr, {"action", "subtype", "type"}) || xmlChildElementCount(tr) > (rpc || device ? 16u : 1u) ||
                 v.triggers.size() >= 64)
                 return false;
             auto item = xmlFirstElementChild(tr);
@@ -867,6 +911,16 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
             if (!item) {
                 std::array<uint8_t, 16> id;
                 auto kind = attr(tr, "type");
+                if (kind == "GroupPolicyChange") {
+                    const auto scope = attr(tr, "subtype");
+                    if (scope != "MACHINE_POLICY_PRESENT" && scope != "USER_POLICY_PRESENT")
+                        return false;
+                    need(parse_windows_guid(scope == "MACHINE_POLICY_PRESENT" ? "{659fcae6-5bdb-4da9-b1ff-ca2a178d46e0}"
+                                                                              : "{54fb46c8-f089-464c-b1fd-59d1b62c3b50}", id),
+                         "invalid group policy service trigger GUID");
+                    v.triggers.push_back({5, 1, 0, {id.begin(), id.end()}, {}});
+                    continue;
+                }
                 if ((kind != "Custom" && kind != "DeviceInterfaceArrival") ||
                     !parse_windows_guid(attr(tr, "subtype"), id))
                     return false;
@@ -879,20 +933,50 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
             ServiceTrigger action;
             action.action = 1;
             auto label = attr(item, "value");
-            if (attr(tr, "subtype") == "RPC_INTERFACE_EVENT" &&
-                attr(tr, "type") == "NetworkEndpointEvent" && attr(item, "type") == "string") {
-                std::array<uint8_t, 16> first{}, second{};
-                auto colon = label.find(':');
-                if (!parse_windows_guid("{" + label.substr(0, colon) + "}", first) ||
-                    (colon != S::npos &&
-                     (!parse_windows_guid("{" + label.substr(colon + 1) + "}", second) ||
-                      first == second)))
+            if ((rpc || device) && attr(item, "type") == "string") {
+                auto interface = [&](const S &label) {
+                    if (device) // a hardware ID such as HID_DEVICE_UP:000D_U:0001
+                        return !label.empty() && label.size() <= 200 &&
+                               std::ranges::all_of(label, [](unsigned char c) { return c > ' ' && c < 0x7f; });
+                    std::array<uint8_t, 16> first{}, second{};
+                    auto colon = label.find(':');
+                    return parse_windows_guid("{" + label.substr(0, colon) + "}", first) &&
+                           (colon == S::npos ||
+                            (parse_windows_guid("{" + label.substr(colon + 1) + "}", second) && first != second));
+                };
+                if (!interface(label))
                     return false;
-                action.type = 6;
+                action.type = rpc ? 6 : 1;
                 action.data_type = 2;
                 action.data = reg_utf16(label);
+                for (auto next = xmlNextElementSibling(item); next; next = xmlNextElementSibling(next)) {
+                    if (!is(next, asm3, "triggerData") || !only_attrs(next, {"type", "value"}) ||
+                        xmlChildElementCount(next) || attr(next, "type") != "string" || !interface(attr(next, "value")))
+                        return false;
+                    action.more.push_back(reg_utf16(attr(next, "value")));
+                }
                 action.subtype = {0x67, 0xd1, 0x90, 0xbc, 0x70, 0x94, 0x39, 0x41,
                                   0xa9, 0xba, 0xbe, 0x0b, 0xbb, 0xf5, 0xb7, 0x4d};
+                if (device) {
+                    std::array<uint8_t, 16> id{};
+                    if (!parse_windows_guid(attr(tr, "subtype"), id))
+                        return false;
+                    action.subtype.assign(id.begin(), id.end());
+                }
+            } else if (attr(tr, "type") == "Custom" && attr(item, "type") == "kwAny") {
+                // An ETW provider's keyword mask: eight bytes, little endian.
+                std::array<uint8_t, 16> id{};
+                uint64_t mask = 0;
+                if (!parse_windows_guid(attr(tr, "subtype"), id) || !label.starts_with("0x") || label.size() > 18)
+                    return false;
+                auto [e, ec] = std::from_chars(label.data() + 2, label.data() + label.size(), mask, 16);
+                if (ec != std::errc{} || e != label.data() + label.size())
+                    return false;
+                action.type = 20;
+                action.data_type = 4;
+                for (unsigned i = 0; i < 8; i++)
+                    action.data.push_back(mask >> (8 * i));
+                action.subtype.assign(id.begin(), id.end());
             } else if (attr(tr, "subtype") == "NAMED_PIPE_EVENT" &&
                        attr(tr, "type") == "NetworkEndpointEvent" && attr(item, "type") == "string" &&
                        service_name(label)) {
@@ -955,7 +1039,8 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
         for (auto a = xmlFirstElementChild(actions); a; a = xmlNextElementSibling(a)) {
             auto t = option(attr(a, "type"), {{"none", 0}, {"restartService", 1}, {"rebootMachine", 2}}),
                  delay = number(attr(a, "delay"));
-            if (v.inherited_recovery_defaults)
+            // "Take no action" may leave its delay out; SCM stores 0 (SENS 5074).
+            if (v.inherited_recovery_defaults || (attr(a, "type") == "none" && !xmlHasProp(a, BAD_CAST "delay")))
                 delay = 0;
             if (!t || !delay || xmlChildElementCount(a) || !only_attrs(a, {"delay", "type"}) ||
                 v.recovery.size() >= 64)
@@ -1426,7 +1511,7 @@ void append_declaration(S &text, xmlNode *node, const CsiIdentity *relative = nu
                 // Compare same-version references relative to each manifest.
                 // Distinguish a literal version (including any marker text).
                 if (is(n, asm3, "id") && attr(n, "name") == "Microsoft.Windows.Categories.Services" &&
-                    attr(n, "typeName") == "Service" && winhttp_version(*relative, val, "10.0."))
+                    attr(n, "typeName") == "Service" && os_category_version(*relative, val))
                     val = "relative:10.0";
                 else if (is(n, asm3, "assemblyIdentity") &&
                          attr(n, "name") == "Microsoft.Windows.WinHTTP.Resources" &&
@@ -3116,6 +3201,38 @@ bool trust_only_changes_definitions(std::span<const uint8_t> previous, const Csi
         hashes[i++] = trust_hash(trust, *owner);
     }
     return hashes[0] == hashes[1];
+}
+std::vector<S> unmodelled_service_changes(std::span<const uint8_t> previous, const CsiIdentity &old,
+                                          std::span<const uint8_t> manifest, const CbsComponent &updated) {
+    auto a = document(previous, true), b = document(manifest, true);
+    using Entry = std::pair<S, std::array<uint8_t, 32>>;
+    auto collect = [](xmlNode *root, const CsiIdentity &owner) {
+        std::set<Entry> out;
+        std::vector<xmlNode *> todo;
+        for (auto m = xmlFirstElementChild(root); m; m = xmlNextElementSibling(m))
+            if (is(m, asm3, "memberships"))
+                todo.push_back(m);
+        while (!todo.empty()) {
+            auto n = todo.back();
+            todo.pop_back();
+            if (is(n, asm3, "serviceData")) {
+                out.emplace(lower(attr(n, "name")), alias_hash(n, owner));
+                continue;
+            }
+            for (auto c = xmlFirstElementChild(n); c; c = xmlNextElementSibling(c))
+                todo.push_back(c);
+        }
+        return out;
+    };
+    std::set<S> modelled;
+    for (const auto &svc : updated.services)
+        modelled.insert(lower(svc.name));
+    const auto before = collect(xmlDocGetRootElement(a.get()), old);
+    std::vector<S> changed;
+    for (const auto &entry : collect(xmlDocGetRootElement(b.get()), updated.assembly))
+        if (!modelled.contains(entry.first) && !before.contains(entry))
+            changed.push_back(entry.first);
+    return changed;
 }
 bool memberships_only_change_service_settings(std::span<const uint8_t> previous, const CsiIdentity &old,
                                               std::span<const uint8_t> manifest, const CsiIdentity &next) {
@@ -6068,7 +6185,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                     if (attr(id, "typeName") == "BootCritical")
                         out.version_index_flags |= 0x20;
                     if (attr(id, "name") == "Microsoft.Windows.Categories.Services" &&
-                        winhttp_version(out.assembly, attr(id, "version"), "10.0."))
+                        os_category_version(out.assembly, attr(id, "version")))
                         retain_memberships();
                     if ((attr(id,"name") == "Microsoft.Windows.Categories" &&
                          attr(id,"typeName")=="Service" && attr(id,"version")==out.assembly.version) ||
@@ -6182,6 +6299,15 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                 else
                     retain_unchanged(service_count);
             }
+            for (auto m = xmlFirstElementChild(f); m; m = xmlNextElementSibling(m))
+                for (auto in = xmlFirstElementChild(m); in; in = xmlNextElementSibling(in))
+                    for (auto n = xmlFirstElementChild(in); n; n = xmlNextElementSibling(n)) {
+                        const auto name = lower(attr(n, "name"));
+                        if (is(n, asm3, "serviceData") &&
+                            std::ranges::none_of(out.services, [&](const auto &s) { return lower(s.name) == name; }) &&
+                            std::ranges::none_of(out.staged_services, [&](const auto &s) { return lower(s) == name; }))
+                            out.unmodelled_services.insert(name);
+                    }
             if (!understood)
                 out.other_actions.insert("memberships");
             else if (staged_membership)

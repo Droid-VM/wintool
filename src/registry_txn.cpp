@@ -1055,6 +1055,16 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 parse_version(w->second, 4) > parse_version(c.assembly.version, 4))
                 return;
     }
+    // A component new to this image cannot keep a predecessor's registration of
+    // a service the parser does not understand: it would be left unregistered
+    // (whesvc and McmSvc had only their Parameters key).
+    if (install && !c.unmodelled_services.empty() && (c.assembly.arch == "arm64" || c.assembly.arch == "amd64") &&
+        !impl->previous_winners.contains(c.identity)) {
+        S names;
+        for (const auto &name : c.unmodelled_services)
+            names += (names.empty() ? "" : ", ") + name;
+        throw std::runtime_error("new service declaration is not understood: " + names);
+    }
     if (install) {
         for (const auto &[kind, _] : c.staged_declarations) {
             // An updated MSIL assembly whose directories (PowerShell LocalAccounts'
@@ -1614,10 +1624,19 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
     // task registration each write their part from the declaration.
     // Its own directories are created from the declaration as well (Devices-Midi2
     // 9457: midisrv and its ProgramData/Microsoft/MIDI folder).
+    // A service descriptor with the "((A;" slip (McmSvc-ServerCfg 9278) retains
+    // the trust definitions; the service installer reads it as a single ACE.
     const bool new_service_component = [&] {
+        const bool legacy_acl = std::ranges::any_of(c.services, [](const auto &s) { return s.verify_legacy_acl; }) &&
+                                std::ranges::none_of(c.registry, [](const auto &k) {
+                                    return k.retain_offline_dacl || k.retain_local_admin_acl;
+                                });
         if (!install || c.services.empty() ||
             !std::ranges::all_of(c.inherited_xml,
-                                 [](const auto &x) { return x.first == "memberships" || x.first == "registryKeys"; }) ||
+                                 [&](const auto &x) {
+                                     return x.first == "memberships" || x.first == "registryKeys" ||
+                                            (legacy_acl && x.first == "trustInfo");
+                                 }) ||
             c.os_loader_group || c.language_pack || !c.resource_aliases.empty() ||
             c.mui_cache || !c.classic_counter_inis.empty() || !c.retained_counter_inis.empty() ||
             !c.profile_actions.empty() || !c.retained_profile_keys.empty() ||
@@ -2858,6 +2877,20 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             if (install && (c.wcm || c.opaque_wcm) && std::ranges::find(differences, S("configuration (absent)")) != differences.end()) {
                 impl->new_wcm_families.insert(c.identity);
                 std::erase(differences, S("configuration (absent)"));
+            }
+            // Every branch below that accepts a changed service leaves writing it to
+            // the service projection, which only knows the services the parser
+            // understood. Stop instead of keeping the old registration: WinHTTP 9457
+            // kept its old image path while its svchost group moved, the service
+            // could not start and no AppContainer (Start menu, search) either. A WOW
+            // build's shared declaration is registered by its native component.
+            if (install && std::ranges::find(differences, S("memberships")) != differences.end() &&
+                !((!native_peer.arch.empty() || native_follows) && c.native_contracts.contains("memberships"))) {
+                S names;
+                for (const auto &name : unmodelled_service_changes(xml, old, current, c))
+                    names += (names.empty() ? "" : ", ") + name;
+                if (!names.empty())
+                    throw std::runtime_error("changed service declaration is not understood: " + names);
             }
             if (install && std::ranges::find(differences, S("memberships")) != differences.end())
                 if (auto links = memberships_shortcut_changes(xml, old, current, c.assembly); !links.empty()) {
@@ -5095,8 +5128,10 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             const bool existed = sys.has_key(key);
             const auto previous_type = sys.read(key, "Type");
             if (svc.type == 0x60) {
-                need(existed && previous_type == reg_dword(0x60) && svc.account.empty() &&
-                         c.inherited_xml.contains("memberships") && !sys.read(key,"ObjectName") &&
+                const auto account = sys.read(key, "ObjectName");
+                need(existed && previous_type == reg_dword(0x60) &&
+                         (svc.account.empty() ? !account : account == reg_string(svc.account)) &&
+                         c.inherited_xml.contains("memberships") &&
                          // UdkUserSvc carries UserServiceFlags=3 in the base and the
                          // reference; the manifest does not declare it, so it stays.
                          (!sys.read(key, "UserServiceFlags") || sys.read(key, "UserServiceFlags")->type == 4),
@@ -5230,7 +5265,8 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                          folded(reg_text(*path)) == folded(svc.command),
                      "legacy driver membership does not match existing SCM registration");
             }
-            if (svc.async_start)
+            // A Win32 service that starts by itself simply does at the next boot.
+            if (svc.async_start && driver)
                 need(sys.has_key(key) && sys.read(key, "Type") == reg_dword(svc.type) &&
                          sys.read(key, "Start") == reg_dword(svc.start) &&
                          sys.read(key, "ImagePath") == HiveValue{2, reg_utf16(svc.command)},
@@ -5370,8 +5406,31 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                     retain_start = *before == *after;
                 }
             }
-            if (!retain_start)
+            if (!retain_start) {
                 sys.set(key, "Start", reg_dword(svc.start));
+                // DelayedAutoStart belongs to the default start type: it follows
+                // only when that default changed, as Start itself does.
+                const auto delayed = sys.read(key, "DelayedAutoStart");
+                if (!driver && svc.delayed_start != (delayed == reg_dword(1))) {
+                    std::optional<S> before;
+                    if (auto winner = impl->previous_winners.find(c.identity);
+                        existed && winner != impl->previous_winners.end()) {
+                        auto prior = c.assembly;
+                        prior.version = winner->second;
+                        auto old = impl->disk.read("/Windows/WinSxS/Manifests/" + prior.store_name() + ".manifest",
+                                                   32U << 20);
+                        if (old.size() >= 4 && !memcmp(old.data(), "DCM\1", 4))
+                            old = decode_manifest(dictionary, old);
+                        before = declared_service_start(old, svc.name);
+                    }
+                    if (svc.delayed_start && before != "delayedauto")
+                        sys.set(key, "DelayedAutoStart", reg_dword(1));
+                    else if (!svc.delayed_start && before == "delayedauto")
+                        (void)sys.retire_value(key, "DelayedAutoStart", true);
+                }
+            }
+            if (svc.launch_protected)
+                sys.set(key, "LaunchProtected", reg_dword(*svc.launch_protected));
             sys.set(key, "ImagePath", {2, reg_utf16(svc.command)});
             if (!svc.account.empty())
                 sys.set(key, "ObjectName", reg_string(svc.account));
@@ -5410,7 +5469,23 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             if (!svc.triggers.empty()) {
                 S root = key + "\\TriggerInfo";
                 auto existing = sys.children(root);
-                if (!existing.empty() && existing.size() != svc.triggers.size()) {
+                auto same_shape = [&](size_t i) {
+                    const auto &tr = svc.triggers[i];
+                    const auto loc = root + "\\" + std::to_string(i);
+                    std::set<S> names, expected{"action", "guid", "type"};
+                    for (const auto &n : sys.values(loc))
+                        names.insert(folded(n));
+                    if (tr.data_type)
+                        for (size_t n = 0; n <= tr.more.size(); n++) {
+                            expected.insert("data" + std::to_string(n));
+                            expected.insert("datatype" + std::to_string(n));
+                        }
+                    return sys.has_key(loc) && sys.children(loc).empty() && names == expected;
+                };
+                bool replaced = !existing.empty() && existing.size() != svc.triggers.size();
+                for (size_t i = 0; i < svc.triggers.size() && !existing.empty() && !replaced; i++)
+                    replaced = !same_shape(i);
+                if (replaced) {
                     // A changed trigger list (PrintConfigurationService 9278, the
                     // Program Compatibility Assistant 9444) replaces the table.
                     need(svc.alias.empty(), "additional existing service triggers");
@@ -5426,26 +5501,19 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                                  sys.read(loc, "GUID") == HiveValue{3, tr.subtype} &&
                                  (!tr.data_type ||
                                   (sys.read(loc, "DataType0") == reg_dword(tr.data_type) &&
-                                   sys.read(loc, "Data0") == HiveValue{3, tr.data})),
+                                   sys.read(loc, "Data0") == HiveValue{3, tr.data})) &&
+                                 tr.more.empty(),
                              "registered alias service trigger differs from signed predecessor");
-                    }
-                    if (!existing.empty()) {
-                        std::set<S> names;
-                        for (const auto &n : sys.values(loc))
-                            names.insert(folded(n));
-                        std::set<S> expected{"action", "guid", "type"};
-                        if (tr.data_type) {
-                            expected.insert("data0");
-                            expected.insert("datatype0");
-                        }
-                        need(sys.has_key(loc) && sys.children(loc).empty() && names == expected,
-                             "unsupported existing service trigger");
                     }
                     sys.set(loc, "Type", reg_dword(tr.type));
                     sys.set(loc, "Action", reg_dword(tr.action));
                     if (tr.data_type) {
                         sys.set(loc, "DataType0", reg_dword(tr.data_type));
                         sys.set(loc, "Data0", {3, tr.data});
+                    }
+                    for (size_t n = 1; n <= tr.more.size(); n++) {
+                        sys.set(loc, "DataType" + std::to_string(n), reg_dword(tr.data_type));
+                        sys.set(loc, "Data" + std::to_string(n), {3, tr.more[n - 1]});
                     }
                     sys.set(loc, "GUID", {3, tr.subtype});
                 }
@@ -5481,10 +5549,14 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 S policy = def->second;
                 if (svc.verify_legacy_acl) {
                     auto pos = policy.find("((A;");
-                    need(existed && old && old->type == 3 && pos != S::npos &&
-                             policy.find("((", pos + 1) == S::npos,
+                    need(pos != S::npos && policy.find("((", pos + 1) == S::npos,
                          "unresolved legacy service ACL");
                     policy.erase(pos, 1);
+                }
+                // A service without a stored descriptor gets the declared one as
+                // any new service does: McmSvc's "((A;;GR;;;IU)" is a single ACE
+                // in the image Setup installs (arm64 26300.9457).
+                if (svc.verify_legacy_acl && old) {
                     auto sd = service_security_descriptor(policy, old->bytes);
                     if (impl->legacy_acl_updates.contains(c.identity)) {
                         if (!same_file_security(old->bytes, sd))
