@@ -270,7 +270,7 @@ std::map<std::string, std::string> verify_registered_components(const CbsReader 
     for (const auto &key : identities) {
         auto found = parsed.by_name.find(key);
         if (found == parsed.by_name.end())
-            continue;
+            throw std::runtime_error("referenced assembly missing from COMPONENTS hive: " + key);
         need(found->second != 0, "ambiguous installed component identity");
         const auto entry = found->second;
         const auto &full = found->first;
@@ -310,7 +310,6 @@ std::map<std::string, std::string> verify_registered_components(const CbsReader 
              "installed component manifest differs from COMPONENTS hive");
         parsed.verified.insert(checked);
     }
-    need(result.size() == identities.size(), "referenced assembly missing from COMPONENTS hive");
     return result;
 }
 // The same checks against an already parsed COMPONENTS hive: a registry
