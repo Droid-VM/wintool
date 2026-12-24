@@ -147,51 +147,6 @@ struct ntfs_device *wt_ntfs_device(void) {
  * silent ntfs_log, so say which, once, from a read-only look at the volume.
  * The journal is never reset here: that discards the metadata changes it
  * holds. */
-static int refused_write_state = WT_NTFS_CLOSED;
-static const char *refused_write_reason = NULL;
-
-int wt_ntfs_refused_write_state(void) { return refused_write_state; }
-const char *wt_ntfs_refused_write_reason(void) { return refused_write_reason; }
-
-static int inspect_ntfs_write_state(ntfs_volume *v, const char **why_out) {
-    if (why_out)
-        *why_out = NULL;
-    if (ntfs_volume_check_hiberfile(v, 0) < 0) {
-        if (why_out)
-            *why_out =
-                "Windows on it is hibernated or was shut down with fast startup (hiberfil.sys is active). "
-                "Boot Windows and shut it down fully (fast startup off), or clear the hibernation state to allow writing";
-        return WT_NTFS_HIBERNATED;
-    }
-    int state = WT_NTFS_CLOSED;
-    ntfs_inode *ni = ntfs_inode_open(v, FILE_LogFile);
-    ntfs_attr *na = ni ? ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0) : NULL;
-    RESTART_PAGE_HEADER *rp = NULL;
-    if (na) {
-        const BOOL clean = ntfs_check_logfile(na, &rp) && ntfs_is_logfile_clean(na, rp);
-        const BOOL cached =
-            rp && rp->major_ver == const_cpu_to_le16(2) && rp->minor_ver == const_cpu_to_le16(0);
-        if (!clean || cached) {
-            state = WT_NTFS_JOURNAL_OPEN;
-            if (why_out)
-                *why_out =
-                    "its NTFS journal ($LogFile) is unclean: Windows did not shut down cleanly (a hard reset, "
-                    "power loss, or fast startup) and metadata changes may still be only in the journal. "
-                    "Shut Windows down cleanly (fast startup off), or reset the NTFS journal to allow writing";
-        }
-    }
-    free(rp);
-    if (na)
-        ntfs_attr_close(na);
-    if (ni)
-        ntfs_inode_close(ni);
-    return state;
-}
-
-static void explain_refused_write(void) {
-    static int told;
-    if (told)
-        return;
 int wt_ntfs_in_use(void) {
     struct ntfs_device *d = wt_ntfs_device();
     if (!d)
@@ -201,10 +156,6 @@ int wt_ntfs_in_use(void) {
         ntfs_device_free(d);
         return WT_NTFS_CLOSED;
     }
-    const char *why = NULL;
-    int state = inspect_ntfs_write_state(v, &why);
-    ntfs_umount(v, FALSE);
-    if (state == WT_NTFS_CLOSED || !why)
     int state = WT_NTFS_CLOSED;
     if (ntfs_volume_check_hiberfile(v, 0) < 0)
         state = WT_NTFS_HIBERNATED;
@@ -227,31 +178,42 @@ int wt_ntfs_in_use(void) {
     ntfs_umount(v, FALSE);
     return state;
 }
+static int g_refused_write_state = WT_NTFS_CLOSED;
+
+int wt_ntfs_refused_write_state(void) {
+    return g_refused_write_state;
+}
+
+const char *wt_ntfs_refused_write_reason(int state) {
+    switch (state) {
+    case WT_NTFS_HIBERNATED:
+        return "Windows on it is hibernated or was shut down with fast startup (hiberfil.sys is active). "
+               "Boot Windows and shut it down fully (fast startup off), or clear the hibernation state to allow writing";
+    case WT_NTFS_JOURNAL_OPEN:
+        return "its NTFS journal ($LogFile) is unclean: Windows did not shut down cleanly (a hard reset, "
+               "power loss, or fast startup) and metadata changes may still be only in the journal. "
+               "Shut Windows down cleanly (fast startup off), or reset the NTFS journal to allow writing";
+    default:
+        return NULL;
+    }
+}
+
 static void explain_refused_write(void) {
     static int told;
+    int state = wt_ntfs_in_use();
+    if (state != WT_NTFS_CLOSED)
+        g_refused_write_state = state;
     if (told)
         return;
-    const char *why = NULL;
-    switch (wt_ntfs_in_use()) {
-    case WT_NTFS_HIBERNATED:
-        why = "Windows on it is hibernated or was shut down with fast startup (hiberfil.sys is active). "
-              "Boot Windows and shut it down fully (fast startup off), then run again";
-        break;
-    case WT_NTFS_JOURNAL_OPEN:
-        why = "its NTFS journal ($LogFile) is unclean: Windows did not shut down cleanly (a hard reset, "
-              "power loss, or fast startup) and metadata changes may still be only in the journal. "
-              "wintool does not reset NTFS journals: shut Windows down cleanly (fast startup off), or "
-              "save $LogFile (ntfscat) and reset the journal with ntfsfix at your own risk, then run again";
-        break;
-    }
+    const char *why = wt_ntfs_refused_write_reason(state);
     if (!why)
         return;
-    refused_write_state = state;
-    refused_write_reason = why;
     told = 1;
     fprintf(stderr,
             "wintool: libntfs-3g refuses to write the Windows NTFS volume: %s.\n", why);
 }
+
+static int delete_repo_entry(ntfs_volume *v, const char *dir, const char *name);
 
 int wt_ntfs_clear_dirty(int *previous_state, int *hiberfil_removed, int *journal_reset) {
     if (previous_state)
@@ -260,51 +222,64 @@ int wt_ntfs_clear_dirty(int *previous_state, int *hiberfil_removed, int *journal
         *hiberfil_removed = 0;
     if (journal_reset)
         *journal_reset = 0;
+    if (wt_readonly()) {
+        errno = EROFS;
+        return -1;
+    }
+
+    int state = wt_ntfs_in_use();
+    if (previous_state)
+        *previous_state = state;
 
     struct ntfs_device *d = wt_ntfs_device();
     if (!d)
         return -1;
-    ntfs_volume *v = ntfs_device_mount(d, NTFS_MNT_RDONLY);
+    ntfs_volume *v = ntfs_device_mount(d, NTFS_MNT_FORENSIC);
     if (!v) {
         int saved = errno;
         ntfs_device_free(d);
-        errno = saved;
-        return -1;
-    }
-    int state = inspect_ntfs_write_state(v, NULL);
-    ntfs_umount(v, FALSE);
-    if (previous_state)
-        *previous_state = state;
-    if (state == WT_NTFS_CLOSED)
-        return 0;
-
-    d = wt_ntfs_device();
-    if (!d)
-        return -1;
-    v = ntfs_device_mount(d, NTFS_MNT_FORENSIC);
-    if (!v) {
-        int saved = errno;
-        ntfs_device_free(d);
-        errno = saved;
+        fprintf(stderr, "wintool: clear-dirty forensic mount failed (errno=%d)\n", saved);
+        errno = saved ? saved : EIO;
         return -1;
     }
     ntfs_create_lru_caches(v);
-    if (ntfs_logfile_reset(v) != 0) {
-        int saved = errno ? errno : EIO;
-        ntfs_umount(v, FALSE);
-        errno = saved;
+
+    int rc = 0, saved = 0;
+    if (state != WT_NTFS_CLOSED) {
+        if (ntfs_logfile_reset(v)) {
+            rc = -1;
+            saved = errno ? errno : EIO;
+            fprintf(stderr, "wintool: clear-dirty ntfs_logfile_reset failed (errno=%d)\n", saved);
+        } else {
+            if (journal_reset)
+                *journal_reset = 1;
+            /* Match ntfsfix default: discarding $LogFile may leave uncommitted
+             * metadata inconsistent, so mark the volume dirty for Windows chkdsk
+             * on the next boot. Leave already-clean volumes untouched. */
+            if (!(v->flags & VOLUME_IS_DIRTY)) {
+                if (ntfs_volume_write_flags(v, v->flags | VOLUME_IS_DIRTY)) {
+                    rc = -1;
+                    saved = errno ? errno : EIO;
+                    fprintf(stderr, "wintool: clear-dirty set VOLUME_IS_DIRTY failed (errno=%d)\n", saved);
+                }
+            }
+        }
+    }
+    if (ntfs_umount(v, FALSE)) {
+        if (!rc) {
+            rc = -1;
+            saved = errno ? errno : EIO;
+            fprintf(stderr, "wintool: clear-dirty forensic umount failed (errno=%d)\n", saved);
+        }
+    }
+    if (!rc && wt_sync()) {
+        rc = -1;
+        saved = errno ? errno : EIO;
+    }
+    if (rc) {
+        errno = saved ? saved : EIO;
         return -1;
     }
-    if (journal_reset)
-        *journal_reset = 1;
-    if (ntfs_volume_write_flags(v, v->flags | VOLUME_IS_DIRTY) != 0) {
-        int saved = errno ? errno : EIO;
-        ntfs_umount(v, FALSE);
-        errno = saved;
-        return -1;
-    }
-    if (ntfs_umount(v, FALSE) != 0)
-        return -1;
 
     if (state == WT_NTFS_HIBERNATED) {
         d = wt_ntfs_device();
@@ -312,49 +287,44 @@ int wt_ntfs_clear_dirty(int *previous_state, int *hiberfil_removed, int *journal
             return -1;
         v = ntfs_device_mount(d, NTFS_MNT_IGNORE_HIBERFILE | NTFS_MNT_RECOVER);
         if (!v) {
-            int saved = errno;
+            saved = errno;
             ntfs_device_free(d);
-            errno = saved;
+            fprintf(stderr, "wintool: clear-dirty rw mount for hiberfil failed (errno=%d)\n", saved);
+            errno = saved ? saved : EIO;
             return -1;
         }
         ntfs_create_lru_caches(v);
-        ntfs_inode *root = ntfs_inode_open(v, FILE_root);
-        if (!root) {
-            int saved = errno;
-            ntfs_umount(v, FALSE);
-            errno = saved;
-            return -1;
-        }
-        ntfs_inode *hf = ntfs_pathname_to_inode(v, root, "hiberfil.sys");
-        if (hf) {
-            ntfschar *uname = NULL;
-            int ulen = ntfs_mbstoucs("hiberfil.sys", &uname);
-            if (ulen < 0) {
-                int saved = errno;
-                ntfs_inode_close(hf);
-                ntfs_inode_close(root);
-                ntfs_umount(v, FALSE);
-                errno = saved;
-                return -1;
-            }
-            if (ntfs_delete(v, "/hiberfil.sys", hf, root, uname, ulen) != 0) {
-                int saved = errno ? errno : EIO;
-                free(uname);
-                ntfs_inode_close(root);
-                ntfs_umount(v, FALSE);
-                errno = saved;
-                return -1;
-            }
-            free(uname);
-            if (hiberfil_removed)
+        ntfs_inode *hi = ntfs_pathname_to_inode(v, NULL, "/hiberfil.sys");
+        if (hi) {
+            ntfs_inode_close(hi);
+            if (delete_repo_entry(v, "/", "hiberfil.sys")) {
+                rc = -1;
+                saved = errno ? errno : EIO;
+                fprintf(stderr, "wintool: clear-dirty delete hiberfil.sys failed (errno=%d)\n", saved);
+            } else if (hiberfil_removed) {
                 *hiberfil_removed = 1;
+            }
+        } else if (errno != ENOENT) {
+            rc = -1;
+            saved = errno ? errno : EIO;
         }
-        ntfs_inode_close(root);
-        if (ntfs_umount(v, FALSE) != 0)
+        if (ntfs_umount(v, FALSE)) {
+            if (!rc) {
+                rc = -1;
+                saved = errno ? errno : EIO;
+            }
+        }
+        if (!rc && wt_sync()) {
+            rc = -1;
+            saved = errno ? errno : EIO;
+        }
+        if (rc) {
+            errno = saved ? saved : EIO;
             return -1;
+        }
     }
-    refused_write_state = WT_NTFS_CLOSED;
-    refused_write_reason = NULL;
+
+    g_refused_write_state = WT_NTFS_CLOSED;
     return 0;
 }
 ntfs_volume *wt_mount_target(void) {
@@ -666,14 +636,15 @@ int wt_visit_entries(const char *path, int dirs, int (*visit)(const char *, void
     return rc;
 }
 
-// Remove a superseded DriverStore package folder (its files are hardlinks of
-// the old WinSxS component, which stays). Offline DISM drops the replaced
-// repository entirely: tsprint.inf_arm64_b695... and the older ntprint ones
-// are absent from the KB5129195 reference image.
+// The entries of a superseded DriverStore package or component folder, which
+// is removed with all it holds. Its files can be hardlinks: only these names go.
 struct repo_names {
-    char name[64][256];
-    unsigned type[64];
-    int count, invalid;
+    struct {
+        char *name;
+        unsigned type;
+    } *entry;
+    int count, capacity;
+    int error; // why the folder is left alone (ntfs_readdir() does not keep errno)
 };
 static int collect_repo_entry(void *opaque, const ntfschar *name, const int len, const int name_type,
                               const s64 pos, const MFT_REF ref, const unsigned type) {
@@ -682,28 +653,34 @@ static int collect_repo_entry(void *opaque, const ntfschar *name, const int len,
     struct repo_names *l = opaque;
     if (name_type == FILE_NAME_DOS)
         return 0;
-    if (len <= 0 || len > 255 || l->count >= 64) {
-        l->invalid = 1;
+    char *label = NULL;
+    if (len <= 0 || len > 255 || ntfs_ucstombs(name, len, &label, 0) < 0 || !label || strpbrk(label, "/\\")) {
+        free(label);
+        l->error = EILSEQ;
         return -1;
     }
-    char label[256];
-    for (int i = 0; i < len; ++i) {
-        unsigned c = le16_to_cpu(name[i]);
-        if (c < 32 || c >= 127 || c == '/' || c == '\\') {
-            l->invalid = 1;
+    if (!strcmp(label, ".") || !strcmp(label, "..")) {
+        free(label);
+        return 0;
+    }
+    if (type != NTFS_DT_DIR && type != NTFS_DT_REG) {
+        free(label);
+        l->error = EINVAL;
+        return -1;
+    }
+    if (l->count == l->capacity) {
+        const int capacity = l->capacity ? 2 * l->capacity : 64;
+        void *grown = realloc(l->entry, sizeof *l->entry * (size_t)capacity);
+        if (!grown) {
+            free(label);
+            l->error = ENOMEM;
             return -1;
         }
-        label[i] = (char)c;
+        l->entry = grown;
+        l->capacity = capacity;
     }
-    label[len] = 0;
-    if (!strcmp(label, ".") || !strcmp(label, ".."))
-        return 0;
-    if (type != NTFS_DT_DIR && type != NTFS_DT_REG) {
-        l->invalid = 1;
-        return -1;
-    }
-    memcpy(l->name[l->count], label, (size_t)len + 1);
-    l->type[l->count++] = type;
+    l->entry[l->count].name = label;
+    l->entry[l->count++].type = type;
     return 0;
 }
 static int delete_repo_entry(ntfs_volume *v, const char *dir, const char *name) {
@@ -729,35 +706,41 @@ static int delete_repo_entry(ntfs_volume *v, const char *dir, const char *name) 
     return rc;
 }
 static int remove_repo_tree(ntfs_volume *v, const char *path, int depth) {
-    if (depth > 4) {
+    if (depth > 16) {
         errno = ELOOP;
         return -1;
     }
-    struct repo_names *l = calloc(1, sizeof *l);
-    if (!l)
-        return -1;
+    struct repo_names l = {0};
     ntfs_inode *d = ntfs_pathname_to_inode(v, NULL, path);
     s64 pos = 0;
-    int rc = d ? ntfs_readdir(d, &pos, l, collect_repo_entry) : -1;
-    if (d && ntfs_inode_close(d))
+    int rc = d ? ntfs_readdir(d, &pos, &l, collect_repo_entry) : -1, saved = errno;
+    if (d && ntfs_inode_close(d) && !rc) {
         rc = -1;
-    if (!rc && l->invalid) {
-        errno = EINVAL;
+        saved = errno;
+    }
+    if (l.error) {
         rc = -1;
+        saved = l.error;
     }
     char child[1024];
-    for (int i = 0; !rc && i < l->count; ++i) {
-        if (snprintf(child, sizeof child, "%s/%s", path, l->name[i]) >= (int)sizeof child) {
+    for (int i = 0; !rc && i < l.count; ++i) {
+        if (snprintf(child, sizeof child, "%s/%s", path, l.entry[i].name) >= (int)sizeof child) {
             errno = ENAMETOOLONG;
             rc = -1;
-        } else if (l->type[i] == NTFS_DT_DIR)
+        } else if (l.entry[i].type == NTFS_DT_DIR)
             rc = remove_repo_tree(v, child, depth + 1);
         else
-            rc = delete_repo_entry(v, path, l->name[i]);
+            rc = delete_repo_entry(v, path, l.entry[i].name);
+        if (rc)
+            saved = errno;
     }
-    free(l);
-    if (rc)
+    for (int i = 0; i < l.count; ++i)
+        free(l.entry[i].name);
+    free(l.entry);
+    if (rc) {
+        errno = saved ? saved : EIO;
         return -1;
+    }
     const char *slash = strrchr(path, '/');
     if (!slash || slash == path || (size_t)(slash - path) >= sizeof child) {
         errno = EINVAL;
@@ -1198,11 +1181,11 @@ size_t wt_sxs_created(const char *const **names) {
     *names = (const char *const *)sxs_created;
     return sxs_created_lost ? (size_t)-1 : sxs_created_count;
 }
-/* A new directory belongs to SYSTEM and has what its parent propagates, not a
- * copy of the parent's own descriptor: with \Windows' copy, in which SYSTEM may
- * not change permissions, ServiceProfiles\LocalService never became usable for
- * its account at first boot, and CDPSvc failed. */
-static int inherit_directory_security(ntfs_volume *v, ntfs_inode *parent, ntfs_inode *dir) {
+/* A new file or directory belongs to SYSTEM and has what its parent propagates,
+ * not a copy of the parent's own descriptor: with \Windows' copy, in which SYSTEM
+ * may not change permissions, ServiceProfiles\LocalService never became usable
+ * for its account at first boot, and CDPSvc failed. */
+static int inherit_security(ntfs_volume *v, ntfs_inode *parent, ntfs_inode *node, int directory) {
     struct SECURITY_CONTEXT ctx = {.vol = v};
     enum { limit = 65536 };
     char *buf = malloc(2 * limit);
@@ -1210,9 +1193,9 @@ static int inherit_directory_security(ntfs_volume *v, ntfs_inode *parent, ntfs_i
         return -1;
     int rc = -1, n = ntfs_get_ntfs_acl(&ctx, parent, buf, limit);
     if (n > 0 && n <= limit) {
-        int m = wt_inherited_directory_security(buf, (size_t)n, buf + limit, limit);
+        int m = wt_inherited_security(buf, (size_t)n, directory, buf + limit, limit);
         if (m > 0)
-            rc = ntfs_set_ntfs_acl(&ctx, dir, buf + limit, (size_t)m, 0);
+            rc = ntfs_set_ntfs_acl(&ctx, node, buf + limit, (size_t)m, 0);
         else
             errno = EINVAL;
     }
@@ -1221,6 +1204,14 @@ static int inherit_directory_security(ntfs_volume *v, ntfs_inode *parent, ntfs_i
     if (rc)
         errno = saved ? saved : EIO;
     return rc;
+}
+/* A file or directory that the user adds. If the parent's descriptor cannot be
+ * propagated, the new one keeps a copy of it. */
+static ntfs_inode *create_inheriting(ntfs_volume *v, ntfs_inode *parent, const ntfschar *name, u8 len, mode_t type) {
+    ntfs_inode *node = ntfs_create(parent, parent->security_id, name, len, type);
+    if (node)
+        (void)inherit_security(v, parent, node, type == S_IFDIR);
+    return node;
 }
 static ntfs_inode *projection_dir(ntfs_volume *v, const char *path, int create) {
     if (!path || *path != '/') {
@@ -1295,7 +1286,7 @@ static ntfs_inode *projection_dir(ntfs_volume *v, const char *path, int create) 
             if (l > 0 && l <= 255)
                 next = ntfs_create(cur, cur->security_id, u, (u8)l, S_IFDIR);
             /* The component store's folders are given their security by the caller. */
-            if (next && strncasecmp(path, "/Windows/WinSxS/", 16) && inherit_directory_security(v, cur, next)) {
+            if (next && strncasecmp(path, "/Windows/WinSxS/", 16) && inherit_security(v, cur, next, 1)) {
                 int saved = errno;
                 ntfs_inode_close(next);
                 ntfs_inode_close(cur);
@@ -3970,7 +3961,7 @@ int wt_ntfs_fs_put(const char *path, int in_fd, int overwrite, int *overwritten_
             saved = EINVAL;
             goto done;
         }
-        file = ntfs_create(parent, parent->security_id, u, (u8)ulen, S_IFREG);
+        file = create_inheriting(v, parent, u, (u8)ulen, S_IFREG);
         if (!file) {
             saved = errno ? errno : EIO;
             goto done;
@@ -4115,7 +4106,7 @@ int wt_ntfs_fs_pwrite(const char *path, uint64_t offset, int in_fd, uint64_t *by
             saved = EINVAL;
             goto done;
         }
-        file = ntfs_create(parent, parent->security_id, u, (u8)ulen, S_IFREG);
+        file = create_inheriting(v, parent, u, (u8)ulen, S_IFREG);
         if (!file) {
             saved = errno ? errno : EIO;
             goto done;
@@ -4232,7 +4223,7 @@ int wt_ntfs_fs_truncate(const char *path, uint64_t new_size, uint64_t *size_out)
             saved = EINVAL;
             goto done;
         }
-        file = ntfs_create(parent, parent->security_id, u, (u8)ulen, S_IFREG);
+        file = create_inheriting(v, parent, u, (u8)ulen, S_IFREG);
         if (!file) {
             saved = errno ? errno : EIO;
             goto done;
@@ -4327,7 +4318,7 @@ int wt_ntfs_fs_mkdir(const char *path, int parents, int *created_out) {
                     if (ulen <= 0 || ulen > 255) {
                         saved = EINVAL;
                     } else {
-                        ntfs_inode *dir = ntfs_create(parent, parent->security_id, u, (u8)ulen, S_IFDIR);
+                        ntfs_inode *dir = create_inheriting(v, parent, u, (u8)ulen, S_IFDIR);
                         if (!dir) {
                             saved = errno ? errno : EIO;
                         } else {
@@ -4397,7 +4388,7 @@ int wt_ntfs_fs_mkdir(const char *path, int parents, int *created_out) {
                         rc = -1;
                         break;
                     }
-                    next = ntfs_create(cur, cur->security_id, u, (u8)ulen, S_IFDIR);
+                    next = create_inheriting(v, cur, u, (u8)ulen, S_IFDIR);
                     free(u);
                     if (!next) {
                         saved = errno ? errno : EIO;

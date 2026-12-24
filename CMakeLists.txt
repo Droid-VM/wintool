@@ -129,12 +129,21 @@ target_include_directories(declarations_test PRIVATE src "${libs}/hivex/include"
 target_link_libraries(declarations_test PRIVATE wt_cab "${H}/lib/.libs/libhivex.a" wt_json "${W}/.libs/libwim.a"
   "${N}/libntfs-3g/.libs/libntfs-3g.a" Threads::Threads OpenSSL::Crypto LibXml2::LibXml2 ZLIB::ZLIB)
 add_test(NAME declarations COMMAND declarations_test)
+add_executable(keep_errno_test tests/keep_errno_test.c src/keep_errno.c)
+add_test(NAME keep_errno COMMAND keep_errno_test)
+add_executable(sipolicy_test tests/sipolicy_test.cpp src/sipolicy.cpp)
+target_compile_definitions(sipolicy_test PRIVATE WINTOOL_SIPOLICY_CORE_ONLY=1)
+target_include_directories(sipolicy_test PRIVATE src)
+target_link_libraries(sipolicy_test PRIVATE wt_json)
+add_test(NAME sipolicy_core COMMAND sipolicy_test)
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_FOUND)
+  add_test(NAME sipolicy_disks
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/sipolicy_disks_test.py" "$<TARGET_FILE:wintool>")
+  add_test(NAME fs_get_no_empty_dest
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/fs_get_test.py" "$<TARGET_FILE:wintool>")
   # Skipped unless WINTOOL_TEST_ISO_DISK names a disk built from Microsoft's media.
   add_test(NAME feature_dcs
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/feature_dcs_test.py" "$<TARGET_FILE:wintool>")
   set_tests_properties(feature_dcs PROPERTIES SKIP_RETURN_CODE 77)
 endif()
-add_executable(keep_errno_test tests/keep_errno_test.c src/keep_errno.c)
-add_test(NAME keep_errno COMMAND keep_errno_test)

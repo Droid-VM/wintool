@@ -20,6 +20,9 @@ int wt_format_ntfs(const char *label);
 /* Why libntfs-3g would refuse to write to the NTFS volume, from a read-only look at it. */
 enum { WT_NTFS_CLOSED = 0, WT_NTFS_JOURNAL_OPEN = 1, WT_NTFS_HIBERNATED = 2 };
 int wt_ntfs_in_use(void);
+int wt_ntfs_refused_write_state(void);
+const char *wt_ntfs_refused_write_reason(int state);
+int wt_ntfs_clear_dirty(int *previous_state, int *hiberfil_removed, int *journal_reset);
 int wt_ntfs_resize_info(int64_t *used_bytes, int64_t *min_bytes,
                         int *is_dirty, int *is_hibernated,
                         char *err, size_t err_cap);
@@ -86,8 +89,8 @@ int wt_replace_wmi_checked_cb(const char *leaf, size_t old_size, wt_write_cb ver
                               size_t new_size);
 int wt_make_csi_dir(const char *path, const void *security, size_t size,int uncompressed, uint32_t attributes);
 int wt_check_csi_dir(const char *path,int uncompressed, uint32_t attributes);
-// The descriptor of a new directory in a parent with this one; its size, or -1.
-int wt_inherited_directory_security(const void *parent, size_t size, void *out, size_t limit);
+// The descriptor of a new file or directory in a parent with this one; its size, or -1.
+int wt_inherited_security(const void *parent, size_t size, int directory, void *out, size_t limit);
 int wt_pending_servicing_xml(void);
 int wt_regular_file_state(const char *parent, const char *leaf);
 int wt_csi_file_attributes(const char *path, uint32_t *flags, int set);
@@ -149,14 +152,6 @@ int wt_ntfs_fs_put(const char *path, int in_fd, int overwrite, int *overwritten_
 int wt_ntfs_fs_mkdir(const char *path, int parents, int *created_out);
 int wt_ntfs_fs_rm(const char *path, int recursive, uint64_t *removed_out);
 int wt_ntfs_fs_mv(const char *src, const char *dst);
-enum {
-    WT_NTFS_CLOSED = 0,
-    WT_NTFS_HIBERNATED = 1,
-    WT_NTFS_JOURNAL_OPEN = 2,
-};
-int wt_ntfs_refused_write_state(void);
-const char *wt_ntfs_refused_write_reason(void);
-int wt_ntfs_clear_dirty(int *previous_state, int *hiberfil_removed, int *journal_reset);
 int wt_ntfs_fs_df(uint64_t *total_out, uint64_t *free_out);
 int wt_ntfs_fs_pwrite(const char *path, uint64_t offset, int in_fd, uint64_t *bytes_out, uint64_t *size_out);
 int wt_ntfs_fs_truncate(const char *path, uint64_t new_size, uint64_t *size_out);

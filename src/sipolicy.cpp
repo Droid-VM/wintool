@@ -3,32 +3,36 @@
 // SiPolicy.p7b (PKCS#7 v1) + valinet/ssde (Custom Kernel Signers) for UEFI
 // Secure Boot without BCD testsigning (#4).
 #include "sipolicy.hpp"
-#include "bcd.hpp"
-#include "disk.hpp"
-#include "hive_edit.hpp"
-#include "servicing_disk.hpp"
 #include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#ifndef WINTOOL_SIPOLICY_CORE_ONLY
+#include "bcd.hpp"
+#include "disk.hpp"
+#include "hive_edit.hpp"
+#include "psf.hpp"
+#include "servicing_disk.hpp"
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <openssl/evp.h>
-#include <optional>
-#include <span>
 #include <sstream>
-#include <stdexcept>
 #include <system_error>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
+#endif
 
 namespace {
 using S = std::string;
 using J = Json::Value;
+using Bytes = std::vector<uint8_t>;
 
 constexpr const char *kEspSiPolicyPath = "EFI\\Microsoft\\Boot\\SiPolicy.p7b";
 constexpr const char *kWinSiPolicyPath = "/Windows/System32/CodeIntegrity/SiPolicy.p7b";
@@ -45,6 +49,7 @@ void require(bool ok, const S &why) {
         throw std::runtime_error(why);
 }
 
+#ifndef WINTOOL_SIPOLICY_CORE_ONLY
 S sha256_hex(std::span<const uint8_t> data) {
     std::array<uint8_t, 32> digest{};
     unsigned int len = 0;
@@ -71,6 +76,7 @@ Bytes read_host_file(const S &path) {
         require(bool(in.read(reinterpret_cast<char *>(out.data()), sz)), "cannot read host file: " + path);
     return out;
 }
+#endif
 
 // Parse ASN.1 DER TLV header; returns {tag, content_span, total_tlv_bytes} or nullopt.
 struct DerTlv {
@@ -248,6 +254,7 @@ Bytes set_product_policy_u32(std::span<const uint8_t> blob, std::string_view key
     return serialize_product_policy(parsed);
 }
 
+#ifndef WINTOOL_SIPOLICY_CORE_ONLY
 std::optional<uint32_t> read_dword(const std::optional<HiveValue> &v) {
     if (!v || v->type != 4 || v->bytes.size() != 4)
         return std::nullopt;
@@ -328,18 +335,77 @@ J file_status_json(const std::optional<Bytes> &data, bool check_pkcs7) {
     }
     return out;
 }
+#endif // !WINTOOL_SIPOLICY_CORE_ONLY
 
 } // namespace
 
+int sipolicy_pkcs7_version(std::span<const uint8_t> der) {
+    return pkcs7_signed_data_version(der);
+}
+
+std::optional<uint32_t> sipolicy_read_product_policy_u32(std::span<const uint8_t> blob, std::string_view key) {
+    return read_product_policy_u32(blob, key);
+}
+
+std::vector<uint8_t> sipolicy_set_product_policy_u32(std::span<const uint8_t> blob, std::string_view key, uint32_t val) {
+    return set_product_policy_u32(blob, key, val);
+}
+
+#ifndef WINTOOL_SIPOLICY_CORE_ONLY
 J image_sipolicy_status(const std::vector<S> &args) {
     require(args.size() == 2, "usage: wintool image sipolicy-status DISK");
     const S &disk = args[1];
+
+    auto not_windows = []() {
+        J out;
+        out["windows"] = false;
+        out["ready"] = false;
+        return out;
+    };
+
+    // 1. Validate file access & container format first: real I/O errors,
+    //    encrypted/corrupt QCOW2, or unsupported container formats must fail.
+    //    Then distinguish non-Windows layouts (windows=false) from BitLocker
+    //    (-FVE-FS-), corrupt NTFS, or corrupt SYSTEM hive (which must fail).
+    Bytes sys_bytes;
+    {
+        FdGuard fg(disk, O_RDONLY);
+        auto raw = open_disk(fg.fd);
+        std::optional<Layout> layout;
+        try {
+            layout.emplace(read_layout(*raw));
+        } catch (const std::system_error &) {
+            throw;
+        } catch (const std::runtime_error &) {
+            return not_windows();
+        }
+        // Inspect the Windows partition boot sector OEM ID (bytes 3..11).
+        if (layout->windows.size < 512)
+            return not_windows();
+        std::array<uint8_t, 512> boot_sector{};
+        layout->windows.read(0, boot_sector.data(), boot_sector.size());
+        if (std::memcmp(boot_sector.data() + 3, "-FVE-FS-", 8) == 0)
+            throw std::runtime_error("Windows volume is BitLocker encrypted (-FVE-FS-)");
+        if (std::memcmp(boot_sector.data() + 3, "NTFS    ", 8) != 0)
+            return not_windows();
+    }
+
+    // Volume is NTFS: corrupt NTFS or I/O errors propagate; missing SYSTEM hive means data-only NTFS.
+    const S system_hive = "/Windows/System32/config/SYSTEM";
+    if (!read_ntfs_file_opt(disk, system_hive))
+        return not_windows();
+    {
+        // A Windows that needs rescuing was rarely shut down: take in the hive's logs.
+        FdGuard fg(disk, O_RDONLY);
+        sys_bytes = read_disk_basis(fg.fd, system_hive);
+    }
 
     const auto esp_pol = read_esp_file_opt(disk, kEspSiPolicyPath);
     const auto win_pol = read_ntfs_file_opt(disk, kWinSiPolicyPath);
     const auto ssde_drv = read_ntfs_file_opt(disk, kSsdeDriverPath);
 
     J out;
+    out["windows"] = true;
     out["esp_sipolicy"] = file_status_json(esp_pol, true);
     out["windows_sipolicy"] = file_status_json(win_pol, true);
     const bool match = esp_pol.has_value() && win_pol.has_value() && *esp_pol == *win_pol;
@@ -350,9 +416,6 @@ J image_sipolicy_status(const std::vector<S> &args) {
     bool ssde_svc_boot = false;
     bool cks_enabled = false;
     {
-        FdGuard fg(disk, O_RDONLY);
-        ServicingDisk img(fg.fd);
-        auto sys_bytes = img.hive("SYSTEM");
         HiveEdit sys(sys_bytes);
         const S cs = control_set_name(sys);
 
@@ -589,3 +652,4 @@ J image_remove_sipolicy(const std::vector<S> &args) {
 
     return image_sipolicy_status({"sipolicy-status", disk});
 }
+#endif // !WINTOOL_SIPOLICY_CORE_ONLY
