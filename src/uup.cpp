@@ -6523,8 +6523,13 @@ J image_set_setup_ui_lang(const std::vector<S> &a) {
     out["path"] = (std::filesystem::path(a[3]) / "sources" / "lang.ini").string();
     return out;
 }
+// The virtual editions of an image (EditionMappings.xml): lowercase name -> name, parent.
+std::map<S, std::pair<S, S>> virtual_editions(const ServicingDisk &image);
+// The parent edition the packages of EDITION belong to: EDITION itself unless it is virtual.
+S parent_edition(const std::map<S, std::pair<S, S>> &virtuals, const S &edition);
 // DISM /Get-TargetEditions: the edition packages staged in the image
 // (\Windows\servicing\Editions\<ID>Edition.xml) other than the current one.
+// Of those, offline_editions are the ones set-edition can change the image to.
 J image_target_editions(const std::vector<S> &a) {
     require(a.size() == 2, "usage: wintool image target-editions DISK");
     Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
@@ -6572,8 +6577,15 @@ J image_target_editions(const std::vector<S> &a) {
         auto it = spelled.find(id);
         ids.insert(it != spelled.end() ? it->second : id);
     }
-    for (const auto &id : ids)
+    const auto virtuals = virtual_editions(image);
+    const auto parent = lowercase(parent_edition(virtuals, edition));
+    out["offline_editions"] = J(Json::arrayValue);
+    for (const auto &id : ids) {
         out["target_editions"].append(id);
+        auto it = virtuals.find(lowercase(id));
+        if (it != virtuals.end() && lowercase(it->second.second) == parent)
+            out["offline_editions"].append(id);
+    }
     return out;
 }
 // DISM /Get-ReservedStorageState: ReserveManager's ShippedWithReserves flag
@@ -11035,6 +11047,23 @@ static std::vector<uint8_t> product_policy(std::span<const uint8_t> blob, const 
     put32(16, 1);
     return result;
 }
+namespace {
+std::map<S, std::pair<S, S>> virtual_editions(const ServicingDisk &image) {
+    auto mappings = parse_xml(image.read("/Windows/servicing/Editions/EditionMappings.xml", 4U << 20),
+                              "EditionMappings.xml");
+    std::map<S, std::pair<S, S>> out;
+    xml_walk(xmlDocGetRootElement(mappings.get()), [&](xmlNode *n) {
+        if (xml_named(n, "Edition") && xml_attr(n, "virtual") == "true")
+            out[lowercase(xml_child_text(n, "Name"))] = {xml_child_text(n, "Name"),
+                                                         xml_child_text(n, "ParentEdition")};
+    });
+    return out;
+}
+S parent_edition(const std::map<S, std::pair<S, S>> &virtuals, const S &edition) {
+    auto it = virtuals.find(lowercase(edition));
+    return it != virtuals.end() ? it->second.second : edition;
+}
+} // namespace
 // DISM /Set-Edition /ProductKey to a virtual edition (EditionMappings.xml:
 // Enterprise, Education, ... over Professional), which changes no package:
 // the edition ID, the key's OS product (package family name from the
@@ -11058,21 +11087,13 @@ J image_set_edition(const std::vector<S> &a) {
         require(edition && edition->type == 1, "missing current edition");
         current = reg_text(*edition);
         out["current_edition"] = current;
-        auto mappings = parse_xml(image.read("/Windows/servicing/Editions/EditionMappings.xml", 4U << 20),
-                                  "EditionMappings.xml");
-        std::map<S, std::pair<S, S>> virtuals; // lowercase name -> name, parent
-        xml_walk(xmlDocGetRootElement(mappings.get()), [&](xmlNode *n) {
-            if (xml_named(n, "Edition") && xml_attr(n, "virtual") == "true")
-                virtuals[lowercase(xml_child_text(n, "Name"))] = {xml_child_text(n, "Name"),
-                                                                  xml_child_text(n, "ParentEdition")};
-        });
+        const auto virtuals = virtual_editions(image);
         auto t = virtuals.find(lowercase(a[2]));
         require(t != virtuals.end(), a[2] + " is not a virtual edition of this image (EditionMappings.xml); "
                                              "changing to it needs edition packages");
         target = t->second.first;
         const S parent = t->second.second;
-        auto c = virtuals.find(lowercase(current));
-        const S current_parent = c != virtuals.end() ? c->second.second : current;
+        const S current_parent = parent_edition(virtuals, current);
         require(lowercase(current) != lowercase(target), "the image is already " + target);
         require(lowercase(parent) == lowercase(current_parent),
                 target + " is a virtual edition of " + parent + ", not of the image's " + current_parent);
