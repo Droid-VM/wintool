@@ -645,6 +645,11 @@ S staged_localized_resource(const HiveEdit &inventory, const S &index, const Hiv
         culture = reg_text(*fallback);
     }
 }
+// Whether an INF's Active package (folded) is the one of the image's own
+// architecture, which an x86 package staged for x86 clients never replaces.
+bool native_driver_package(const S &active, const S &inf) {
+    return active.starts_with(inf + "_arm64_") || active.starts_with(inf + "_amd64_");
+}
 } // namespace
 void RegistryTransaction::require_driver_upgrade(const CbsComponent &d) {
     need(!d.driver_inf.empty() && !d.driver_repository.empty(), "incomplete driver metadata");
@@ -901,7 +906,7 @@ void RegistryTransaction::verify_driver(const CbsComponent &d) const {
     auto &edit = impl->state(impl->driver_hive(d.driver_inf)).edit;
     const S inf_key = "DriverDatabase\\DriverInfFiles\\" + d.driver_inf;
     const auto active = folded(ascii_sz(edit.read(inf_key, "Active")));
-    if (d.assembly.arch == "x86" && active.starts_with(d.driver_inf + "_arm64_")) {
+    if (d.assembly.arch == "x86" && native_driver_package(active, d.driver_inf)) {
         // Staged for x86 clients: listed, while the native package stays active.
         auto list = edit.read(inf_key, "");
         bool listed = false;
@@ -6902,7 +6907,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                     folded(target.key) == "driverdatabase\\driverinffiles\\" + c.driver_inf &&
                     (folded(v.name) == "active" || folded(v.name) == "configurations"))
                     if (auto active = edit.read(target.key, "Active");
-                        active && folded(ascii_sz(*active)).starts_with(c.driver_inf + "_arm64_"))
+                        active && native_driver_package(folded(ascii_sz(*active)), c.driver_inf))
                         continue;
                 // An existing owner list (PnP lockdown, HKCR resource) is PnP's:
                 // an offline update leaves it as it is.
