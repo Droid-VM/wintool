@@ -1336,17 +1336,17 @@ void encode_trigger(xmlNode *x, JobBlob &o) {
         o.u32(change->second);
         o.u8(1);
     } else if (k == "EventTrigger") {
-        // The query as written (one line), by its length in UTF-16 units and
-        // without a terminator, then 24 zero bytes (no value queries), as in the
-        // reference TaskCache (BfeOnServiceStartTypeChange: 211 units).
+        // The query as written (one line): its length in UTF-16 units without the
+        // terminating NUL, the text with it, then 24 zero bytes (no value
+        // queries). The NUL shows where the text alone would end aligned
+        // (ProcessMemoryDiagnosticEvents: 212 units, EnableLicenseAcquisition).
         need(!one(x, "ValueQueries", false) && !start && !end, // ConvertLogEntries: 8 bytes more
              "unmodelled event trigger value queries or boundaries");
         auto query = value(x, "Subscription");
         need(!query.empty() && query.size() <= 32768 && query.find_first_of("\r\n\t") == S::npos,
              "unmodelled event trigger subscription");
         auto text = reg_utf16(query);
-        text.resize(text.size() - 2);
-        o.u32(uint32_t(text.size() / 2));
+        o.u32(uint32_t(text.size() / 2 - 1));
         o.bytes(text);
         o.align();
         o.zero(24);
@@ -1361,6 +1361,28 @@ void encode_trigger(xmlNode *x, JobBlob &o) {
         for (size_t i = 0; i < data.size(); i += 2)
             o.b.push_back(uint8_t(numeric(std::string_view(data).substr(i, 2), 255, 16)));
     }
+}
+// A principal's required privileges: bit n stands for the privilege whose LUID
+// is n (MemUsageTask: SeChangeNotifyPrivilege, 23, stored as 0x800000).
+uint64_t privilege_mask(xmlNode *required) {
+    static const char *const names[] = {
+        "CreateToken", "AssignPrimaryToken", "LockMemory", "IncreaseQuota", "MachineAccount", "Tcb", "Security",
+        "TakeOwnership", "LoadDriver", "SystemProfile", "Systemtime", "ProfileSingleProcess",
+        "IncreaseBasePriority", "CreatePagefile", "CreatePermanent", "Backup", "Restore", "Shutdown", "Debug",
+        "Audit", "SystemEnvironment", "ChangeNotify", "RemoteShutdown", "Undock", "SyncAgent",
+        "EnableDelegation", "ManageVolume", "Impersonate", "CreateGlobal", "TrustedCredManAccess", "Relabel",
+        "IncreaseWorkingSet", "TimeZone", "CreateSymbolicLink", "DelegateSessionUserImpersonate"};
+    need(!required->properties && xmlFirstElementChild(required), "invalid task privileges");
+    uint64_t mask = 0;
+    for (auto k = xmlFirstElementChild(required); k; k = xmlNextElementSibling(k)) {
+        need(is(k, "Privilege") && !k->properties && !xmlFirstElementChild(k), "invalid task privileges");
+        const S text = string(xmlNodeGetContent(k));
+        auto it = std::find_if(std::begin(names), std::end(names),
+                               [&](const char *n) { return text == S("Se") + n + "Privilege"; });
+        need(it != std::end(names), "unknown task privilege");
+        mask |= uint64_t(1) << (2 + (it - std::begin(names)));
+    }
+    return mask;
 }
 RegisteredTask::Cache encode_task_cache(xmlNode *task, uint32_t crc) {
     RegisteredTask::Cache c;
@@ -1404,7 +1426,13 @@ RegisteredTask::Cache encode_task_cache(xmlNode *task, uint32_t crc) {
     const auto level = optional_value(principal, "RunLevel");
     need(!level || *level == "HighestAvailable" || *level == "LeastPrivilege", "invalid task run level");
     for (auto k = xmlFirstElementChild(principal); k; k = xmlNextElementSibling(k))
-        need(is(k, "UserId") || is(k, "GroupId") || is(k, "RunLevel"), "unmodelled task principal");
+        need(is(k, "UserId") || is(k, "GroupId") || is(k, "RunLevel") || is(k, "RequiredPrivileges"),
+             "unmodelled task principal");
+    auto required = one(principal, "RequiredPrivileges", false);
+    const uint64_t privileges = required ? privilege_mask(required) : 0;
+    // The mask and the maintenance periods share the settings block; no
+    // reference task has both.
+    need(!required || !maintenance, "unmodelled maintenance task privileges");
     const auto policy = optional_value(settings, "MultipleInstancesPolicy").value_or("IgnoreNew");
     uint32_t flags = 0x2000000;
     flags |= flag(settings, "RunOnlyIfIdle", false) ? 0x2 : 0;
@@ -1456,15 +1484,16 @@ RegisteredTask::Cache encode_task_cache(xmlNode *task, uint32_t crc) {
     o.align();
     o.u32(0);
     // Optional settings: 0x2c when a numeric setting is declared (even at its
-    // default), 0x58 with maintenance settings.
+    // default), 0x38 with required privileges (MemUsageTask), 0x58 with
+    // maintenance settings.
     auto rof = one(settings, "RestartOnFailure", false);
     const bool numbers = optional_value(settings, "ExecutionTimeLimit") || optional_value(settings, "Priority") ||
                          optional_value(settings, "DeleteExpiredTaskAfter") || optional_value(idle, "Duration") ||
                          optional_value(idle, "WaitTimeout") || rof;
-    if (!maintenance && !numbers) {
+    if (!maintenance && !numbers && !required) {
         o.u32(0);
     } else {
-        o.u32(maintenance ? 0x58 : 0x2c);
+        o.u32(maintenance ? 0x58 : required ? 0x38 : 0x2c);
         o.u32(seconds_or(idle, "Duration", 0), 0);
         o.u32(seconds_or(idle, "WaitTimeout", UINT32_MAX), 0);
         o.u32(seconds_or(settings, "ExecutionTimeLimit", 259200), 0);
@@ -1474,6 +1503,8 @@ RegisteredTask::Cache encode_task_cache(xmlNode *task, uint32_t crc) {
         o.u32(rof ? seconds(value(rof, "Interval")) : 0, 0);
         o.u32(rof ? numeric(value(rof, "Count"), 999) : 0, 0);
         o.zero(16 + 4); // network profile GUID, padding
+        if (required)
+            o.u64(privileges);
         if (maintenance) {
             // u16 duration parts; the period uses the deadline's layout 14
             // bytes earlier. Block offsets 48..87.
@@ -1537,6 +1568,10 @@ RegisteredTask::Cache encode_task_cache(xmlNode *task, uint32_t crc) {
               : std::any_of(list.begin(), list.end(), [](auto x) { return is(x, "LogonTrigger"); }) ? 2
                                                                                                      : 3;
     c.maintenance = maintenance != nullptr;
+    if (auto v = attr(task, "version"); !v.empty()) {
+        need(v.size() == 3 && v.starts_with("1.") && v[2] >= '0' && v[2] <= '6', "unmodelled task schema version");
+        c.schema = 0x10000 + unsigned(v[2] - '0');
+    }
     return c;
 }
 } // namespace
@@ -1751,6 +1786,9 @@ std::string write_task_registration(HiveEdit &h, const RegisteredTask &t) {
         h.set(record, name, reg_string(text));
     h.set(record, "Triggers", HiveValue{3, t.cache->triggers});
     h.set(record, "Actions", HiveValue{3, t.cache->actions});
+    // Only a task that declares its schema version has the value.
+    if (t.cache->schema)
+        h.set(record, "Schema", reg_dword(t.cache->schema));
     h.ensure(root + (t.cache->index == 1 ? "Boot\\" : t.cache->index == 2 ? "Logon\\" : "Plain\\") + g);
     if (t.cache->maintenance)
         h.ensure(root + "Maintenance\\" + g);

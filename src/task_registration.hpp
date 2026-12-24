@@ -65,6 +65,7 @@ struct RegisteredTask {
     struct Cache {
         std::vector<uint8_t> triggers, actions;
         uint32_t index{};
+        uint32_t schema{}; // 0x10000 + n for <Task version="1.n">, else 0
         bool maintenance = false;
     };
     std::optional<Cache> cache;
