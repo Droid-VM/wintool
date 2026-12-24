@@ -314,7 +314,13 @@ X64Insn x64_decode(const uint8_t *code, size_t n) {
             // ApplyDeltaB maps its disp32 (checked on Windows).
             modrm = true, imm = 1;
         else if (op == 0x0a || op == 0x0c || op == 0x04 || op == 0x36 || op == 0x39 || op == 0x3b ||
-                 op == 0x3c || op == 0x3d || op == 0x3e || op == 0x3f || op == 0xff || op == 0x1f)
+                 op == 0x3c || op == 0x3d || op == 0x3e || op == 0x3f || op == 0xff ||
+                 (op >= 0x19 && op <= 0x1f) || op == 0xa6 || op == 0xa7)
+            // Nor are the other later NOPs and VIA's A6/A7, seen in the encrypted
+            // code of msmpeg2vdec.dll 26100.1742 (amd64): 0f 1d f6 fe 0a d1 4c e8
+            // <rel32> has its CALL mapped (sbb eax,imm32 comes before it), and
+            // 4f 0f a6 25 <disp32> keeps its disp32. 1D, 1F and A6 were checked
+            // against ApplyDeltaB; 19-1C, 1E and A7 are taken to be like them.
             // 0F 1F (multi-byte NOP) is not in ApplyDeltaB's table: provprovider.dll
             // 10248 has 0f 1f 40 00 48 8b 01 48 ff c0 48 89 69 08 48 d1 e8, and the
             // byte-by-byte resync lands on the E8 of shr rax,1 and maps it as a CALL.
@@ -746,6 +752,17 @@ struct PE {
             auto [at, avail] = extent(lo);
             size_t end = at + std::min<size_t>(avail, hi - lo);
             for (size_t p = at; p < end;) {
+                // The bytes of a span are not decoded at all; decoding goes on right
+                // behind it, even inside an instruction: amdk8.sys 26100.1 (certificate
+                // 0x2540 bytes at 0x3e000) ends its span at c4 49 fd ff, the operand of
+                // 89 3d. From there ff 8b 41 3c 89 05 hides the next 89 05 <disp32>,
+                // which keeps its disp32, and the c7 05 after it is mapped again
+                // (checked against ApplyDeltaB on Windows).
+                if (auto s = std::ranges::find_if(spans, [&](const auto &r) { return p >= r.first && p < r.second; });
+                    s != spans.end()) {
+                    p = s->second;
+                    continue;
+                }
                 auto insn = x64_decode(b.data() + p, end - p);
                 if (!insn.length) {
                     ++p;
