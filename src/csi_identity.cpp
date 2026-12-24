@@ -95,6 +95,35 @@ std::string CsiIdentity::app_id() const {
         throw std::runtime_error("CSI typeName app-id serialization not supported");
     return s;
 }
+CsiIdentity CsiIdentity::from_app_id(const std::string &text) {
+    CsiIdentity id;
+    size_t at = text.find(", ");
+    id.name = text.substr(0, at);
+    while (at != std::string::npos) {
+        const size_t from = at + 2;
+        at = text.find(", ", from);
+        const auto item = text.substr(from, at == std::string::npos ? at : at - from);
+        const auto eq = item.find('=');
+        if (eq == std::string::npos)
+            throw std::runtime_error("unsupported component identity: " + text);
+        const auto key = item.substr(0, eq), value = item.substr(eq + 1);
+        if (key == "Culture")
+            id.language = value;
+        else if (key == "Type")
+            id.type = value;
+        else if (key == "Version")
+            id.version = value;
+        else if (key == "PublicKeyToken")
+            id.token = value;
+        else if (key == "ProcessorArchitecture")
+            id.arch = value;
+        else if (key == "versionScope")
+            id.scope = value;
+        else
+            throw std::runtime_error("unsupported component identity attribute: " + text);
+    }
+    return id;
+}
 std::string csi_file_reference(std::string_view name) {
     if (name.empty() || name.size() > 1024)
         throw std::runtime_error("invalid CSI file reference");

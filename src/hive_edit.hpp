@@ -55,6 +55,10 @@ class HiveEdit {
     std::vector<std::string> children_with_dword_mask(const std::string &path, const std::string &value_prefix,
                                                       uint32_t mask) const;
     std::vector<std::string> values(const std::string &path) const;
+    // Every child key with the names of its values that start with `prefix`, in
+    // one pass (a component store has 40,000 children to look at).
+    std::vector<std::pair<std::string, std::vector<std::string>>>
+    child_values(const std::string &path, const std::string &prefix) const;
     std::optional<HiveValue> read(const std::string &path, const std::string &name) const;
     std::vector<uint8_t> security(const std::string &path) const;
     void set_security(const std::string &path, std::span<const uint8_t> security);

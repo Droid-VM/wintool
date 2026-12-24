@@ -2,12 +2,30 @@
 #include "component.hpp"
 #include "cbs_plan.hpp"
 #include "servicing_disk.hpp"
+#include <functional>
 #include <json/json.h>
 #include <memory>
 
+// What superseded packages (0x50) still keep installed: their installed marks,
+// and the component versions no installed package holds once those are gone.
+struct SupersededContent {
+    struct Component {
+        std::string store_name;
+        CsiIdentity assembly;
+    };
+    std::map<std::string, std::vector<std::string>> marks; // deployment -> its i! values to delete
+    std::vector<Component> retired;     // every version that is no longer a winner
+    std::vector<Component> uninstalled; // the version in use of a family with nothing left
+    std::vector<std::pair<std::string, std::string>> kept; // store name, why it stays installed
+    std::map<std::string, std::string> live; // what stays installed: lowercase store name -> its spelling
+};
 class RegistryTransaction {
     uint32_t record_package_state(const std::string &identity, bool self_update, uint32_t desired,
                                   bool visible = false);
+    // Retire several versions of one family at once; how many were winners.
+    size_t retire_winners(const std::string &family_name, const std::vector<std::string> &versions);
+    size_t retire_winner_branch(const std::string &family_name, const std::string &branch,
+                                const std::vector<std::string> &versions);
     struct Impl;
     std::unique_ptr<Impl> impl;
     bool prepare_media_consumer(const CbsComponent &driver, std::span<const uint8_t> dictionary);
@@ -16,15 +34,34 @@ class RegistryTransaction {
                                               std::span<const uint8_t> dictionary);
 
   public:
-    // Mark older installed versions of each package family Superseded (0x50).
+    // Mark older installed versions of each package family Superseded (0x50),
+    // and the packages all of whose owners are superseded.
     unsigned supersede_installed_packages();
+    // `blocker` names what prevents uninstalling a component (empty: nothing);
+    // the deployments that hold such a component keep their installed marks.
+    SupersededContent
+    superseded_content(const std::function<std::string(const SupersededContent::Component &)> &blocker);
+    // Deletes the marks and the winner versions; returns the winners retired.
+    size_t retire_superseded_content(const SupersededContent &content);
+    // The live components with a file of these references (f! names).
+    std::map<std::string, std::vector<std::string>>
+    live_file_owners(const SupersededContent &content, const std::set<std::string> &references);
+    // Finds what components that stay installed declare as well (registry
+    // values, tasks, services, publishers): uninstalling `leaving` spares it.
+    void spare_live_declarations(const std::vector<CbsComponent> &leaving, std::span<const uint8_t> dictionary,
+                                 const SupersededContent &content);
     explicit RegistryTransaction(ServicingDisk &disk);
     ~RegistryTransaction();
     // winning: the component becomes its family's installed version.
     void stage_content(const CbsComponent &component, const std::map<std::string, uint32_t> &file_flags,
                        bool winning = false);
+    // `external`: referenced components the image already has. The dictionary decodes
+    // their manifests: a deployment owns the members of the deployments it installs.
     void stage_deployments(const CbsPayload &payload, const std::map<std::string, std::string> &external,
-                           bool install = false);
+                           bool install = false, std::span<const uint8_t> dictionary = {});
+    // Gives every deployment the c! marks of everything it installs, through nested
+    // deployments too; returns how many were missing (an older wintool left them out).
+    size_t complete_deployment_owners(std::span<const uint8_t> dictionary);
     // Register a fully staged payload, without promoting OS/package install state.
     // relation: the owner mark's high word (3 hidden; 4 a rollup wrapper's
     // liberated payload, 0x40040 when the wrapper is staged).

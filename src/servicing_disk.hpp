@@ -68,6 +68,9 @@ struct HiveCache {
         std::string separator;
     };
     std::map<int, DeploymentSchema> deployment_schema;
+    // What a stored component's manifest installs with itself (install_dependencies());
+    // the manifests of the store never change.
+    std::map<std::string, std::vector<std::string>> install_members;
 };
 class ServicingDisk {
     struct Impl;

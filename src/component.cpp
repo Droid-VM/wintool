@@ -8517,6 +8517,25 @@ std::optional<SysprepRegistryActions> declared_sysprep_registry(std::span<const 
         return {};
     return c.sysprep_registry;
 }
+std::vector<std::string> install_dependencies(std::span<const uint8_t> manifest) {
+    constexpr std::string_view edge = "dependencyType";
+    std::vector<S> names;
+    if (std::search(manifest.begin(), manifest.end(), edge.begin(), edge.end()) == manifest.end())
+        return names;
+    auto doc = document(manifest, true);
+    for (auto n = xmlFirstElementChild(xmlDocGetRootElement(doc.get())); n; n = xmlNextElementSibling(n)) {
+        if (!is(n, asm3, "dependency"))
+            continue;
+        for (auto d = xmlFirstElementChild(n); d; d = xmlNextElementSibling(d)) {
+            if (!is(d, asm3, "dependentAssembly") || attr(d, "dependencyType") != "install")
+                continue;
+            auto id = unique(d, asm3, "assemblyIdentity");
+            need(attr(id, "language") != "*", "install dependency on any language");
+            names.push_back(store_reference(id));
+        }
+    }
+    return names;
+}
 std::optional<std::vector<std::pair<std::string, std::string>>> http_reservations(std::span<const uint8_t> manifest) {
     auto doc = document(manifest, true);
     auto root = xmlDocGetRootElement(doc.get());

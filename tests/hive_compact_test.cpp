@@ -179,6 +179,10 @@ int main() {
     CHECK(marks.read(deployment, "p!CBS_a_1") == one);
     CHECK(marks.values(deployment).size() == 6);
     CHECK(add_payload_marks(marks) == 0);
+    // child_values(): every child, with the values of a prefix only.
+    const auto children = marks.child_values("CanonicalData\\Deployments", "p!");
+    CHECK(children.size() == 1 && children[0].first == "telnet" && children[0].second.size() == 2);
+    CHECK(marks.child_values("CanonicalData\\None", "p!").empty());
     std::cout << "hive_compact: OK\n";
     return 0;
 }

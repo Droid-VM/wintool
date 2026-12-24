@@ -501,6 +501,31 @@ std::vector<std::string> HiveEdit::children_with_dword_mask(const std::string &p
     }
     return names;
 }
+std::vector<std::pair<std::string, std::vector<std::string>>>
+HiveEdit::child_values(const std::string &path, const std::string &prefix) const {
+    auto h = impl->h.get();
+    auto k = find(h, path);
+    if (!k)
+        return {};
+    need(hivex_node_nr_children(h, k) <= 250000, "excessive registry key count");
+    std::unique_ptr<hive_node_h, decltype(&free)> nodes(hivex_node_children(h, k), free);
+    sys(bool(nodes), "enumerate registry keys");
+    std::vector<std::pair<std::string, std::vector<std::string>>> out;
+    for (auto p = nodes.get(); *p; ++p) {
+        std::unique_ptr<char, decltype(&free)> s(hivex_node_name(h, *p), free);
+        sys(bool(s), "read registry key name");
+        auto &names = out.emplace_back(s.get(), std::vector<std::string>()).second;
+        std::unique_ptr<hive_value_h, decltype(&free)> vals(hivex_node_values(h, *p), free);
+        sys(bool(vals), "enumerate registry values");
+        for (auto v = vals.get(); *v; ++v) {
+            std::unique_ptr<char, decltype(&free)> n(hivex_value_key(h, *v), free);
+            sys(bool(n), "read registry value name");
+            if (std::string_view(n.get()).starts_with(prefix))
+                names.emplace_back(n.get());
+        }
+    }
+    return out;
+}
 std::vector<std::string> HiveEdit::values(const std::string &path) const {
     auto h = impl->h.get();
     auto k = find(h, path);

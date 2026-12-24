@@ -70,6 +70,9 @@
 
 static UupProgressJson g_uup_progress_json = nullptr;
 void set_uup_progress_json(UupProgressJson fn) { g_uup_progress_json = fn; }
+static Json::Value retire_superseded_content(ServicingDisk &disk, RegistryTransaction &registry,
+                                             std::span<const uint8_t> dictionary,
+                                             std::vector<std::string> &migration, bool check = false);
 std::vector<uint8_t> installed_manifest_dictionary(ServicingDisk &disk);
 
 namespace {
@@ -2816,7 +2819,7 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
     out["previous_projection_dependencies"] = std::move(previous);
     const bool activate = intent == CbsIntent::install &&
                           active.size() + superseded.size() == payload.live_components.size();
-    registry.stage_deployments(payload, external, activate);
+    registry.stage_deployments(payload, external, activate, dict);
     if (intent == CbsIntent::install && !activate)
         for (const auto &c : payload.live_components)
             if (!active.contains(c) && !superseded.contains(c))
@@ -3785,7 +3788,10 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
         superseded.verify_deferred_inbox_apps();
         superseded.verify_deferred_driver_resources(source.dictionary);
         receipt["superseded_packages"] = superseded.supersede_installed_packages();
+        std::vector<S> migration;
+        receipt["superseded_content"] = retire_superseded_content(disk, superseded, source.dictionary, migration);
         (void)superseded.commit();
+        (void)disk.remove_migration_manifests(migration);
     }
     source.metadata.finish_preload();
     disk.flush_hives_and_clear(true);
@@ -8440,7 +8446,11 @@ J image_enable_feature(const std::vector<S> &a) {
 }
 // What image servicing cannot yet take back from a live component: only
 // projected files, Winners and installed marks are removed.
-static S uninstall_blocker(const CbsComponent &c) {
+// `superseded`: the component goes because an update supersedes its last package. DISM
+// then leaves its sources in WBEM\CIMOM "Autorecover MOFs" (cli.mof and cliegaliases.mof
+// of the WMIC base component, KB5143899 on x64 26200.8037), and its InboxApplications
+// entry goes with its registry keys (Microsoft.MicrosoftEdgeDevToolsClient there).
+static S uninstall_blocker(const CbsComponent &c, bool superseded = false) {
     if (!c.registry_policies.empty() || !c.profile_actions.empty())
         return "registry policies or profiles";
     // A svchost group membership goes with its own service.
@@ -8449,20 +8459,26 @@ static S uninstall_blocker(const CbsComponent &c) {
                          [&](const auto &s) { return lowercase(s.name) == lowercase(g.service); }))
             return "service group " + g.group;
     for (const auto &s : c.services)
-        if (!s.triggers.empty() || s.inherited_driver || !s.alias.empty() || !s.group_sibling.empty())
+        // Triggers live below the service key and go with it (SgrmBroker).
+        if ((!superseded && !s.triggers.empty()) || s.inherited_driver || !s.alias.empty() ||
+            !s.group_sibling.empty())
             return "service " + s.name;
     if (!c.performance.empty())
         return "performance providers";
     if (!c.transports.empty() || c.namespace_service || c.winsock_application || !c.network_protocols.empty() ||
         !c.network_filters.empty())
         return "network registrations";
-    if (c.wcm || c.opaque_wcm || !c.mof_entries.empty() || !c.registered_mofs.empty())
+    if (c.wcm || c.opaque_wcm || (!superseded && (!c.mof_entries.empty() || !c.registered_mofs.empty())))
         return "WCM or WMI";
+    if (superseded && !c.unmodelled_services.empty())
+        return "service " + *c.unmodelled_services.begin();
     if (!c.firewall.rules.empty() || !c.firewall.authenticated_execute_url.empty())
         return "firewall";
-    if (!c.driver_inf.empty() || c.device_install || c.boot_recovery || !c.efi_transports.empty())
+    if (!c.driver_inf.empty() || c.assembly.type == "dualModeDriver" || c.device_install || c.boot_recovery ||
+        !c.efi_transports.empty())
         return "driver or boot";
-    if (!c.sysprep_hooks.empty() || c.sysprep_registry || !c.setup_exports.empty() || c.appx_inbox)
+    if (!c.sysprep_hooks.empty() || c.sysprep_registry || !c.setup_exports.empty() ||
+        (c.appx_inbox && !superseded))
         return "sysprep or setup";
     // Uninstall reads publishers back from the manifest and removes native
     // tasks from TaskCache itself.
@@ -8476,6 +8492,181 @@ static S uninstall_blocker(const CbsComponent &c) {
         if (f.mutable_system_data || f.inf_file || f.nested_print_file || f.lodctr_dat)
             return "file " + f.name;
     return {};
+}
+// The live names a component's files have: (member of the store, path).
+static std::vector<std::pair<S, S>> component_projections(const ServicingDisk &disk, const CbsComponent &c) {
+    std::vector<std::pair<S, S>> out;
+    for (const auto &[name, file] : c.files) {
+        std::set<S> seen;
+        std::vector<S> targets;
+        // A folder in the name (AIX\AppxBlockMap.xml) is one of the store, not of the
+        // live path.
+        if (!file.destination.empty())
+            targets.push_back(disk.destination(file.destination, c.assembly.arch) + "/" +
+                              file.name.substr(file.name.find_last_of("/\\") + 1));
+        for (const auto &link : file.links)
+            targets.push_back(disk.destination(link, c.assembly.arch));
+        for (auto &target : targets) {
+            if (!seen.insert(lowercase(target)).second)
+                continue;
+            auto slash = target.rfind('/');
+            require(slash != S::npos && slash > 0 && slash + 1 < target.size(), "invalid component projection");
+            out.emplace_back(file.name, std::move(target));
+        }
+    }
+    return out;
+}
+// What an update leaves behind when it supersedes packages, as DISM does it: their
+// installed marks go, and with them every component no installed package holds any more
+// (superseded_content()). A component that cannot be uninstalled stays installed, and
+// the receipt says so. `check`: only tell what would go.
+static J retire_superseded_content(ServicingDisk &disk, RegistryTransaction &registry,
+                                   std::span<const uint8_t> dictionary, std::vector<S> &migration, bool check) {
+    // Without them a component an installed deployment needs could look unused.
+    const auto owners_added = registry.complete_deployment_owners(dictionary);
+    StagedContents meta(disk);
+    std::map<S, CbsComponent> parsed;
+    std::set<S> drivers; // INFs of the drivers that stay
+    const auto content = registry.superseded_content([&](const SupersededContent::Component &c) -> S {
+        const auto name = lowercase(c.assembly.name);
+        for (const S suffix : {".resources", "-languagepack"})
+            if (name.ends_with(suffix) && drivers.contains(name.substr(0, name.size() - suffix.size())))
+                return "its driver stays";
+        auto it = parsed.find(c.store_name);
+        if (it == parsed.end())
+            try {
+                it = parsed.emplace(c.store_name, read_component(meta, dictionary, c.store_name)).first;
+            } catch (const std::runtime_error &e) {
+                return S("its manifest is not modelled: ") + e.what();
+            }
+        auto why = uninstall_blocker(it->second, true);
+        if (!why.empty() && name.starts_with("dual_"))
+            drivers.insert(name.substr(5));
+        return why;
+    });
+    J result;
+    size_t marks = 0;
+    for (const auto &[_, names] : content.marks)
+        marks += names.size();
+    result["deployment_owners_added"] = Json::UInt64(owners_added);
+    result["installed_marks"] = Json::UInt64(marks);
+    result["retired_versions"] = Json::UInt64(content.retired.size());
+    result["uninstalled"] = J(Json::arrayValue);
+    std::vector<CbsComponent> leaving;
+    std::set<S> going;
+    for (const auto &c : content.uninstalled) {
+        result["uninstalled"].append(c.store_name);
+        going.insert(c.store_name);
+        leaving.push_back(std::move(parsed.at(c.store_name)));
+    }
+    parsed.clear();
+    result["kept"] = J(Json::arrayValue);
+    for (const auto &[name, why] : content.kept) {
+        J item;
+        item["component"] = name;
+        item["reason"] = why;
+        result["kept"].append(std::move(item));
+    }
+    if (check)
+        return result;
+    // A path another live component declares as well (a file that moved to a new
+    // component) is that component's now.
+    std::set<S> references, taken;
+    for (const auto &c : leaving)
+        for (const auto &[member, target] : component_projections(disk, c)) {
+            references.insert(csi_file_reference(member));
+            references.insert(csi_file_reference(target.substr(target.rfind('/') + 1)));
+        }
+    std::map<S, std::set<S>> owners; // live component -> the references it shares
+    for (const auto &[reference, names] : registry.live_file_owners(content, references))
+        for (const auto &name : names)
+            owners[name].insert(reference);
+    std::set<S> unclear; // files of live components whose manifest is not modelled
+    for (const auto &[name, shared] : owners)
+        try {
+            for (const auto &[_, target] : component_projections(disk, read_component(meta, dictionary, name)))
+                taken.insert(lowercase(target));
+        } catch (const std::runtime_error &) {
+            unclear.insert(shared.begin(), shared.end());
+        }
+    registry.spare_live_declarations(leaving, dictionary, content);
+    result["winners"] = Json::UInt64(registry.retire_superseded_content(content));
+    size_t files = 0, foreign = 0, registry_keys = 0, declarations = 0;
+    for (const auto &c : leaving) {
+        for (const auto &[member, target] : component_projections(disk, c)) {
+            const auto slash = target.rfind('/');
+            if (taken.contains(lowercase(target)) ||
+                unclear.contains(csi_file_reference(target.substr(slash + 1)))) {
+                ++foreign;
+                continue;
+            }
+            try {
+                disk.remove_projection(c.identity, member, target.substr(0, slash), target.substr(slash + 1));
+                ++files;
+            } catch (const std::system_error &e) {
+                // Another file has taken the name: not this component's any more.
+                if (e.code().value() != EEXIST)
+                    throw;
+                ++foreign;
+            }
+        }
+        registry_keys += registry.uninstall_registry(c, dictionary, going);
+        declarations += registry.uninstall_declarations(c, dictionary);
+        if (c.migration_manifest)
+            migration.push_back(c.identity + ".manifest");
+    }
+    result["files"] = Json::UInt64(files);
+    result["files_of_others"] = Json::UInt64(foreign);
+    result["registry_keys_removed"] = Json::UInt64(registry_keys);
+    result["registrations_removed"] = Json::UInt64(declarations);
+    return result;
+}
+// The same for an image an older wintool serviced, before it first boots. Such an image
+// kept the components of superseded packages installed, and packages without an owner.
+J image_retire_superseded(const std::vector<S> &a) {
+    require(a.size() == 2 || (a.size() == 3 && a[2] == "--check"),
+            "usage: wintool image retire-superseded DISK [--check]");
+    const bool check = a.size() == 3;
+    auto retire = [&](ServicingDisk &disk) {
+        HiveCache hive_cache;
+        disk.use_hive_cache(&hive_cache);
+        struct DetachHives {
+            ServicingDisk &d;
+            ~DetachHives() { d.use_hive_cache(nullptr); }
+        } detach_hives{disk};
+        const auto dictionary = installed_manifest_dictionary(disk);
+        RegistryTransaction registry(disk);
+        std::vector<S> migration;
+        const auto packages = registry.supersede_installed_packages();
+        J result = retire_superseded_content(disk, registry, dictionary, migration, check);
+        result["superseded_packages"] = packages;
+        if (check)
+            return result;
+        result["registry"] = registry.commit();
+        disk.flush_hives();
+        result["migration_manifests"] = Json::UInt64(disk.remove_migration_manifests(migration));
+        return result;
+    };
+    J out;
+    uint64_t trial_bytes = 0;
+    {
+        Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+        require(disk.n >= 0, "cannot open " + a[1]);
+        ServicingDisk trial(disk.n);
+        out = retire(trial);
+        trial_bytes = trial.changed_bytes();
+    }
+    if (check)
+        return out;
+    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    auto raw = open_writable_disk(disk.n);
+    const auto layout = read_layout(*raw);
+    ServicingDisk image(layout);
+    out = retire(image);
+    raw->sync();
+    out["trial_changed_bytes"] = Json::UInt64(trial_bytes);
+    return out;
 }
 // DISM /Disable-Feature for a feature whose content packages are installed:
 // their live components are uninstalled (projections, Winners, installed
@@ -8520,23 +8711,10 @@ static J uninstall_live_payloads(ServicingDisk &disk, RegistryTransaction &regis
             auto why = uninstall_blocker(c);
             require(why.empty(), "cannot uninstall " + c.identity + " yet: " + why);
             ++components;
-            for (const auto &[name, file] : c.files) {
-                std::set<S> seen;
-                std::vector<S> targets;
-                if (!file.destination.empty())
-                    targets.push_back(disk.destination(file.destination, c.assembly.arch) + "/" + file.name);
-                for (const auto &link : file.links)
-                    targets.push_back(disk.destination(link, c.assembly.arch));
-                for (const auto &target : targets) {
-                    if (!seen.insert(lowercase(target)).second)
-                        continue;
-                    auto slash = target.rfind('/');
-                    require(slash != S::npos && slash > 0 && slash + 1 < target.size(),
-                            "invalid component projection");
-                    disk.remove_projection(c.identity, file.name, target.substr(0, slash),
-                                           target.substr(slash + 1));
-                    ++files;
-                }
+            for (const auto &[member, target] : component_projections(disk, c)) {
+                const auto slash = target.rfind('/');
+                disk.remove_projection(c.identity, member, target.substr(0, slash), target.substr(slash + 1));
+                ++files;
             }
             registry.retire_winner(c.assembly);
             // The native parser does not model every key; the manifest is read back.
@@ -9412,31 +9590,7 @@ static CapabilityPurge capability_purge(ServicingDisk &image, const S &wanted) {
         auto v = components.read(comps + "\\" + c, "identity");
         require(v && v->type == 3, "component without identity: " + c);
         const S text(v->bytes.begin(), v->bytes.end());
-        CsiIdentity id;
-        size_t at = text.find(", ");
-        id.name = text.substr(0, at);
-        while (at != S::npos) {
-            const size_t from = at + 2;
-            at = text.find(", ", from);
-            const S field = text.substr(from, at == S::npos ? S::npos : at - from);
-            const auto eq = field.find('=');
-            require(eq != S::npos, "unsupported component identity: " + text);
-            const S k = field.substr(0, eq), val = field.substr(eq + 1);
-            if (k == "Culture")
-                id.language = val;
-            else if (k == "Type")
-                id.type = val;
-            else if (k == "Version")
-                id.version = val;
-            else if (k == "PublicKeyToken")
-                id.token = val;
-            else if (k == "ProcessorArchitecture")
-                id.arch = val;
-            else if (k == "versionScope")
-                id.scope = val;
-            else
-                throw std::runtime_error("unsupported component identity attribute: " + text);
-        }
+        const auto id = CsiIdentity::from_app_id(text);
         require(lowercase(id.store_name()) == lowercase(c), "component identity does not name its key: " + c);
         versions[lowercase(id.family_name())].insert("v!" + id.version);
         p.family_names.insert(lowercase(id.family_name()));
@@ -11472,6 +11626,7 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"remove-package", image_remove_package},
         {"enable-feature", image_enable_feature},
         {"disable-feature", image_disable_feature},
+        {"retire-superseded", image_retire_superseded},
         {"set-registry", image_set_registry},
         {"reg-list", image_reg_list},
         {"repair-hives", image_repair_hives},

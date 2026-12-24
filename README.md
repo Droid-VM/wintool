@@ -57,6 +57,9 @@ without requiring Windows, DISM, or loop/FUSE mounts.
     transaction log (`LOG1`/`LOG2`) replay; `repair-hives` fixes large values
     and component marks an older wintool stored wrongly, before the image
     first boots.
+  - `retire-superseded` uninstalls what only superseded packages still hold.
+    Updates do this themselves; the command is for images an older wintool
+    updated, before they first boot.
 - **Direct Partition Filesystem Access (`wintool fs ...`)**:
   - `ls`, `get`, `put`, `mkdir`, `rm`, and `mv` directly against Windows NTFS
     and EFI FAT32 partitions inside raw or QCOW2 disks.

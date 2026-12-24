@@ -3828,7 +3828,7 @@ void ServicingDisk::remove_projection(const std::string &component, const std::s
     const auto [subdir, file] = store_member(component, member);
     if (name.empty() || name.size() > 255 || name.find_first_of("/\\:*?\"<>|") != name.npos ||
         (impl->paths ? !impl->paths->permits(dir) : !CsiPaths::canonical().permits(dir)))
-        throw std::runtime_error("invalid projection to remove");
+        throw std::runtime_error("invalid projection to remove: " + dir + "/" + name);
     TargetScope scope(impl->layout, true);
     const auto a = "/Windows/WinSxS/" + component + subdir + "/" + file, b = dir + "/" + name;
     // The default profile can hold a copy instead of a link (an online x64
@@ -4561,6 +4561,12 @@ static int usage(bool requested = false) {
            "                                        image stages (TelnetClient)\n"
            "  image disable-feature DISK FEATURE    /Disable-Feature of a feature whose content is\n"
            "                                        installed (TFTP, WorkFolders-Client)\n"
+           "  image retire-superseded DISK [--check]\n"
+           "                                        uninstall what only superseded packages still hold,\n"
+           "                                        as an update does, and complete the deployments'\n"
+           "                                        component marks; for an image an older wintool\n"
+           "                                        updated and that has not booted yet (--check: report\n"
+           "                                        only)\n"
            "  image set-registry DISK KEY NAME TYPE DATA\n"
            "                                        reg add KEY /v NAME /t TYPE /d DATA /f; REG_SZ,\n"
            "                                        REG_EXPAND_SZ, REG_DWORD, REG_QWORD, REG_MULTI_SZ\n"

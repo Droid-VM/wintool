@@ -305,6 +305,10 @@ struct RegistryTransaction::Impl {
     // newer active version branch (installed all the same).
     size_t winners = 0, newer_winners = 0, older_branches = 0;
     bool superseded_components = false;
+    // spare_live_declarations(): the values ("hive\\key", lowercase names) and the
+    // "task ", "service " and "publisher " names an uninstall must leave.
+    std::map<S, std::set<S>> spared_values;
+    std::set<S> spared;
     std::set<S> kept_files; // component/file a staging left as the store keeps it
     // Component records with a WinSxS\Backup file flag (0x40), by store name
     // without version and hash; built on first use.
@@ -4845,6 +4849,29 @@ struct DeclaredKeysIndex {
         return false;
     }
 
+    // Adds the families that declare the key, but for the excluded ones.
+    void families_outside(std::string_view key, const std::set<uint32_t> &excluded, std::set<uint32_t> &out) const {
+        const auto d = digest_key(key);
+        auto add_one = [&](uint32_t id) {
+            if (id != FamilySet::kEmpty && !excluded.contains(id))
+                out.insert(id);
+        };
+        if (const auto *e = find_flat(d)) {
+            add_one(e->first);
+            add_one(e->second);
+            if (e->extra_idx >= 0)
+                for (uint32_t v : flat_extras[size_t(e->extra_idx)])
+                    add_one(v);
+        }
+        if (auto it = delta_keys.find(d); it != delta_keys.end()) {
+            add_one(it->second.first);
+            add_one(it->second.second);
+            if (it->second.extra)
+                for (uint32_t v : *it->second.extra)
+                    add_one(v);
+        }
+    }
+
     void store_manifest_keys(const std::string &stem, const std::vector<std::string> &own) {
         if (own.empty())
             return;
@@ -7681,8 +7708,102 @@ bool RegistryTransaction::select_winner(const CsiIdentity &id, const S &native_a
     ++impl->winners;
     return true;
 }
+namespace {
+std::vector<S> installed_members(ServicingDisk &disk, std::span<const uint8_t> dictionary, const S &component) {
+    auto *cache = disk.hive_cache();
+    if (cache)
+        if (auto it = cache->install_members.find(component); it != cache->install_members.end())
+            return it->second;
+    auto manifest = disk.read("/Windows/WinSxS/Manifests/" + component + ".manifest", 32U << 20);
+    if (manifest.size() > 4 && !memcmp(manifest.data(), "DCM\1", 4))
+        manifest = decode_manifest(dictionary, manifest);
+    auto members = install_dependencies(manifest);
+    if (cache)
+        cache->install_members.emplace(component, members);
+    return members;
+}
+} // namespace
+size_t RegistryTransaction::complete_deployment_owners(std::span<const uint8_t> dictionary) {
+    // Microsoft's 26200.8037 store: the c! marks of its 3951 deployments are exactly the
+    // transitive install dependencies, 46647 with 4989 of nested deployments' members.
+    auto &edit = impl->state("COMPONENTS").edit;
+    const S components = "DerivedData\\Components", deployments = "CanonicalData\\Deployments";
+    std::map<S, std::vector<S>> members; // of the components that install others
+    {
+        std::vector<std::pair<S, Bytes>> batch;
+        auto parse = [&] {
+            std::vector<std::vector<S>> found(batch.size());
+            std::vector<std::exception_ptr> failed(batch.size());
+            wt_spill::parallel_for(batch.size(), std::clamp(std::thread::hardware_concurrency(), 1U, 4U),
+                                   [&](size_t i) {
+                                       try {
+                                           auto &raw = batch[i].second;
+                                           if (raw.size() > 4 && !memcmp(raw.data(), "DCM\1", 4))
+                                               raw = decode_manifest(dictionary, raw);
+                                           found[i] = install_dependencies(raw);
+                                       } catch (...) {
+                                           failed[i] = std::current_exception();
+                                       }
+                                   });
+            for (size_t i = 0; i < batch.size(); ++i) {
+                if (failed[i])
+                    std::rethrow_exception(failed[i]);
+                if (!found[i].empty())
+                    members.emplace(std::move(batch[i].first), std::move(found[i]));
+            }
+            batch.clear();
+        };
+        impl->disk.read_dir_files("/Windows/WinSxS/Manifests", ".manifest", 32U << 20,
+                                  [&](std::string_view name, std::span<const uint8_t> data) {
+                                      batch.emplace_back(folded(S(name.substr(0, name.size() - 9))),
+                                                         Bytes(data.begin(), data.end()));
+                                      if (batch.size() >= 256)
+                                          parse();
+                                  });
+        parse();
+    }
+    std::map<S, S> stored;             // folded component -> its key
+    std::map<S, std::set<S>> holdings; // folded deployment -> folded components
+    for (const auto &[name, owners] : edit.child_values(components, "c!")) {
+        stored.emplace(folded(name), name);
+        for (const auto &owner : owners)
+            holdings[folded(owner.substr(2))].insert(folded(name));
+    }
+    size_t added = 0;
+    for (const auto &deployment : edit.children(deployments)) {
+        auto appid = edit.read(deployments + "\\" + deployment, "appid");
+        auto held = holdings.find(folded(deployment));
+        if (!appid || appid->type != 3 || held == holdings.end())
+            continue;
+        const auto root = folded(CsiIdentity::from_app_id(S(appid->bytes.begin(), appid->bytes.end())).store_name());
+        if (!held->second.contains(root)) // its own manifest is not in the store
+            continue;
+        const S binding = "c!" + deployment;
+        const auto mark = edit.read(components + "\\" + stored.at(root), binding);
+        need(bool(mark), "deployment does not own its component");
+        std::vector<S> pending{root};
+        std::set<S> seen;
+        while (!pending.empty()) {
+            const auto component = std::move(pending.back());
+            pending.pop_back();
+            if (!seen.insert(component).second)
+                continue;
+            if (!held->second.contains(component)) {
+                auto key = stored.find(component);
+                if (key == stored.end())
+                    throw std::runtime_error("deployment member missing from COMPONENTS: " + component);
+                edit.set(components + "\\" + key->second, binding, *mark);
+                ++added;
+            }
+            if (auto next = members.find(component); next != members.end())
+                for (const auto &name : next->second)
+                    pending.push_back(folded(name));
+        }
+    }
+    return added;
+}
 void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std::map<S, S> &external,
-                                            bool install) {
+                                            bool install, std::span<const uint8_t> dictionary) {
     auto &edit = impl->state("COMPONENTS").edit;
     const S components = "DerivedData\\Components", deployments = "CanonicalData\\Deployments",
             catalogs = "CanonicalData\\Catalogs";
@@ -8132,7 +8253,7 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
         if (entry == bundled.end())
             continue;
         std::vector<S> pending{root};
-        std::set<S> seen;
+        std::set<S> seen, nested; // nested: members of the deployments the image already has
         while (!pending.empty()) {
             auto dep = std::move(pending.back());
             pending.pop_back();
@@ -8142,8 +8263,15 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
             S target;
             if (here == bundled.end()) {
                 auto found = external.find(dep);
-                need(found != external.end(), "CSI external dependency is not verified");
-                target = found->second;
+                need(found != external.end() || nested.contains(dep), "CSI external dependency is not verified");
+                target = found != external.end() ? found->second : folded(dep);
+                // A deployment the update refers to without bringing it (UIRibbon-
+                // Deployment, WHEA-Feature 26100.1 in Package04111 9457): its members
+                // are this deployment's too.
+                for (const auto &member : installed_members(impl->disk, dictionary, target)) {
+                    nested.insert(member);
+                    pending.push_back(member);
+                }
             } else {
                 target = here->second->identity;
                 for (const auto &next : here->second->dependencies) {
@@ -8428,14 +8556,33 @@ void RegistryTransaction::deselect_feature(const S &package, const S &feature,
     edit.set(root + "Notifications\\OptionalFeatures", "LastModified", reg_string(stamp));
 }
 bool RegistryTransaction::retire_winner(const CsiIdentity &id) {
-    auto wanted = parse_version(id.version, 4);
-    const S branch = std::to_string(wanted[0]) + "." + std::to_string(wanted[1]);
+    return retire_winners(id.family_name(), {id.version}) != 0;
+}
+size_t RegistryTransaction::retire_winners(const S &family_name, const std::vector<S> &versions) {
+    std::map<S, std::vector<S>> branches;
+    for (const auto &version : versions) {
+        const auto v = parse_version(version, 4);
+        branches[std::to_string(v[0]) + "." + std::to_string(v[1])].push_back(version);
+    }
+    size_t retired = 0;
+    for (const auto &[branch, gone] : branches)
+        retired += retire_winner_branch(family_name, branch, gone);
+    return retired;
+}
+size_t RegistryTransaction::retire_winner_branch(const S &family_name, const S &branch, const std::vector<S> &gone) {
     auto &edit = impl->state("SOFTWARE").edit;
-    const S family = "Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners\\" + id.family_name();
+    const S family = "Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners\\" + family_name;
     const S group = family + "\\" + branch;
-    if (!edit.has_key(group) || !edit.read(group, id.version))
-        return false;
-    (void)edit.retire_value(group, id.version, true);
+    if (!edit.has_key(group))
+        return 0;
+    size_t retired = 0;
+    for (const auto &version : gone)
+        if (edit.read(group, version)) {
+            (void)edit.retire_value(group, version, true);
+            ++retired;
+        }
+    if (!retired)
+        return 0;
     std::optional<decltype(parse_version(S(), 4))> best;
     S best_name;
     for (const auto &name : edit.values(group)) {
@@ -8448,24 +8595,45 @@ bool RegistryTransaction::retire_winner(const CsiIdentity &id) {
         }
     }
     if (best) {
-        edit.set(group, "", reg_string(best_name));
-        return true;
+        // Mostly an older version goes and the newest stays the winner.
+        if (const auto current = edit.read(group, ""); !current || ascii_sz(current) != best_name)
+            edit.set(group, "", reg_string(best_name));
+        return retired;
     }
     (void)edit.retire_value(group, "", true);
     if (auto current = edit.read(family, ""); current && ascii_sz(current) == branch)
         (void)edit.retire_value(family, "", true);
     ++impl->winners;
-    return true;
+    return retired;
 }
-size_t RegistryTransaction::uninstall_registry(const CbsComponent &c, std::span<const uint8_t> dictionary,
-                                               const std::set<S> &leaving) {
-    auto *cache = impl->disk.hive_cache();
+namespace {
+const DeclaredKeysIndex &declared_keys(ServicingDisk &disk, std::span<const uint8_t> dictionary) {
+    auto *cache = disk.hive_cache();
     need(cache && !dictionary.empty(), "registry uninstall needs the component store index");
     if (!cache->declared_index) {
         cache->declared_index = std::make_shared<DeclaredKeysIndex>();
-        index_declared_keys(impl->disk, dictionary, *cache->declared_index);
+        index_declared_keys(disk, dictionary, *cache->declared_index);
     }
-    const auto &declared = *cache->declared_index;
+    return *cache->declared_index;
+}
+// A declared machine key an uninstall can take back: below a hive's root (some manifests
+// name HKLM\SOFTWARE itself), without a macro.
+bool machine_subkey(const S &key) {
+    const S lm = "hkey_local_machine\\";
+    return ((key.starts_with(lm) && key.find('\\', lm.size()) != S::npos) || key.starts_with("hkey_classes_root\\")) &&
+           key.find("$(") == S::npos;
+}
+// The native (amd64) parser leaves a component's publishers unmodelled; they are read
+// back from its (decoded) manifest.
+std::vector<EventProvider> component_publishers(const CbsComponent &c, std::span<const uint8_t> manifest) {
+    if (c.event_providers.empty() && c.other_actions.contains("event provider registration"))
+        return manifest_event_publishers(manifest);
+    return c.event_providers;
+}
+} // namespace
+size_t RegistryTransaction::uninstall_registry(const CbsComponent &c, std::span<const uint8_t> dictionary,
+                                               const std::set<S> &leaving) {
+    const auto &declared = declared_keys(impl->disk, dictionary);
     std::set<S> families;
     for (const auto &id : leaving)
         families.insert(store_family(id));
@@ -8485,7 +8653,7 @@ size_t RegistryTransaction::uninstall_registry(const CbsComponent &c, std::span<
     const S cr = "hkey_classes_root\\", classes = "hkey_local_machine\\software\\classes\\";
     auto shared = [&](const S &key) { return declared.has_family_outside(key, leaving_ids); };
     for (const auto &[key, declared_names] : keys) {
-        if ((!key.starts_with("hkey_local_machine\\") && !key.starts_with(cr)) || key.find("$(") != S::npos)
+        if (!machine_subkey(key))
             continue;
         const auto names = impl->value_names(declared_names, c.assembly.arch);
         S alias;
@@ -8507,9 +8675,11 @@ size_t RegistryTransaction::uninstall_registry(const CbsComponent &c, std::span<
         // DISM /Remove-Capability App.StepsRecorder, x64 26200.8037).
         if (common || !e.children(t.key).empty() ||
             !std::all_of(present.begin(), present.end(), [&](const S &n) { return names.contains(folded(n)); })) {
+            const auto spared = impl->spared_values.find(folded(t.hive + "\\" + t.key));
             bool any = false;
             for (const auto &n : present)
-                if (!n.empty() && names.contains(folded(n))) {
+                if (!n.empty() && names.contains(folded(n)) &&
+                    (spared == impl->spared_values.end() || !spared->second.contains(folded(n)))) {
                     e.retire_value(t.key, n, true);
                     any = true;
                 }
@@ -8529,7 +8699,7 @@ size_t RegistryTransaction::uninstall_declarations(const CbsComponent &c, std::s
     size_t n = 0;
     const S tree = "Microsoft\\Windows NT\\CurrentVersion\\Schedule\\TaskCache\\Tree";
     for (const auto &t : c.tasks)
-        if (sw.has_key(tree + t.uri)) {
+        if (sw.has_key(tree + t.uri) && !impl->spared.contains("task " + folded(t.uri))) {
             remove_task_registration(sw, t.uri);
             ++n;
         }
@@ -8541,11 +8711,11 @@ size_t RegistryTransaction::uninstall_declarations(const CbsComponent &c, std::s
         auto manifest = impl->disk.read("/Windows/WinSxS/Manifests/" + c.identity + ".manifest", 32U << 20);
         if (manifest.size() >= 4 && !memcmp(manifest.data(), "DCM", 4))
             manifest = decode_manifest(dictionary, manifest);
-        providers = manifest_event_publishers(manifest);
+        providers = component_publishers(c, manifest);
     }
     for (const auto &p : providers) {
         const S pub = winevt + "Publishers\\" + p.guid;
-        if (!sw.has_key(pub))
+        if (!sw.has_key(pub) || impl->spared.contains("publisher " + folded(p.guid)))
             continue;
         need(sw.read(pub, "") == reg_string(p.provider), "WINEVT publisher belongs to another provider");
         for (const auto &ch : p.channels)
@@ -8572,6 +8742,8 @@ size_t RegistryTransaction::uninstall_declarations(const CbsComponent &c, std::s
         ++n;
     }
     for (const auto &svc : c.services) {
+        if (impl->spared.contains("service " + folded(svc.name)))
+            continue;
         impl->select_control();
         auto key = machine_key_view("hkey_local_machine\\system\\currentcontrolset\\services\\" + folded(svc.name),
                                     impl->control, "amd64");
@@ -8912,7 +9084,283 @@ unsigned RegistryTransaction::supersede_installed_packages() {
                 ++superseded;
             }
     }
+    // A package is also superseded with the last of its installed owners (a package can
+    // own itself). KB5143899 on x64 26200.8037 has 28 such packages, client-desktop-
+    // required-package05~...~8037 and those below it: their new parent no longer names
+    // them, and none has a newer version.
+    struct Record {
+        S name;
+        uint32_t state = 0;
+        std::vector<std::pair<S, uint32_t>> owners;
+    };
+    std::map<S, Record> records;
+    for (const auto &name : edit.children(packages.substr(0, packages.size() - 1))) {
+        auto state = edit.read(packages + name, "CurrentState");
+        if (!state)
+            continue;
+        Record r{name, number(state), {}};
+        const auto key = packages + name + "\\Owners";
+        if (edit.has_key(key))
+            for (const auto &owner : edit.values(key))
+                if (auto mark = edit.read(key, owner); mark && mark->type == 4 && mark->bytes.size() == 4)
+                    r.owners.emplace_back(owner, number(mark));
+        records.emplace(folded(name), std::move(r));
+    }
+    auto gone = [&](const S &owner) { // an owner without a record is left alone
+        auto it = records.find(folded(owner));
+        return it != records.end() && (it->second.state == 0x50 || it->second.state == 0x40);
+    };
+    for (bool again = true; again;) {
+        again = false;
+        for (auto &[key, r] : records)
+            if (r.state == 0x70 && !r.owners.empty() &&
+                std::all_of(r.owners.begin(), r.owners.end(),
+                            [&](const auto &o) { return folded(o.first) != key && gone(o.first); })) {
+                edit.set(packages + r.name, "CurrentState", reg_dword(0x50));
+                r.state = 0x50;
+                ++superseded;
+                again = true;
+            }
+    }
+    // The mark a superseded owner holds on a package says so too, whatever the state of
+    // the package; those for staged content (0x30040, 0x4007x) stay.
+    for (const auto &[key, r] : records)
+        for (const auto &[owner, mark] : r.owners) {
+            auto it = records.find(folded(owner));
+            if (it != records.end() && it->first != key && it->second.state == 0x50 &&
+                (mark == 0x30070 || mark == 0x20070))
+                edit.set(packages + r.name + "\\Owners", owner, reg_dword(mark - 0x20));
+        }
     return superseded;
+}
+// In a store DISM serviced (x64 26200.8037, then KB5143899), a superseded package holds no
+// i! mark, and the Winners are exactly the versions of the components that a deployment
+// with an i! mark holds: 16691 families before, 16750 after. The 61 families that lost
+// their last holder lost their winner, files and registrations with it.
+SupersededContent RegistryTransaction::superseded_content(
+    const std::function<S(const SupersededContent::Component &)> &blocker) {
+    const auto &sw = impl->state("SOFTWARE").edit;
+    const auto &edit = impl->state("COMPONENTS").edit;
+    const S packages = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\Packages",
+            deployments = "CanonicalData\\Deployments", components = "DerivedData\\Components";
+    std::set<S> superseded;
+    for (const auto &name : sw.children(packages))
+        if (sw.read(packages + "\\" + name, "CurrentState") == reg_dword(0x50))
+            superseded.insert(folded(name));
+    SupersededContent out;
+    std::set<S> staying;       // deployments with an installed mark left
+    std::map<S, S> leaving;    // the others, lowercase to their spelling
+    for (auto &[deployment, names] : edit.child_values(deployments, "i!")) {
+        if (names.empty())
+            continue;
+        std::vector<S> old;
+        for (const auto &name : names) {
+            auto value = edit.read(deployments + "\\" + deployment, name);
+            // An installed mark carries the name and data of its staged twin.
+            auto mark = value ? CbsSourceMark::parse("s" + name.substr(1), *value) : std::nullopt;
+            if (mark && superseded.contains(folded(mark->package)))
+                old.push_back(name);
+        }
+        if (old.size() == names.size())
+            leaving.emplace(folded(deployment), deployment);
+        else
+            staying.insert(folded(deployment));
+        if (!old.empty())
+            out.marks.emplace(deployment, std::move(old));
+    }
+    struct Stored {
+        S name;
+        bool held; // by a deployment that stays
+        std::vector<S> holders; // deployments that leave
+        std::array<unsigned, 4> version{};
+        CsiIdentity assembly;
+    };
+    std::vector<Stored> stored;
+    std::set<S> affected; // families (without the hash) with a version to look at
+    for (const auto &[name, owners] : edit.child_values(components, "c!")) {
+        Stored s{name, false, {}, {}, {}};
+        for (const auto &owner : owners) {
+            const auto deployment = folded(owner.substr(2));
+            if (staying.contains(deployment))
+                s.held = true;
+            else if (leaving.contains(deployment))
+                s.holders.push_back(deployment);
+        }
+        if (s.held)
+            out.live.emplace(folded(name), name);
+        else if (s.holders.empty())
+            continue;
+        else
+            affected.insert(store_family(name));
+        stored.push_back(std::move(s));
+    }
+    std::map<S, std::vector<Stored *>> families;
+    for (auto &s : stored) {
+        if (!affected.contains(store_family(s.name)))
+            continue;
+        auto identity = edit.read(components + "\\" + s.name, "identity");
+        need(identity && identity->type == 3, "component without identity");
+        s.assembly = CsiIdentity::from_app_id(S(identity->bytes.begin(), identity->bytes.end()));
+        need(folded(s.assembly.store_name()) == folded(s.name), "component identity does not name its key");
+        s.version = parse_version(s.assembly.version, 4);
+        families[s.assembly.family_name()].push_back(&s);
+    }
+    for (auto &[_, versions] : families)
+        std::sort(versions.begin(), versions.end(), [](const auto *a, const auto *b) { return a->version > b->version; });
+    std::set<S> keep; // leaving deployments that stay after all
+    auto held = [&](const Stored &s) {
+        return s.held || std::any_of(s.holders.begin(), s.holders.end(), [&](const S &d) { return keep.contains(d); });
+    };
+    for (bool again = true; again;) {
+        again = false;
+        for (const auto &[_, versions] : families) {
+            const auto &top = *versions.front();
+            if (held(top))
+                continue;
+            // CSI would go back to an older version still held; that is not modelled.
+            const bool older = std::any_of(versions.begin(), versions.end(), [&](const auto *s) { return held(*s); });
+            const auto why = older ? S("an older version stays installed") : blocker({top.name, top.assembly});
+            if (why.empty())
+                continue;
+            keep.insert(top.holders.begin(), top.holders.end());
+            out.kept.emplace_back(top.name, why);
+            again = true;
+        }
+    }
+    for (const auto &d : keep)
+        out.marks.erase(leaving.at(d));
+    for (const auto &[_, versions] : families) {
+        bool any = false;
+        for (const auto *s : versions) {
+            if (held(*s)) {
+                any = true;
+                out.live.emplace(folded(s->name), s->name);
+            } else
+                out.retired.push_back({s->name, s->assembly});
+        }
+        if (!any)
+            out.uninstalled.push_back({versions.front()->name, versions.front()->assembly});
+    }
+    // A family with every version held but through kept deployments only is live as well.
+    for (const auto &s : stored)
+        if (held(s))
+            out.live.emplace(folded(s.name), s.name);
+    return out;
+}
+size_t RegistryTransaction::retire_superseded_content(const SupersededContent &content) {
+    auto &edit = impl->state("COMPONENTS").edit;
+    for (const auto &[deployment, names] : content.marks)
+        for (const auto &name : names)
+            (void)edit.retire_value("CanonicalData\\Deployments\\" + deployment, name, true);
+    std::map<S, std::vector<S>> families;
+    for (const auto &c : content.retired)
+        families[c.assembly.family_name()].push_back(c.assembly.version);
+    size_t winners = 0;
+    for (const auto &[family, versions] : families)
+        winners += retire_winners(family, versions);
+    return winners;
+}
+std::map<S, std::vector<S>> RegistryTransaction::live_file_owners(const SupersededContent &content,
+                                                                  const std::set<S> &references) {
+    std::map<S, std::vector<S>> out;
+    if (references.empty())
+        return out;
+    for (const auto &[name, files] : impl->state("COMPONENTS").edit.child_values("DerivedData\\Components", "f!"))
+        if (content.live.contains(folded(name)))
+            for (const auto &file : files)
+                if (references.contains(file))
+                    out[file].push_back(name);
+    return out;
+}
+void RegistryTransaction::spare_live_declarations(const std::vector<CbsComponent> &leaving,
+                                                  std::span<const uint8_t> dictionary,
+                                                  const SupersededContent &content) {
+    impl->select_control();
+    const S dir = "/Windows/WinSxS/Manifests";
+    auto decoded = [&](Bytes manifest) {
+        if (manifest.size() >= 4 && !memcmp(manifest.data(), "DCM\1", 4))
+            manifest = decode_manifest(dictionary, manifest);
+        return manifest;
+    };
+    auto view = [&](const S &key, const S &arch) {
+        auto t = machine_key_view(key, impl->control, arch);
+        return folded(t.hive + "\\" + t.key);
+    };
+    // 1. Values: the live versions of the other families that declare one of the keys.
+    const auto &declared = declared_keys(impl->disk, dictionary);
+    std::set<S> families;
+    for (const auto &c : leaving)
+        families.insert(store_family(c.identity));
+    const auto own = declared.lookup_family_ids(families);
+    std::set<uint32_t> others;
+    std::set<S> views;
+    const S cr = "hkey_classes_root\\", classes = "hkey_local_machine\\software\\classes\\";
+    std::vector<std::pair<S, S>> needles; // what a live manifest may name, and its text
+    for (const auto &c : leaving) {
+        const auto manifest = decoded(impl->disk.read(dir + "/" + c.identity + ".manifest", 32U << 20));
+        for (const auto &[key, _] : manifest_registry(manifest)) {
+            if (!machine_subkey(key))
+                continue;
+            views.insert(view(key, c.assembly.arch));
+            declared.families_outside(key, own, others);
+            if (key.starts_with(cr))
+                declared.families_outside(classes + key.substr(cr.size()), own, others);
+            else if (key.starts_with(classes))
+                declared.families_outside(cr + key.substr(classes.size()), own, others);
+        }
+        for (const auto &t : c.tasks)
+            needles.emplace_back("task " + folded(t.uri), folded(t.uri));
+        for (const auto &s : c.services)
+            needles.emplace_back("service " + folded(s.name), "\"" + folded(s.name) + "\"");
+        for (const auto &p : component_publishers(c, manifest))
+            needles.emplace_back("publisher " + folded(p.guid), folded(p.guid));
+    }
+    std::set<S> other_families;
+    for (const auto &[family, id] : declared.family_ids)
+        if (others.contains(id))
+            other_families.insert(family);
+    for (const auto &[_, name] : content.live) {
+        if (!other_families.contains(store_family(name)))
+            continue;
+        const auto arch = name.substr(0, name.find('_'));
+        for (const auto &[key, names] :
+             manifest_registry(decoded(impl->disk.read(dir + "/" + name + ".manifest", 32U << 20)))) {
+            if (!machine_subkey(key))
+                continue;
+            const auto at = view(key, arch);
+            if (views.contains(at))
+                impl->spared_values[at].merge(impl->value_names(names, arch));
+        }
+    }
+    // 2. Tasks, services and publishers: any live manifest that names one.
+    std::sort(needles.begin(), needles.end());
+    needles.erase(std::unique(needles.begin(), needles.end()), needles.end());
+    if (needles.empty())
+        return;
+    std::vector<Bytes> batch;
+    std::mutex found;
+    auto search = [&] {
+        wt_spill::parallel_for(batch.size(), std::clamp(std::thread::hardware_concurrency(), 1U, 4U), [&](size_t i) {
+            const auto manifest = decoded(std::move(batch[i]));
+            const auto text = folded(S(manifest.begin(), manifest.end()));
+            const bool services = text.find("servicedata") != S::npos;
+            for (const auto &[what, needle] : needles)
+                if ((services || !what.starts_with("service ")) && text.find(needle) != S::npos) {
+                    std::lock_guard lock(found);
+                    impl->spared.insert(what);
+                }
+        });
+        batch.clear();
+    };
+    impl->disk.read_dir_files(dir, ".manifest", 32U << 20,
+                              [&](std::string_view name, std::span<const uint8_t> data) {
+                                  if (!content.live.contains(folded(S(name.substr(0, name.size() - 9)))))
+                                      return;
+                                  batch.emplace_back(data.begin(), data.end());
+                                  if (batch.size() >= 256)
+                                      search();
+                              });
+    search();
 }
 Json::Value RegistryTransaction::commit() {
     need(impl->previous_transports.empty(), "unverified EFI transport projection");
