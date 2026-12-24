@@ -1187,9 +1187,15 @@ int bcd_command(int argc, char **argv) {
     }
     if (cmd == "import" && a.size() == 2) {
         Target src{a[1]};
-        auto incoming = load(src);
-        Store s(incoming, false);
-        (void)s.resolve("{bootmgr}");
+        Bytes incoming;
+        try {
+            incoming = load(src); // a store, or a disk that has one
+            Store s(incoming, false);
+            (void)s.resolve("{bootmgr}");
+        } catch (const std::exception &e) {
+            throw std::runtime_error("not a Windows boot configuration (BCD): " +
+                                     a[1].substr(a[1].rfind('/') + 1) + " (" + e.what() + ")");
+        }
         save(t, incoming);
         out["imported"] = a[1];
         std::cout << Json::writeString(Json::StreamWriterBuilder{}, out) << '\n';
