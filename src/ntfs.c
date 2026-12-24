@@ -147,6 +147,47 @@ struct ntfs_device *wt_ntfs_device(void) {
  * silent ntfs_log, so say which, once, from a read-only look at the volume.
  * The journal is never reset here: that discards the metadata changes it
  * holds. */
+static int refused_write_state = WT_NTFS_CLOSED;
+static const char *refused_write_reason = NULL;
+
+int wt_ntfs_refused_write_state(void) { return refused_write_state; }
+const char *wt_ntfs_refused_write_reason(void) { return refused_write_reason; }
+
+static int inspect_ntfs_write_state(ntfs_volume *v, const char **why_out) {
+    if (why_out)
+        *why_out = NULL;
+    if (ntfs_volume_check_hiberfile(v, 0) < 0) {
+        if (why_out)
+            *why_out =
+                "Windows on it is hibernated or was shut down with fast startup (hiberfil.sys is active). "
+                "Boot Windows and shut it down fully (fast startup off), or clear the hibernation state to allow writing";
+        return WT_NTFS_HIBERNATED;
+    }
+    int state = WT_NTFS_CLOSED;
+    ntfs_inode *ni = ntfs_inode_open(v, FILE_LogFile);
+    ntfs_attr *na = ni ? ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0) : NULL;
+    RESTART_PAGE_HEADER *rp = NULL;
+    if (na) {
+        const BOOL clean = ntfs_check_logfile(na, &rp) && ntfs_is_logfile_clean(na, rp);
+        const BOOL cached =
+            rp && rp->major_ver == const_cpu_to_le16(2) && rp->minor_ver == const_cpu_to_le16(0);
+        if (!clean || cached) {
+            state = WT_NTFS_JOURNAL_OPEN;
+            if (why_out)
+                *why_out =
+                    "its NTFS journal ($LogFile) is unclean: Windows did not shut down cleanly (a hard reset, "
+                    "power loss, or fast startup) and metadata changes may still be only in the journal. "
+                    "Shut Windows down cleanly (fast startup off), or reset the NTFS journal to allow writing";
+        }
+    }
+    free(rp);
+    if (na)
+        ntfs_attr_close(na);
+    if (ni)
+        ntfs_inode_close(ni);
+    return state;
+}
+
 static void explain_refused_write(void) {
     static int told;
     if (told)
@@ -160,34 +201,120 @@ static void explain_refused_write(void) {
         return;
     }
     const char *why = NULL;
-    if (ntfs_volume_check_hiberfile(v, 0) < 0)
-        why = "Windows on it is hibernated or was shut down with fast startup (hiberfil.sys is active). "
-              "Boot Windows and shut it down fully (fast startup off), then run again";
-    else {
-        ntfs_inode *ni = ntfs_inode_open(v, FILE_LogFile);
-        ntfs_attr *na = ni ? ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0) : NULL;
-        RESTART_PAGE_HEADER *rp = NULL;
-        if (na) {
-            const BOOL clean = ntfs_check_logfile(na, &rp) && ntfs_is_logfile_clean(na, rp);
-            const BOOL cached = rp && rp->major_ver == const_cpu_to_le16(2) && rp->minor_ver == const_cpu_to_le16(0);
-            if (!clean || cached)
-                why = "its NTFS journal ($LogFile) is unclean: Windows did not shut down cleanly (a hard reset, "
-                      "power loss, or fast startup) and metadata changes may still be only in the journal. "
-                      "wintool does not reset NTFS journals: shut Windows down cleanly (fast startup off), or "
-                      "save $LogFile (ntfscat) and reset the journal with ntfsfix at your own risk, then run again";
-        }
-        free(rp);
-        if (na)
-            ntfs_attr_close(na);
-        if (ni)
-            ntfs_inode_close(ni);
-    }
+    int state = inspect_ntfs_write_state(v, &why);
     ntfs_umount(v, FALSE);
-    if (!why)
+    if (state == WT_NTFS_CLOSED || !why)
         return;
+    refused_write_state = state;
+    refused_write_reason = why;
     told = 1;
     fprintf(stderr,
             "wintool: libntfs-3g refuses to write the Windows NTFS volume: %s.\n", why);
+}
+
+int wt_ntfs_clear_dirty(int *previous_state, int *hiberfil_removed, int *journal_reset) {
+    if (previous_state)
+        *previous_state = WT_NTFS_CLOSED;
+    if (hiberfil_removed)
+        *hiberfil_removed = 0;
+    if (journal_reset)
+        *journal_reset = 0;
+
+    struct ntfs_device *d = wt_ntfs_device();
+    if (!d)
+        return -1;
+    ntfs_volume *v = ntfs_device_mount(d, NTFS_MNT_RDONLY);
+    if (!v) {
+        int saved = errno;
+        ntfs_device_free(d);
+        errno = saved;
+        return -1;
+    }
+    int state = inspect_ntfs_write_state(v, NULL);
+    ntfs_umount(v, FALSE);
+    if (previous_state)
+        *previous_state = state;
+    if (state == WT_NTFS_CLOSED)
+        return 0;
+
+    d = wt_ntfs_device();
+    if (!d)
+        return -1;
+    v = ntfs_device_mount(d, NTFS_MNT_FORENSIC);
+    if (!v) {
+        int saved = errno;
+        ntfs_device_free(d);
+        errno = saved;
+        return -1;
+    }
+    ntfs_create_lru_caches(v);
+    if (ntfs_logfile_reset(v) != 0) {
+        int saved = errno ? errno : EIO;
+        ntfs_umount(v, FALSE);
+        errno = saved;
+        return -1;
+    }
+    if (journal_reset)
+        *journal_reset = 1;
+    if (ntfs_volume_write_flags(v, v->flags | VOLUME_IS_DIRTY) != 0) {
+        int saved = errno ? errno : EIO;
+        ntfs_umount(v, FALSE);
+        errno = saved;
+        return -1;
+    }
+    if (ntfs_umount(v, FALSE) != 0)
+        return -1;
+
+    if (state == WT_NTFS_HIBERNATED) {
+        d = wt_ntfs_device();
+        if (!d)
+            return -1;
+        v = ntfs_device_mount(d, NTFS_MNT_IGNORE_HIBERFILE | NTFS_MNT_RECOVER);
+        if (!v) {
+            int saved = errno;
+            ntfs_device_free(d);
+            errno = saved;
+            return -1;
+        }
+        ntfs_create_lru_caches(v);
+        ntfs_inode *root = ntfs_inode_open(v, FILE_root);
+        if (!root) {
+            int saved = errno;
+            ntfs_umount(v, FALSE);
+            errno = saved;
+            return -1;
+        }
+        ntfs_inode *hf = ntfs_pathname_to_inode(v, root, "hiberfil.sys");
+        if (hf) {
+            ntfschar *uname = NULL;
+            int ulen = ntfs_mbstoucs("hiberfil.sys", &uname);
+            if (ulen < 0) {
+                int saved = errno;
+                ntfs_inode_close(hf);
+                ntfs_inode_close(root);
+                ntfs_umount(v, FALSE);
+                errno = saved;
+                return -1;
+            }
+            if (ntfs_delete(v, "/hiberfil.sys", hf, root, uname, ulen) != 0) {
+                int saved = errno ? errno : EIO;
+                free(uname);
+                ntfs_inode_close(root);
+                ntfs_umount(v, FALSE);
+                errno = saved;
+                return -1;
+            }
+            free(uname);
+            if (hiberfil_removed)
+                *hiberfil_removed = 1;
+        }
+        ntfs_inode_close(root);
+        if (ntfs_umount(v, FALSE) != 0)
+            return -1;
+    }
+    refused_write_state = WT_NTFS_CLOSED;
+    refused_write_reason = NULL;
+    return 0;
 }
 ntfs_volume *wt_mount_target(void) {
     struct ntfs_device *d = wt_ntfs_device();

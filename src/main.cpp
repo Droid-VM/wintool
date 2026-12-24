@@ -4727,7 +4727,7 @@ static int run_fs_command(const std::vector<std::string> &args) {
     const std::string &disk_path = args[1];
     const int part = parse_fs_partition(args[2]);
     const std::string part_name = part == WT_NTFS ? "windows" : "efi";
-    const bool write_op = (op == "put" || op == "mkdir" || op == "rm" || op == "mv");
+    const bool write_op = (op == "put" || op == "mkdir" || op == "rm" || op == "mv" || op == "clear-dirty");
 
     struct FdGuard {
         int fd = -1;
@@ -4917,6 +4917,22 @@ static int run_fs_command(const std::vector<std::string> &args) {
         std::cout << json(out) << '\n';
         return 0;
     }
+    if (op == "clear-dirty") {
+        if (part != WT_NTFS)
+            throw std::runtime_error("fs clear-dirty only supports NTFS partitions");
+        int prev_state = WT_NTFS_CLOSED, hiberfil_removed = 0, journal_reset = 0;
+        if (wt_ntfs_clear_dirty(&prev_state, &hiberfil_removed, &journal_reset) != 0)
+            throw std::system_error(errno ? errno : EIO, std::generic_category(), "fs clear-dirty");
+        Json::Value out(Json::objectValue);
+        out["partition"] = part_name;
+        out["previous_state"] = prev_state == WT_NTFS_HIBERNATED   ? "hibernated"
+                                : prev_state == WT_NTFS_JOURNAL_OPEN ? "journal_open"
+                                                                     : "clean";
+        out["hiberfil_removed"] = hiberfil_removed != 0;
+        out["journal_reset"] = journal_reset != 0;
+        std::cout << json(out) << '\n';
+        return 0;
+    }
     throw std::runtime_error("unknown fs subcommand: " + op);
 }
 
@@ -5099,15 +5115,23 @@ int main(int argc, char **argv) {
             return usage();
         return 0;
     } catch (const std::exception &e) {
+        const int ntfs_state = wt_ntfs_refused_write_state();
+        const char *ntfs_reason = wt_ntfs_refused_write_reason();
+        const char *ntfs_code = ntfs_state == WT_NTFS_HIBERNATED   ? "ntfs_hibernated"
+                                : ntfs_state == WT_NTFS_JOURNAL_OPEN ? "ntfs_journal_open"
+                                                                     : nullptr;
         if (argc > 1 && std::string(argv[1]).ends_with("worker")) {
             Json::Value v;
             v["phase"] = "error";
-            v["error"] = e.what();
+            v["error"] = (ntfs_code && ntfs_reason)
+                             ? (std::string(ntfs_code) + ": " + ntfs_reason + " (" + e.what() + ")")
+                             : std::string(e.what());
             auto *sys = dynamic_cast<const std::system_error *>(&e);
             int code = device_error ? device_error : (sys ? sys->code().value() : 0);
             auto *uup = dynamic_cast<const UupBuildError *>(&e);
             v["failed_phase"] = active_phase;
             v["error_code"] = stop_requested                                   ? "cancelled"
+                              : ntfs_code                                      ? ntfs_code
                               : dynamic_cast<const UupHttpOptInRequired *>(&e) ? "http_opt_in_required"
                               : uup                                            ? uup->code
                               : code == ENOSPC                                 ? "disk_full"
@@ -5115,7 +5139,10 @@ int main(int argc, char **argv) {
                                                                                : "operation_failed";
             std::cout << json(v) << '\n' << std::flush;
         }
-        std::cerr << "wintool: " << e.what() << '\n';
+        if (ntfs_code && ntfs_reason)
+            std::cerr << "wintool: " << ntfs_code << ": " << ntfs_reason << " (" << e.what() << ")\n";
+        else
+            std::cerr << "wintool: " << e.what() << '\n';
         return stop_requested ? 130 : 1;
     }
 }

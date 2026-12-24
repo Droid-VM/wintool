@@ -130,6 +130,14 @@ int wt_ntfs_fs_put(const char *path, int in_fd, int overwrite, int *overwritten_
 int wt_ntfs_fs_mkdir(const char *path, int parents, int *created_out);
 int wt_ntfs_fs_rm(const char *path, int recursive, uint64_t *removed_out);
 int wt_ntfs_fs_mv(const char *src, const char *dst);
+enum {
+    WT_NTFS_CLOSED = 0,
+    WT_NTFS_HIBERNATED = 1,
+    WT_NTFS_JOURNAL_OPEN = 2,
+};
+int wt_ntfs_refused_write_state(void);
+const char *wt_ntfs_refused_write_reason(void);
+int wt_ntfs_clear_dirty(int *previous_state, int *hiberfil_removed, int *journal_reset);
 int wt_verify_ntfs_file_range(const char *path, int expected_fd, uint64_t expected_off, size_t expected_size);
 int wt_verify_ntfs_file_mem(const char *path, const void *expected, size_t expected_size);
 int wt_store_metadata_fd(const char *dir, const char *name, int src_fd, uint64_t src_off, size_t size);
