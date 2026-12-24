@@ -8880,7 +8880,8 @@ J install_psfx_msu(int fd, ServicingDisk &disk) {
         return out;
     };
     const auto vf = split(from), vt = split(to), vi = split(version);
-    const bool same_build = vi[2] == vt[2] || (vt[2] == 26100 && vi[2] == 26200) ||
+    // Versions 24H2, 25H2 and 26H2 get the same .msu (KB5143579: one SHA-256 for all).
+    const bool same_build = vi[2] == vt[2] || (vt[2] == 26100 && (vi[2] == 26200 || vi[2] == 26300)) ||
                             (vt[2] == 28000 && vi[2] == 28020) ||
                             (vt[2] == 22621 && vi[2] == 22631) ||
                             (vt[2] == 19041 && vi[2] == 19045);
