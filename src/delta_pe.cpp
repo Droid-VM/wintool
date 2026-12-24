@@ -1298,7 +1298,17 @@ static PreparedPE prepare_pe_impl(PE &pe, View pre, uint64_t type, uint64_t flag
     // CustomAttribute rows read as VA 0x4b8300 and are relocated, so the next
     // Parent becomes 0x4b93 (GenericParam[604]) before its coded index is mapped
     // (found with a cdb write watchpoint in UpdateCompression.dll).
-    if (x86 && !pe.get(pe.dirs + 5 * 8, 4)) {
+    // The import pass comes first: it marks the imported names as data, and a dword
+    // with a marked byte is no VA. The old InstallShield setup.exe (wow64 9278,
+    // image base 0x400000) imports GetModuleFileNameA: 6d 65 41 00 there is not 0x41656d.
+    const bool infer_relocations = x86 && !pe.get(pe.dirs + 5 * 8, 4);
+    auto mark_tables = [&] {
+        pe.mark_data();
+        pe.imports(changes);
+        pe.exports(changes);
+    };
+    if (infer_relocations) {
+        mark_tables();
         const uint64_t imagebase = pe.get(pe.opt + 28, 4), image = pe.get(pe.opt + 56, 4);
         const uint32_t rsrc = pe.get(pe.dirs + 2 * 8, 4);
         auto in_directory = [&](uint32_t rva) {
@@ -1313,7 +1323,8 @@ static PreparedPE prepare_pe_impl(PE &pe, View pre, uint64_t type, uint64_t flag
                 continue;
             for (size_t p = s.off; p + 4 <= s.off + s.size;) {
                 uint32_t v = pe.get(p, 4);
-                if (v >= imagebase && v < imagebase + image && !in_directory(s.rva + uint32_t(p - s.off))) {
+                if (v >= imagebase && v < imagebase + image && !pe.hint.any_mask(p, 4, 2) &&
+                    !in_directory(s.rva + uint32_t(p - s.off))) {
                     pe.put(p, 4, uint32_t(imagebase + changes.map(v - imagebase)));
                     p += 4;
                 } else
@@ -1374,11 +1385,8 @@ static PreparedPE prepare_pe_impl(PE &pe, View pre, uint64_t type, uint64_t flag
             if (pe.get(pe.dirs + n * 8, 4) || pe.get(pe.dirs + n * 8 + 4, 4))
                 throw std::runtime_error("PE directory requires additional transforms: " + std::to_string(n) +
                                          " (type " + std::to_string(type) + ")");
-    if (native_tables) {
-        pe.mark_data();
-        pe.imports(changes);
-        pe.exports(changes);
-    }
+    if (native_tables && !infer_relocations)
+        mark_tables();
     if (flags & 16)
         pe.resources(changes);
     if (native_tables)
