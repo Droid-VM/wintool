@@ -1464,7 +1464,11 @@ static PreparedPE prepare_pe_impl(PE &pe, View pre, uint64_t type, uint64_t flag
             // microsoft.windows.appx.packagemanager.commands.dll 26100.10248, an IL-only
             // i386 assembly whose shift changed inside the dropped metadata span and then
             // repeats identically at the debug directory after the metadata).
-            if ((pos >= first && pos < last && !in_gap) ||
+            // A section rift at the very start of the metadata is not inside it: it stays
+            // and ends a match that began in the IL before the metadata
+            // (microsoft.identitymodel.windowstokenservice.dll 26100.5074, whose last
+            // method body moved apart from the metadata; checked with ApplyDeltaB).
+            if ((pos > first && pos < last && !in_gap) ||
                 ((previous == d || (x86 && !metadata_only && prev_raw == d)) &&
                  (!(arm || metadata_only) || !section_starts.contains(pos))))
                 continue;
