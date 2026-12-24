@@ -48,7 +48,7 @@
   - 离线 Windows 注册表直接编辑（`reg-list`、`set-registry`、`reg-create-key`、
     `reg-delete-key`、`reg-delete-value`），支持脏注册表事务日志
     （`LOG1`/`LOG2`）回放；`repair-hives` 可在镜像首次启动前修复旧版 wintool
-    写错格式的大值。
+    写错格式的大值和漏写的组件标记。
 - **分区文件系统直接操作（`wintool fs ...`）**：
   - 直接对 `raw` 或 `qcow2` 镜像中的 Windows NTFS 分区与 EFI FAT32 分区执行
     `ls`、`get`、`put`、`mkdir`、`rm`、`mv`。

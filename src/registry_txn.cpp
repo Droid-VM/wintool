@@ -8095,14 +8095,13 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
         }
         CbsSourceMark mark{payload.package_identity, update, *separator};
         immutable(edit, key, mark.key(), mark.data());
-        if (impl->feature || impl->superseded_components) {
-            // Every s! mark of the Microsoft-serviced 28000.2269 store (4503), of
-            // DISM's 26100 OpenSSH-Server deployment and of its ja-JP language
-            // pack (6836 of both) has an identical p! mark.
-            auto paired = mark.key();
-            paired[0] = 'p';
-            immutable(edit, key, paired, mark.data());
-        }
+        // Every s! mark has an identical p! mark: in the 26200.8037 media (5895),
+        // after DISM added KB5143899 to them (8348), in the Microsoft-serviced
+        // 28000.2269 store (4503). Without it, and without i!, the scavenger of the
+        // first boot deletes the deployment: enabling TelnetClient failed then.
+        auto paired = mark.key();
+        paired[0] = 'p';
+        immutable(edit, key, paired, mark.data());
         ++impl->source_marks;
         if (install && live) {
             auto installed = mark.key();

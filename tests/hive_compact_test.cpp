@@ -165,6 +165,20 @@ int main() {
         for (auto n : sizes)
             CHECK(back.read("Sub\\Key", std::to_string(n))->bytes == pattern(n == sizes[1] ? n + 5 : n));
     }
+    // A staged mark (s!) gets its payload twin (p!) once; other marks stay as they are.
+    HiveEdit marks{std::span<const uint8_t>(make_hive(5, {}))};
+    CHECK(add_payload_marks(marks) == 0); // not a COMPONENTS hive
+    const std::string deployment = "CanonicalData\\Deployments\\telnet";
+    const HiveValue one{3, {1, 2, 3}}, two{3, {4}};
+    marks.set(deployment, "s!CBS_a_1", one);
+    marks.set(deployment, "s!CBS_b_2", two);
+    marks.set(deployment, "p!CBS_b_2", two);
+    marks.set(deployment, "i!CBS_b_2", two);
+    marks.set(deployment, "appid", one);
+    CHECK(add_payload_marks(marks) == 1);
+    CHECK(marks.read(deployment, "p!CBS_a_1") == one);
+    CHECK(marks.values(deployment).size() == 6);
+    CHECK(add_payload_marks(marks) == 0);
     std::cout << "hive_compact: OK\n";
     return 0;
 }

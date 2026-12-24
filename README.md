@@ -55,7 +55,8 @@ without requiring Windows, DISM, or loop/FUSE mounts.
   - Direct offline Windows registry editing (`reg-list`, `set-registry`,
     `reg-create-key`, `reg-delete-key`, `reg-delete-value`) with dirty hive
     transaction log (`LOG1`/`LOG2`) replay; `repair-hives` fixes large values
-    an older wintool stored wrongly, before the image first boots.
+    and component marks an older wintool stored wrongly, before the image
+    first boots.
 - **Direct Partition Filesystem Access (`wintool fs ...`)**:
   - `ls`, `get`, `put`, `mkdir`, `rm`, and `mv` directly against Windows NTFS
     and EFI FAT32 partitions inside raw or QCOW2 disks.

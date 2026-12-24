@@ -1751,6 +1751,24 @@ class HiveCompactor {
 std::vector<UnsplitValue> unsplit_big_values(std::span<const uint8_t> image) {
     return HiveCompactor(image).unsplit();
 }
+size_t add_payload_marks(HiveEdit &components) {
+    const std::string root = "CanonicalData\\Deployments";
+    size_t added = 0;
+    if (!components.has_key(root))
+        return 0;
+    for (const auto &deployment : components.children(root)) {
+        const auto key = root + "\\" + deployment;
+        const auto names = components.values(key);
+        const std::set<std::string> present(names.begin(), names.end());
+        for (const auto &name : names) {
+            if (!name.starts_with("s!CBS_") || present.contains("p" + name.substr(1)))
+                continue;
+            components.set(key, "p" + name.substr(1), *components.read(key, name));
+            ++added;
+        }
+    }
+    return added;
+}
 std::vector<uint8_t> compact_hive(std::span<const uint8_t> image) {
     return HiveCompactor(image).run();
 }

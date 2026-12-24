@@ -9995,10 +9995,13 @@ J image_reg_list(const std::vector<S> &a) {
             out["values"].append(registry_value_json(name, *v));
     return out;
 }
-// Split the big values earlier wintool versions wrote as one cell, in every hive
-// wintool writes (unsplit_big_values() says why). Windows deletes such a value
-// when it loads the hive, so this saves an image that has not booted yet. A hive
-// that cannot be read is reported and the others are still done.
+// Undo what earlier wintool versions got wrong in an image, as long as it has
+// not booted yet:
+// - big values written as one cell, in every hive wintool writes. Windows
+//   deletes them when it loads the hive (unsplit_big_values()).
+// - deployments with a staged mark only. The scavenger of the first boot deletes
+//   them, and the serviced content of disabled features with them.
+// A hive that cannot be read is reported and the others are still done.
 J image_repair_hives(const std::vector<S> &a) {
     require(a.size() == 2 || (a.size() == 3 && a[2] == "--check"),
             "usage: wintool image repair-hives DISK [--check]");
@@ -10023,10 +10026,18 @@ J image_repair_hives(const std::vector<S> &a) {
             out["errors"][name] = e.what();
             continue;
         }
-        if (found.empty())
-            continue;
-        if (!check) {
-            image.replace_hive(name, before, compact_hive(before));
+        std::vector<uint8_t> after;
+        if (!found.empty())
+            after = compact_hive(before);
+        if (name == "COMPONENTS") {
+            HiveEdit components(after.empty() ? before : after);
+            const auto added = add_payload_marks(components);
+            out["payload_marks"] = Json::UInt64(added);
+            if (added)
+                after = components.finish();
+        }
+        if (!check && !after.empty()) {
+            image.replace_hive(name, before, after);
             changed = true;
         }
         for (const auto &v : found) {

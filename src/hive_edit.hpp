@@ -118,6 +118,10 @@ struct UnsplitValue {
     uint32_t size;
 };
 std::vector<UnsplitValue> unsplit_big_values(std::span<const uint8_t> image);
+// Every staged mark (s!CBS_...) of a deployment in a COMPONENTS hive has an
+// identical payload mark (p!CBS_...) in Microsoft's stores. Adds the ones
+// earlier wintool versions left out; returns how many.
+size_t add_payload_marks(HiveEdit &components);
 // The same hive with only the cells reachable from its root (hivex never reuses
 // freed cells).
 std::vector<uint8_t> compact_hive(std::span<const uint8_t> image);
