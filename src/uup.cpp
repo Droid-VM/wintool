@@ -4903,7 +4903,9 @@ J image_optimize_appx(const std::vector<S> &a) {
 // name> and Staged\<family> go, Deprovisioned\<family> is added so that a
 // feature update does not provision it again, and the package's own folders in
 // Program Files\WindowsApps (the bundle and each staged package of its family)
-// are deleted. Shared dependencies (VCLibs) stay.
+// are deleted. Shared dependencies (VCLibs) stay. So does a package that a user
+// of the image already has: it is no longer provisioned for new users, but its
+// folders and Staged entries are what that user's installation runs from.
 J image_remove_appx(const std::vector<S> &a) {
     require(a.size() >= 3, "usage: wintool image remove-appx DISK PACKAGE...");
     Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
@@ -4914,17 +4916,33 @@ J image_remove_appx(const std::vector<S> &a) {
     const auto before = image.hive("SOFTWARE");
     HiveEdit software(before);
     const S store = "Microsoft\\Windows\\CurrentVersion\\Appx\\AppxAllUserStore";
-    const S apps = "%SYSTEMDRIVE%\\Program Files\\WindowsApps\\";
-    // The WindowsApps folder a registered manifest path names.
+    const S apps = "\\program files\\windowsapps\\";
+    // The WindowsApps folder a registered manifest path names. Windows replaces
+    // %SYSTEMDRIVE% by the drive letter when it first runs.
     auto folder = [&](const S &key) {
         auto v = software.read(key, "Path");
         require(v && (v->type == 1 || v->type == 2), "AppX registration without a path: " + key);
-        S path = reg_text(*v);
-        require(path.size() > apps.size() && lowercase(path.substr(0, apps.size())) == lowercase(apps),
+        const S path = reg_text(*v);
+        const S text = lowercase(path);
+        const size_t drive = text.starts_with("%systemdrive%") ? 13 : 2;
+        require(path.size() > drive + apps.size() && text.compare(drive, apps.size(), apps) == 0 &&
+                    (drive != 2 || (text[1] == ':' && text[0] >= 'a' && text[0] <= 'z')),
                 "AppX package outside WindowsApps: " + path);
-        return path.substr(apps.size(), path.find('\\', apps.size()) - apps.size());
+        const size_t start = drive + apps.size();
+        return path.substr(start, path.find('\\', start) - start);
     };
-    std::vector<std::pair<S, std::set<S>>> removals;
+    // The families installed for a user: AppxAllUserStore\<SID>\<full name>.
+    std::set<S> installed;
+    for (const auto &sid : software.children(store))
+        if (sid.starts_with("S-1-"))
+            for (const auto &name : software.children(store + "\\" + sid))
+                installed.insert(lowercase(name.substr(0, name.find('_')) + name.substr(name.rfind('_') + 1)));
+    struct Removal {
+        S full;
+        std::set<S> folders;
+        bool keep;
+    };
+    std::vector<Removal> removals;
     std::set<S> requested;
     for (size_t i = 2; i < a.size(); i++) {
         const S &full = a[i];
@@ -4953,22 +4971,24 @@ J image_remove_appx(const std::vector<S> &a) {
         for (const auto &f : folders)
             require(lowercase(f).starts_with(lowercase(fields[0]) + "_"),
                     "AppX folder " + f + " is not of package " + fields[0]);
+        const bool keep = installed.contains(lowercase(fields[0] + fields[4]));
         software.delete_tree(key);
-        if (software.has_key(staged))
+        if (!keep && software.has_key(staged))
             software.delete_tree(staged);
         software.ensure(store + "\\Deprovisioned\\" + family);
-        removals.emplace_back(full, std::move(folders));
+        removals.push_back({full, std::move(folders), keep});
     }
     image.replace_hive("SOFTWARE", before, software.finish());
     J out;
     out["removed"] = J(Json::arrayValue);
-    for (const auto &[full, folders] : removals) {
+    for (const auto &[full, folders, keep] : removals) {
         J r;
         r["package_full_name"] = full;
+        r["kept_for_users"] = keep;
         r["folders"] = J(Json::arrayValue);
         for (const auto &f : folders) {
             // A folder may already be gone (an earlier removal of a shared bundle).
-            if (image.has_directory("/Program Files/WindowsApps/" + f)) {
+            if (!keep && image.has_directory("/Program Files/WindowsApps/" + f)) {
                 image.remove_appx_directory(f);
                 r["folders"].append(f);
             }
