@@ -34,5 +34,7 @@ HiveValue pnp_resource_owner_list(const std::optional<HiveValue> &existing,
                                   const std::vector<std::string> &claims);
 RegistryTarget machine_key_view(const std::string &path, unsigned control, const std::string &arch);
 HiveValue registry_data(const RegistryEntry &entry, const std::map<std::string, std::string> &runtime);
+// A declared value name, which may hold macros like its data does.
+std::string registry_value_name(const std::string &name, const std::map<std::string, std::string> &runtime);
 HiveValue driver_registry_data(const RegistryEntry &entry,
                                const std::map<std::string, std::string> &runtime);

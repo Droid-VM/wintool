@@ -364,6 +364,28 @@ struct RegistryTransaction::Impl {
             layout = CsiPaths::installed(state("SOFTWARE").edit);
         runtime = layout->registry_macros(arch);
     }
+    // A path as value name (SdbUpdates\ManifestedMergeStubSdbs:
+    // $(runtime.windows)\AppPatch\MergeSdbFilesSource\sysMerge.sdb) is stored
+    // expanded. Left as declared, Windows could not merge its compatibility
+    // database, and no packaged application started.
+    S value_name(const S &name, const S &arch) {
+        if (name.find("$(") == S::npos)
+            return name;
+        read_runtime(arch);
+        return registry_value_name(name, runtime);
+    }
+    // Folded names, for a comparison with those in a hive.
+    std::set<S> value_names(const std::set<S> &names, const S &arch) {
+        std::set<S> result;
+        for (const auto &name : names) {
+            auto stored = value_name(name, arch);
+            for (auto &x : stored)
+                if (x >= 'A' && x <= 'Z')
+                    x += 32;
+            result.insert(std::move(stored));
+        }
+        return result;
+    }
 };
 RegistryTransaction::RegistryTransaction(ServicingDisk &d) : impl(std::make_unique<Impl>(d)) {}
 RegistryTransaction::~RegistryTransaction() = default;
@@ -6448,11 +6470,12 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 auto old_manifest = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
                 if (old_manifest.size() >= 4 && !memcmp(old_manifest.data(), "DCM\1", 4))
                     old_manifest = decode_manifest(dictionary, old_manifest);
-                for (const auto &[key, names] : manifest_registry(old_manifest)) {
+                for (const auto &[key, declared_names] : manifest_registry(old_manifest)) {
                     if (!dropped(key))
                         continue;
                     if (key.starts_with("hkey_local_machine\\system\\currentcontrolset"))
                         impl->select_control();
+                    const auto names = impl->value_names(declared_names, c.assembly.arch);
                     auto t = machine_key_view(key, impl->control, c.assembly.arch);
                     auto &e = impl->state(t.hive).edit;
                     if (!e.has_key(t.key) || !e.children(t.key).empty())
@@ -6486,7 +6509,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             auto t = machine_key_view(key, impl->control, c.assembly.arch);
             auto &e = impl->state(t.hive).edit;
             for (const auto &n : names)
-                e.retire_value(t.key, n, true);
+                e.retire_value(t.key, impl->value_name(n, c.assembly.arch), true);
         }
     }
     // The registered predecessor's manifest (decoded once), for values whose
@@ -6722,11 +6745,12 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             if (model && target.hive == driver_db && folded(target.key) == strings_key &&
                 !model->strings.contains(folded(v.name)))
                 continue;
+            const S stored = impl->value_name(v.name, c.assembly.arch); // in the hive
             // A driver package's service and class values follow its INF's
             // install, not this rule (tsusbhub 26100.1 -> 9974 declares the
             // same DisplayName, and DISM still writes it over the base's).
             if ((v.type == "REG_MULTI_SZ" || c.driver_inf.empty()) && service.empty() && v.hint.empty() &&
-                edit.read(target.key, v.name) && declared_before(a.name, v))
+                edit.read(target.key, stored) && declared_before(a.name, v))
                 continue;
             need(++impl->entries <= 1000000, "excessive registry values");
             if (a.shared_provider_order) {
@@ -6749,7 +6773,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                              "network provider order append is not a declared driver");
                         add.push_back(std::move(n));
                     }
-                    need(!add.empty() && edit.read(target.key, v.name).has_value(),
+                    need(!add.empty() && edit.read(target.key, stored).has_value(),
                          "missing provider order");
                     append_service_names(edit, target.key, v.name, add);
                     continue;
@@ -6757,7 +6781,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 need(folded(v.name) == "excludedproviders" && v.type == "REG_SZ" && v.value.empty() &&
                          v.hint.empty(),
                      "unsupported shared service-provider order declaration");
-                auto old = edit.read(target.key, v.name);
+                auto old = edit.read(target.key, stored);
                 if (old) {
                     need(old->type == 1, "invalid configured provider exclusion list");
                     continue;
@@ -6770,7 +6794,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                      "mutable registry default has no matching predecessor");
                 // An unchanged mutable default can be overridden or removed
                 // by the machine. Never restore it on an in-place update.
-                auto installed = edit.read(target.key, v.name);
+                auto installed = edit.read(target.key, stored);
                 auto declared = registry_data(v, impl->runtime);
                 need(!installed || installed->type == declared.type,
                      "incompatible configured registry value type");
@@ -6780,7 +6804,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                     auto fresh = impl->new_registry_defaults.find(c.identity);
                     if (fresh != impl->new_registry_defaults.end() &&
                         fresh->second.contains(folded(a.name) + "\\" + folded(v.name)))
-                        edit.set(target.key, v.name, declared);
+                        edit.set(target.key, stored, declared);
                 }
                 continue;
             }
@@ -6788,7 +6812,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 auto value = driver_registry_data(v, impl->runtime);
                 auto path = folded(target.key);
                 if (!service.empty()) {
-                    const auto installed = edit.read(target.key, v.name);
+                    const auto installed = edit.read(target.key, stored);
                     // The value itself, else the service's owner list, spells the INF.
                     S spelling = inf_spelling(installed);
                     if (spelling == c.driver_inf)
@@ -6809,7 +6833,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                             merged.bytes.insert(merged.bytes.end(), text.begin(), text.end());
                         };
                         if (service_existed)
-                            if (auto old = edit.read(target.key, v.name); old && old->type == 7)
+                            if (auto old = edit.read(target.key, stored); old && old->type == 7)
                                 for (const auto &item : registry_multi_items(*old)) {
                                     auto owner = reg_text({1, item});
                                     if (std::none_of(declared.begin(), declared.end(),
@@ -6821,7 +6845,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                         if (merged.bytes.empty())
                             merged.bytes.resize(2);
                         merged.bytes.resize(merged.bytes.size() + 2);
-                        edit.set(target.key, v.name, merged);
+                        edit.set(target.key, stored, merged);
                         continue;
                     }
                     static const std::map<S, uint32_t> noclobber = {
@@ -6830,7 +6854,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                         {"description", 0x100}};
                     auto bit = noclobber.find(name);
                     if (install && bit != noclobber.end() && (install->noclobber & bit->second) &&
-                        edit.read(target.key, v.name))
+                        edit.read(target.key, stored))
                         continue;
                 }
                 // The INF's Configurations list names the same carried models
@@ -6857,7 +6881,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                     if (plan != impl->included_media_claims.end()) {
                         auto inherited = plan->second.find(path);
                         if (inherited != plan->second.end()) {
-                            edit.set(target.key, v.name, inherited->second);
+                            edit.set(target.key, stored, inherited->second);
                             continue;
                         }
                     }
@@ -6891,7 +6915,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                       path.starts_with(
                           "microsoft\\windows\\currentversion\\setup\\pnplockdownfiles\\") &&
                       folded(v.name) == "owners")))
-                    value = merge_multi(std::move(value), edit.read(target.key, v.name));
+                    value = merge_multi(std::move(value), edit.read(target.key, stored));
                 // A new package of an INF replaces its predecessor of the same
                 // architecture in the INF's list (ntprint.inf_arm64_1726... ->
                 // ntprint.inf_arm64_5083... in the reference).
@@ -6932,7 +6956,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                             impl->disk.remove_driver_repository(name);
                     }
                 }
-                edit.set(target.key, v.name, value);
+                edit.set(target.key, stored, value);
                 continue;
             }
             if (v.hint == "append" && v.type == "REG_MULTI_SZ" && target.hive == "SOFTWARE" &&
@@ -6954,7 +6978,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                         // is already listed and whose live service uses this group.
                         need(c.inherited_xml.contains("memberships"),
                              "Svchost append has no matching declared service command");
-                        auto current = edit.read(target.key, v.name);
+                        auto current = edit.read(target.key, stored);
                         bool listed = current && current->type == 7 &&
                                       std::ranges::any_of(registry_multi_items(*current), [&](const auto &x) {
                                           return folded(reg_text({1, x})) == folded(name);
@@ -6989,7 +7013,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                              RegistryEntry{v.name, v.type, v.value, {}, false}, impl->runtime))
                                  .size() == 1,
                      "unsupported print provider order declaration");
-                const auto existing = edit.read(target.key, v.name);
+                const auto existing = edit.read(target.key, stored);
                 need(existing.has_value() && edit.has_key(target.key + "\\" + v.value),
                      "print provider is not already registered");
                 const auto members = registry_multi_items(*existing);
@@ -7007,7 +7031,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 auto literal = v;
                 literal.hint.clear();
                 auto added = registry_multi_items(registry_data(literal, impl->runtime));
-                auto existing = edit.read(target.key, v.name);
+                auto existing = edit.read(target.key, stored);
                 need(!existing || existing->type == 7, "append to a value that is not REG_MULTI_SZ");
                 auto items = existing ? registry_multi_items(*existing) : decltype(added){};
                 for (auto &item : added)
@@ -7021,7 +7045,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 if (merged.bytes.empty())
                     merged.bytes.resize(2);
                 merged.bytes.resize(merged.bytes.size() + 2);
-                edit.set(target.key, v.name, merged);
+                edit.set(target.key, stored, merged);
                 continue;
             }
             auto value = registry_data(v, impl->runtime);
@@ -7031,7 +7055,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             // when it already lists this component's item.
             if (value.type == 7 && v.hint.empty()) {
                 auto mine = registry_multi_items(value);
-                auto existing = edit.read(target.key, v.name);
+                auto existing = edit.read(target.key, stored);
                 if (mine.size() == 1 && existing && existing->type == 7) {
                     auto items = registry_multi_items(*existing);
                     auto same = [&](const auto &x) {
@@ -7047,14 +7071,14 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 // authentication providers and their configured load order.
                 need(c.inherited_xml.contains("registryKeys"),
                      "changed LSA authentication registration");
-                auto existing = edit.read(target.key, v.name);
+                auto existing = edit.read(target.key, stored);
                 need(existing && *existing == value,
                      "configured LSA authentication packages differ from the manifest");
                 continue;
             }
             for (const auto &policy : c.registry_policies)
                 if (folded(policy.key) == folded(a.name) && folded(policy.name) == folded(v.name)) {
-                    auto old = edit.read(target.key, v.name);
+                    auto old = edit.read(target.key, stored);
                     // A changed default replaces the predecessor's default when the
                     // machine still holds that one (capability lists 7705): it was
                     // never configured.
@@ -7071,7 +7095,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                     need(value.type == registry_override_type(policy.type).value() && unconfigured,
                          "configured override differs from signed registry default");
                 }
-            edit.set(target.key, v.name, value);
+            edit.set(target.key, stored, value);
         }
     }
     if (!feature_predecessor.empty()) {
@@ -8399,9 +8423,10 @@ size_t RegistryTransaction::uninstall_registry(const CbsComponent &c, std::span<
     // HKCR\X and HKLM\Software\Classes\X name the same key.
     const S cr = "hkey_classes_root\\", classes = "hkey_local_machine\\software\\classes\\";
     auto shared = [&](const S &key) { return declared.has_family_outside(key, leaving_ids); };
-    for (const auto &[key, names] : keys) {
+    for (const auto &[key, declared_names] : keys) {
         if ((!key.starts_with("hkey_local_machine\\") && !key.starts_with(cr)) || key.find("$(") != S::npos)
             continue;
+        const auto names = impl->value_names(declared_names, c.assembly.arch);
         S alias;
         if (key.starts_with(cr))
             alias = classes + key.substr(cr.size());

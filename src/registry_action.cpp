@@ -306,6 +306,7 @@ RegistryTarget machine_key_view(const S &path, unsigned control, const S &arch) 
     result.key = "Wow6432Node\\" + result.key;
     return result;
 }
+S registry_value_name(const S &name, const std::map<S, S> &runtime) { return expand(name, runtime); }
 HiveValue registry_data(const RegistryEntry &e, const std::map<S, S> &runtime) {
     need(e.hint.empty() || e.hint == "replace", "unsupported registry merge operation");
     if (e.type == "REG_SZ" || e.type == "REG_EXPAND_SZ")
