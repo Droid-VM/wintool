@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <bit>
 #include <map>
-#include <set>
 #include <string>
 
 namespace psfx::detail {
@@ -526,7 +525,6 @@ void CliLayout::normalize_tables(Bytes &image, size_t start, size_t length, cons
         return 2;
     };
     need(!((source_valid | valid) >> columns.size()), "unsupported managed metadata table");
-    std::set<uint32_t> visited;
     std::map<uint32_t, unsigned> signatures;
     size_t dest_at = size_t(directory[13]) + 24 + 4 * std::popcount(valid);
     const uint64_t dest_end = uint64_t(directory[13]) + directory[14];
@@ -581,9 +579,6 @@ void CliLayout::normalize_tables(Bytes &image, size_t start, size_t length, cons
             // final .cctor of Appx.PackageManager.Commands.dll keeps its source
             // tokens. Skipping the body at the highest RVA instead breaks
             // vmconnect.exe, whose last row is not the highest.
-            uint64_t last_body = 0;
-            if (c == RVA && t == 6 && before[t])
-                last_body = get(at + (before[t] - 1) * stride + field, bytes);
             if (c != W && c != D)
                 for (size_t row = 0; row < before[t]; ++row) {
                     auto pos = at + row * stride + field;
@@ -640,8 +635,11 @@ void CliLayout::normalize_tables(Bytes &image, size_t start, size_t length, cons
                         }
                         // Only IL bodies: a mixed-mode image has native methods
                         // (ImplFlags CodeType 1) whose RVA points at machine code.
-                        if (t == 6 && mapped && uint64_t(v) != last_body &&
-                            !(field == 0 && (get(at + row * stride + 4, 2) & 3)) && visited.insert(v).second)
+                        // MSDelta goes by row: a body that two rows share (the linker
+                        // folds equal C++/CLI methods, filehistory.exe amd64 9278 has
+                        // ~Brush and ~SolidBrush at one RVA) has its tokens mapped twice.
+                        if (t == 6 && mapped && row + 1 < before[t] &&
+                            !(field == 0 && (get(at + row * stride + 4, 2) & 3)))
                             map_il(image, v, locate, indices, il_budget);
                         next = rvas.map(v);
                     } else if (c < W)
