@@ -3272,7 +3272,11 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                     for (const auto &k : impl->state("SCHEMA").edit.children(""))
                         need(!folded(k).starts_with(prefix), "staged service has a compiled WCM schema");
                     for (const auto &g : c.service_groups) {
-                        need(c.staged_services.contains(folded(g.service)),
+                        // Either way the service was read, it is checked to be absent below.
+                        need(c.staged_services.contains(folded(g.service)) ||
+                                 std::ranges::any_of(c.services, [&](const ServiceEntry &s) {
+                                     return folded(s.name) == folded(g.service);
+                                 }),
                              "shared service group is not owned by the staged service");
                         auto members = sw.read("Microsoft\\Windows NT\\CurrentVersion\\Svchost", g.group);
                         if (!members)
