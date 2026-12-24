@@ -3573,6 +3573,30 @@ static void complete_staged_security(const std::string &path, std::span<const ui
     if (rc)
         throw std::system_error(saved, std::generic_category(), "NTFS set manifest file security: " + path);
 }
+// A staged component keeps its files compressed (DCS) in WinSxS; CBS expands the store
+// copy when the component is installed, then links it. `content`: the expanded file.
+static void expand_store_file(const std::string &store, const std::string &file, std::span<const uint8_t> security,
+                              const std::function<std::vector<uint8_t>()> &content) {
+    const auto path = store + "/" + file;
+    void *packed = nullptr;
+    size_t packed_size = 0;
+    if (wt_get_ntfs_file(path.c_str(), &packed, &packed_size, psfx::max_file) || !packed)
+        return;
+    std::unique_ptr<void, decltype(&free)> mem(packed, free);
+    const std::span<const uint8_t> stored((const uint8_t *)packed, packed_size);
+    if (!psfx::is_dcs(stored))
+        return;
+    const auto data = content();
+    if (std::ranges::equal(stored, data))
+        return;
+    if (!std::ranges::equal(psfx::unpack_dcs(stored), data))
+        throw std::runtime_error("conflicting compressed file in existing component: " + path);
+    readonly = false;
+    if (wt_expand_store_file(store.c_str(), file.c_str(), stored.data(), stored.size(), data.data(), data.size(),
+                             security.data(), security.size()))
+        throw std::system_error(errno, std::generic_category(), "NTFS expand store file: " + path);
+    readonly = true;
+}
 void ServicingDisk::put(const std::string &component, const std::string &member, const std::string &dir,
                         std::span<const uint8_t> data, std::span<const uint8_t> security,
                         const std::string &target_name, std::span<const uint8_t> known_sha256) {
@@ -3639,7 +3663,9 @@ void ServicingDisk::put(const std::string &component, const std::string &member,
         return key.find("_dual_") != key.npos && key.find(".inf_") != key.npos &&
                !same_file_security(std::span<const uint8_t>(actual, size_t(got)), security);
     };
-    // Fast-path: check whether the WinSxS store member `a` exists once.
+    const auto content = [&] { return std::vector<uint8_t>(data.begin(), data.end()); };
+    // Whether the WinSxS store member `a` has two names: a second link, or the DOS name
+    // of a long one. A staged telnet.exe has one, like no file at all in this check.
     // Over 95% of LCU projections create a brand new versioned component file.
     if (!wt_same_ntfs_inode(a.c_str(), a.c_str())) {
         if (!wt_same_ntfs_inode(a.c_str(), b.c_str())) {
@@ -3650,23 +3676,7 @@ void ServicingDisk::put(const std::string &component, const std::string &member,
             impl->staged.try_emplace(digest, a);
             return;
         }
-        // A staged component keeps the file compressed (DCS) in WinSxS; CBS expands
-        // the store copy when the component is installed, then links it.
-        void *packed = nullptr;
-        size_t packed_size = 0;
-        if (!wt_get_ntfs_file(a.c_str(), &packed, &packed_size, psfx::max_file) && packed) {
-            std::unique_ptr<void, decltype(&free)> mem(packed, free);
-            const std::span<const uint8_t> stored((const uint8_t *)packed, packed_size);
-            if (psfx::is_dcs(stored) && !std::ranges::equal(stored, data)) {
-                if (!std::ranges::equal(psfx::unpack_dcs(stored), data))
-                    throw std::runtime_error("conflicting compressed file in existing component: " + a);
-                readonly = false;
-                if (wt_expand_store_file(store.c_str(), file.c_str(), stored.data(), stored.size(), data.data(),
-                                         data.size(), security.data(), security.size()))
-                    throw std::system_error(errno, std::generic_category(), "NTFS expand store file: " + a);
-                readonly = true;
-            }
-        }
+        expand_store_file(store, file, security, content);
         if (driver_installed()) {
             if (!data.empty() && wt_same_ntfs_inode(b.c_str(), b.c_str()) != 0 &&
                 !wt_verify_ntfs_file_mem(b.c_str(), data.data(), data.size())) {
@@ -3694,6 +3704,7 @@ void ServicingDisk::put(const std::string &component, const std::string &member,
             verify_security();
         }
     } else {
+        expand_store_file(store, file, security, content);
         complete_staged_security(a, security);
     }
     readonly = false;
@@ -3757,6 +3768,12 @@ void ServicingDisk::put_blob(const std::string &component, const std::string &me
             throw std::runtime_error("component file security readback mismatch: " + a + " -> " + b);
     };
     auto *bctx = const_cast<wt_spill::SpillBlob *>(&blob);
+    const auto content = [&] {
+        std::vector<uint8_t> data(blob.size());
+        if (!data.empty())
+            blob.pread_exact(0, data.data(), data.size());
+        return data;
+    };
     if (!wt_same_ntfs_inode(a.c_str(), a.c_str())) {
         if (!wt_same_ntfs_inode(a.c_str(), b.c_str())) {
             if (wt_verify_ntfs_file_cb(a.c_str(), wt_spill::SpillBlob::read_cb, bctx, blob.size()))
@@ -3765,6 +3782,7 @@ void ServicingDisk::put_blob(const std::string &component, const std::string &me
             impl->staged.try_emplace(digest, a);
             return;
         }
+        expand_store_file(store, file, security, content);
         auto driver_installed = [&] {
             uint8_t actual[65536];
             int got = security.empty() ? -1 : wt_file_descriptor(a.c_str(), actual, sizeof(actual));
@@ -3787,6 +3805,7 @@ void ServicingDisk::put_blob(const std::string &component, const std::string &me
             verify_security();
         }
     } else {
+        expand_store_file(store, file, security, content);
         complete_staged_security(a, security);
     }
     readonly = false;

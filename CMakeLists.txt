@@ -75,3 +75,10 @@ add_dependencies(hive_compact_test prepare_libs)
 target_include_directories(hive_compact_test PRIVATE src "${libs}/hivex/include")
 target_link_libraries(hive_compact_test PRIVATE "${H}/lib/.libs/libhivex.a" Threads::Threads ZLIB::ZLIB)
 add_test(NAME hive_compact COMMAND hive_compact_test)
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_FOUND)
+  # Skipped unless WINTOOL_TEST_ISO_DISK names a disk built from Microsoft's media.
+  add_test(NAME feature_dcs
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/feature_dcs_test.py" "$<TARGET_FILE:wintool>")
+  set_tests_properties(feature_dcs PROPERTIES SKIP_RETURN_CODE 77)
+endif()
