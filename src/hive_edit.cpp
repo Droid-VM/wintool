@@ -208,6 +208,7 @@ void forget_index(hive_h *h) {
 // Delete a key and its subtree, keeping the rest of the lookup index.
 void delete_key(hive_h *h, hive_node_h k, const char *what) {
     need(k != 0, "missing registry key");
+    need(k != hivex_root(h), "cannot delete the root of a registry hive");
     errno = 0;
     auto parent = hivex_node_parent(h, k);
     sys(parent != 0, "read registry parent");
@@ -254,6 +255,8 @@ void header(std::span<const uint8_t> image) {
 hive_node_h find(hive_h *h, const std::string &path, bool create = false) {
     auto k = hivex_root(h);
     need(k, "missing registry root");
+    if (path == HiveEdit::root)
+        return k;
     need(!path.empty() && path.size() <= 8192 && !path.ends_with('\\') && path.find('\0') == path.npos,
          "invalid registry key path");
     for (size_t off = 0; off < path.size();) {
@@ -1053,6 +1056,8 @@ class ChildIndex {
     hive_node_h find(const std::string &path) {
         auto k = hivex_root(h);
         need(k, "missing registry root");
+        if (path == HiveEdit::root)
+            return k;
         need(!path.empty() && path.size() <= 8192 && !path.ends_with('\\') && path.find('\0') == path.npos,
              "invalid registry key path");
         for (size_t off = 0; off < path.size();) {

@@ -9877,6 +9877,9 @@ S resolve_control_set(const HiveEdit &h, const OfflineKey &key) {
     std::snprintf(cs, sizeof cs, "ControlSet%03u", n);
     return S(cs) + key.path.substr(first.size());
 }
+// The path HiveEdit takes for the values of a key, and the name reg.exe gives it.
+S values_path(const S &path) { return path.empty() ? S(HiveEdit::root) : path; }
+S full_key_name(const OfflineKey &key, const S &path) { return key.root + (path.empty() ? S{} : "\\" + path); }
 // UTF-16LE registry text up to its first NUL; unpaired surrogates become U+FFFD.
 S registry_utf8(const uint8_t *p, size_t n) {
     S out;
@@ -9980,17 +9983,16 @@ J image_reg_list(const std::vector<S> &a) {
     require(path.empty() || h.has_key(path), "registry key not found: " + a[2]);
     J out;
     out["hive"] = key.hive;
-    out["key"] = key.root + (path.empty() ? S{} : "\\" + path);
+    out["key"] = full_key_name(key, path);
     out["subkeys"] = J(Json::arrayValue);
     auto subkeys = h.children(path);
     std::sort(subkeys.begin(), subkeys.end(), [](const S &x, const S &y) { return lowercase(x) < lowercase(y); });
     for (const auto &s : subkeys)
         out["subkeys"].append(s);
     out["values"] = J(Json::arrayValue);
-    if (!path.empty()) // a hive root holds no values
-        for (const auto &name : h.values(path))
-            if (auto v = h.read(path, name))
-                out["values"].append(registry_value_json(name, *v));
+    for (const auto &name : h.values(values_path(path)))
+        if (auto v = h.read(values_path(path), name))
+            out["values"].append(registry_value_json(name, *v));
     return out;
 }
 // `reg add KEY /f` without a value: create the key (and missing parents).
@@ -10034,15 +10036,14 @@ J image_reg_delete_key(const std::vector<S> &a) {
 J image_reg_delete_value(const std::vector<S> &a) {
     require(a.size() == 4, "usage: wintool image reg-delete-value DISK KEY NAME");
     const auto key = offline_key(a[2]);
-    require(!key.path.empty(), "a hive root holds no values: " + a[2]);
     J out;
     out["hive"] = key.hive;
     out["name"] = a[3];
     out["changed"] = edit_offline_hive(a[1], key.hive, [&](HiveEdit &h) {
         const auto path = resolve_control_set(h, key);
-        out["key"] = key.root + "\\" + path;
-        require(h.has_key(path), "registry key not found: " + a[2]);
-        require(h.retire_value(path, a[3], true), "registry value not found: " + a[3]);
+        out["key"] = full_key_name(key, path);
+        require(h.has_key(values_path(path)), "registry key not found: " + a[2]);
+        require(h.retire_value(values_path(path), a[3], true), "registry value not found: " + a[3]);
         out["action"] = "deleted_value";
         return true;
     });
@@ -10055,7 +10056,6 @@ J image_reg_delete_value(const std::vector<S> &a) {
 J image_set_registry(const std::vector<S> &a) {
     require(a.size() == 6, "usage: wintool image set-registry DISK KEY NAME TYPE DATA");
     const auto offline = offline_key(a[2]);
-    require(!offline.path.empty(), "a hive root holds no values: " + a[2]);
     const auto &hive = offline.hive;
     const auto &name = a[3], &data = a[5];
     auto type_name = a[4];
@@ -10105,8 +10105,9 @@ J image_set_registry(const std::vector<S> &a) {
     out["name"] = name;
     out["type"] = type_name;
     out["changed"] = edit_offline_hive(a[1], hive, [&](HiveEdit &h) {
-        const auto path = resolve_control_set(h, offline);
-        out["key"] = offline.root + "\\" + path;
+        const auto resolved = resolve_control_set(h, offline);
+        out["key"] = full_key_name(offline, resolved);
+        const auto path = values_path(resolved);
         const bool existed = h.has_key(path);
         const auto before = existed ? h.read(path, name) : std::nullopt;
         out["action"] = !existed ? "created_key" : !before ? "created" : *before == value ? "unchanged" : "replaced";

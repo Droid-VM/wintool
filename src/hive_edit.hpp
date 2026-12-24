@@ -30,6 +30,10 @@ class HiveEdit {
     explicit HiveEdit(std::unique_ptr<Impl> copy);
 
   public:
+    // The path of the hive's root key, which can hold values as any other
+    // (reg add HKLM\SOFTWARE /v NAME). An empty path stays an error: it is a
+    // key somebody failed to name.
+    static constexpr const char *root = "\\";
     explicit HiveEdit(std::span<const uint8_t> clean_image);
     explicit HiveEdit(const wt_spill::SpillBlob &clean_blob);
     explicit HiveEdit(void *owned_malloc_buf, size_t len);
