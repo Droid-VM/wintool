@@ -44,7 +44,11 @@ struct DriverCatalog {
     std::set<std::string> signer_ekus;
     bool microsoft_root = false;
     std::string failure; // why there is no verified signer
+    // Who signed it, once the signature itself verifies, trusted or not.
+    std::string signed_by;
 };
+// The roots Windows accepts driver signatures from.
+const std::vector<std::vector<uint8_t>> &microsoft_driver_roots();
 // Parse (throws on a malformed catalog) and verify against `roots` (DER
 // certificates; validity periods are not checked, as for catalog signatures).
 DriverCatalog read_driver_catalog(std::span<const uint8_t> catalog,

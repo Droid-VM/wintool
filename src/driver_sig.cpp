@@ -144,8 +144,22 @@ struct ExtractedCert {
     std::string thumbprint;
     std::string subject;
     std::string issuer;
+    std::string not_before;
+    std::string not_after;
+    bool expired = false;
     std::vector<uint8_t> der;
 };
+
+std::string asn1_time_to_iso(const ASN1_TIME *t) {
+    if (!t) return {};
+    struct tm tm_val{};
+    if (ASN1_TIME_to_tm(t, &tm_val) != 1) return {};
+    char buf[80];
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ",
+                  tm_val.tm_year + 1900, tm_val.tm_mon + 1, tm_val.tm_mday,
+                  tm_val.tm_hour, tm_val.tm_min, tm_val.tm_sec);
+    return buf;
+}
 
 std::string bio_to_string(BIO *b) {
     char *data = nullptr;
@@ -186,6 +200,14 @@ std::vector<ExtractedCert> extract_pkcs7_certs_from_p7(PKCS7 *p7) {
         if (ib) {
             X509_NAME_print_ex(ib.get(), X509_get_issuer_name(cert), 0, XN_FLAG_RFC2253);
             ec.issuer = bio_to_string(ib.get());
+        }
+        ec.not_before = asn1_time_to_iso(X509_get0_notBefore(cert));
+        ec.not_after = asn1_time_to_iso(X509_get0_notAfter(cert));
+        if (const ASN1_TIME *na = X509_get0_notAfter(cert)) {
+            int days = 0, secs = 0;
+            if (ASN1_TIME_diff(&days, &secs, nullptr, na) == 1 && (days < 0 || secs < 0)) {
+                ec.expired = true;
+            }
         }
         if (!ec.thumbprint.empty()) out.push_back(std::move(ec));
     }
@@ -384,6 +406,9 @@ Json::Value inspect_one_inf(const fs::path &inf_path, std::map<std::string, Extr
             cj["thumbprint"] = c.thumbprint;
             cj["subject"] = c.subject;
             cj["issuer"] = c.issuer;
+            cj["notBefore"] = c.not_before;
+            cj["notAfter"] = c.not_after;
+            cj["expired"] = c.expired;
             cert_arr.append(std::move(cj));
             if (certs_out) certs_out->try_emplace(c.thumbprint, std::move(c));
         }
@@ -443,9 +468,15 @@ Json::Value inspect_one_inf(const fs::path &inf_path, std::map<std::string, Extr
     item["catalogPath"] = cat_path;
     try {
         const auto cat_bytes = read_file_bytes(cat_path);
-        const auto cat = read_driver_catalog(cat_bytes, {});
-        item["microsoftRoot"] = cat.microsoft_root;
-        item["signer"] = cat.signer;
+        const auto cat = read_driver_catalog(cat_bytes, microsoft_driver_roots());
+        // Below Microsoft's roots Windows loads a driver only from a signer
+        // for hardware drivers (WHQL, attestation) or for Windows itself.
+        const bool microsoft =
+            !cat.signer.empty() && (cat.signer_ekus.contains("1.3.6.1.4.1.311.10.3.5") ||
+                                    cat.signer_ekus.contains("1.3.6.1.4.1.311.10.3.5.1") ||
+                                    cat.signer_ekus.contains("1.3.6.1.4.1.311.10.3.6"));
+        item["microsoftRoot"] = microsoft;
+        item["signer"] = cat.signed_by;
         item["failure"] = cat.failure;
 
         const bool covers_inf = driver_catalog_lists(cat, inf_bytes);
@@ -486,7 +517,9 @@ Json::Value inspect_one_inf(const fs::path &inf_path, std::map<std::string, Extr
                 }
                 item["failure"] = "Catalog does not cover PE file(s): " + joined;
             }
-        } else if (cat.microsoft_root && !pe_used_custom_embedded) {
+        } else if (cat.signed_by.empty()) {
+            item["status"] = "unsigned"; // The signature is broken, "failure" says how.
+        } else if (microsoft && !pe_used_custom_embedded) {
             item["status"] = "microsoft_trusted";
         } else {
             item["status"] = "custom_signed";
@@ -569,6 +602,9 @@ int driver_command(int argc, char **argv) {
             row["thumbprint"] = c.thumbprint;
             row["subject"] = c.subject;
             row["issuer"] = c.issuer;
+            row["notBefore"] = c.not_before;
+            row["notAfter"] = c.not_after;
+            row["expired"] = c.expired;
             row["path"] = cer_path.string();
             arr.append(std::move(row));
         }
@@ -596,9 +632,22 @@ int driver_command(int argc, char **argv) {
     Json::Value root(Json::objectValue);
     Json::Value drivers(Json::arrayValue);
     std::map<std::string, ExtractedCert> all_certs;
+    std::map<std::string, std::vector<std::string>> cert_drivers;
     int trusted = 0, custom = 0, unsigned_cnt = 0;
     for (const auto &inf : infs) {
         auto item = inspect_one_inf(inf, &all_certs);
+        const auto drv_name = item["name"].isString() && !item["name"].asString().empty()
+            ? item["name"].asString()
+            : inf.filename().string();
+        if (item["certificates"].isArray()) {
+            for (const auto &c : item["certificates"]) {
+                if (!c["thumbprint"].isString()) continue;
+                auto &vec = cert_drivers[c["thumbprint"].asString()];
+                if (std::find(vec.begin(), vec.end(), drv_name) == vec.end()) {
+                    vec.push_back(drv_name);
+                }
+            }
+        }
         const auto st = item["status"].asString();
         if (st == "microsoft_trusted") ++trusted;
         else if (st == "custom_signed") ++custom;
@@ -611,6 +660,14 @@ int driver_command(int argc, char **argv) {
         cj["thumbprint"] = c.thumbprint;
         cj["subject"] = c.subject;
         cj["issuer"] = c.issuer;
+        cj["notBefore"] = c.not_before;
+        cj["notAfter"] = c.not_after;
+        cj["expired"] = c.expired;
+        Json::Value drv_arr(Json::arrayValue);
+        if (const auto it = cert_drivers.find(tp); it != cert_drivers.end()) {
+            for (const auto &dn : it->second) drv_arr.append(dn);
+        }
+        cj["drivers"] = std::move(drv_arr);
         cert_arr.append(std::move(cj));
     }
     root["drivers"] = std::move(drivers);

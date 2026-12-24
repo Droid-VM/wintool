@@ -543,6 +543,9 @@ DriverCatalog read_driver_catalog(View raw, const std::vector<std::vector<uint8_
         out.failure = "signature does not verify";
         return out;
     }
+    out.signed_by = name_entry(X509_get_subject_name(signer), NID_commonName);
+    if (out.signed_by.empty())
+        out.signed_by = "(unnamed certificate)";
     std::unique_ptr<X509_STORE, decltype(&X509_STORE_free)> store(X509_STORE_new(), X509_STORE_free);
     need(bool(store));
     for (const auto &der : roots) {
