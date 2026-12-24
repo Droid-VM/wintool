@@ -305,6 +305,23 @@ X64Insn x64_decode(const uint8_t *code, size_t n) {
             // 0F B8 (POPCNT under F3) predates SSE4.2 in ApplyDeltaB's table and
             // takes no ModRM (mpssvc.dll 26100.10248: f3 0f b8 c2 ... 0f 85).
             ;
+        else if (op == 0x0a || op == 0x0c || op == 0x04 || op == 0x36 || op == 0x39 || op == 0x3b ||
+                 op == 0x3c || op == 0x3d || op == 0x3e || op == 0x3f || op == 0xff ||
+                 (op >= 0x19 && op <= 0x1f) || op == 0xa6 || op == 0xa7)
+            // Two-byte opcodes that are not in ApplyDeltaB's table are two bytes long
+            // for it, without ModRM; the sweep does not resync inside them. All
+            // checked against ApplyDeltaB on Windows, amd64 files of KB5043080:
+            // - 0F FF: 48 8b 0f ff 15 <disp32> after a 0f 1f 00 (2036458c...) leaves
+            //   0f ff together, so 15 <imm32> is adc and its bytes stay as they are;
+            // - 0F 3B: a jump table of microsoft.ui.xaml.dll has 0f 3b 00 22 6b 1d
+            //   <disp32> 11, where imul ebx,[rip+disp32],imm8 is mapped;
+            // - 0F 1D and 0F A6: encrypted code of msmpeg2vdec.dll has 0f 1d f6 fe 0a
+            //   d1 4c e8 <rel32> with a mapped CALL and 4f 0f a6 25 <disp32> (and
+            //   eax,imm32) with its disp32 left alone;
+            // - 0F 1F: provprovider.dll 10248 has 0f 1f 40 00 48 8b 01 48 ff c0 48 89
+            //   69 08 48 d1 e8, and the E8 of shr rax,1 is mapped as a CALL.
+            // The others were not seen and are taken to be like them.
+            ;
         else if (op >= 0x80 && op <= 0x8f)
             imm = 4;
         else if ((op >= 0x70 && op <= 0x73) || op == 0xa4 || op == 0xac || op == 0xba || op == 0xc2 ||
@@ -313,18 +330,6 @@ X64Insn x64_decode(const uint8_t *code, size_t n) {
             // 26100.10248 has 0f 0f 05 0f 0f 06 07 08 in a byte table, and
             // ApplyDeltaB maps its disp32 (checked on Windows).
             modrm = true, imm = 1;
-        else if (op == 0x0a || op == 0x0c || op == 0x04 || op == 0x36 || op == 0x39 || op == 0x3b ||
-                 op == 0x3c || op == 0x3d || op == 0x3e || op == 0x3f || op == 0xff ||
-                 (op >= 0x19 && op <= 0x1f) || op == 0xa6 || op == 0xa7)
-            // Nor are the other later NOPs and VIA's A6/A7, seen in the encrypted
-            // code of msmpeg2vdec.dll 26100.1742 (amd64): 0f 1d f6 fe 0a d1 4c e8
-            // <rel32> has its CALL mapped (sbb eax,imm32 comes before it), and
-            // 4f 0f a6 25 <disp32> keeps its disp32. 1D, 1F and A6 were checked
-            // against ApplyDeltaB; 19-1C, 1E and A7 are taken to be like them.
-            // 0F 1F (multi-byte NOP) is not in ApplyDeltaB's table: provprovider.dll
-            // 10248 has 0f 1f 40 00 48 8b 01 48 ff c0 48 89 69 08 48 d1 e8, and the
-            // byte-by-byte resync lands on the E8 of shr rax,1 and maps it as a CALL.
-            return {};
         else
             modrm = true;
     }
@@ -1417,10 +1422,9 @@ static PreparedPE prepare_pe_impl(PE &pe, View pre, uint64_t type, uint64_t flag
         // an RVA-rift boundary inside a section that repeats the previous shift
         // is no rift at all.
         const int64_t first = cli->directory[0], last = first + int64_t(cli->directory[1]);
-        // Only ARM64 images do. A mixed AMD64 image (provpackageapi.dll 9278, C++/CLI)
-        // and an IL-only i386 assembly (MultiPoint objectmodel and its sibling 1591,
-        // whose debug directory follows the strong-name signature) keep comparing with
-        // the last kept section rift (both checked against ApplyDeltaB on Windows).
+        // Only ARM64 images do. An IL-only i386 assembly (MultiPoint objectmodel and its
+        // sibling 1591, whose debug directory follows the strong-name signature) keeps
+        // comparing with the last kept section rift (checked against ApplyDeltaB on Windows).
         std::set<int64_t> section_starts;
         for (auto [rva, d] : to.entries())
             section_starts.insert(rva + d);
@@ -1434,8 +1438,12 @@ static PreparedPE prepare_pe_impl(PE &pe, View pre, uint64_t type, uint64_t flag
             // kept section rift: the next section rift is kept when it differs from it
             // (the mixed ARM64 assemblies msmq.runtime.interop, wms.controls, napcrypt and
             // AdmTmplEditor 9278 keep their debug data in place; checked against ApplyDeltaB).
-            if (pos >= last && in_window && !cli_window.entries().empty() && arm) {
-                previous = cli_window.entries().back().second;
+            // So does a mixed AMD64 image: iediagcmd.exe (KB5043080) ends its metadata with
+            // shift 14, and .rsrc and .reloc are back at the 0 of the sections before it.
+            // The entries are in the order they were found, not sorted: the last shift is
+            // the one with the greatest position.
+            if (pos >= last && in_window && (arm || ((plain_x64 || identity_x64) && !il_only))) {
+                previous = std::ranges::max(cli_window.entries(), {}, [](const auto &e) { return e.first; }).second;
                 in_window = false;
             }
             // Except between two heap runs, where the target holds new heap data
