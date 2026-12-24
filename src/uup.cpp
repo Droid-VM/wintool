@@ -10845,13 +10845,13 @@ static std::vector<uint8_t> base64_decode(S b64) {
 static std::pair<uint32_t, uint32_t> product_key_group(const S &key) {
     static constexpr std::string_view digits = "BCDFGHJKMPQRTVWXY2346789";
     require(key.size() == 29 && key[5] == '-' && key[11] == '-' && key[17] == '-' && key[23] == '-',
-            "the product key is not XXXXX-XXXXX-XXXXX-XXXXX-XXXXX");
+            "invalid product key: it is not XXXXX-XXXXX-XXXXX-XXXXX-XXXXX");
     S s;
     for (char c : key)
         if (c != '-')
             s += char(std::toupper(static_cast<unsigned char>(c)));
     const auto n = s.find('N');
-    require(n != S::npos && s.find('N', n + 1) == S::npos, "the product key has no single N");
+    require(n != S::npos && s.find('N', n + 1) == S::npos, "invalid product key: a key of Windows 8 or later has the letter N exactly once");
     S rest = s.substr(0, n) + s.substr(n + 1);
     rest = rest.substr(1, n) + rest[0] + rest.substr(n + 1);
     unsigned __int128 v = n;
