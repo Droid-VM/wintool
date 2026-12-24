@@ -3699,10 +3699,14 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
     if (prof)
         fprintf(stderr, "[prof] pre_loop_setup=%lldms\n", (long long)prof_ms(tp2, tp_loop0));
     long long prof_prefetch_ms = 0, prof_exec_ms = 0, prof_flush_ms = 0;
-    struct DeferInboxChecks {
-        DeferInboxChecks() { RegistryTransaction::defer_new_inbox_checks(true); }
-        ~DeferInboxChecks() { RegistryTransaction::defer_new_inbox_checks(false); }
-    } defer_inbox_checks;
+    struct DeferChecks {
+        DeferChecks() { set(true); }
+        ~DeferChecks() { set(false); }
+        static void set(bool on) {
+            RegistryTransaction::defer_new_inbox_checks(on);
+            RegistryTransaction::defer_new_driver_resources(on);
+        }
+    } defer_checks;
     for (size_t pi = 0; pi < execution.order.size(); ++pi) {
         auto p0 = prof_now();
         if ((pi % 120) == 0) {
@@ -3779,6 +3783,7 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
     {
         RegistryTransaction superseded(disk);
         superseded.verify_deferred_inbox_apps();
+        superseded.verify_deferred_driver_resources(source.dictionary);
         receipt["superseded_packages"] = superseded.supersede_installed_packages();
         (void)superseded.commit();
     }

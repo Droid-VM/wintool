@@ -218,6 +218,14 @@ struct PendingInboxCheck {
     S leaf, version, family;
 };
 std::optional<std::vector<PendingInboxCheck>> deferred_inbox_checks;
+// Language resources that installed drivers name but the image does not have yet,
+// left for verify_deferred_driver_resources() while defer_new_driver_resources(true).
+struct PendingDriverResource {
+    CsiIdentity request;
+    S language;
+    std::array<unsigned, 4> version; // of the driver that names it
+};
+std::optional<std::vector<PendingDriverResource>> deferred_driver_resources;
 // Component records the running language pack created: a component one of its
 // staged packages registered first is still new when another installs it
 // (wow64 AppID.Resources ja-JP gets CF 0x100 in DISM's).
@@ -3210,6 +3218,16 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                                                                    *edge.localized_family, lang, wanted,
                                                                    install && !c.driver_inf.empty()));
                     } catch (const std::runtime_error &e) {
+                        // An update can localize a driver for the first time: amd64
+                        // pluton-heci.inf 9278 has a .Resources family, its 26100.1
+                        // predecessor none. The rollup installs the driver before
+                        // the language pack that brings the resource, so the
+                        // same check is made once all its packages are in.
+                        if (install && !c.driver_inf.empty() && deferred_driver_resources &&
+                            S(e.what()).starts_with("staged localization dependency missing")) {
+                            deferred_driver_resources->push_back({*edge.localized_family, lang, wanted});
+                            continue;
+                        }
                         // A staged x86 component may have no satellite at all:
                         // the base stages x86 msmq-runtime without any x86
                         // msmq.Resources. Neither may a staged non-driver alias
@@ -7583,6 +7601,33 @@ void RegistryTransaction::verify_deferred_inbox_apps() {
                      inbox_package_family(other, chk.version, true) != chk.family,
                  "another version of a new inbox application is registered");
     }
+}
+void RegistryTransaction::defer_new_driver_resources(bool on) {
+    if (on)
+        deferred_driver_resources.emplace();
+    else
+        deferred_driver_resources.reset();
+}
+void RegistryTransaction::verify_deferred_driver_resources(std::span<const uint8_t> dictionary) {
+    if (!deferred_driver_resources.has_value())
+        return;
+    auto checks = std::move(*deferred_driver_resources);
+    deferred_driver_resources.reset();
+    if (checks.empty())
+        return;
+    impl->select_control();
+    char cs[20];
+    snprintf(cs, sizeof cs, "ControlSet%03u", impl->control);
+    const S mui = S(cs) + "\\Control\\MUI\\UILanguages";
+    const auto &inventory = impl->state("COMPONENTS").edit;
+    const S index = active_component_families(inventory);
+    std::set<S> resources;
+    for (const auto &chk : checks)
+        resources.insert(staged_localized_resource(inventory, index, impl->state("SYSTEM").edit, mui,
+                                                   impl->state("SOFTWARE").edit, chk.request, chk.language,
+                                                   chk.version, true));
+    verify_registered_components(inventory, [&](const S &p) { return impl->disk.read(p, 256U << 20); }, resources,
+                                 dictionary);
 }
 bool RegistryTransaction::select_winner(const CsiIdentity &id, const S &native_arch) {
     need(native_arch == "arm64" || native_arch == "amd64", "unsupported native winner view");

@@ -44,6 +44,11 @@ class RegistryTransaction {
     // from CBS.1.6 to CBS.1.8).
     static void defer_new_inbox_checks(bool on);
     void verify_deferred_inbox_apps();
+    // While on, a driver may name a language resource that the image does not
+    // have yet; verify_deferred_driver_resources() requires it after all
+    // packages of the rollup, its language pack included, are installed.
+    static void defer_new_driver_resources(bool on);
+    void verify_deferred_driver_resources(std::span<const uint8_t> dictionary);
     void register_installed_container(const std::string &identity, bool self_update,
                                       const std::vector<std::string> &children, unsigned relation = 3,
                                       bool visible = false, bool staged_children = false,
