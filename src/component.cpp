@@ -3117,10 +3117,16 @@ RegistryDeclarationUpdate registry_declaration_update(std::span<const uint8_t> p
                 fresh(name);
             } else if (alias_hash(o->second, old) != alias_hash(v, updated.assembly)) {
                 // A changed mutable default keeps the machine's value; a fixed
-                // value is rewritten. Neither may switch between the two.
-                need(literal(v) && literal(o->second) && attr(v, "mutable") == attr(o->second, "mutable") &&
+                // value is rewritten. A fixed value may become a mutable default
+                // (UCPD FeatureV2, amd64 1591 to 8737), which is then a new
+                // default over the previous value; not the other way round.
+                const bool loosened = !xmlHasProp(o->second, BAD_CAST "mutable") && attr(v, "mutable") == "true";
+                need(literal(v) && literal(o->second) &&
+                         (loosened || attr(v, "mutable") == attr(o->second, "mutable")) &&
                          attr(v, "valueType") == attr(o->second, "valueType"),
                      "changed registry value is not a literal declaration");
+                if (loosened)
+                    fresh(name);
                 out.previous_values[key + "\\" + name] = RegistryEntry{attr(o->second, "name"), attr(o->second, "valueType"),
                                                                        attr(o->second, "value"), {}};
             }

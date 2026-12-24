@@ -6826,11 +6826,19 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 need(!installed || installed->type == declared.type,
                      "incompatible configured registry value type");
                 // A default this version adds to a kept key is written when
-                // absent (Device Metadata\PreventNetworkSearch in the reference).
-                if (!installed) {
-                    auto fresh = impl->new_registry_defaults.find(c.identity);
-                    if (fresh != impl->new_registry_defaults.end() &&
-                        fresh->second.contains(folded(a.name) + "\\" + folded(v.name)))
+                // absent (Device Metadata\PreventNetworkSearch in the reference),
+                // or over the predecessor's fixed value while the machine still
+                // holds that one (UCPD FeatureV2).
+                const S path = folded(a.name) + "\\" + folded(v.name);
+                if (auto fresh = impl->new_registry_defaults.find(c.identity);
+                    fresh != impl->new_registry_defaults.end() && fresh->second.contains(path)) {
+                    bool unconfigured = !installed;
+                    if (!unconfigured)
+                        if (auto prev = impl->previous_registry_values.find(c.identity);
+                            prev != impl->previous_registry_values.end())
+                            if (auto was = prev->second.find(path); was != prev->second.end())
+                                unconfigured = *installed == registry_data(was->second, impl->runtime);
+                    if (unconfigured)
                         edit.set(target.key, stored, declared);
                 }
                 continue;
