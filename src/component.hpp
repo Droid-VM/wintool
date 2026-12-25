@@ -285,8 +285,9 @@ bool manifest_projects_file(std::span<const uint8_t> manifest, const std::string
 // manifest projects to `destination` (both lowercase, WBEM macros normalized).
 std::optional<std::string> manifest_wbem_digest(std::span<const uint8_t> manifest,
                                                 const std::string &file, const std::string &destination);
-// The start attribute of the manifest's serviceData for `service` (case-insensitive), if unique.
-std::optional<std::string> declared_service_start(std::span<const uint8_t> manifest, const std::string &service);
+// An attribute, in lowercase, of the manifest's serviceData for `service` (case-insensitive), if unique.
+std::optional<std::string> declared_service_attribute(std::span<const uint8_t> manifest, const std::string &service,
+                                                      const char *name);
 // InboxApplications subkey name -> lowercase value names declared by the manifest.
 std::map<std::string, std::set<std::string>> inbox_app_keys(std::span<const uint8_t> manifest);
 // An AppX package full name (Name_Version_Arch_ResourceId_PublisherId) whose

@@ -4916,7 +4916,7 @@ std::map<S, std::set<S>> inbox_keys(xmlNode *root) {
     return out;
 }
 } // namespace
-std::optional<S> declared_service_start(std::span<const uint8_t> raw, const S &service) {
+std::optional<S> declared_service_attribute(std::span<const uint8_t> raw, const S &service, const char *name) {
     auto doc = document(raw, true);
     std::optional<S> found;
     unsigned count = 0;
@@ -4926,7 +4926,7 @@ std::optional<S> declared_service_start(std::span<const uint8_t> raw, const S &s
         for (auto c = xmlFirstElementChild(n); c; c = xmlNextElementSibling(c)) {
             if (is(c, asm3, "serviceData") && lower(attr(c, "name")) == lower(service)) {
                 ++count;
-                found = lower(attr(c, "start"));
+                found = lower(attr(c, name));
             }
             self(self, c, depth + 1);
         }

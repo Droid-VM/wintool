@@ -5724,8 +5724,8 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                     auto incoming = c.stored_manifest;
                     if (incoming.size() >= 4 && !memcmp(incoming.data(), "DCM\1", 4))
                         incoming = decode_manifest(dictionary, incoming);
-                    auto before = declared_service_start(old, svc.name),
-                         after = declared_service_start(incoming, svc.name);
+                    auto before = declared_service_attribute(old, svc.name, "start"),
+                         after = declared_service_attribute(incoming, svc.name, "start");
                     need(before && after, "service start default is not declared once");
                     retain_start = *before == *after;
                 }
@@ -5745,7 +5745,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                                                    32U << 20);
                         if (old.size() >= 4 && !memcmp(old.data(), "DCM\1", 4))
                             old = decode_manifest(dictionary, old);
-                        before = declared_service_start(old, svc.name);
+                        before = declared_service_attribute(old, svc.name, "start");
                     }
                     if (svc.delayed_start && before != "delayedauto")
                         sys.set(key, "DelayedAutoStart", reg_dword(1));
@@ -5777,6 +5777,31 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 for (const auto &dep : svc.dependencies) {
                     auto n = reg_utf16(dep);
                     names.insert(names.end(), n.begin(), n.end());
+                }
+                // Other components add to the list: Windows-StateRepository 10248 its
+                // service to TermService's, and LanmanWorkstation depends on Bowser in
+                // the media. DISM keeps what the component's own predecessor did not
+                // declare, after the component's names.
+                auto installed = sys.read(key, "DependOnService");
+                if (auto winner = impl->previous_winners.find(c.identity);
+                    existed && installed && installed->type == 7 && winner != impl->previous_winners.end()) {
+                    auto prior = c.assembly;
+                    prior.version = winner->second;
+                    auto old = impl->disk.read("/Windows/WinSxS/Manifests/" + prior.store_name() + ".manifest",
+                                               32U << 20);
+                    if (old.size() >= 4 && !memcmp(old.data(), "DCM\1", 4))
+                        old = decode_manifest(dictionary, old);
+                    if (auto before = declared_service_attribute(old, svc.name, "dependOnService")) {
+                        std::erase(*before, ' ');
+                        const S own = "," + *before + ",";
+                        for (const auto &item : registry_multi_items(*installed)) {
+                            const auto name = folded(reg_text({1, item}));
+                            if (own.find("," + name + ",") == S::npos &&
+                                std::ranges::none_of(svc.dependencies,
+                                                     [&](const auto &dep) { return folded(dep) == name; }))
+                                names.insert(names.end(), item.begin(), item.end());
+                        }
+                    }
                 }
                 names.resize(names.size() + 2);
                 sys.set(key, "DependOnService", {7, std::move(names)});
@@ -6980,6 +7005,31 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 continue;
         }
         auto &edit = impl->state(target.hive).edit;
+        if (!c.driver_inf.empty() && target.hive == "SYSTEM") {
+            const auto key = folded(target.key);
+            // Which values of the new registrations hold driver store paths: a note
+            // for the installation itself, gone from an image DISM has updated.
+            if (key == "setup\\resolvefilepaths")
+                continue;
+            // An offline update registers no service for a driver: PnP does, when it
+            // installs a device with the INF. Microsoft's 26200.8037 media have 179
+            // INFs' services left out (tape.inf, usbvideo.inf, the Wi-Fi drivers),
+            // and after DISM added KB5143899, which updates 85 of them and brings
+            // hidgamepad.inf, none is there. Nor are their keys below, or their
+            // event sources.
+            constexpr std::string_view services = "\\services\\", sources = "eventlog\\system\\";
+            if (auto at = key.find(services); key.starts_with("controlset") && at != S::npos &&
+                                              key.find('\\') == at) {
+                const S root = key.substr(0, at + services.size());
+                S name = key.substr(root.size());
+                if (name.starts_with(sources))
+                    name.erase(0, sources.size());
+                name.erase(std::min(name.find('\\'), name.size()));
+                if (!name.empty() && !edit.has_key(target.key) &&
+                    (!edit.has_key(root + name) || !edit.read(root + name, "Type")))
+                    continue;
+            }
+        }
         const S service = driver_service(target.hive, target.key);
         const bool service_existed =
             !service.empty() && edit.has_key(target.key) && edit.read(target.key, "Type").has_value();
@@ -7394,8 +7444,14 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             }
             // operationHint="append" on a REG_MULTI_SZ keeps the existing items
             // and adds the missing ones at the end (Terminal Server
-            // RCDependentServices becomes SessionEnv, CertPropSvc).
-            if (v.hint == "append" && v.type == "REG_MULTI_SZ") {
+            // RCDependentServices becomes SessionEnv, CertPropSvc). So does a
+            // component that names a dependency of another one's service
+            // (Windows-StateRepository 10248: TermService then depends on RPCSS
+            // and StateRepository in DISM's result).
+            const bool dependency = v.hint.empty() && c.driver_inf.empty() && target.hive == "SYSTEM" &&
+                                    folded(v.name) == "dependonservice" &&
+                                    folded(target.key).find("\\services\\") != S::npos;
+            if ((v.hint == "append" || dependency) && v.type == "REG_MULTI_SZ") {
                 auto literal = v;
                 literal.hint.clear();
                 auto added = registry_multi_items(registry_data(literal, impl->runtime));
