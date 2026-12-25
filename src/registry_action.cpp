@@ -318,6 +318,53 @@ bool in_driver_package(const std::optional<HiveValue> &image_path, const S &inf)
     const auto package = at + store.size(), end = path.find('\\', package);
     return end != S::npos && path.substr(package, end - package).starts_with(inf + "_");
 }
+std::vector<S> service_image_files(const std::optional<HiveValue> &image_path, uint32_t type, const S &service) {
+    const bool driver = type & 3; // kernel or file system driver
+    S path = image_path && (image_path->type == 1 || image_path->type == 2) ? reg_text(*image_path) : S{};
+    if (path.empty())
+        return driver ? std::vector<S>{"/Windows/System32/drivers/" + service + ".sys"} : std::vector<S>{};
+    bool whole = driver; // no arguments follow
+    if (path[0] == '"') {
+        const auto end = path.find('"', 1);
+        if (end == S::npos)
+            return {};
+        path = path.substr(1, end - 1);
+        whole = true;
+    }
+    if (path.starts_with("\\??\\"))
+        path.erase(0, 4);
+    static const std::pair<S, S> roots[] = {{"\\systemroot\\", "C:\\Windows\\"},
+                                            {"%systemroot%\\", "C:\\Windows\\"},
+                                            {"%windir%\\", "C:\\Windows\\"},
+                                            {"%systemdrive%\\", "C:\\"},
+                                            {"%programfiles%\\", "C:\\Program Files\\"},
+                                            {"%programfiles(x86)%\\", "C:\\Program Files (x86)\\"},
+                                            {"%programdata%\\", "C:\\ProgramData\\"},
+                                            {"system32\\", "C:\\Windows\\System32\\"},
+                                            {"syswow64\\", "C:\\Windows\\SysWOW64\\"}};
+    const S folded = lower(path);
+    for (const auto &[from, to] : roots)
+        if (folded.starts_with(from)) {
+            path = to + path.substr(from.size());
+            break;
+        }
+    if (path.find('%') != S::npos || !lower(path).starts_with("c:\\"))
+        return {};
+    path.erase(0, 2);
+    std::replace(path.begin(), path.end(), '\\', '/');
+    std::vector<S> files;
+    auto add = [&](S file) {
+        if (!driver && file.find('.', file.rfind('/')) == S::npos)
+            file += ".exe";
+        files.push_back(std::move(file));
+    };
+    // An unquoted command line: every part that ends at a space, shortest first.
+    if (!whole)
+        for (auto at = path.find(' '); at != S::npos; at = path.find(' ', at + 1))
+            add(path.substr(0, at));
+    add(path);
+    return files;
+}
 HiveValue registry_data(const RegistryEntry &e, const std::map<S, S> &runtime) {
     need(e.hint.empty() || e.hint == "replace", "unsupported registry merge operation");
     if (e.type == "REG_SZ" || e.type == "REG_EXPAND_SZ")

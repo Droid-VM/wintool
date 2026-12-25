@@ -60,6 +60,15 @@ without requiring Windows, DISM, or loop/FUSE mounts.
   - `retire-superseded` uninstalls what only superseded packages still hold.
     Updates do this themselves; the command is for images an older wintool
     updated, before they first boot.
+  - `cleanup-components` removes what a cumulative update replaced, as
+    `StartComponentCleanup` does; `--check` only reports it. The checkpoint
+    update stays, because later updates are deltas to it. `--reset-base` frees
+    no more space: it only makes the installed updates permanent.
+  - `add-package` refuses a cumulative update that would not fit
+    (`insufficient_space: required=N update=N reserve=N available=N`, in
+    bytes): it needs 2.5 times the size of the `.msu`, and
+    the reserved storage of Windows. Its result lists services that lost their
+    file (`missing_service_files`), as `check-services` does for a whole image.
 - **Direct Partition Filesystem Access (`wintool fs ...`)**:
   - `ls`, `get`, `put`, `mkdir`, `rm`, and `mv` directly against Windows NTFS
     and EFI FAT32 partitions inside raw or QCOW2 disks.

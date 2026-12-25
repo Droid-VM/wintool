@@ -2172,6 +2172,24 @@ void ServicingDisk::remove_hibernation_file() {
     if (wt_hibernation_file(&size, 1))
         throw std::system_error(errno, std::generic_category(), "remove hiberfil.sys");
 }
+uint64_t ServicingDisk::free_space() const {
+    TargetScope scope(impl->layout, true);
+    uint64_t total = 0, free = 0;
+    if (wt_ntfs_fs_df(&total, &free))
+        throw std::system_error(errno, std::generic_category(), "read the free space of the Windows volume");
+    return free;
+}
+uint64_t ServicingDisk::windows_reserve() const {
+    TargetScope scope(impl->layout, true);
+    return static_cast<uint64_t>(wt_disk_ops::windows_free_space_needed());
+}
+std::optional<bool> ServicingDisk::has_file(const std::string &dir, const std::string &name) const {
+    TargetScope scope(impl->layout, true);
+    const int state = wt_regular_file_state(dir.c_str(), name.c_str());
+    if (state < 0)
+        return std::nullopt;
+    return state == 1;
+}
 void ServicingDisk::remove_driver_repository(const std::string &repository) {
     const auto dir = "/Windows/System32/DriverStore/FileRepository/" + repository;
     if (!has_directory(dir))
@@ -5073,11 +5091,12 @@ static int usage(bool requested = false) {
            "  image set-reserved-storage DISK enabled|disabled\n"
            "                                        /Set-ReservedStorageState\n"
            "  image set-timezone DISK ZONE          /Set-TimeZone (\"Pacific Standard Time\")\n"
-           "  image cleanup-components DISK [--reset-base]\n"
-           "                                        /StartComponentCleanup [/ResetBase] (unchanged store only)\n"
+           "  image cleanup-components DISK [--check|--reset-base]\n"
+           "                                        /StartComponentCleanup [/ResetBase]\n"
            "  image analyze-components DISK         /AnalyzeComponentStore\n"
            "  image check-health DISK               /Cleanup-Image /CheckHealth (ScanHealth's marker)\n"
            "  image scan-health DISK [--no-write]   /Cleanup-Image /ScanHealth (WinSxS payload hashes)\n"
+           "  image check-services DISK             services whose ImagePath names no file\n"
            "  image sp-superseded DISK [--hide-sp]  /Cleanup-Image /SPSuperseded (no SP backup exists)\n"
            "  image revert-pending DISK             /Cleanup-Image /RevertPendingActions (at next boot)\n"
            "  image add-driver DISK INF|DIR|CAB|ZIP [--recurse]\n"
@@ -5091,11 +5110,14 @@ static int usage(bool requested = false) {
            "                                        which PnP binds to a staged driver at first boot\n"
            "  image export-driver DISK DEST [oemN.inf...]\n"
            "                                        /Export-Driver\n"
-           "  image add-package DISK PACKAGE        /Add-Package of a complete CBS package cabinet or ESD,\n"
+           "  image add-package DISK PACKAGE [--ignore-reserve]\n"
+           "                                        /Add-Package of a complete CBS package cabinet or ESD,\n"
            "                                        e.g. a UUP Feature on Demand (OpenSSH-Server-Package~...cab)\n"
            "                                        or language pack (...Client-LanguagePack-Package~...esd),\n"
            "                                        or of an update .msu (a cumulative update with its\n"
-           "                                        servicing stack, as catalog download fetches it)\n"
+           "                                        servicing stack, as catalog download fetches it), which\n"
+           "                                        needs 2.5 times its size free plus the reserved storage\n"
+           "                                        of Windows; --ignore-reserve leaves out the latter\n"
            "  image capabilities DISK               /Get-Capabilities (the image's CapabilityIndex)\n"
            "  image capability-info DISK CAPABILITY [--language LANG]\n"
            "                                       /Get-CapabilityInfo (state, FOD metadata strings, sizes)\n"
@@ -5369,12 +5391,8 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
     if (args.size() < 3)
         throw std::runtime_error("fs " + op + " requires DISK and PART");
     const std::string &disk_path = args[1];
-    const int part = parse_fs_partition(args[2]);
-    const std::string part_name = part == WT_NTFS ? "windows" : "efi";
-    const bool write_op = (op == "put" || op == "mkdir" || op == "rm" || op == "mv" || op == "clear-dirty");
     const FsTargetSpec spec = parse_fs_partition(args[2]);
     const std::string part_name = spec.canonical_name;
-    const bool write_op = (op == "put" || op == "pwrite" || op == "truncate" || op == "mkdir" || op == "rm" || op == "mv");
     const bool write_op = (op == "put" || op == "pwrite" || op == "truncate" || op == "mkdir" || op == "rm" || op == "mv" || op == "clear-dirty" || op == "setxattr" || op == "setxattr-batch");
 
     struct FdGuard {
@@ -5657,19 +5675,6 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
         std::cout << json(out) << '\n';
         return 0;
     }
-    if (op == "clear-dirty") {
-        if (part != WT_NTFS)
-            throw std::runtime_error("fs clear-dirty only supports NTFS partitions");
-        int prev_state = WT_NTFS_CLOSED, hiberfil_removed = 0, journal_reset = 0;
-        if (wt_ntfs_clear_dirty(&prev_state, &hiberfil_removed, &journal_reset) != 0)
-            throw std::system_error(errno ? errno : EIO, std::generic_category(), "fs clear-dirty");
-        Json::Value out(Json::objectValue);
-        out["partition"] = part_name;
-        out["previous_state"] = prev_state == WT_NTFS_HIBERNATED   ? "hibernated"
-                                : prev_state == WT_NTFS_JOURNAL_OPEN ? "journal_open"
-                                                                     : "clean";
-        out["hiberfil_removed"] = hiberfil_removed != 0;
-        out["journal_reset"] = journal_reset != 0;
     if (op == "df") {
         if (args.size() != 3)
             throw std::runtime_error("usage: wintool fs df DISK PART");
@@ -6220,33 +6225,32 @@ int main(int argc, char **argv) {
         return 0;
     } catch (const std::exception &e) {
         const int ntfs_state = wt_ntfs_refused_write_state();
-        const char *ntfs_reason = wt_ntfs_refused_write_reason();
-        const char *ntfs_code = ntfs_state == WT_NTFS_HIBERNATED   ? "ntfs_hibernated"
-                                : ntfs_state == WT_NTFS_JOURNAL_OPEN ? "ntfs_journal_open"
-                                                                     : nullptr;
+        const char *ntfs_reason = wt_ntfs_refused_write_reason(ntfs_state);
+        const std::string final_err =
+            (ntfs_state == WT_NTFS_HIBERNATED && ntfs_reason)
+                ? std::string("ntfs_hibernated: ") + ntfs_reason + " (" + e.what() + ")"
+            : (ntfs_state == WT_NTFS_JOURNAL_OPEN && ntfs_reason)
+                ? std::string("ntfs_journal_open: ") + ntfs_reason + " (" + e.what() + ")"
+                : std::string(e.what());
         if (argc > 1 && std::string(argv[1]).ends_with("worker")) {
             Json::Value v;
             v["phase"] = "error";
-            v["error"] = (ntfs_code && ntfs_reason)
-                             ? (std::string(ntfs_code) + ": " + ntfs_reason + " (" + e.what() + ")")
-                             : std::string(e.what());
+            v["error"] = final_err;
             auto *sys = dynamic_cast<const std::system_error *>(&e);
             int code = device_error ? device_error : (sys ? sys->code().value() : 0);
             auto *uup = dynamic_cast<const UupBuildError *>(&e);
             v["failed_phase"] = active_phase;
             v["error_code"] = stop_requested                                   ? "cancelled"
-                              : ntfs_code                                      ? ntfs_code
                               : dynamic_cast<const UupHttpOptInRequired *>(&e) ? "http_opt_in_required"
                               : uup                                            ? uup->code
+                              : ntfs_state == WT_NTFS_HIBERNATED               ? "ntfs_hibernated"
+                              : ntfs_state == WT_NTFS_JOURNAL_OPEN             ? "ntfs_journal_open"
                               : code == ENOSPC                                 ? "disk_full"
                               : code == EEXIST                                 ? "output_exists"
                                                                                : "operation_failed";
             std::cout << json(v) << '\n' << std::flush;
         }
-        if (ntfs_code && ntfs_reason)
-            std::cerr << "wintool: " << ntfs_code << ": " << ntfs_reason << " (" << e.what() << ")\n";
-        else
-            std::cerr << "wintool: " << e.what() << '\n';
+        std::cerr << "wintool: " << final_err << '\n';
         return stop_requested ? 130 : 1;
     }
 }

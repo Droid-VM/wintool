@@ -51,6 +51,14 @@
     写错格式的大值和漏写的组件标记。
   - `retire-superseded` 卸载只剩被取代的包持有的组件。安装更新时会自动执行；
     该命令用于旧版 wintool 更新过、尚未首次启动的镜像。
+  - `cleanup-components` 与 `StartComponentCleanup` 一样，删除被累积更新取代的
+    内容；`--check` 只报告、不修改。检查点更新会保留，因为后续更新是相对于它的
+    差分。`--reset-base` 不会再多释放空间，只会使已安装的更新不能卸载。
+  - 空间不够时，`add-package` 会拒绝安装累积更新
+    （`insufficient_space: required=N update=N reserve=N available=N`，单位字节）：
+    需要 `.msu` 大小 2.5 倍的可用空间，另加 Windows 的保留存储。结果中的
+    `missing_service_files` 列出更新后找不到程序文件的服务；`check-services`
+    可检查整个镜像。
 - **分区文件系统直接操作（`wintool fs ...`）**：
   - 直接对 `raw` 或 `qcow2` 镜像中的 Windows NTFS 分区与 EFI FAT32 分区执行
     `ls`、`get`、`put`、`mkdir`、`rm`、`mv`。

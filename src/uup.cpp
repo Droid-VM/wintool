@@ -3076,6 +3076,7 @@ Json::Value apply_selected_cbs_package(int msu, const std::string &name, const C
     disk.flush_catalogs();
     return result;
 }
+static void require_update_space(const ServicingDisk &disk, uint64_t package, bool ignore_reserve);
 namespace {
 J verify_package_projection(const std::vector<S> &a, UupProgress progress) {
     const bool staging = a.size() > 1 && a[1] == "--stage-only";
@@ -4359,6 +4360,9 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
                 return installed_steps;
             }
             for (Json::ArrayIndex i = 0; i < steps.size(); ++i) {
+                struct stat package{};
+                require(!fstat(update_bundles.at(i)->n, &package), "cannot read the update package");
+                require_update_space(disk, uint64_t(package.st_size), false);
                 try {
                     J ekb_receipt;
                     if (steps[i].isMember("enablement"))
@@ -4414,6 +4418,7 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
 }
 } // namespace
 std::vector<uint8_t> installed_manifest_dictionary(ServicingDisk &disk);
+static J scavenge_components(const S &path, bool check, bool reset_base);
 namespace {
 // DISM /Get-Packages for an offline image: the visible CBS packages of the
 // image's SOFTWARE hive with their state and install time (read-only).
@@ -5146,6 +5151,56 @@ S control_set(const HiveEdit &system) {
     std::snprintf(cs, sizeof cs, "ControlSet%03u", n);
     return cs;
 }
+} // namespace
+// Services whose ImagePath names no file, as {service: ImagePath}. An update that
+// replaces a driver package must move its services along. Some are Microsoft's
+// own (a service whose program an optional feature brings), so this only informs.
+static std::map<S, S> missing_service_files(const ServicingDisk &disk) {
+    const HiveEdit system(disk.hive("SYSTEM"));
+    const S services = control_set(system) + "\\Services";
+    std::map<S, S> missing;
+    std::map<S, bool> known; // many services share svchost.exe
+    for (const auto &name : system.children(services)) {
+        const auto type = system.read(services + "\\" + name, "Type");
+        if (!type || type->type != 4 || type->bytes.size() != 4)
+            continue;
+        const auto image = system.read(services + "\\" + name, "ImagePath");
+        const auto files = service_image_files(image, type->bytes[0], name);
+        const bool found = files.empty() || std::any_of(files.begin(), files.end(), [&](const S &file) {
+            auto it = known.find(lowercase(file));
+            if (it == known.end()) {
+                const auto slash = file.rfind('/');
+                it = known.emplace(lowercase(file), disk.has_file(file.substr(0, slash), file.substr(slash + 1))
+                                                        .value_or(true)).first;
+            }
+            return it->second;
+        });
+        if (!found)
+            missing[name] = image ? reg_text(*image) : S{};
+    }
+    return missing;
+}
+// Those `before` does not have, for the result of an update; also told on stderr.
+static J newly_missing_service_files(const ServicingDisk &disk, const std::map<S, S> &before) {
+    J out(Json::objectValue);
+    for (const auto &[name, path] : missing_service_files(disk))
+        if (!before.contains(name)) {
+            fprintf(stderr, "wintool: service %s has no file: %s\n", name.c_str(), path.c_str());
+            out[name] = path;
+        }
+    return out;
+}
+J image_check_services(const std::vector<S> &a) {
+    require(a.size() == 2, "usage: wintool image check-services DISK");
+    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + a[1]);
+    J out;
+    out["missing"] = J(Json::objectValue);
+    for (const auto &[name, path] : missing_service_files(ServicingDisk(disk.n)))
+        out["missing"][name] = path;
+    return out;
+}
+namespace {
 // The attribute of the first element named `local` (any namespace) below `n`
 // in document order, or nullptr when there is none.
 xmlNodePtr appx_element(xmlNodePtr n, const char *local) {
@@ -6899,7 +6954,7 @@ J image_reset_specialize(const std::vector<S> &a) {
 // (the key stays), restamps the active stack's ServicingStackVersions entry
 // ("Y/M/D:h:m:s.ms <version>" in UTC, unpadded) and sets SideBySide's
 // LastSuccessfullScavenge to the current FILETIME. A changed store or superseded
-// packages need the real scavenge, which has no reference yet: both are refused.
+// packages get the real cleanup, scavenge_components().
 //
 // --reset-base (/StartComponentCleanup /ResetBase) on the same image also runs
 // CBS's deep clean: it "prunes" visible packages that have a higher installed
@@ -6914,8 +6969,10 @@ J image_reset_specialize(const std::vector<S> &a) {
 // Staged, or whose higher versions are not installed, would really be removed
 // or staged: refused as unverified.
 J image_cleanup_components(const std::vector<S> &a) {
-    const bool reset_base = a.size() == 3 && a[2] == "--reset-base";
-    require(a.size() == 2 || reset_base, "usage: wintool image cleanup-components DISK [--reset-base]");
+    const bool reset_base = a.size() == 3 && a[2] == "--reset-base", check = a.size() == 3 && a[2] == "--check";
+    require(a.size() == 2 || reset_base || check,
+            "usage: wintool image cleanup-components DISK [--check|--reset-base]");
+    bool changed = false;
     const S sxs = "Microsoft\\Windows\\CurrentVersion\\SideBySide";
     const S cbs = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing";
     const S packages = cbs + "\\Packages";
@@ -6926,16 +6983,15 @@ J image_cleanup_components(const std::vector<S> &a) {
         HiveEdit software(image.hive("SOFTWARE"));
         auto cookie = software.read(sxs, "LastScavengeCookie");
         auto policy = software.read(sxs, "PublisherPolicyChangeTime");
-        require(cookie && policy && cookie->type == 11 && cookie->bytes.size() == 8 && *cookie == *policy,
-                "component store changed since its last scavenge (unverified cleanup)");
+        changed = !(cookie && policy && cookie->type == 11 && cookie->bytes.size() == 8 && *cookie == *policy);
         unsigned superseded = 0;
         for (const auto &name : software.children(packages)) {
             auto state = software.read(packages + "\\" + name, "CurrentState");
             if (state && *state == reg_dword(0x50))
                 ++superseded;
         }
-        require(!superseded, std::to_string(superseded) + " superseded packages (unverified cleanup)");
-        if (reset_base) {
+        changed = changed || superseded; // an older wintool left the cookie as it was
+        if (reset_base && !changed) {
             auto dword = [&](const S &key, const S &name) -> uint32_t {
                 auto v = software.read(key, name);
                 if (!v || v->type != 4 || v->bytes.size() != 4)
@@ -6976,6 +7032,8 @@ J image_cleanup_components(const std::vector<S> &a) {
             out["superseded_staged"] = candidates;
         }
     }
+    if (changed || check)
+        return scavenge_components(a[1], check, reset_base);
     const uint64_t now = filetime_now();
     const auto tm = filetime_utc(now);
     out["changed_components"] = edit_offline_hive(a[1], "COMPONENTS", [&](HiveEdit &components) {
@@ -9282,8 +9340,23 @@ J install_psfx_msu(int fd, ServicingDisk &disk) {
     return out;
 }
 } // namespace
+// A cumulative update is written straight to the image, so a volume that fills up on
+// the way leaves a half-updated Windows. The old versions stay in the component
+// store: KB5143579 (4.60 GB) took 10.49 GB on an arm64 26100.9457 image and KB5132061
+// (4.47 GB) 10.28 GB, 2.3 times the package. Ask for 2.5 times, and for what Windows
+// itself needs: with less than its reserved storage free, it signs in to an empty desktop.
+static void require_update_space(const ServicingDisk &disk, uint64_t package, bool ignore_reserve) {
+    const uint64_t free = disk.free_space(), update = package / 2 * 5,
+                   reserve = ignore_reserve ? 0 : disk.windows_reserve();
+    if (free < update + reserve)
+        // Read by programs: the names and their order stay as they are.
+        throw UupBuildError("insufficient_space", "insufficient_space: required=" + std::to_string(update + reserve) +
+                                                      " update=" + std::to_string(update) + " reserve=" +
+                                                      std::to_string(reserve) + " available=" + std::to_string(free));
+}
 J image_add_package(const std::vector<S> &a) {
-    require(a.size() == 3, "usage: wintool image add-package DISK PACKAGE");
+    const bool ignore_reserve = a.size() == 4 && a[3] == "--ignore-reserve";
+    require(a.size() == 3 || ignore_reserve, "usage: wintool image add-package DISK PACKAGE [--ignore-reserve]");
     Fd cab(open(a[2].c_str(), O_RDONLY | O_CLOEXEC));
     require(cab.n >= 0, "cannot open " + a[2]);
     struct NgenTickler {
@@ -9299,12 +9372,17 @@ J image_add_package(const std::vector<S> &a) {
         auto raw = open_writable_disk(disk.n);
         const auto layout = read_layout(*raw);
         ServicingDisk image(layout);
+        struct stat package{};
+        require(!fstat(cab.n, &package), "cannot read " + a[2]);
+        require_update_space(image, uint64_t(package.st_size), ignore_reserve);
+        const auto before = missing_service_files(image);
         // A task the update leaves unchanged (containers-client-manager-cleanup
         // 8115: CmCleanup) keeps the registration the image had before.
         TaskBaseline tasks(image.hive_blob("SOFTWARE"));
         image.use_task_baseline(tasks);
         auto out = install_psfx_msu(cab.n, image);
         raw->sync();
+        out["missing_service_files"] = newly_missing_service_files(image, before);
         return out;
     }
     S root;
@@ -9348,9 +9426,11 @@ J image_add_package(const std::vector<S> &a) {
     TaskBaseline tasks(image.hive_blob("SOFTWARE"));
     image.use_task_baseline(tasks);
     J out;
+    const auto before = missing_service_files(image);
     out["package"] = root;
     out["result"] = install(image);
     raw->sync();
+    out["missing_service_files"] = newly_missing_service_files(image, before);
     out["trial_changed_bytes"] = Json::UInt64(trial_bytes);
     return out;
 }
@@ -9664,6 +9744,7 @@ struct CapabilityPurge {
     std::map<S, std::map<S, uint32_t>> selections;
     std::set<S> family_names; // the purged components' family names (SideBySide Winners)
 };
+static void add_store_content(CapabilityPurge &p, const HiveEdit &components, const std::set<S> &going);
 static CapabilityPurge capability_purge(ServicingDisk &image, const S &wanted) {
     const S cbs = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\";
     HiveEdit software(image.hive("SOFTWARE"));
@@ -9732,7 +9813,11 @@ static CapabilityPurge capability_purge(ServicingDisk &image, const S &wanted) {
             }
         }
     }
-    HiveEdit components(image.hive("COMPONENTS"));
+    add_store_content(p, HiveEdit(image.hive("COMPONENTS")), going);
+    return p;
+}
+// What the component store holds for the packages `going` (lowercase) alone.
+static void add_store_content(CapabilityPurge &p, const HiveEdit &components, const std::set<S> &going) {
     const S deployments = "CanonicalData\\Deployments", comps = "DerivedData\\Components",
             catalogs = "CanonicalData\\Catalogs";
     std::set<S> gone_deployments; // lowercase
@@ -9804,7 +9889,381 @@ static CapabilityPurge capability_purge(ServicingDisk &image, const S &wanted) {
                     p.families[fk].insert(v);
         }
     }
-    return p;
+}
+// Deletes the packages' .mum and .cat files and the store's payload folders,
+// manifests and catalogs.
+static void remove_purged_files(ServicingDisk &image, const CapabilityPurge &p, J &out) {
+    auto listed = [&](const S &dir, bool directories = false) {
+        std::set<S> names;
+        if (image.has_directory(dir))
+            for (const auto &name : image.list_files(dir, directories))
+                names.insert(lowercase(name));
+        return names;
+    };
+    size_t files = 0, folders = 0, manifests = 0, catalog_files = 0;
+    const auto metadata = listed("/Windows/servicing/Packages"), store = listed("/Windows/WinSxS", true),
+               manifest_files = listed("/Windows/WinSxS/Manifests"), catalogs = listed("/Windows/WinSxS/Catalogs");
+    for (const auto &name : p.packages)
+        for (const char *ext : {".mum", ".cat"})
+            if (metadata.contains(lowercase(name + ext))) {
+                image.remove_store_entry(0, name + ext);
+                ++files;
+            }
+    for (const auto &c : p.components) {
+        if (store.contains(lowercase(c))) {
+            image.remove_store_entry(1, c);
+            ++folders;
+        }
+        if (manifest_files.contains(lowercase(c + ".manifest"))) {
+            image.remove_store_entry(2, c);
+            ++manifests;
+        }
+    }
+    for (const auto &t : p.catalogs)
+        if (catalogs.contains(lowercase(t + ".cat"))) {
+            image.remove_store_entry(3, t);
+            ++catalog_files;
+        }
+    out["package_files_removed"] = Json::UInt64(files);
+    out["payload_folders_removed"] = Json::UInt64(folders);
+    out["manifests_removed"] = Json::UInt64(manifests);
+    out["catalog_files_removed"] = Json::UInt64(catalog_files);
+}
+// Deletes the purged deployments, components, catalogs and family versions from
+// COMPONENTS (a family without versions goes).
+static void remove_purged_keys(HiveEdit &h, const CapabilityPurge &p) {
+    for (const auto &d : p.deployments)
+        h.delete_tree("CanonicalData\\Deployments\\" + d);
+    for (const auto &c : p.components)
+        h.delete_tree("DerivedData\\Components\\" + c);
+    for (const auto &t : p.catalogs)
+        h.delete_tree("CanonicalData\\Catalogs\\" + t);
+    for (const auto &[family, vs] : p.families) {
+        for (const auto &v : vs)
+            h.delete_tree(family + "\\" + v);
+        const auto left = h.children(family);
+        if (std::none_of(left.begin(), left.end(), [](const S &child) { return child.starts_with("v!"); }))
+            h.delete_tree(family);
+    }
+}
+// DISM /StartComponentCleanup on an updated image. Checked against DISM
+// 10.0.28000 on x64 Pro 26200.8037 with KB5143899 added (4962 packages, 5126
+// deployments, 37814 components). The checkpoint is the newest rollup whose
+// package says ExpressType="Baseline" (26100.1742): the payload of later
+// updates is a delta to it.
+// - Of the packages after the checkpoint go the superseded ones, and the staged
+//   ones that have a higher version (1283). Older superseded packages become
+//   staged again (104).
+// - A replaced servicing stack goes with the packages only it owns (3).
+// - Deployments only these packages mark go (948), with the components (6293)
+//   and catalogs (664) only those hold, and the old stack's VersionedIndex.
+// DISM also takes up its own bookkeeping, which Windows redoes: copies of boot
+// files in WinSxS\Backup (component flags 0x40) and missing baseline files.
+struct Scavenge {
+    CapabilityPurge purge;
+    std::set<S> going;    // purge.packages in lowercase
+    std::set<S> restaged; // lowercase
+    S checkpoint, last_rollup;
+};
+static Scavenge plan_scavenge(ServicingDisk &image, J &out) {
+    const S cbs = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\Packages";
+    const HiveEdit software(image.hive("SOFTWARE")), components(image.hive("COMPONENTS"));
+    struct Package {
+        S name;
+        std::array<unsigned, 4> version;
+        uint32_t state;
+    };
+    std::map<S, Package> packages;                    // lowercase name
+    std::map<S, std::array<unsigned, 4>> newest;      // family
+    auto family = [](const S &name) { return name.substr(0, name.rfind('~')); };
+    for (const auto &name : software.children(cbs)) {
+        Package p{name, {}, 0};
+        const auto state = software.read(cbs + "\\" + name, "CurrentState");
+        const auto cut = name.rfind('~');
+        require(state && state->type == 4 && state->bytes.size() == 4 && cut != S::npos &&
+                    sscanf(name.c_str() + cut + 1, "%u.%u.%u.%u", &p.version[0], &p.version[1], &p.version[2],
+                           &p.version[3]) == 4,
+                "unexpected package registration: " + name);
+        p.state = state->bytes[0];
+        const S key = lowercase(name);
+        auto &top = newest[family(key)];
+        top = std::max(top, p.version);
+        packages.emplace(key, std::move(p));
+    }
+    Scavenge plan;
+    std::array<unsigned, 4> checkpoint{}, rollup{};
+    for (const auto &[key, p] : packages) {
+        if (!key.starts_with("package_for_rollupfix~"))
+            continue;
+        if (p.state == 0x50 && p.version > rollup) {
+            rollup = p.version;
+            plan.last_rollup = p.name.substr(p.name.rfind('~') + 1);
+        }
+        if (p.version <= checkpoint)
+            continue;
+        // A rollup whose manifest cannot be read (a missing file or container) stops the
+        // cleanup: it might be the checkpoint.
+        const auto mum = image.package_mum(p.name);
+        const S text(mum.begin(), mum.end());
+        const auto at = text.find("customInformation");
+        if (at != S::npos && text.substr(at, text.find('>', at) - at).find("ExpressType=\"Baseline\"") != S::npos) {
+            checkpoint = p.version;
+            plan.checkpoint = p.name;
+        }
+    }
+    require(!plan.checkpoint.empty(), "image has no baseline cumulative update (unverified cleanup)");
+    // 26100.1742.1.10, 10.0.26100.1742 and 11.0.26100.1742 all have revision 1742.
+    const unsigned build = checkpoint[0], base = checkpoint[1];
+    auto revision = [&](const Package &p) -> std::optional<unsigned> {
+        for (size_t i = 0; i + 1 < p.version.size(); ++i)
+            if (p.version[i] == build)
+                return p.version[i + 1];
+        return std::nullopt;
+    };
+    size_t other = 0;
+    for (const auto &[key, p] : packages) {
+        if (p.state != 0x50 && p.state != 0x40)
+            continue;
+        const auto r = revision(p);
+        if (!r) { // a .NET rollup numbers its packages differently: no reference
+            other += p.state == 0x50;
+            continue;
+        }
+        if (*r <= base) {
+            if (p.state == 0x50)
+                plan.restaged.insert(key);
+        } else if (p.state == 0x50 || newest.at(family(key)) > p.version)
+            plan.going.insert(key);
+    }
+    // Replaced servicing stacks. They stay "installed", so their components have winners.
+    std::array<unsigned, 4> stack{};
+    std::set<S> stacks;
+    for (const auto &[key, p] : packages)
+        if (key.starts_with("package_for_servicingstack_") && p.state == 0x70)
+            stack = std::max(stack, p.version);
+    for (const auto &[key, p] : packages)
+        if (key.starts_with("package_for_servicingstack_") && p.state == 0x70 && p.version < stack)
+            stacks.insert(key);
+    for (bool grew = !stacks.empty(); grew;) {
+        grew = false;
+        for (const auto &[key, p] : packages) {
+            const S owners = cbs + "\\" + p.name + "\\Owners";
+            if (stacks.contains(key) || !software.has_key(owners))
+                continue;
+            size_t others = 0;
+            bool only = true;
+            for (const auto &owner : software.values(owners))
+                if (lowercase(owner) != key) {
+                    ++others;
+                    only = only && stacks.contains(lowercase(owner));
+                }
+            if (others && only)
+                grew |= stacks.insert(key).second;
+        }
+    }
+    // Nothing installed may go: a component with a winner is live.
+    CapabilityPurge superseded;
+    add_store_content(superseded, components, plan.going);
+    const S winners = "Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners";
+    auto live = [&](const S &component) -> bool {
+        const auto v = components.read("DerivedData\\Components\\" + component, "identity");
+        require(v && v->type == 3, "component without identity: " + component);
+        const auto id = CsiIdentity::from_app_id(S(v->bytes.begin(), v->bytes.end()));
+        const S fk = winners + "\\" + id.family_name();
+        if (software.has_key(fk))
+            for (const auto &branch : software.children(fk))
+                if (software.read(fk + "\\" + branch, id.version))
+                    return true;
+        return false;
+    };
+    for (const auto &c : superseded.components)
+        require(!live(c), "a superseded package still holds an installed component: " + c);
+    plan.going.insert(stacks.begin(), stacks.end());
+    add_store_content(plan.purge, components, plan.going);
+    for (const auto &key : plan.going)
+        plan.purge.packages.insert(packages.at(key).name);
+    out["checkpoint"] = plan.checkpoint;
+    out["packages"] = Json::UInt64(packages.size());
+    out["packages_removed"] = Json::UInt64(plan.going.size());
+    out["packages_staged"] = Json::UInt64(plan.restaged.size());
+    out["servicing_stack_packages_removed"] = Json::UInt64(stacks.size());
+    out["superseded_packages_kept"] = Json::UInt64(other);
+    out["deployments_removed"] = Json::UInt64(plan.purge.deployments.size());
+    out["components_removed"] = Json::UInt64(plan.purge.components.size());
+    out["catalogs_removed"] = Json::UInt64(plan.purge.catalogs.size());
+    return plan;
+}
+static void scavenge_components_hive(HiveEdit &h, const Scavenge &plan) {
+    remove_purged_keys(h, plan.purge);
+    const S deployments = "CanonicalData\\Deployments";
+    std::set<S> gone;
+    for (const auto &d : plan.purge.deployments)
+        gone.insert(lowercase(d));
+    // The marks of removed packages on what stays, and of removed deployments.
+    for (const auto &[d, marks] : h.child_values(deployments, ""))
+        for (const auto &v : marks) {
+            if (v.size() < 6 || v[1] != '!' || v.compare(2, 4, "CBS_"))
+                continue;
+            const auto value = h.read(deployments + "\\" + d, v);
+            const auto mark = value ? CbsSourceMark::parse("s" + v.substr(1), *value) : std::nullopt;
+            if (mark && plan.going.contains(lowercase(mark->package)))
+                h.retire_value(deployments + "\\" + d, v, true);
+        }
+    for (const S holder : {"DerivedData\\Components", "CanonicalData\\Catalogs"})
+        if (h.has_key(holder))
+            for (const auto &[name, marks] : h.child_values(holder, "c!"))
+                for (const auto &v : marks)
+                    if (gone.contains(lowercase(v.substr(2))))
+                        h.retire_value(holder + "\\" + name, v, true);
+    // Only the active servicing stack's index stays.
+    const auto active = h.read("ServicingStackVersions", "LastWCPVersionToAccessStore");
+    require(active && active->type == 1, "image has no valid WCP store version");
+    const S index = "DerivedData\\VersionedIndex", version = lowercase(reg_text(*active));
+    const auto stacks = h.children(index);
+    if (std::any_of(stacks.begin(), stacks.end(), [&](const S &s) { return lowercase(s) == version; }))
+        for (const auto &s : stacks)
+            if (lowercase(s) != version)
+                h.delete_tree(index + "\\" + s);
+}
+static void scavenge_software_hive(HiveEdit &h, const Scavenge &plan, uint64_t now, bool reset_base) {
+    const S cbs = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing",
+            sxs = "Microsoft\\Windows\\CurrentVersion\\SideBySide";
+    for (const auto &name : plan.purge.packages)
+        h.delete_tree(cbs + "\\Packages\\" + name);
+    for (const auto &name : h.children(cbs + "\\Packages")) {
+        const S key = cbs + "\\Packages\\" + name;
+        if (plan.restaged.contains(lowercase(name)))
+            h.set(key, "CurrentState", reg_dword(0x40));
+        if (!h.has_key(key + "\\Owners"))
+            continue;
+        for (const auto &owner : h.values(key + "\\Owners")) {
+            if (plan.going.contains(lowercase(owner))) {
+                h.retire_value(key + "\\Owners", owner, true);
+                continue;
+            }
+            // The low word is the state the owner wants, the high one says why.
+            auto value = h.read(key + "\\Owners", owner);
+            if (plan.restaged.contains(lowercase(owner)) && value && value->type == 4 && value->bytes.size() == 4 &&
+                value->bytes[0] != 0x40) {
+                value->bytes[0] = 0x40;
+                h.set(key + "\\Owners", owner, *value);
+            }
+        }
+    }
+    for (const char *index : {"\\PackageIndex", "\\PackageDetect", "\\UpdateDetect", "\\CapabilityIndex"})
+        if (h.has_key(cbs + index))
+            for (const auto &k : h.children(cbs + index)) {
+                const S key = cbs + index + "\\" + k;
+                for (const auto &v : h.values(key))
+                    if (plan.going.contains(lowercase(v)))
+                        h.retire_value(key, v, true);
+                h.delete_empty_key(key);
+            }
+    // Families without an installed version lose their Winners key.
+    std::map<S, std::set<S>> versions; // family (lowercase) -> removed versions
+    for (const auto &[family, vs] : plan.purge.families)
+        for (const auto &v : vs)
+            versions[lowercase(family.substr(family.rfind('\\') + 1))].insert(v.substr(2));
+    const S winners = sxs + "\\Winners";
+    for (const auto &family : h.children(winners)) {
+        const S fk = winners + "\\" + family;
+        const auto removed = versions.find(lowercase(family));
+        for (const auto &branch : h.children(fk)) {
+            const S bk = fk + "\\" + branch;
+            const auto names = h.values(bk);
+            size_t left = 0, retired = 0;
+            for (const auto &v : names) {
+                if (v.empty())
+                    continue;
+                if (removed != versions.end() && removed->second.contains(v))
+                    ++retired;
+                else
+                    ++left;
+            }
+            if (!left) {
+                h.delete_tree(bk);
+                continue;
+            }
+            if (!retired)
+                continue;
+            const auto winner = h.read(bk, "");
+            require(winner && winner->type == 1 && !removed->second.contains(reg_text(*winner)),
+                    "a removed version is the winner of " + family);
+            for (const auto &v : removed->second)
+                h.retire_value(bk, v, true);
+        }
+        if (h.children(fk).empty())
+            h.delete_tree(fk);
+    }
+    const auto tm = filetime_utc(now);
+    char utc[32];
+    std::strftime(utc, sizeof utc, "%Y/%m/%d/%H:%M:%S", &tm);
+    HiveValue filetime{11, {}};
+    for (unsigned i = 0; i < 8; ++i)
+        filetime.bytes.push_back(uint8_t(now >> (8 * i)));
+    const auto next = h.read(cbs, "NextExecutionSequence");
+    require(next && next->type == 4 && next->bytes.size() == 4,
+            "image has no Component Based Servicing NextExecutionSequence");
+    const uint32_t sequence = uint32_t(next->bytes[0]) | uint32_t(next->bytes[1]) << 8 |
+                              uint32_t(next->bytes[2]) << 16 | uint32_t(next->bytes[3]) << 24;
+    require(sequence < 0xffffffffU, "NextExecutionSequence overflow");
+    h.set(cbs, "NextExecutionSequence", reg_dword(sequence + 1));
+    h.set(cbs, "LastModified_UTC", reg_string(utc));
+    h.set(cbs + "\\Notifications", "LastModified_UTC", reg_string(utc));
+    // The update before the installed one can no longer be returned to.
+    if (!plan.last_rollup.empty()) {
+        h.set(cbs, "LCUUIUninstallVersion", reg_string(plan.last_rollup));
+        h.set(cbs, "LCUUIUninstallTime", reg_dword(uint32_t((now - 116444736000000000ULL) / 10000000ULL)));
+    }
+    h.set(sxs, "LastScavengeCookie", filetime);
+    h.set(sxs, "PublisherPolicyChangeTime", filetime);
+    h.set(sxs, "LastSuccessfullScavenge", filetime);
+    if (reset_base)
+        h.set(cbs, "LastResetBase_UTC", reg_string(utc));
+    h.set(sxs, "LastScavengeFlags", reg_dword(reset_base ? 0x67 : 0x27));
+    h.set(sxs, "MaintenanceFlags", reg_dword(0x80000007U));
+}
+// The hives go first: files left behind by an interrupted cleanup waste space,
+// registrations without their files are a corrupt store.
+//
+// reset_base: DISM /ResetBase after such a cleanup removed no package and no file
+// (92 packages "pruned", 0 removed, the checkpoint included): later updates need
+// the checkpoint's payload. It only says that the installed updates are the base now,
+// so they can no longer be uninstalled (LastResetBase_UTC, LastScavengeFlags 0x67).
+static J scavenge_components(const S &path, bool check, bool reset_base) {
+    J out;
+    Scavenge plan;
+    {
+        Fd disk(open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+        require(disk.n >= 0, "cannot open " + path);
+        ServicingDisk image(disk.n);
+        plan = plan_scavenge(image, out);
+    }
+    if (check)
+        return out;
+    require(!reset_base || !out["superseded_packages_kept"].asUInt64(),
+            "superseded packages would stay (unverified reset base)");
+    const uint64_t now = filetime_now();
+    Fd disk(open(path.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
+    require(disk.n >= 0, "cannot open " + path + " for writing");
+    auto raw = open_writable_disk(disk.n);
+    const auto layout = read_layout(*raw);
+    ServicingDisk image(layout);
+    const uint64_t free = image.free_space();
+    const auto old_components = image.hive("COMPONENTS"), old_software = image.hive("SOFTWARE");
+    HiveEdit components(old_components), software(old_software);
+    scavenge_components_hive(components, plan);
+    out["servicing_stack"] = stamp_servicing_stack(components, now);
+    scavenge_software_hive(software, plan, now, reset_base);
+    const auto new_components = components.finish(), new_software = software.finish();
+    image.replace_hive("COMPONENTS", old_components, new_components);
+    image.replace_hive("SOFTWARE", old_software, new_software);
+    raw->sync();
+    remove_purged_files(image, plan.purge, out);
+    raw->sync();
+    out["freed_bytes"] = Json::Int64(int64_t(image.free_space()) - int64_t(free));
+    out["last_cleanup"] = dism_stamp(now);
+    return out;
 }
 J image_remove_capability(const std::vector<S> &a) {
     require((a.size() == 3 || (a.size() == 4 && a[3] == "--plan")) && !a[2].empty() && a[2].size() <= 256,
@@ -9883,40 +10342,8 @@ J image_remove_capability(const std::vector<S> &a) {
         out["uninstall"] = uninstall(image);
         raw->sync();
         // 2. The packages' metadata and the purged store entries.
-        auto present = [&](const S &dir, const S &file) {
-            for (const auto &f : image.list_files(dir))
-                if (lowercase(f) == lowercase(file))
-                    return true;
-            return false;
-        };
-        size_t files = 0;
-        for (const auto &name : p.packages)
-            for (const char *ext : {".mum", ".cat"})
-                if (present("/Windows/servicing/Packages", name + ext)) {
-                    image.remove_store_entry(0, name + ext);
-                    ++files;
-                }
-        size_t folders = 0, manifests = 0, catalog_files = 0;
-        for (const auto &c : p.components) {
-            if (image.has_directory("/Windows/WinSxS/" + c)) {
-                image.remove_store_entry(1, c);
-                ++folders;
-            }
-            if (present("/Windows/WinSxS/Manifests", c + ".manifest")) {
-                image.remove_store_entry(2, c);
-                ++manifests;
-            }
-        }
-        for (const auto &t : p.catalogs)
-            if (present("/Windows/WinSxS/Catalogs", t + ".cat")) {
-                image.remove_store_entry(3, t);
-                ++catalog_files;
-            }
+        remove_purged_files(image, p, out);
         raw->sync();
-        out["package_files_removed"] = Json::UInt64(files);
-        out["payload_folders_removed"] = Json::UInt64(folders);
-        out["manifests_removed"] = Json::UInt64(manifests);
-        out["catalog_files_removed"] = Json::UInt64(catalog_files);
     }
     // 3. COMPONENTS: the purged deployments, components, catalogs and family
     //    versions (a family without versions goes), then the servicing stamp
@@ -9937,21 +10364,7 @@ J image_remove_capability(const std::vector<S> &a) {
     for (unsigned i = 0; i < 8; ++i)
         filetime.bytes.push_back(uint8_t(now >> (8 * i)));
     out["changed_components"] = edit_offline_hive(a[1], "COMPONENTS", [&](HiveEdit &h) {
-        for (const auto &d : p.deployments)
-            h.delete_tree("CanonicalData\\Deployments\\" + d);
-        for (const auto &c : p.components)
-            h.delete_tree("DerivedData\\Components\\" + c);
-        for (const auto &t : p.catalogs)
-            h.delete_tree("CanonicalData\\Catalogs\\" + t);
-        for (const auto &[family, vs] : p.families) {
-            for (const auto &v : vs)
-                h.delete_tree(family + "\\" + v);
-            bool versions = false;
-            for (const auto &child : h.children(family))
-                versions = versions || child.starts_with("v!");
-            if (!versions)
-                h.delete_tree(family);
-        }
+        remove_purged_keys(h, p);
         auto active = h.read("ServicingStackVersions", "LastWCPVersionToAccessStore");
         require(active && active->type == 1 && active->bytes.size() >= 2 && active->bytes.size() % 2 == 0,
                 "image has no valid WCP store version");
@@ -10392,8 +10805,9 @@ J image_repair_hives(const std::vector<S> &a) {
     auto raw = check ? open_disk(disk.n) : open_writable_disk(disk.n);
     const auto layout = read_layout(*raw);
     ServicingDisk image(layout);
-    // An image that has not booted has no profile but the default one (NTUSER).
-    const std::vector<S> names{"SYSTEM", "SOFTWARE", "SCHEMA", "COMPONENTS", "DRIVERS", "DEFAULT", "NTUSER"};
+    std::vector<S> names{"SYSTEM", "SOFTWARE", "SCHEMA", "COMPONENTS", "DRIVERS", "DEFAULT"};
+    for (const auto &name : image.user_profile_hives())
+        names.push_back(name);
     J out;
     out["values"] = J(Json::arrayValue);
     bool changed = false;
@@ -11810,6 +12224,7 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"analyze-components", image_analyze_components},
         {"check-health", image_check_health},
         {"scan-health", image_scan_health},
+        {"check-services", image_check_services},
         {"sp-superseded", image_sp_superseded},
         {"revert-pending", image_revert_pending},
         {"set-input-locale", image_set_input_locale},

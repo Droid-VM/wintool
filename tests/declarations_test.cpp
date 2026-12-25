@@ -121,5 +121,20 @@ int main() {
     CHECK(!in_driver_package(image("\\SystemRoot" + store + "uiomap.inf_arm64_bb0f\\uiomap.sys"), "map.inf"));
     CHECK(!in_driver_package(image("system32\\drivers\\tsusbflt.sys"), "tsusbhub.inf"));
     CHECK(!in_driver_package(std::nullopt, "uiomap.inf"));
+
+    using Files = std::vector<S>;
+    CHECK(service_image_files(std::nullopt, 1, "disk") == Files{"/Windows/System32/drivers/disk.sys"});
+    CHECK(service_image_files(std::nullopt, 0x20, "x").empty());
+    CHECK(service_image_files(image("system32\\drivers\\dam.sys"), 1, "dam") == Files{"/Windows/System32/drivers/dam.sys"});
+    CHECK(service_image_files(image("\\??\\C:\\Windows\\x.sys"), 1, "x") == Files{"/Windows/x.sys"});
+    CHECK(service_image_files(image("%SystemRoot%\\System32\\svchost.exe -k netsvcs"), 0x20, "x") ==
+          (Files{"/Windows/System32/svchost.exe", "/Windows/System32/svchost.exe -k",
+                 "/Windows/System32/svchost.exe -k netsvcs"}));
+    CHECK(service_image_files(image("C:\\Program Files\\a -svc"), 0x10, "x") ==
+          (Files{"/Program.exe", "/Program Files/a.exe", "/Program Files/a -svc.exe"}));
+    CHECK(service_image_files(image("\"C:\\Program Files\\A B\\c.exe\" /svc"), 0x10, "x") ==
+          Files{"/Program Files/A B/c.exe"});
+    CHECK(service_image_files(image("D:\\x.exe"), 0x10, "x").empty());
+    CHECK(service_image_files(image("%Unknown%\\x.exe"), 0x10, "x").empty());
     std::cout << "declarations: passed\n";
 }

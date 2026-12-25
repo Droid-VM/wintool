@@ -40,3 +40,7 @@ HiveValue driver_registry_data(const RegistryEntry &entry,
                                const std::map<std::string, std::string> &runtime);
 // Whether a service's ImagePath is a file of a driver store package of this INF (lowercase name).
 bool in_driver_package(const std::optional<HiveValue> &image_path, const std::string &inf);
+// The files a service (its Type and name) may run from, as paths on the Windows
+// volume, in the order the system tries them; none if they are not there.
+std::vector<std::string> service_image_files(const std::optional<HiveValue> &image_path, uint32_t type,
+                                             const std::string &service);

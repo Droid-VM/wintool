@@ -130,6 +130,12 @@ class ServicingDisk {
     // Bytes \hiberfil.sys takes up, 0 without one.
     uint64_t hibernation_file_size() const;
     void remove_hibernation_file();
+    // Free bytes of the Windows volume, and how many of them Windows needs to
+    // stay usable (its reserved storage).
+    uint64_t free_space() const;
+    uint64_t windows_reserve() const;
+    // Whether DIR/NAME is a regular file: nullopt when that cannot be told.
+    std::optional<bool> has_file(const std::string &dir, const std::string &name) const;
     // A purged store entry: 0 servicing\Packages file, 1 WinSxS payload folder,
     // 2 WinSxS\Manifests\<name>.manifest, 3 WinSxS\Catalogs\<name>.cat.
     void remove_store_entry(int kind, const std::string &name);
