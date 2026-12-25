@@ -38,3 +38,5 @@ HiveValue registry_data(const RegistryEntry &entry, const std::map<std::string, 
 std::string registry_value_name(const std::string &name, const std::map<std::string, std::string> &runtime);
 HiveValue driver_registry_data(const RegistryEntry &entry,
                                const std::map<std::string, std::string> &runtime);
+// Whether a service's ImagePath is a file of a driver store package of this INF (lowercase name).
+bool in_driver_package(const std::optional<HiveValue> &image_path, const std::string &inf);

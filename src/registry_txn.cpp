@@ -473,7 +473,8 @@ S folded(S s) {
             x += 32;
     return s;
 }
-void append_service_names(HiveEdit &sw, const S &key, const S &group, const std::vector<S> &services) {
+void append_service_names(HiveEdit &sw, const S &key, const S &group, const std::vector<S> &services,
+                          bool first = false) {
     auto prior = sw.read(key, group);
     auto items = prior ? registry_multi_items(*prior) : std::vector<Bytes>{};
     auto size = items.size();
@@ -484,7 +485,7 @@ void append_service_names(HiveEdit &sw, const S &key, const S &group, const std:
                 ++matches;
         need(matches <= 1, "duplicate service list registration");
         if (!matches)
-            items.push_back(reg_utf16(entry));
+            items.insert(first ? items.begin() : items.end(), reg_utf16(entry));
     }
     if (size == items.size())
         return;
@@ -494,8 +495,8 @@ void append_service_names(HiveEdit &sw, const S &key, const S &group, const std:
     encoded.resize(encoded.size() + 2);
     sw.replace(key, group, {7, std::move(encoded)});
 }
-void append_svchost_members(HiveEdit &sw, const S &group, const std::vector<S> &services) {
-    append_service_names(sw, "Microsoft\\Windows NT\\CurrentVersion\\Svchost", group, services);
+void append_svchost_members(HiveEdit &sw, const S &group, const std::vector<S> &services, bool first = false) {
+    append_service_names(sw, "Microsoft\\Windows NT\\CurrentVersion\\Svchost", group, services, first);
 }
 // A Start Menu shortcut whose declared resource strings changed (ODBC
 // Administrator 7019 for WOW64: %systemroot%\system32\odbcint.dll instead of
@@ -620,20 +621,18 @@ void update_start_menu_shortcut(ServicingDisk &disk, const ShortcutChange &ch) {
     }
     disk.replace_start_menu(ini_rel, ini, out);
 }
-// Drop a moved or removed service from its previous svchost group's list. A
-// group without services goes: IsoEnvBroker was the only service of its group,
-// and an online 28000.3782 system whose later updates no longer have the
-// component (its 28000.2804 is still in the store) has no such group.
+// Drop a moved or removed service from its previous svchost group's list, if it
+// is there. A group without services goes (DISM /Disable-Feature IIS-FTPSvc
+// deletes the ftpsvc value; IsoEnvBroker's group is gone on an online 28000.3782
+// system whose later updates no longer have the component).
 void remove_svchost_member(HiveEdit &sw, const S &group, const S &service) {
     const S key = "Microsoft\\Windows NT\\CurrentVersion\\Svchost";
     auto prior = sw.read(key, group);
-    need(prior && prior->type == 7,
-         ("previous svchost group of " + service + " is not registered: " + group).c_str());
+    if (!prior || prior->type != 7)
+        return;
     auto items = registry_multi_items(*prior);
-    auto size = items.size();
-    std::erase_if(items, [&](const Bytes &item) { return folded(reg_text({1, item})) == folded(service); });
-    need(items.size() + 1 == size,
-         ("service " + service + " is not listed once in its previous svchost group " + group).c_str());
+    if (!std::erase_if(items, [&](const Bytes &item) { return folded(reg_text({1, item})) == folded(service); }))
+        return;
     if (items.empty()) {
         sw.retire_list(key, group);
         return;
@@ -4026,6 +4025,31 @@ bool RegistryTransaction::new_mutable_template(const CbsComponent &c, const Comp
         xml = decode_manifest(dictionary, xml);
     return !manifest_declares_file(xml, file.name);
 }
+std::vector<ServiceGroup> RegistryTransaction::earlier_service_groups(const CbsComponent &c,
+                                                                      std::span<const uint8_t> dictionary) const {
+    const auto &inv = impl->state("COMPONENTS").edit;
+    const auto family = active_component_families(inv) + "\\" + c.assembly.family_name();
+    std::vector<ServiceGroup> result;
+    if (!inv.has_key(family))
+        return result;
+    const auto wanted = parse_version(c.assembly.version, 4);
+    std::vector<S> paths;
+    auto old = c.assembly;
+    for (const auto &key : inv.children(family))
+        if (key.starts_with("v!") && parse_version(key.substr(2), 4) < wanted) {
+            old.version = key.substr(2);
+            paths.push_back("/Windows/WinSxS/Manifests/" + old.store_name() + ".manifest");
+        }
+    impl->disk.read_files(paths, 32U << 20, [&](size_t, std::span<const uint8_t> bytes, int error) {
+        if (error || bytes.empty()) // a version whose manifest was cleaned up
+            return;
+        std::vector<uint8_t> xml(bytes.begin(), bytes.end());
+        if (xml.size() >= 4 && !memcmp(xml.data(), "DCM\1", 4))
+            xml = decode_manifest(dictionary, xml);
+        std::ranges::move(declared_service_groups(xml), std::back_inserter(result));
+    });
+    return result;
+}
 std::vector<std::vector<uint8_t>> RegistryTransaction::earlier_templates(const CbsComponent &c, const S &file) const {
     const auto &inv = impl->state("COMPONENTS").edit;
     const auto family = active_component_families(inv) + "\\" + c.assembly.family_name();
@@ -5903,10 +5927,31 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             }
         }
         for (const auto &g : c.service_groups)
-            append_svchost_members(sw, g.group, {g.service});
+            append_svchost_members(sw, g.group, {g.service}, g.first);
         if (auto moved = impl->service_group_moves.find(c.identity); moved != impl->service_group_moves.end())
             for (const auto &m : moved->second)
-                remove_svchost_member(sw, m.from, m.service);
+                // svchost.exe -k GROUP does not start a service its group does not list.
+                need(std::ranges::any_of(c.service_groups,
+                                         [&](const auto &g) {
+                                             return folded(g.group) == folded(m.to) &&
+                                                    folded(g.service) == folded(m.service);
+                                         }),
+                     ("service " + m.service + " leaves its svchost group without joining " + m.to).c_str());
+        // A service leaves the groups that only earlier versions of the component
+        // put it in: after KB5143899 on x64 26200.8037 DISM lists SessionEnv,
+        // SSDPSRV, upnphost and the vmic* services only in their new groups. All
+        // versions in the store count, so an image that kept both gets well.
+        if (!c.service_groups.empty())
+            for (const auto &g : earlier_service_groups(c, dictionary)) {
+                bool declared = false, joined = false;
+                for (const auto &now : c.service_groups)
+                    if (folded(now.service) == folded(g.service)) {
+                        declared = true;
+                        joined |= folded(now.group) == folded(g.group);
+                    }
+                if (declared && !joined)
+                    remove_svchost_member(sw, g.group, g.service);
+            }
     }
     // Re-key a compiled WCM schema family to this version, recompiling it from
     // wcm_compiled_metadata when asked (an opaque schema's changed declaration,
@@ -6955,8 +7000,22 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             if (auto owners = edit.read(target.key, "Owners"); owners && owners->type == 7)
                 for (const auto &item : registry_multi_items(*owners))
                     owned |= folded(reg_text({1, item})) == c.driver_inf;
-            if (!owned || (install && !install->assoc))
+            if (!owned || (install && !install->assoc)) {
+                // Its image still moves with the package: the update replaces
+                // the driver store directory it runs from. DISM changes only
+                // this value (KB5143899 on 26200.8037: uiomap, thermalfilter,
+                // networkprivacypolicy; no service there names a removed
+                // directory afterwards).
+                for (const auto &v : a.entries)
+                    if (folded(v.name) == "imagepath" &&
+                        in_driver_package(edit.read(target.key, "ImagePath"), c.driver_inf)) {
+                        auto value = driver_registry_data(v, impl->runtime);
+                        if (!in_driver_package(value, c.driver_inf))
+                            throw std::runtime_error("driver service leaves its driver store package: " + service);
+                        edit.set(target.key, "ImagePath", value);
+                    }
                 continue;
+            }
             if (!install)
                 fprintf(stderr, "wintool: %s: no AddService flags for owned service %s (predecessor INF %s: %s)\n",
                         c.identity.c_str(), service.c_str(), inf_services ? "read" : "not read",
@@ -9023,14 +9082,7 @@ size_t RegistryTransaction::uninstall_declarations(const CbsComponent &c, std::s
         if (auto k = cmd.find("svchost.exe -k "); k != S::npos) {
             auto group = svc.command.substr(k + 15);
             group = group.substr(0, group.find(' '));
-            const S host = "Microsoft\\Windows NT\\CurrentVersion\\Svchost";
-            if (auto members = sw.read(host, group); members && members->type == 7) {
-                bool listed = false;
-                for (const auto &item : registry_multi_items(*members))
-                    listed |= folded(reg_text({1, item})) == folded(svc.name);
-                if (listed)
-                    remove_svchost_member(sw, group, svc.name);
-            }
+            remove_svchost_member(sw, group, svc.name);
         }
         ++n;
     }
@@ -9262,6 +9314,27 @@ void RegistryTransaction::register_fusion(const CbsComponent &c) {
             native_image_queues.insert(side);
         }
     }
+}
+// CSI skips a cleanup while LastScavengeCookie equals PublisherPolicyChangeTime
+// ("Store coherency cookie matches last scavenge cookie"), as it does in every
+// image Microsoft builds. DISM adding KB5143899 to 26200.8037 sets the latter to
+// the current time, MaintenanceFlags to 0, and deletes both LastScavenge values.
+void RegistryTransaction::store_changed() {
+    const S sxs = "Microsoft\\Windows\\CurrentVersion\\SideBySide";
+    auto &edit = impl->state("SOFTWARE").edit;
+    if (!edit.has_key(sxs))
+        return;
+    using Ticks = std::chrono::duration<int64_t, std::ratio<1, 10000000>>;
+    const auto now =
+        uint64_t(std::chrono::duration_cast<Ticks>(std::chrono::system_clock::now().time_since_epoch()).count()) +
+        116444736000000000ULL;
+    HiveValue filetime{11, {}};
+    for (unsigned i = 0; i < 8; ++i)
+        filetime.bytes.push_back(uint8_t(now >> (8 * i)));
+    edit.set(sxs, "PublisherPolicyChangeTime", filetime);
+    edit.set(sxs, "MaintenanceFlags", reg_dword(0));
+    edit.retire_value(sxs, "LastScavengeCookie", true);
+    edit.retire_value(sxs, "LastScavengeFlags", true);
 }
 // DISM ends its queue entries with "update /queue" and the 29 assemblies the
 // framework keeps in PersistedPriorities, in their order, on each side.

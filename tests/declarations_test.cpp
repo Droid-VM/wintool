@@ -66,6 +66,18 @@ bool service(const S &type, const S &after) {
     const auto c = read_component(meta, {}, owner.store_name());
     return c.other_actions.empty() && c.services.size() == 1;
 }
+// The svchost group a service joins, as "GROUP", "first GROUP" or "" if not understood.
+S group(const S &position) {
+    const Metadata meta(manifest(
+        "<memberships><categoryMembership><id name=\"Microsoft.Windows.Categories\" version=\"1.0.0.0\" "
+        "publicKeyToken=\"365143bb27e7ac8b\" typeName=\"SvcHost\"/><categoryInstance subcategory=\"Example\">"
+        "<serviceGroup position=\"" + position + "\" serviceName=\"example\"/></categoryInstance>"
+        "</categoryMembership></memberships>"));
+    const auto c = read_component(meta, {}, owner.store_name());
+    if (!c.other_actions.empty() || c.service_groups.size() != 1 || c.service_groups[0].service != "example")
+        return {};
+    return (c.service_groups[0].first ? "first " : "") + c.service_groups[0].group;
+}
 } // namespace
 
 int main() {
@@ -95,5 +107,19 @@ int main() {
     CHECK(service("fileSystemDriver", "asynchronous"));
     CHECK(!service("fileSystemDriver", "synchronous"));
     CHECK(!service("fileSystemDriver", "now"));
+
+    CHECK(group("last") == "Example" && group("any") == "Example");
+    CHECK(group("first") == "first Example"); // PrintScanBrokerService 26100.9278
+    CHECK(group("second").empty());
+
+    // A service that runs from its INF's driver store package, by either root.
+    const auto image = [](const S &path) { return HiveValue{2, reg_utf16(path)}; };
+    const S store = "\\System32\\DriverStore\\FileRepository\\";
+    CHECK(in_driver_package(image("\\SystemRoot" + store + "UioMap.inf_arm64_bb0f\\uiomap.sys"), "uiomap.inf"));
+    CHECK(in_driver_package(image("%SystemRoot%" + store + "mptfcore.inf_arm64_30a8\\MptfGenericService.exe"),
+                            "mptfcore.inf"));
+    CHECK(!in_driver_package(image("\\SystemRoot" + store + "uiomap.inf_arm64_bb0f\\uiomap.sys"), "map.inf"));
+    CHECK(!in_driver_package(image("system32\\drivers\\tsusbflt.sys"), "tsusbhub.inf"));
+    CHECK(!in_driver_package(std::nullopt, "uiomap.inf"));
     std::cout << "declarations: passed\n";
 }

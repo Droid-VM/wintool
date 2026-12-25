@@ -2555,6 +2555,34 @@ int wt_same_ntfs_inode(const char *a, const char *b) {
         rc = -1;
     return rc;
 }
+// 1 when a file has one name, 0 when it has hard links, -1 on error. NTFS counts
+// the DOS name of a long one as a link too; this does not.
+int wt_single_named_file(const char *path) {
+    ntfs_volume *v = wt_mount_windows();
+    if (!v)
+        return -1;
+    int rc = -1, saved = 0;
+    ntfs_inode *x = wt_open_path(v, path);
+    if (x) {
+        const int names = ntfs_dir_link_cnt(x);
+        if (names > 0)
+            rc = names == 1;
+        else
+            saved = errno;
+        if (ntfs_inode_close(x) && rc >= 0) {
+            saved = errno;
+            rc = -1;
+        }
+    } else
+        saved = errno;
+    if (wt_umount_windows(v) && rc >= 0) {
+        saved = errno;
+        rc = -1;
+    }
+    if (rc < 0)
+        errno = saved ? saved : EIO;
+    return rc;
+}
 
 // Remove dir/name when it is another link of the store file, or with copy a
 // separate plain file (the caller compared its bytes); 1 when the name does
@@ -2581,7 +2609,7 @@ int wt_unlink_projection(const char *store, const char *dir, const char *name, i
             rc = 1;
         else if (d) {
             ntfs_inode *y = ntfs_inode_open(v, ref);
-            int same = y && (copy ? y->mft_no != ino && le16_to_cpu(y->mrec->link_count) == 1 &&
+            int same = y && (copy ? y->mft_no != ino && ntfs_dir_link_cnt(y) == 1 &&
                                         !(y->mrec->flags & MFT_RECORD_IS_DIRECTORY) &&
                                         !(y->flags & FILE_ATTR_REPARSE_POINT)
                                   : y->mft_no == ino && le16_to_cpu(y->mrec->link_count) >= 2);

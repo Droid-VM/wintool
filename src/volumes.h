@@ -85,6 +85,7 @@ int wt_file_descriptor(const char *path, void *buf, size_t limit);
 int wt_set_store_file_security(const char *path, const void *security, size_t size);
 int wt_check_recovery_stream(const char *path, size_t size);
 int wt_same_ntfs_inode(const char *a, const char *b);
+int wt_single_named_file(const char *path);
 int wt_read_files(const char *const *paths, size_t count, size_t limit,
                   int (*visit)(size_t i, const void *data, size_t size, int err, void *ctx), void *ctx);
 int wt_read_dir_files_by_suffix(const char *dir, const char *suffix, size_t limit,

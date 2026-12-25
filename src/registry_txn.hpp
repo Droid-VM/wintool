@@ -200,6 +200,8 @@ class RegistryTransaction {
     std::vector<uint8_t> mutable_template_security(const CbsComponent &, const ComponentFile &,
                                                   std::span<const uint8_t> bytes,
                                                   std::span<const uint8_t> dictionary, bool changed = false);
+    // The svchost groups the store's earlier versions of the component declare.
+    std::vector<ServiceGroup> earlier_service_groups(const CbsComponent &, std::span<const uint8_t> dictionary) const;
     // The contents of this template in the store's earlier versions of the
     // component: what a live copy holds that the machine did not change.
     std::vector<std::vector<uint8_t>> earlier_templates(const CbsComponent &, const std::string &file) const;
@@ -228,6 +230,8 @@ class RegistryTransaction {
     // Once per update, after its last package: Fusion's store counters and the
     // framework's own list of images behind the queued ones. False: nothing to do.
     bool finish_fusion();
+    // Once per update: the component store is not the one its last cleanup saw.
+    void store_changed();
     // Flush any live hive changes into the disk's spilled HiveCache and release
     // all open libhivex handles to reclaim RAM before giant file operations.
     void suspend_live_hives();

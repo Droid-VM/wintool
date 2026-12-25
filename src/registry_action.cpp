@@ -307,6 +307,17 @@ RegistryTarget machine_key_view(const S &path, unsigned control, const S &arch) 
     return result;
 }
 S registry_value_name(const S &name, const std::map<S, S> &runtime) { return expand(name, runtime); }
+bool in_driver_package(const std::optional<HiveValue> &image_path, const S &inf) {
+    if (!image_path || (image_path->type != 1 && image_path->type != 2) || inf.empty())
+        return false;
+    // Both "\SystemRoot\System32\..." and "%SystemRoot%\System32\..." are in use.
+    const S path = lower(reg_text(*image_path)), store = "\\system32\\driverstore\\filerepository\\";
+    const auto at = path.find(store);
+    if (at == S::npos)
+        return false;
+    const auto package = at + store.size(), end = path.find('\\', package);
+    return end != S::npos && path.substr(package, end - package).starts_with(inf + "_");
+}
 HiveValue registry_data(const RegistryEntry &e, const std::map<S, S> &runtime) {
     need(e.hint.empty() || e.hint == "replace", "unsupported registry merge operation");
     if (e.type == "REG_SZ" || e.type == "REG_EXPAND_SZ")

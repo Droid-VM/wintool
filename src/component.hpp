@@ -115,6 +115,7 @@ struct ServiceGroupMove {
 };
 struct ServiceGroup {
     std::string group, service;
+    bool first = false; // position="first": ahead of the group's other services
 };
 struct WcmBinding {
     std::string name, handler, legacy_name, legacy_type, passes, sub_scope, xsd_type, scope;
@@ -411,6 +412,8 @@ std::vector<ShortcutChange> memberships_shortcut_changes(std::span<const uint8_t
 // projection would leave them as the predecessor registered them.
 std::vector<std::string> unmodelled_service_changes(std::span<const uint8_t> previous, const CsiIdentity &old,
                                                     std::span<const uint8_t> manifest, const CbsComponent &updated);
+// The svchost groups a manifest's services join, whatever else it declares.
+std::vector<ServiceGroup> declared_service_groups(std::span<const uint8_t> manifest);
 std::vector<ServiceGroupMove> memberships_move_service_groups(std::span<const uint8_t> previous, const CsiIdentity &old,
                                                               std::span<const uint8_t> manifest,
                                                               const CsiIdentity &next);

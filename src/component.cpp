@@ -604,8 +604,9 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
         attr(id, "typeName") == "SvcHost" && attr(id, "version") == "1.0.0.0" &&
         attr(id, "publicKeyToken") == "365143bb27e7ac8b" && only_attrs(instance, {"subcategory"}) &&
         is(n, asm3, "serviceGroup") && only_attrs(n, {"position", "serviceName"}) &&
-        !xmlChildElementCount(n) && (attr(n, "position") == "last" || attr(n, "position") == "any")) {
-        ServiceGroup g{attr(instance, "subcategory"), attr(n, "serviceName")};
+        !xmlChildElementCount(n) &&
+        (attr(n, "position") == "last" || attr(n, "position") == "any" || attr(n, "position") == "first")) {
+        ServiceGroup g{attr(instance, "subcategory"), attr(n, "serviceName"), attr(n, "position") == "first"};
         if (!service_name(g.group) || !service_name(g.service))
             return false;
         out.service_groups.push_back(std::move(g));
@@ -3429,6 +3430,25 @@ bool memberships_only_change_service_settings(std::span<const uint8_t> previous,
     for (auto n : dropped)
         xmlFreeNode(n);
     return same;
+}
+std::vector<ServiceGroup> declared_service_groups(std::span<const uint8_t> manifest) {
+    auto doc = document(manifest, true);
+    std::vector<ServiceGroup> out;
+    for (auto m = xmlFirstElementChild(xmlDocGetRootElement(doc.get())); m; m = xmlNextElementSibling(m)) {
+        if (!is(m, asm3, "memberships"))
+            continue;
+        for (auto cm = xmlFirstElementChild(m); cm; cm = xmlNextElementSibling(cm)) {
+            auto id = xmlFirstElementChild(cm);
+            if (!is(cm, asm3, "categoryMembership") || !is(id, asm3, "id") ||
+                attr(id, "name") != "Microsoft.Windows.Categories" || attr(id, "typeName") != "SvcHost")
+                continue;
+            for (auto in = xmlNextElementSibling(id); in; in = xmlNextElementSibling(in))
+                for (auto n = xmlFirstElementChild(in); n; n = xmlNextElementSibling(n))
+                    if (is(n, asm3, "serviceGroup"))
+                        out.push_back({attr(in, "subcategory"), attr(n, "serviceName"), attr(n, "position") == "first"});
+        }
+    }
+    return out;
 }
 // The memberships differ only in the svchost group of some services (and in the
 // settings the service installer writes, such as the image path's -k group):

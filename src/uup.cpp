@@ -2480,6 +2480,28 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
     }
     RestorePipeline &pipeline = *pipeline_opt;
     wt_spill::log_hwm_jump("pre_restore:" + owner);
+    // The lexicons of the Chinese Pinyin IME come in an amd64 and an x86 component
+    // for one directory, \Windows\InputMethod\CHS. The live file is a link of the
+    // x86 copy and the amd64 one stays in WinSxS, in the x64 26200.8037 media and
+    // after DISM added KB5143899 to it.
+    const auto twin_key = [](const CsiIdentity &a) {
+        return lowercase(a.name + "|" + a.version + "|" + a.language + "|" + a.token);
+    };
+    std::map<S, const CbsComponent *> x86_twins;
+    for (const auto &c : payload.components)
+        if (c.assembly.arch == "x86" && c.driver_inf.empty() && active.contains(c.identity))
+            x86_twins.emplace(twin_key(c.assembly), &c);
+    const auto x86_holds = [&](const CbsComponent &c, const S &name, const ComponentFile &file, const S &dest) {
+        if (c.assembly.arch != "amd64" || !c.driver_inf.empty() || file.mutable_system_data || !file.links.empty())
+            return false;
+        const auto twin = x86_twins.find(twin_key(c.assembly));
+        if (twin == x86_twins.end())
+            return false;
+        const auto same = twin->second->files.find(name);
+        return same != twin->second->files.end() && same->second.digest == file.digest &&
+               same->second.live_name == file.live_name && !same->second.destination.empty() &&
+               lowercase(trial.destination(same->second.destination, "x86")) == lowercase(dest);
+    };
     for (auto &c : payload.components) {
         try {
         std::map<S, uint32_t> file_flags;
@@ -2584,6 +2606,8 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                            : nested ? file.name.substr(file.name.rfind('\\') + 1) : file.name;
             if (nested && !nested_driver_files.at(c.identity).at(name))
                 dest.clear(); // The driver is staged in FileRepository, not in a live spooler.
+            if (!dest.empty() && !nested && x86_holds(c, name, file, dest))
+                dest.clear();
             // Driver packages can name one live file each (mdmcxhv6.inf and
             // mdmcxpv6.inf both declare VSTBS26.SYS in System32\drivers, in
             // client-desktop-required-package001120 10248): only installing
@@ -3840,6 +3864,7 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
         std::vector<S> migration;
         receipt["superseded_content"] = retire_superseded_content(disk, superseded, source.dictionary, migration);
         (void)superseded.finish_fusion();
+        superseded.store_changed();
         (void)superseded.commit();
         (void)disk.remove_migration_manifests(migration);
     }
@@ -9087,6 +9112,7 @@ static J install_dotnet_rollup(std::unique_ptr<PackageCabinet> contents, const S
         std::vector<S> migration;
         out["superseded_content"] = retire_superseded_content(disk, reg, source.dictionary, migration);
         (void)reg.finish_fusion();
+        reg.store_changed();
         (void)reg.commit();
         (void)disk.remove_migration_manifests(migration);
     }
@@ -9293,8 +9319,12 @@ J image_add_package(const std::vector<S> &a) {
                                CbsIntent::install, true);
         disk.flush_catalogs();
         r["migration_manifests"] = Json::UInt64(disk.add_migration_manifests(source.migration_manifests));
-        if (RegistryTransaction reg(disk); reg.finish_fusion())
+        {
+            RegistryTransaction reg(disk);
+            (void)reg.finish_fusion();
+            reg.store_changed();
             (void)reg.commit();
+        }
         r["lcu_reoffer"] = request_lcu_reoffer(disk, root);
         return r;
     };

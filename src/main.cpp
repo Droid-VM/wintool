@@ -3751,7 +3751,7 @@ void ServicingDisk::put(const std::string &component, const std::string &member,
         }
         expand_store_file(store, file, security, content);
         if (driver_installed()) {
-            if (!data.empty() && wt_same_ntfs_inode(b.c_str(), b.c_str()) != 0 &&
+            if (!data.empty() && wt_single_named_file(b.c_str()) == 1 &&
                 !wt_verify_ntfs_file_mem(b.c_str(), data.data(), data.size())) {
                 impl->staged.try_emplace(digest, a);
                 return;
@@ -3868,7 +3868,7 @@ void ServicingDisk::put_blob(const std::string &component, const std::string &me
             return key.find("_dual_") != key.npos && key.find(".inf_") != key.npos &&
                    !same_file_security(std::span<const uint8_t>(actual, size_t(got)), security);
         };
-        if (driver_installed() && blob.size() && wt_same_ntfs_inode(b.c_str(), b.c_str()) != 0 &&
+        if (driver_installed() && blob.size() && wt_single_named_file(b.c_str()) == 1 &&
             !wt_verify_ntfs_file_cb(b.c_str(), wt_spill::SpillBlob::read_cb, bctx, blob.size())) {
             impl->staged.try_emplace(digest, a);
             return;
@@ -3909,7 +3909,7 @@ void ServicingDisk::remove_projection(const std::string &component, const std::s
     // 26100.9974 has single-link .lnk files under Users/Default); the copy
     // must then hold the store file's bytes.
     bool copy = false;
-    if (wt_same_ntfs_inode(a.c_str(), b.c_str()) && wt_same_ntfs_inode(b.c_str(), b.c_str()) == -1) {
+    if (wt_same_ntfs_inode(a.c_str(), b.c_str()) && wt_single_named_file(b.c_str()) == 1) {
         errno = 0;
         Bytes live;
         try {
