@@ -157,7 +157,7 @@ struct X64Insn {
 };
 X64Insn x64_decode(const uint8_t *code, size_t n) {
     size_t p = 0;
-    bool opsize = false, rex_w = false;
+    bool opsize = false, addrsize = false, rex_w = false;
     auto byte = [&](size_t i) -> int { return i < n ? code[i] : -1; };
     for (;;) {
         int c = byte(p);
@@ -165,8 +165,10 @@ X64Insn x64_decode(const uint8_t *code, size_t n) {
             opsize = true;
             ++p;
         } else if (c == 0x67 || c == 0xf0 || c == 0xf2 || c == 0xf3 || c == 0x2e || c == 0x36 || c == 0x3e ||
-                   c == 0x26 || c == 0x64 || c == 0x65)
+                   c == 0x26 || c == 0x64 || c == 0x65) {
+            addrsize |= c == 0x67;
             ++p;
+        }
         else
             break;
         if (p > 14)
@@ -208,7 +210,7 @@ X64Insn x64_decode(const uint8_t *code, size_t n) {
     }
     bool modrm = false;
     size_t imm = 0;
-    const size_t imm_z = opsize ? 2 : 4;
+    const size_t imm_z = opsize && !rex_w ? 2 : 4; // REX.W wins over 66
     if (map == 0) {
         if (op < 0x40 && (op & 7) < 4)
             modrm = true;
@@ -245,7 +247,7 @@ X64Insn x64_decode(const uint8_t *code, size_t n) {
         else if (op >= 0x9b && op <= 0x9f)
             ;
         else if (op >= 0xa0 && op <= 0xa3)
-            imm = 8; // moffs64
+            imm = addrsize ? 4 : 8; // moffs
         else if (op >= 0xa4 && op <= 0xa7)
             ;
         else if (op == 0xa8)
@@ -307,7 +309,8 @@ X64Insn x64_decode(const uint8_t *code, size_t n) {
             ;
         else if (op == 0x0a || op == 0x0c || op == 0x04 || op == 0x36 || op == 0x39 || op == 0x3b ||
                  op == 0x3c || op == 0x3d || op == 0x3e || op == 0x3f || op == 0xff ||
-                 (op >= 0x19 && op <= 0x1f) || op == 0xa6 || op == 0xa7)
+                 (op >= 0x19 && op <= 0x1f) || (op >= 0x24 && op <= 0x27) || (op >= 0x78 && op <= 0x7d) ||
+                 op == 0xa6 || op == 0xa7 || op == 0xd0 || op == 0xf0)
             // Two-byte opcodes that are not in ApplyDeltaB's table are two bytes long
             // for it, without ModRM; the sweep does not resync inside them. All
             // checked against ApplyDeltaB on Windows, amd64 files of KB5043080:
@@ -319,8 +322,14 @@ X64Insn x64_decode(const uint8_t *code, size_t n) {
             //   d1 4c e8 <rel32> with a mapped CALL and 4f 0f a6 25 <disp32> (and
             //   eax,imm32) with its disp32 left alone;
             // - 0F 1F: provprovider.dll 10248 has 0f 1f 40 00 48 8b 01 48 ff c0 48 89
-            //   69 08 48 d1 e8, and the E8 of shr rax,1 is mapped as a CALL.
-            // The others were not seen and are taken to be like them.
+            //   69 08 48 d1 e8, and the E8 of shr rax,1 is mapped as a CALL;
+            // - 0F 78 and 0F 79 (VMREAD, VMWRITE): hvix64.exe 28000.2206 has 0f 78 d1
+            //   8b 05 <disp32>, where d1 8b <disp32> takes the bytes of the MOV and
+            //   its disp32 stays as it is;
+            // - 0F 7C and 0F F0 (HADDPD, LDDQU; SSE3 like 7D and D0): msedge.dll
+            //   28000.2134 has 66 0f 7c c0 f2 0f 59 05 <disp32>, not mapped either.
+            // The whole table was checked with random code in place of
+            // securekernel.exe's functions, transformed by ApplyDeltaB and by this one.
             ;
         else if (op >= 0x80 && op <= 0x8f)
             imm = 4;
@@ -753,7 +762,18 @@ struct PE {
             return std::any_of(spans.begin(), spans.end(),
                                [&](const auto &s) { return pos + 4 > s.first && pos < s.second; });
         };
+        // Code in a section that is not executable is data here, although its unwind
+        // data is mapped above: securekernel.exe 28000.2206 has a function in TRNS
+        // (0xc0000020: code, writable) whose lea r12,[__ImageBase] ApplyDeltaB
+        // leaves as it is (checked against ApplyDeltaB on Windows).
+        auto executable = [&](uint32_t rva) {
+            return std::any_of(sections.begin(), sections.end(), [&](const auto &s) {
+                return (s.flags & 0x20000000U) && rva >= s.rva && rva - s.rva < s.size;
+            });
+        };
         for (auto [lo, hi] : functions) {
+            if (!executable(lo))
+                continue;
             auto [at, avail] = extent(lo);
             size_t end = at + std::min<size_t>(avail, hi - lo);
             for (size_t p = at; p < end;) {
@@ -1238,6 +1258,43 @@ static PreparedPE prepare_pe_impl(PE &pe, View pre, uint64_t type, uint64_t flag
             map.order();
     }
     b.finish();
+    // 2 and 8: the i386 and AMD64 types of a PA30 (the .NET Framework updates),
+    // whose CLR transforms are older. All checked on the 582 image deltas of
+    // KB5137299 against ApplyDeltaB:
+    // - a layout without index maps changes nothing, not even RVAs, and gives the
+    //   window no CLR anchors;
+    // - without a layout the RVA columns of v4.0.30319 metadata are mapped all
+    //   the same, those of v2.0.50727 metadata are not (system.data.dll);
+    // - a layout for a source without CLR metadata counts for nothing
+    //   (microsoft.visualc.dll).
+    const bool older = type == 2 || type == 8;
+    if (older)
+        type = type == 2 ? 16 : 32;
+    if (older && !pe.get(pe.dirs + 14 * 8, 4))
+        cli.reset();
+    const bool older_unmapped = older && cli && !cli->mapped;
+    bool older_absent = false;
+    if (older && !cli && pe.get(pe.dirs + 14 * 8, 4)) {
+        auto header = pe.offset(pe.get(pe.dirs + 14 * 8, 4), 72);
+        auto md = uint32_t(pe.get(header + 8, 4)), size = uint32_t(pe.get(header + 12, 4));
+        // A native image (system.core.ni.dll) has streams of its own.
+        try {
+            const auto at = pe.offset(md, size);
+            if (size >= 20 && !std::memcmp(pe.b.data() + at + 16, "v4.0", 4)) {
+                cli = CliLayout::of(pe.b, at, size);
+                older_absent = true;
+            }
+        } catch (const std::runtime_error &) {
+        }
+    }
+    if (older_unmapped)
+        cli->map_rvas = cli->map_signatures = false;
+    if (older_absent)
+        cli->map_signatures = false;
+    // The rows of MethodSpec and GenericParamConstraint are read two bytes late for each
+    // GenericParam row, whatever the format of the metadata (smsvchost.exe).
+    if (older && cli && cli->mapped)
+        cli->generic_kind = true;
     need(type == 16 || type == 32 || type == 64 || type == 128, "unsupported PE image type");
     // Native code profiles are selected by source machine; unhandled code
     // must not fall back to a raw diff.
@@ -1337,9 +1394,21 @@ static PreparedPE prepare_pe_impl(PE &pe, View pre, uint64_t type, uint64_t flag
         need(pe.get(pe.dirs + 14 * 8 + 4, 4) >= 72 && pe.get(header, 4) == 72,
              "invalid CLR runtime header");
         auto md = uint32_t(pe.get(header + 8, 4)), size = uint32_t(pe.get(header + 12, 4));
+        // The older layout of an NGEN image (system.core.ni.dll of KB5137299) is that of
+        // its manifest metadata, which the native image header names at 0x58; the field
+        // after it stands where a CLR layout has zero.
+        if (older && cli->directory[2]) {
+            const auto native = uint32_t(pe.get(header + 64, 4));
+            need(native && pe.get(header + 68, 4) >= 0x60, "managed layout of an unknown kind");
+            const auto at = pe.offset(native, 0x60);
+            need(pe.get(at, 4) == 0x45474e, "invalid native image header"); // "NGE"
+            md = uint32_t(pe.get(at + 0x58, 4));
+            size = uint32_t(pe.get(at + 0x5c, 4));
+            cli->directory[2] = 0;
+        }
         // Nonlinear table/heap moves have their own signed target file offsets;
         // the native section rift alone need not map the old metadata root.
-        need(size && uint64_t(cli->directory[0]) + cli->directory[1] <= target_size,
+        need(size && (older_absent || uint64_t(cli->directory[0]) + cli->directory[1] <= target_size),
              "incompatible managed PE mapping");
         // An unmapped layout whose metadata root moved apart from the section
         // rift (a satellite assembly whose managed resources grew): the window
@@ -1371,6 +1440,8 @@ static PreparedPE prepare_pe_impl(PE &pe, View pre, uint64_t type, uint64_t flag
         cli->normalize_tables(
             pe.b, pe.offset(md, size), size, changes,
             [&](uint32_t va, size_t len) { return pe.offset(va, len); }, cli_window, &il_data, &heap_gaps);
+        if (older_unmapped || older_absent)
+            cli_window = {};
         il_data.emplace_back(pe.offset(md, size), size, 4);
         for (unsigned at : {24U, 32U}) // managed resources, strong-name signature
             if (auto va = uint32_t(pe.get(header + at, 4)), n = uint32_t(pe.get(header + at + 4, 4)); va && n)
@@ -1439,6 +1510,10 @@ static PreparedPE prepare_pe_impl(PE &pe, View pre, uint64_t type, uint64_t flag
         OffsetMap merged;
         std::optional<int64_t> previous, raw_previous;
         bool in_window = true;
+        // In an older image a section rift past the last CLR run counts inside the
+        // metadata as well (system.servicemodel.servicemoniker40.dll of KB5137299).
+        const int64_t last_run =
+            std::ranges::max(cli_window.entries(), {}, [](const auto &e) { return e.first; }).first;
         for (auto [pos, d] : window.entries()) {
             const auto prev_raw = raw_previous;
             raw_previous = d;
@@ -1461,7 +1536,7 @@ static PreparedPE prepare_pe_impl(PE &pe, View pre, uint64_t type, uint64_t flag
             // run; checked with ApplyDeltaB). Extending the previous run instead
             // reads past the source metadata there. A rift there that repeats the
             // last kept shift is none (Microsoft.Virtualization.Client 9818).
-            bool in_gap = false;
+            bool in_gap = older && pos > last_run;
             for (auto [from, to] : heap_gaps)
                 in_gap |= pos > from && pos < to;
             // Only ARM64 keeps a repeated shift that starts a target section. Elsewhere it
@@ -1478,7 +1553,7 @@ static PreparedPE prepare_pe_impl(PE &pe, View pre, uint64_t type, uint64_t flag
             // method body moved apart from the metadata; checked with ApplyDeltaB).
             if ((pos > first && pos < last && !in_gap) ||
                 ((previous == d || (x86 && !metadata_only && prev_raw == d)) &&
-                 (!(arm || metadata_only) || !section_starts.contains(pos))))
+                 (!(arm || metadata_only || older) || !section_starts.contains(pos))))
                 continue;
             merged.add(pos, d);
             previous = d;
@@ -1490,8 +1565,9 @@ static PreparedPE prepare_pe_impl(PE &pe, View pre, uint64_t type, uint64_t flag
         // the next RVA rift, where its section's own shift resumes (the SafeSEH and
         // volatile metadata tables that follow stay in place; checked against
         // ApplyDeltaB on Windows). That shift may repeat the one before the metadata,
-        // so the combined rift has no boundary of its own there.
-        if (x86 && !il_only && !cli_window.entries().empty()) {
+        // so the combined rift has no boundary of its own there. In an older image it
+        // holds up to the next section rift (custommarshalers.dll of KB5137299).
+        if (x86 && !il_only && !older && !cli_window.entries().empty()) {
             // The shift resumes at the RVA rift itself: the source file offset of
             // its RVA against the target one. The combined window can show a few
             // bytes of another shift there (CertificateServices.PKIClient.Cmdlets

@@ -31,11 +31,13 @@ uint64_t le(View v) {
     return result;
 }
 void verify(View b, View digest, const char *message) {
-    // SHA-1 (CALG_SHA1 0x8004) only in a bare PA30 (MumX fix-up deltas).
-    const bool sha1 = digest.size() == 20;
+    // SHA-1 (CALG_SHA1 0x8004) only in a bare PA30 (MumX fix-up deltas), MD5
+    // (CALG_MD5 0x8003) only in a .NET Framework update's, whose files are
+    // checked against their SHA-256 as well.
+    const auto *kind = digest.size() == 16 ? EVP_md5() : digest.size() == 20 ? EVP_sha1() : EVP_sha256();
     std::array<uint8_t, 32> h;
     unsigned len = 0;
-    need(EVP_Digest(b.data(), b.size(), h.data(), &len, sha1 ? EVP_sha1() : EVP_sha256(), nullptr) == 1 &&
+    need(EVP_Digest(b.data(), b.size(), h.data(), &len, kind, nullptr) == 1 &&
              len == digest.size() && std::ranges::equal(std::span(h).first(len), digest),
          message);
 }
@@ -182,11 +184,19 @@ Bytes decode(View source, View delta, bool baseless, bool envelope,
     // IsolatedUserMode-merged 10253) may also omit its target hash; its
     // caller checks the result against its own SHA-256.
     const bool bare = !pa31 && envelope && type == 1 && flags == 0;
-    const bool raw = bare || (type == 1 && raw_flags == (pa31 ? 0x18060000ULL : 0x08060000ULL));
+    // The deltas between the files of a .NET Framework update's cabinet: plain
+    // ones, and i386 (2) and AMD64 (8) images with the older CLR transforms.
+    // They have the transforms of PA31's types 16 and 32 otherwise.
+    const bool older_pe = !pa31 && envelope && !baseless &&
+                          ((type == 2 && raw_flags == 0x6e1fe) || (type == 8 && raw_flags == 0x6e63e));
+    const bool older_raw = !pa31 && envelope && type == 1 && raw_flags == 0x60000;
+    const bool framework = older_pe || older_raw;
+    const bool raw =
+        bare || older_raw || (type == 1 && raw_flags == (pa31 ? 0x18060000ULL : 0x08060000ULL));
     const bool resource_pe =
-        pa31 && !baseless &&
+        older_pe || (pa31 && !baseless &&
         ((type == 16 && raw_flags == 0x186621fe) || (type == 32 && raw_flags == 0x1866263e) ||
-         (type == 64 && raw_flags == 0x187e203e) || (type == 128 && raw_flags == 0x19e6203e));
+         (type == 64 && raw_flags == 0x187e203e) || (type == 128 && raw_flags == 0x19e6203e)));
     if ((types & 0x100) || !(raw || resource_pe)) {
         char detail[96];
         snprintf(detail, sizeof detail, " (types 0x%llx, file type %llu, flags 0x%llx)", (unsigned long long)types,
@@ -194,7 +204,8 @@ Bytes decode(View source, View delta, bool baseless, bool envelope,
         throw std::runtime_error(std::string("unsupported delta codec or preprocessing profile") + detail);
     }
     const auto algorithm = header.number();
-    if (size > max_file || !(algorithm == 0x800c || (bare && (algorithm == 0 || algorithm == 0x8004))))
+    if (size > max_file || !(algorithm == 0x800c || (framework && algorithm == 0x8003) ||
+                             (bare && (algorithm == 0 || algorithm == 0x8004))))
         throw std::runtime_error("unsupported delta size or hash algorithm (size " + std::to_string(size) +
                                  ", algorithm 0x" + [&] {
                                      char t[24];
@@ -202,8 +213,9 @@ Bytes decode(View source, View delta, bool baseless, bool envelope,
                                      return std::string(t);
                                  }() + ")");
     auto target_hash = header.buffer();
-    need(algorithm == 0x8004 ? target_hash.size() == 20
-         : algorithm == 0    ? target_hash.empty()
+    need(algorithm == 0x8004   ? target_hash.size() == 20
+         : algorithm == 0x8003 ? target_hash.size() == 16
+         : algorithm == 0   ? target_hash.empty()
                              : target_hash.size() == 32,
          "missing target hash");
     Bytes resolved;
@@ -239,6 +251,23 @@ Bytes decode(View source, View delta, bool baseless, bool envelope,
     const Bytes target_hash_copy(target_hash.begin(), target_hash.end());
     const bool large_file =
         !source.empty() && (source.size() > (16U << 20) || size > (16U << 20));
+    // WINTOOL_PA31_INPUTS (below) for a large file: its basis and delta do not
+    // outlive the patching, so they are written first and removed again when the
+    // target is right.
+    std::vector<std::string> large_inputs;
+    if (const char *inputs = getenv("WINTOOL_PA31_INPUTS"); pa31 && large_file && inputs && *inputs) {
+        char name[17];
+        for (int i = 0; i < 8; ++i)
+            snprintf(name + 2 * i, 3, "%02x", target_hash_copy[i]);
+        for (auto [suffix, bytes] : {std::pair{".basis", basis}, std::pair{".delta", whole}}) {
+            auto path = std::string(inputs) + "/" + name + suffix;
+            if (FILE *out = fopen(path.c_str(), "wbx")) {
+                fwrite(bytes.data(), 1, bytes.size(), out);
+                fclose(out);
+                large_inputs.push_back(path);
+            }
+        }
+    }
     const bool reread_basis_for_reversal =
         !raw && large_file && reversal && resolver && !source_hash_copy.empty() && size > (48U << 20);
     std::shared_ptr<const wt_spill::SpillBlob> basis_spill;
@@ -427,6 +456,8 @@ Bytes decode(View source, View delta, bool baseless, bool envelope,
         if (verified_target_sha && target_hash_copy.size() == 32)
             std::copy_n(target_hash_copy.begin(), 32, verified_target_sha->begin());
     }
+    for (const auto &path : large_inputs)
+        remove(path.c_str());
     if (reversal) {
         View known_inst = target_hash_copy.size() == 32 ? View(target_hash_copy) : View{};
         View known_base = source_hash_copy.size() == 32 ? View(source_hash_copy) : View{};

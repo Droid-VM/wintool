@@ -20,6 +20,52 @@ std::optional<CliLayout> CliLayout::read(Bits &b) {
             layout.rows[i] = uint32_t(b.bits(32));
     return layout;
 }
+CliLayout CliLayout::of(const Bytes &image, size_t start, size_t length) {
+    need(start <= image.size() && length <= image.size() - start && length >= 24, "truncated CLR metadata");
+    auto get = [&](size_t pos, unsigned width) {
+        need(pos <= length && width <= length - pos, "truncated CLR metadata");
+        uint32_t value = 0;
+        for (unsigned i = 0; i < width; ++i)
+            value |= uint32_t(image[start + pos + i]) << (i * 8);
+        return value;
+    };
+    CliLayout layout;
+    size_t p = 16 + size_t(get(12, 4)), tables = 0;
+    layout.directory[0] = uint32_t(start);
+    layout.directory[1] = uint32_t(length);
+    layout.directory[3] = get(p + 2, 2);
+    layout.directory[4] = uint32_t(start + p + 4);
+    p += 4;
+    for (unsigned i = 0; i < layout.directory[3] && i < 8; ++i) {
+        const auto off = get(p, 4), size = get(p + 4, 4);
+        p += 8;
+        std::string name;
+        while (auto ch = get(p++, 1))
+            name += char(ch);
+        p = (p + 3) & ~size_t(3);
+        const unsigned slot = name == "#Strings" ? 5
+                              : name == "#US"    ? 7
+                              : name == "#Blob"  ? 9
+                              : name == "#GUID"  ? 11
+                              : name == "#~"     ? 13
+                                                 : 0;
+        need(slot, "unsupported CLR stream");
+        layout.directory[slot] = uint32_t(start + off);
+        layout.directory[slot + 1] = size;
+        if (slot == 13)
+            tables = off;
+    }
+    need(tables, "missing compressed CLR tables");
+    layout.heap_widths = get(tables + 6, 1);
+    layout.valid = get(tables + 8, 4) | uint64_t(get(tables + 12, 4)) << 32;
+    size_t at = tables + 24;
+    for (unsigned i = 0; i < 64; ++i)
+        if ((layout.valid >> i) & 1) {
+            layout.rows[i] = get(at, 4);
+            at += 4;
+        }
+    return layout;
+}
 namespace {
 // PA31 normalizes signature blobs in place. This is the codec's prefix
 // traversal, not a CLR signature rewriter: it retains the source encoding
@@ -34,7 +80,6 @@ class Signature {
     const std::array<OffsetMap, 68> &maps;
     size_t pos = 0;
     uint64_t &budget;
-    uint32_t rows;
     uint8_t next() {
         if (pos >= bytes.size())
             throw BlobEnd{};
@@ -50,36 +95,32 @@ class Signature {
             return uint32_t(a & 0x3f) << 8 | next();
         // An invalid lead byte (an inferred relocation can write one) ends the
         // traversal too (Windows.ApplicationModel.winmd 1591, checked with ApplyDeltaB).
-        if (a >= 0xe0)
+        if (a >= 0xe0 || bytes.size() - pos < 3)
             throw BlobEnd{};
-        uint32_t v = a & 0x1f;
-        for (unsigned i = 0; i < 3; ++i)
-            v = (v << 8) | next();
+        const uint32_t v = uint32_t(a & 0x1f) << 24 | uint32_t(bytes[pos]) << 16 |
+                           uint32_t(bytes[pos + 1]) << 8 | bytes[pos + 2];
+        // MSDelta adds 3 to the byte after the lead byte where it should have
+        // advanced by 3, and goes on reading at that byte (disassembly of
+        // UpdateCompression.dll; DocumentFormat.OpenXml 28000.2134, whose type
+        // references are past row 0xfff).
+        bytes[pos] = uint8_t(bytes[pos] + 3);
         return v;
     }
     void type_token() {
         size_t start = pos;
         uint32_t v = integer(), tag = v & 3;
-        // A row past every TypeDefOrRef table keeps its value: an inferred i386
-        // relocation can turn a CLASS token into a 4-byte one
-        // (Microsoft.Management.Infrastructure.Native 9818: 84 98 02 10 became
-        // c8 9a 02 10, row 0x2268084; checked with ApplyDeltaB).
-        if (tag == 3 || (v >> 2) > rows)
-            return;
         // MSDelta maps both packed TypeDef and TypeRef signature tags via
         // the TypeDef rift. Ordinary metadata columns use their actual tags.
-        int64_t row = maps[tag == 2 ? 31 : 6].map(v >> 2);
-        if (row < 0 || row >= (1 << 27))
-            return;
-        v = uint32_t(row) * 4 + tag;
-        unsigned n = v < 0x80 ? 1 : v < 0x4000 ? 2 : 4;
-        if (n > pos - start)
-            return;
-        for (unsigned i = n; i; --i) {
-            bytes[start + i - 1] = uint8_t(v);
-            v >>= 8;
+        if (tag != 3)
+            v = uint32_t(maps[tag == 2 ? 31 : 6].map(v >> 2)) * 4 + tag;
+        // Only an encoding that fits what was read is written. Nothing read
+        // counts as 4 bytes (see integer), so a 4-byte token stays.
+        if (v < 0x80) {
+            bytes[start] = uint8_t(v);
+        } else if (v < 0x4000 && pos - start >= 2) {
+            bytes[start] = uint8_t(0x80 | v >> 8);
+            bytes[start + 1] = uint8_t(v);
         }
-        bytes[start] |= n == 4 ? 0xc0 : n == 2 ? 0x80 : 0;
     }
     void modifiers() {
         while (pos < bytes.size()) {
@@ -120,8 +161,7 @@ class Signature {
                 --arrays;
                 integer();
                 for (unsigned group = 0; group < 2; ++group) {
-                    auto count = integer();
-                    need(count <= bytes.size() - pos, "invalid CLR array shape");
+                    auto count = integer(); // too large a count stops at the blob's end
                     for (uint32_t i = 0; i < count; ++i)
                         integer();
                 }
@@ -142,12 +182,18 @@ class Signature {
     }
 
   public:
-    Signature(std::span<uint8_t> heap, const std::array<OffsetMap, 68> &m, uint64_t &limit, uint32_t count)
-        : bytes(heap), maps(m), budget(limit), rows(count) {
+    Signature(std::span<uint8_t> heap, const std::array<OffsetMap, 68> &m, uint64_t &limit)
+        : bytes(heap), maps(m), budget(limit) {
         // A size running past the heap leaves no blob to visit
         // (Microsoft.Management.Infrastructure.Native 9818; stopping the whole
         // pass or cutting the blob at the heap end gives the same output there).
-        auto n = integer();
+        uint32_t n = next();
+        if (n >= 0xe0)
+            throw BlobEnd{};
+        const unsigned more = n < 0x80 ? 0 : n < 0xc0 ? 1 : 3;
+        n &= more == 3 ? 0x1f : more ? 0x3f : 0x7f;
+        for (unsigned i = 0; i < more; ++i)
+            n = n << 8 | next();
         bytes = n <= bytes.size() - pos ? bytes.subspan(pos, n) : std::span<uint8_t>{};
         pos = 0;
     }
@@ -188,7 +234,7 @@ class Signature {
     }
 };
 void normalize_signatures(std::span<uint8_t> heap, const std::map<uint32_t, unsigned> &list,
-                          const std::array<OffsetMap, 68> &maps, uint32_t rows) {
+                          const std::array<OffsetMap, 68> &maps) {
     uint64_t budget = 8 * uint64_t(heap.size()) + 1024;
     for (auto [offset, table] : list) {
         // A blob index rewritten by an inferred relocation can point past the heap
@@ -196,7 +242,7 @@ void normalize_signatures(std::span<uint8_t> heap, const std::map<uint32_t, unsi
         if (offset >= heap.size())
             continue;
         try {
-            Signature(heap.subspan(offset), maps, budget, rows).apply(table);
+            Signature(heap.subspan(offset), maps, budget).apply(table);
         } catch (const BlobEnd &) {
         }
     }
@@ -421,8 +467,6 @@ void CliLayout::normalize_tables(Bytes &image, size_t start, size_t length, cons
         if (slot != 3)
             heap_gaps(directory[slots.at(name)], span.second, indices[slot]);
     }
-    if (rvas.entries().empty() && !anchor_layout)
-        return;
     // Column numbers below 64 are simple table indices. Named columns are
     // fixed fields, heap offsets, or tagged (coded) table indices, ECMA-335 II.22.
     enum : unsigned {
@@ -446,7 +490,7 @@ void CliLayout::normalize_tables(Bytes &image, size_t start, size_t length, cons
         Scope,
         Owner
     };
-    static const std::vector<std::vector<unsigned>> columns{{W, Str, Guid, Guid, Guid},
+    std::vector<std::vector<unsigned>> columns{{W, Str, Guid, Guid, Guid},
                                                             {Scope, Str, Str},
                                                             {D, Str, Str, TypeRef, 4, 6},
                                                             {4},
@@ -491,6 +535,8 @@ void CliLayout::normalize_tables(Bytes &image, size_t start, size_t length, cons
                                                             {W, W, Owner, Str},
                                                             {Method, Blob},
                                                             {42, TypeRef}};
+    if (generic_kind)
+        columns[42].push_back(TypeRef);
     struct Coded {
         unsigned bits;
         std::vector<unsigned> tables;
@@ -587,6 +633,29 @@ void CliLayout::normalize_tables(Bytes &image, size_t start, size_t length, cons
                         continue;
                     int64_t next = v;
                     if (c == RVA) {
+                        // ApplyDeltaB reads machine code as a method body too: a native
+                        // method that starts with 6a 08 (_EH_prolog3, push 8) has a tiny
+                        // header of 26 bytes, whose CALLs keep their rel32
+                        // (microsoft.appv.appvclientcomconsumer.dll wow64 28000.2134).
+                        // A fat header counts when it has 12 bytes or more and the
+                        // body lies in the section (tried with ApplyDeltaB).
+                        if (t == 6 && field == 0 && bodies && (get(at + row * stride + 4, 2) & 3)) {
+                            auto head = locate(uint32_t(v), 1);
+                            size_t span = 0;
+                            if ((image[head] & 3) == 2)
+                                span = 1 + (image[head] >> 2);
+                            else if ((image[head] & 3) == 3 && image.size() - head >= 12 &&
+                                     (image[head + 1] >> 4) >= 3)
+                                span = 4 * size_t(image[head + 1] >> 4) +
+                                       (image[head + 4] | size_t(image[head + 5]) << 8 |
+                                        size_t(image[head + 6]) << 16 | size_t(image[head + 7]) << 24);
+                            if (span && span <= image.size() - head)
+                                try {
+                                    locate(uint32_t(v), span);
+                                    bodies->emplace_back(head, span, 1);
+                                } catch (const std::runtime_error &) {
+                                }
+                        }
                         // The file extent of each IL body (header and code, not its
                         // EH sections): data for the E8 transform of an IL-only image.
                         if (t == 6 && field == 0 && bodies && !(get(at + row * stride + 4, 2) & 3)) {
@@ -641,7 +710,8 @@ void CliLayout::normalize_tables(Bytes &image, size_t start, size_t length, cons
                         if (t == 6 && mapped && row + 1 < before[t] &&
                             !(field == 0 && (get(at + row * stride + 4, 2) & 3)))
                             map_il(image, v, locate, indices, il_budget);
-                        next = rvas.map(v);
+                        if (map_rvas)
+                            next = rvas.map(v);
                     } else if (c < W)
                         next = indices[4 + c].map(v);
                     else if (c == Str || c == Guid || c == Blob) {
@@ -669,10 +739,11 @@ void CliLayout::normalize_tables(Bytes &image, size_t start, size_t length, cons
         dest_at += dst_stride * rows[t];
     }
     need(end - at <= 4 && dest_end - dest_at <= 4, "unrecognized CLR table padding");
-    if (mapped && (!indices[6].entries().empty() || !indices[31].entries().empty())) {
-        auto [off, bytes] = streams.at("#Blob");
-        normalize_signatures(std::span<uint8_t>(image).subspan(start + off, bytes), signatures, indices,
-                             std::max({before[1], before[2], before[27]}));
+    // Also without TypeDef and TypeRef rifts, or any index map: reading a 4-byte
+    // token changes it.
+    if (auto blob = streams.find("#Blob"); map_signatures && blob != streams.end()) {
+        auto [off, bytes] = blob->second;
+        normalize_signatures(std::span<uint8_t>(image).subspan(start + off, bytes), signatures, indices);
     }
 }
 } // namespace psfx::detail
