@@ -431,6 +431,15 @@ Match nested_parents(xmlNode *pkg, const Versions &inventory, const Versions &pl
         result = std::max(result, nested_group(p, inventory, planned, 0, cbs_revision));
     return result;
 }
+// Delegate parents without a disposition name owners, not an applicability
+// condition: the reference 1742 image installs the EKB wrappers (parents
+// Ge-Client-Server-Beta-Version-Enablement, absent, or Foundation 1742, still
+// .1) that All-Client EKB requires.
+bool only_names_owners(const std::vector<xmlNode *> &parents) {
+    return !parents.empty() && std::all_of(parents.begin(), parents.end(), [](xmlNode *p) {
+        return attr(p, "disposition").empty() && attr(p, "integrate") == "delegate";
+    });
+}
 // Some inbox updates retain an installed package's parent declarations but
 // restamp *all* revisions (including Foundation, which the LCU does not
 // replace). Preserve the binding only for an actual upgrade by a proven
@@ -731,7 +740,10 @@ class OwnerUpgrades {
         Mum old(std::move(raw));
         auto first = children(old.pkg, "parent"), second = children(next.pkg, "parent");
         auto from = version(old.identity.ver), to = version(next.identity.ver);
-        bool valid = !first.empty() && first.size() == second.size() &&
+        // Parents that only name owners may change: the 26H2 EKB wrappers 10068 add
+        // Ge-Client-Server-26320-Version-Enablement to the two parents of 8972.
+        const bool owners_only = only_names_owners(first) && only_names_owners(second);
+        bool valid = !first.empty() && (owners_only || first.size() == second.size()) &&
                      attr(old.pkg, "identifier") == attr(next.pkg, "identifier") &&
                      attr(old.pkg, "releaseType") == attr(next.pkg, "releaseType") &&
                      (nested_parents(old.pkg, inventory, {}) == Match::installed ||
@@ -742,7 +754,7 @@ class OwnerUpgrades {
                           auto it = packages.find(prior);
                           return it != packages.end() && installed_state(it->second);
                       }());
-        for (size_t i = 0; valid && i < first.size(); ++i)
+        for (size_t i = 0; valid && !owners_only && i < first.size(); ++i)
             valid = same_parent_node(first[i], second[i], from, to, 0);
         return checked.emplace(key, valid).first->second;
     }
@@ -2296,15 +2308,7 @@ Json::Value payload_graph(PackageMetadata &meta, const Versions &inventory, cons
                 }
             }
             if (nested_parents(m.pkg, inventory, planned) != Match::installed) {
-                // Delegate parents without a disposition name owners, not an
-                // applicability condition: the reference 1742 image installs the
-                // EKB wrappers (parents Ge-Client-Server-Beta-Version-Enablement,
-                // absent, or Foundation 1742, still .1) that All-Client EKB requires.
-                auto parents = children(m.pkg, "parent");
-                if (introduced.contains(key) && !parents.empty() &&
-                    std::all_of(parents.begin(), parents.end(), [](xmlNode *p) {
-                        return attr(p, "disposition").empty() && attr(p, "integrate") == "delegate";
-                    }))
+                if (introduced.contains(key) && only_names_owners(children(m.pkg, "parent")))
                     retained["owner_delegated_parent"].insert(key);
                 else if (!consult_owners || !upgrades.qualifies(m, active)) {
                     ++it;
@@ -3212,6 +3216,150 @@ Json::Value select_language_pack(PackageMetadata &metadata, const CbsPackages &p
     out["payload_graph"] = payload_graph(metadata, inventory, potential, features, owners,
                                          root.identity, packages, base_metadata, edition, required, &potential,
                                          execution, true);
+    return out;
+}
+namespace {
+// A .NET rollup package's <parent>, as DISM evaluates it (x64 KB5137282 on Pro
+// 26200.8037): version and build equal, revision not older; any identity of the
+// block will do; an absent parent of disposition="staged" stages the package
+// (NetFx2-OC on a client); a nested block, the editions, has to be installed.
+Match dotnet_parent(xmlNode *p, const Versions &inventory, unsigned depth) {
+    need(depth < 4, "excessive nested CBS parent depth");
+    const auto disposition = attr(p, "disposition"), mode = attr(p, "integrate");
+    need(attributes(p, {"buildCompare", "integrate", "disposition"}) && attr(p, "buildCompare") == "EQ" &&
+             (mode == "separate" || mode == "standalone") && (disposition == "detect" || disposition == "staged"),
+         "unsupported .NET rollup parent");
+    Match own = Match::absent, nested = Match::absent;
+    bool identities = false, blocks = false;
+    for (auto n = xmlFirstElementChild(p); n; n = xmlNextElementSibling(n)) {
+        if (is(n, "parent")) {
+            blocks = true;
+            nested = std::max(nested, dotnet_parent(n, inventory, depth + 1));
+            continue;
+        }
+        need(is(n, "assemblyIdentity"), "unsupported .NET rollup parent");
+        identities = true;
+        const auto wanted = id(n);
+        const auto v = version(wanted.ver);
+        if (auto it = inventory.find(wanted.family); it != inventory.end())
+            for (const auto &[actual, state] : it->second)
+                if (state && std::equal(v.begin(), v.begin() + 3, actual.begin()) && actual[3] >= v[3])
+                    own = std::max(own, inventory_match(state));
+    }
+    need(identities, "empty .NET rollup parent");
+    if (own == Match::absent && disposition == "staged")
+        own = Match::staged;
+    return blocks ? required_together(own, nested) : own;
+}
+Match dotnet_parents(xmlNode *pkg, const Versions &inventory) {
+    Match result = Match::absent;
+    auto all = children(pkg, "parent");
+    need(!all.empty(), "a .NET rollup package names no parent");
+    for (auto p : all)
+        result = std::max(result, dotnet_parent(p, inventory, 0));
+    need(result != Match::other, "unsupported state of a .NET rollup parent");
+    return result;
+}
+bool servicing_stack_installer(xmlNode *n, const S &arch) {
+    return is(n, "installerAssembly") && attr(n, "name") == "Microsoft-Windows-ServicingStack" &&
+           attr(n, "publicKeyToken") == "31bf3856ad364e35" && attr(n, "processorArchitecture") == arch &&
+           !xmlChildElementCount(n);
+}
+} // namespace
+Json::Value select_dotnet_rollup(PackageMetadata &metadata, const CbsPackages &packages, const S &root_name,
+                                 const S &arch, const std::function<bool(const CsiIdentity &)> &installed_component,
+                                 CbsExecution &execution) {
+    Versions inventory;
+    for (const auto &[k, state] : packages)
+        if (auto pos = k.rfind('~'); pos != S::npos)
+            inventory[lower(k.substr(0, pos))].emplace_back(version(k.substr(pos + 1)), state);
+    Mum root(metadata.read(root_name + ".mum", 32U << 20));
+    need(root.identity.str() == lower(root_name) && attr(root.pkg, "releaseType") == "Update",
+         "not a .NET rollup");
+    if (auto it = inventory.find(root.identity.family); it != inventory.end())
+        for (const auto &[v, state] : it->second)
+            need(!installed_state(state) || v < version(root.identity.ver),
+                 "the image already has this .NET update or a newer one");
+    need(dotnet_parents(root.pkg, inventory) == Match::installed, "the .NET update does not apply to this edition");
+    std::vector<S> names;
+    for (auto n = xmlFirstElementChild(root.pkg); n; n = xmlNextElementSibling(n)) {
+        // packageExtended is the download size and "not completely offline
+        // capable"; customInformation Dependency="Language Pack" has no effect
+        // in DISM's registration.
+        if (is(n, "parent") || servicing_stack_installer(n, arch) ||
+            (is(n, "packageExtended") && attributes(n, {"completelyOfflineCapable", "packageSize"}) &&
+             !xmlChildElementCount(n)) ||
+            (is(n, "customInformation") && attributes(n, {"Dependency"}) && !xmlChildElementCount(n)))
+            continue;
+        need(is(n, "update") && xmlChildElementCount(n) == 1, "unhandled .NET rollup operation");
+        auto ref = one(n, "package");
+        need(attributes(ref, {"integrate"}) && attr(ref, "integrate") == "hidden" && xmlChildElementCount(ref) == 1,
+             "unexpected .NET rollup ownership mode");
+        names.push_back(id(one(ref, "assemblyIdentity")).str());
+    }
+    metadata.prefetch_mums(names);
+    CbsExecution plan;
+    Json::Value out;
+    out["packages"] = Json::Value(Json::objectValue);
+    out["absent_parent_packages"] = Json::Value(Json::arrayValue);
+    for (const auto &name : names) {
+        auto bytes = metadata.read(name + ".mum", 32U << 20);
+        auto action = package_indexes(bytes);
+        action.mum_sha256 = mum_digest(bytes);
+        Mum m(std::move(bytes));
+        need(m.identity.str() == name, "mismatched .NET rollup package");
+        const auto match = dotnet_parents(m.pkg, inventory);
+        if (match == Match::absent) {
+            out["absent_parent_packages"].append(name);
+            continue;
+        }
+        action.state = match == Match::installed ? 112 : 64;
+        unsigned counts[2]{};
+        for (auto n = xmlFirstElementChild(m.pkg); n; n = xmlNextElementSibling(n)) {
+            if (is(n, "parent") || servicing_stack_installer(n, arch))
+                continue;
+            need(is(n, "update") && xmlChildElementCount(n) == 2 && children(n, "component").size() == 1,
+                 "unhandled .NET rollup operation in " + name);
+            auto applicable = one(n, "applicable");
+            auto update = one(applicable, "updateComponent");
+            const auto up = attr(n, "name");
+            need(!up.empty() && attributes(applicable, {"disposition"}) &&
+                     attr(applicable, "disposition") == "staged" && xmlChildElementCount(applicable) == 1 &&
+                     attributes(update, {"elevate"}) && attr(update, "elevate") == "build" &&
+                     xmlChildElementCount(update) >= 1 &&
+                     children(update, "assemblyIdentity").size() == xmlChildElementCount(update),
+                 "unsupported .NET component condition in " + name + " / " + up);
+            // An update of a component the image has installed is installed with
+            // its package; else its components are staged (570 and 66 updates in
+            // the reference).
+            bool applies = false;
+            for (auto a : children(update, "assemblyIdentity")) {
+                CsiIdentity c{attr(a, "name"),           attr(a, "language"),
+                              attr(a, "version"),        attr(a, "publicKeyToken"),
+                              attr(a, "processorArchitecture"), attr(a, "versionScope"),
+                              attr(a, "type"),           attr(a, "typeName")};
+                applies = applies || installed_component(c);
+                const auto v = version(c.version);
+                const auto detected = c.version + "@8";
+                c.version = lower(c.scope) == "nonsxs"
+                                ? S("0.0.0.0")
+                                : std::to_string(v[0]) + "." + std::to_string(v[1]) + ".0.0";
+                action.detect_components[c.store_name()][up] = detected;
+            }
+            const uint32_t state = applies && action.state == 112 ? 112 : 64;
+            need(action.component_updates.emplace(up, state).second, "duplicate update in " + name);
+            ++counts[state == 112];
+        }
+        need(!action.component_updates.empty(), "empty .NET rollup package: " + name);
+        auto &row = out["packages"][name];
+        row["state"] = action.state;
+        row["installed_updates"] = counts[1];
+        row["staged_updates"] = counts[0];
+        plan.order.push_back(name);
+        need(plan.packages.emplace(name, std::move(action)).second, "duplicate .NET rollup package");
+    }
+    need(!plan.order.empty(), "the .NET update applies to nothing in this image");
+    execution = std::move(plan);
     return out;
 }
 // Execution accepts the documented static PSFX rollup shape. Diagnostics

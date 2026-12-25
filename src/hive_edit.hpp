@@ -92,6 +92,9 @@ class HiveEdit {
     // anything was removed.
     // keep_empty_key: a key that loses its last value stays (its declaration remains).
     bool retire_value(const std::string &path, const std::string &name, bool keep_empty_key = false);
+    // Delete a shared list that lost its last item, one this transaction may
+    // already have shortened with replace(); its key stays.
+    void retire_list(const std::string &path, const std::string &name);
     // Delete a key and everything under it (image remove-driver).
     void delete_tree(const std::string &path);
     // The same for any key but the root, a top-level one too (image reg-delete-key).

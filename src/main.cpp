@@ -16,6 +16,7 @@
 #include "hive_edit.hpp"
 #include "hive_log.hpp"
 #include "update_metadata.hpp"
+#include "cabinet.hpp"
 #include "mumx.hpp"
 #include "update_catalog.hpp"
 #include "image_export.hpp"
@@ -502,8 +503,45 @@ std::shared_ptr<const MumxCollection> UpdateMetadata::mumx_shared() const {
 }
 std::unique_ptr<PackageCabinet> open_package_file(int fd) {
     char magic[8]{};
-    if (pread(fd, magic, sizeof magic, 0) != ssize_t(sizeof magic) || memcmp(magic, "MSWIM\0\0\0", 8))
-        return std::make_unique<PackageCabinet>(fd);
+    if (pread(fd, magic, sizeof magic, 0) != ssize_t(sizeof magic) || memcmp(magic, "MSWIM\0\0\0", 8)) {
+        auto has = [](const Cabinet &cab, const char *wanted) {
+            for (size_t i = 0; i < cab.count(); ++i)
+                if (!strcasecmp(cab.name(i), wanted))
+                    return true;
+            return false;
+        };
+        std::vector<uint8_t> inner;
+        {
+            Cabinet cab(fd);
+            if (has(cab, "_manifest_.cix.xml"))
+                return std::make_unique<PackageCabinet>(expand_cix_cabinet(cab));
+            if (!has(cab, "WSUSSCAN.cab"))
+                return std::make_unique<PackageCabinet>(fd);
+            // The .msu of a .NET Framework update: WSUSSCAN.cab, the package's
+            // cabinet and two small text files about it.
+            std::string package;
+            for (size_t i = 0; i < cab.count(); ++i) {
+                const std::string_view name = cab.name(i);
+                if (name.size() < 4 || strcasecmp(cab.name(i) + name.size() - 4, ".cab") ||
+                    !strcasecmp(cab.name(i), "WSUSSCAN.cab"))
+                    continue;
+                if (!package.empty())
+                    throw std::runtime_error("update holds more than one package cabinet");
+                package = name;
+            }
+            if (package.empty())
+                throw std::runtime_error("update holds no package cabinet");
+            inner = cab.member(package, 768U << 20);
+        }
+        Cabinet cab{std::span<const uint8_t>(inner)};
+        if (has(cab, "_manifest_.cix.xml"))
+            return std::make_unique<PackageCabinet>(expand_cix_cabinet(cab));
+        std::map<std::string, std::vector<uint8_t>> files;
+        for (size_t i = 0; i < cab.count(); ++i)
+            if (!files.emplace(cab.name(i), cab.member(cab.name(i), 1U << 30)).second)
+                throw std::runtime_error("duplicate package cabinet member");
+        return std::make_unique<PackageCabinet>(std::move(files));
+    }
     struct stat st{};
     if (fstat(fd, &st) || st.st_size <= 0)
         throw std::runtime_error("cannot size package WIM");
@@ -1187,6 +1225,7 @@ class ChangedSectors final : public Disk {
 
   public:
     std::map<uint64_t, std::array<uint8_t, page>> dirty;
+    wt_spill::HeldMemory held;
     explicit ChangedSectors(Disk &d) : Disk(d.size), base(d) {
         logical_sector = d.logical_sector;
     }
@@ -1216,6 +1255,7 @@ class ChangedSectors final : public Disk {
                 throw std::runtime_error("file projection exceeds 1 GiB trial budget");
             auto [it, created] = dirty.try_emplace(i);
             if (created) {
+                held.add(page);
                 // A block device need not end on a 4 KiB boundary.
                 if (run != page)
                     base.read(i * page, it->second.data(), std::min<uint64_t>(page, size - i * page));
@@ -2429,11 +2469,13 @@ bool ServicingDisk::member_projects_to(const std::string &component, const std::
     bool perf_inf = false;
     if (native && destination.starts_with("/Windows/INF/")) {
         auto sub = destination.substr(sizeof("/Windows/INF/") - 1);
-        if (file.ends_with(".ini") && sub.ends_with("/0000")) {
+        if (file.ends_with(".ini") && sub.ends_with("/0000"))
             sub.resize(sub.size() - 5);
-            perf_inf = simple(sub);
-        } else if (file.ends_with(".h") || file.ends_with(".hxx")) // ESENT: esentprf.hxx
-            perf_inf = simple(sub);
+        // The .NET Framework's have spaces (INF\.NET Memory Cache 4.0) and an .ini
+        // beside the .h. ESENT: esentprf.hxx.
+        const bool ends = sub.starts_with(' ') || sub.ends_with(' ');
+        std::erase(sub, ' ');
+        perf_inf = !ends && simple(sub) && (file.ends_with(".ini") || file.ends_with(".h") || file.ends_with(".hxx"));
     }
     const bool wow = (component.starts_with("arm64.x86_") || component.starts_with("x86_") ||
                       component.starts_with("wow64_")) &&
@@ -2464,11 +2506,12 @@ static bool template_leaf(const std::string &s) {
 }
 std::vector<uint8_t> ServicingDisk::store_file_security(const std::string &component,
                                                         const std::string &file) const {
-    if (!template_leaf(component) || component.find(' ') != component.npos || !template_leaf(file))
+    const auto [subdir, leaf] = store_member(component, file);
+    if (!template_leaf(component) || component.find(' ') != component.npos || !template_leaf(leaf))
         throw std::runtime_error("invalid component store file");
     TargetScope scope(impl->layout, true);
     uint8_t sd[65536];
-    int n = wt_file_descriptor(("/Windows/WinSxS/" + component + "/" + file).c_str(), sd, sizeof(sd));
+    int n = wt_file_descriptor(("/Windows/WinSxS/" + component + subdir + "/" + leaf).c_str(), sd, sizeof(sd));
     if (n <= 0)
         throw std::runtime_error("cannot read component store file security: " + component + "/" + file);
     return std::vector<uint8_t>(sd, sd + n);
@@ -2520,22 +2563,48 @@ void ServicingDisk::working_copy(const std::string &dir, const std::string &file
     if (!impl->fast_build && wt_verify_ntfs_file_mem((dir + "/" + file).c_str(), data.data(), data.size()))
         throw std::runtime_error("mutable template working copy readback mismatch: " + file);
 }
+void ServicingDisk::refresh_working_copy(const std::string &dir, const std::string &file,
+                                         const std::vector<std::vector<uint8_t>> &earlier,
+                                         std::span<const uint8_t> data) {
+    if (!template_leaf(file) || data.empty() || !dir.starts_with("/") || dir.find_first_of(":\\") != dir.npos ||
+        (impl->paths && !impl->paths->permits(dir)))
+        throw std::runtime_error("invalid writable template destination: " + dir + "/" + file);
+    const auto path = dir + "/" + file;
+    Bytes live;
+    {
+        TargetScope scope(impl->layout, true);
+        try {
+            live = file_from_windows(path.c_str());
+        } catch (const std::exception &) { // removed by the machine
+            return;
+        }
+    }
+    if (live.empty() || std::ranges::equal(live, data) || std::ranges::find(earlier, live) == earlier.end())
+        return;
+    TargetScope scope(impl->layout, false);
+    if (wt_replace_working_copy(path.c_str(), live.data(), live.size(), data.data(), data.size()))
+        throw std::system_error(errno, std::generic_category(), "update the live copy of a template: " + path);
+    readonly = true;
+    if (!impl->fast_build && wt_verify_ntfs_file_mem(path.c_str(), data.data(), data.size()))
+        throw std::runtime_error("live template copy readback mismatch: " + path);
+}
 void ServicingDisk::check_mutable_template(const std::string &component, const std::string &file,
                                           std::span<const uint8_t> sd,
                                           const std::string &working_dir, const std::string &working_name) const {
+    const auto [subdir, leaf] = store_member(component, file);
     if (!template_leaf(component) || component.find(' ') != component.npos ||
         !(component.starts_with("arm64_") || component.starts_with("arm64.x86_") || component.starts_with("msil_") ||
           component.starts_with("amd64_") || // a language pack's Perflib counter templates
           component.starts_with("wow64_") || // and its WOW64 PowerShell resources
           component.starts_with("x86_")) || // a pure x86 template (vulkan-1.dll in SysWOW64)
-        !template_leaf(file) || (!working_name.empty() && !template_leaf(working_name)) ||
+        !template_leaf(leaf) || (!working_name.empty() && !template_leaf(working_name)) ||
         sd.empty() || !working_dir.starts_with("/") || working_dir.find_first_of(":\\") != working_dir.npos)
         throw std::runtime_error("invalid writable system template");
     for (const auto &p : fs::path(working_dir))
         if (p == "." || p == "..")
             throw std::runtime_error("invalid writable system template destination");
-    const auto store = "/Windows/WinSxS/" + component + "/" + file;
-    const auto working = working_dir + "/" + (working_name.empty() ? file : working_name);
+    const auto store = "/Windows/WinSxS/" + component + subdir + "/" + leaf;
+    const auto working = working_dir + "/" + (working_name.empty() ? leaf : working_name);
     TargetScope scope(impl->layout, true);
     std::vector<uint8_t> actual(65536);
     int n = wt_file_descriptor(store.c_str(), actual.data(), actual.size());
@@ -3828,7 +3897,8 @@ void ServicingDisk::put_blob(const std::string &component, const std::string &me
     impl->staged.try_emplace(digest, a);
 }
 void ServicingDisk::remove_projection(const std::string &component, const std::string &member,
-                                      const std::string &dir, const std::string &name) {
+                                      const std::string &dir, const std::string &name,
+                                      const std::vector<std::vector<uint8_t>> &earlier) {
     const auto [subdir, file] = store_member(component, member);
     if (name.empty() || name.size() > 255 || name.find_first_of("/\\:*?\"<>|") != name.npos ||
         (impl->paths ? !impl->paths->permits(dir) : !CsiPaths::canonical().permits(dir)))
@@ -3843,11 +3913,14 @@ void ServicingDisk::remove_projection(const std::string &component, const std::s
         errno = 0;
         Bytes live;
         try {
-            live = file_from_windows(b.c_str(), 1U << 20);
+            live = file_from_windows(b.c_str());
         } catch (const std::exception &) {
             live.clear();
         }
-        copy = !live.empty() && live == file_from_windows(a.c_str(), 1U << 20);
+        copy = !live.empty() && (std::ranges::find(earlier, live) != earlier.end() ||
+                                 live == file_from_windows(a.c_str()));
+        if (!live.empty() && !copy && !earlier.empty())
+            return;
     }
     readonly = false;
     int rc = wt_unlink_projection(a.c_str(), dir.c_str(), name.c_str(), copy);

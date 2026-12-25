@@ -3250,6 +3250,16 @@ int wt_replace_appx_state(const char *path, const void *before, size_t old_size,
     }
     return wt_replace_checked_file(path, before, old_size, after, new_size);
 }
+// The live copy of a writable component template (the caller compared its bytes).
+int wt_replace_working_copy(const char *path, const void *before, size_t old_size, const void *after,
+                            size_t new_size) {
+    if (wt_readonly() || !path || *path != '/' || strstr(path, "/../") || !before || !after || !old_size ||
+        !new_size || old_size > 64U << 20 || new_size > 64U << 20) {
+        errno = EINVAL;
+        return -1;
+    }
+    return wt_replace_checked_file(path, before, old_size, after, new_size);
+}
 int wt_replace_unattend(const void *before, size_t old_size, const void *after, size_t new_size) {
     if (wt_readonly() || !before || !after || !old_size || !new_size || old_size > 4U << 20 ||
         new_size > 4U << 20) {

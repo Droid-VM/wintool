@@ -53,19 +53,25 @@ std::string CbsSourceMark::key() const {
 }
 HiveValue CbsSourceMark::data() const {
     S source = package + separator + update;
-    if (source.empty() || source.size() > 8192)
+    if (source.empty() || source.size() > 8192 || detail.size() > 1)
         throw std::runtime_error("invalid CBS source reference size");
     HiveValue r{3, std::vector<uint8_t>(8, 0)};
     for (unsigned i = 0; i < 4; ++i)
         r.bytes[i] = uint8_t(source.size() >> (i * 8));
+    r.bytes[4] = uint8_t(detail.size());
     r.bytes.insert(r.bytes.end(), source.begin(), source.end());
+    r.bytes.insert(r.bytes.end(), detail.begin(), detail.end());
     return r;
 }
 std::optional<CbsSourceMark> CbsSourceMark::parse(const S &key, const HiveValue &v) {
     if (!lower(key).starts_with("s!cbs_") || v.type != 3 || v.bytes.size() < 9 ||
-        v.bytes.size() > 8200 || get32(v.bytes, 0) != v.bytes.size() - 8 || get32(v.bytes, 4))
+        v.bytes.size() > 8201 || get32(v.bytes, 4) > 1 ||
+        get32(v.bytes, 0) != v.bytes.size() - 8 - get32(v.bytes, 4))
         return {};
-    S source(v.bytes.begin() + 8, v.bytes.end());
+    const auto split = v.bytes.end() - get32(v.bytes, 4);
+    S source(v.bytes.begin() + 8, split), detail(split, v.bytes.end());
+    if (!detail.empty() && detail != "8" && detail != "9")
+        return {};
     if (std::any_of(source.begin(), source.end(), [](unsigned char c) { return c < 32 || c >= 127; }))
         return {};
     size_t p = 0;
@@ -86,7 +92,7 @@ std::optional<CbsSourceMark> CbsSourceMark::parse(const S &key, const HiveValue 
     }
     if (p + 1 >= source.size() || std::string_view("~!:/\\;#|_@.").find(source[p]) == S::npos)
         return {};
-    CbsSourceMark mark{source.substr(0, p), source.substr(p + 1), source.substr(p, 1)};
+    CbsSourceMark mark{source.substr(0, p), source.substr(p + 1), source.substr(p, 1), detail};
     if (mark.package.find_first_of("\\/:*?\"<>|") != S::npos || mark.package.size() > 250 ||
         mark.update.size() > 2048)
         return {};

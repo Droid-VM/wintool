@@ -75,6 +75,15 @@ add_dependencies(hive_compact_test prepare_libs)
 target_include_directories(hive_compact_test PRIVATE src "${libs}/hivex/include")
 target_link_libraries(hive_compact_test PRIVATE "${H}/lib/.libs/libhivex.a" Threads::Threads ZLIB::ZLIB)
 add_test(NAME hive_compact COMMAND hive_compact_test)
+add_executable(declarations_test tests/declarations_test.cpp src/component.cpp src/csi_identity.cpp src/csi_paths.cpp
+  src/manifest.cpp src/catalog.cpp src/delta.cpp src/delta_lz.cpp src/delta_pe.cpp src/file_security.cpp
+  src/hive_edit.cpp src/firewall_registration.cpp src/network_protocol.cpp src/winsock.cpp src/perf_counter.cpp
+  src/task_registration.cpp src/delta_cli.cpp src/reversal.cpp src/registry_action.cpp)
+add_dependencies(declarations_test prepare_libs)
+target_include_directories(declarations_test PRIVATE src "${libs}/hivex/include" "${libs}/wimlib/include")
+target_link_libraries(declarations_test PRIVATE wt_cab "${H}/lib/.libs/libhivex.a" wt_json "${W}/.libs/libwim.a"
+  "${N}/libntfs-3g/.libs/libntfs-3g.a" Threads::Threads OpenSSL::Crypto LibXml2::LibXml2 ZLIB::ZLIB)
+add_test(NAME declarations COMMAND declarations_test)
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_FOUND)
   # Skipped unless WINTOOL_TEST_ISO_DISK names a disk built from Microsoft's media.

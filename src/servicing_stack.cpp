@@ -101,6 +101,7 @@ S key_name(S s) {
     std::replace(s.begin(), s.end(), '\\', '/');
     return s;
 }
+size_t process_cix(Cabinet &cab, Files *outputs, uint64_t expanded_limit, size_t memory_limit, bool spelled);
 size_t process_stack(int fd, UpdateRange range, const S &expected, Files *outputs) {
     need(range.length && range.length <= 256U << 20, "invalid SSU cabinet size");
     Hash sum;
@@ -116,6 +117,19 @@ size_t process_stack(int fd, UpdateRange range, const S &expected, Files *output
     }
     need(sum.finish() == expected, "SSU cabinet differs from locked CompDB");
     Cabinet cab(fd, range.offset, range.length);
+    return process_cix(cab, outputs, 512U << 20, 256U << 20, false);
+}
+// A cabinet whose members are whole files or deltas against each other, as its
+// _manifest_.cix.xml lists them: the servicing stack's, and the one inside the
+// .msu of a .NET Framework update. spelled: outputs keep the names' case.
+size_t process_cix(Cabinet &cab, Files *outputs, uint64_t expanded_limit, size_t memory_limit, bool spelled) {
+    auto output_name = [&](const S &name) {
+        if (!spelled)
+            return key_name(name);
+        S s = name;
+        std::replace(s.begin(), s.end(), '\\', '/');
+        return s;
+    };
     auto xml = cab.member("_manifest_.cix.xml", 16U << 20);
     constexpr std::string_view dtd = "<!DOCTYPE";
     need(std::search(xml.begin(), xml.end(), dtd.begin(), dtd.end()) == xml.end(), "DTD in SSU index");
@@ -150,7 +164,7 @@ size_t process_stack(int fd, UpdateRange range, const S &expected, Files *output
             i.basis = number(attr(basis, "file"));
         }
         expanded += i.length;
-        need(expanded <= 512U << 20 && items.emplace(id, std::move(i)).second,
+        need(expanded <= expanded_limit && items.emplace(id, std::move(i)).second,
              "invalid SSU payload limits");
     }
     need(!items.empty(), "empty servicing stack");
@@ -174,7 +188,7 @@ size_t process_stack(int fd, UpdateRange range, const S &expected, Files *output
         bool keep = outputs || !i.raw || i.references;
         if (keep) {
             memory += cab.length(j);
-            need(memory <= 256U << 20, "SSU sources exceed memory limit");
+            need(memory <= memory_limit, "SSU sources exceed memory limit");
             i.content.reserve(cab.length(j));
         }
         cab.stream(j, [&](auto b) {
@@ -187,7 +201,7 @@ size_t process_stack(int fd, UpdateRange range, const S &expected, Files *output
             need(cab.length(j) == i.length && i.source_hash == i.target_hash,
                  "RAW SSU identity mismatch");
             if (outputs) {
-                auto key = key_name(i.name);
+                auto key = output_name(i.name);
                 bool copied = i.references > 0;
                 auto [_, ok] =
                     outputs->emplace(std::move(key), copied ? i.content : std::move(i.content));
@@ -220,12 +234,12 @@ size_t process_stack(int fd, UpdateRange range, const S &expected, Files *output
         memory -= i.content.size();
         Bytes{}.swap(i.content);
         if (outputs) {
-            auto [_, ok] = outputs->emplace(key_name(i.name), i.references ? result : std::move(result));
+            auto [_, ok] = outputs->emplace(output_name(i.name), i.references ? result : std::move(result));
             need(ok, "duplicate normalized SSU filename");
         }
         if (i.references) {
             memory += result.size();
-            need(memory <= 256U << 20, "SSU bases exceed memory limit");
+            need(memory <= memory_limit, "SSU bases exceed memory limit");
             i.content = std::move(result);
         }
         if (b && !--b->references) {
@@ -243,6 +257,12 @@ size_t process_stack(int fd, UpdateRange range, const S &expected, Files *output
 } // namespace
 size_t verify_stack(int fd, UpdateRange range, const std::string &hash) {
     return process_stack(fd, range, hash, nullptr);
+}
+// The package of a .NET Framework update: every file checked against its SHA-256.
+std::map<std::string, std::vector<uint8_t>> expand_cix_cabinet(Cabinet &cab) {
+    Files files;
+    process_cix(cab, &files, 1U << 30, 768U << 20, true);
+    return files;
 }
 StackContents::StackContents(int fd, UpdateRange range, const std::string &hash) {
     process_stack(fd, range, hash, &files);

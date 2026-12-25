@@ -896,6 +896,17 @@ bool HiveEdit::retire_value(const std::string &path, const std::string &name, bo
     ++impl->changes;
     return true;
 }
+void HiveEdit::retire_list(const std::string &path, const std::string &name) {
+    std::erase_if(impl->wanted, [&](const auto &w) {
+        auto same = [](const std::string &a, const std::string &b) {
+            return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+                       return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
+                   });
+        };
+        return same(w.first.first, path) && same(w.first.second, name);
+    });
+    need(retire_value(path, name, true), "emptied registry list is not registered");
+}
 void HiveEdit::carry_driver_config(const std::string &old_repo, const std::string &new_repo,
                                    const std::string &cfg, const std::set<std::string> &rewritten,
                                    const std::set<std::string> &skipped) {

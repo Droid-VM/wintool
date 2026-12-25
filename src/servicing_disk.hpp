@@ -91,9 +91,15 @@ class ServicingDisk {
                   const wt_spill::SpillBlob &blob, std::span<const uint8_t> security = {},
                   const std::string &target_name = {}, std::span<const uint8_t> known_sha256 = {});
     // Unlink a live name of a component's store file (a link its update no
-    // longer declares); nothing when the name is already gone.
+    // longer declares); nothing when the name is already gone. The live copy of a
+    // writable template can also hold one of the `earlier` ones; any other
+    // content is the machine's and stays.
     void remove_projection(const std::string &component, const std::string &member, const std::string &dir,
-                           const std::string &name);
+                           const std::string &name, const std::vector<std::vector<uint8_t>> &earlier = {});
+    // Give the live copy of a writable template the new content, unless the
+    // machine changed or removed it (it holds none of the `earlier` templates).
+    void refresh_working_copy(const std::string &dir, const std::string &file,
+                              const std::vector<std::vector<uint8_t>> &earlier, std::span<const uint8_t> data);
     bool driver_projection(const std::string &component, const std::string &member,
                            const std::string &repository, const std::string &live) const;
     std::vector<uint8_t> basis(const std::string &label, std::span<const uint8_t> hash) const;

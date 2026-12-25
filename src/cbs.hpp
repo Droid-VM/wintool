@@ -31,6 +31,14 @@ Json::Value select_language_pack(PackageMetadata &, const CbsPackages &, const s
                                  const CbsFeatures &features, const CbsOwners &owners,
                                  const CbsReader &base_metadata, const std::string &edition,
                                  CbsPackages *required, CbsExecution *execution);
+// A .NET Framework cumulative update (Package_for_DotNetRollup_481): the state
+// of each package it names and of each of their updates. installed_component
+// tells whether the image has any version of a component's family installed.
+struct CsiIdentity;
+Json::Value select_dotnet_rollup(PackageMetadata &metadata, const CbsPackages &packages, const std::string &root,
+                                 const std::string &arch,
+                                 const std::function<bool(const CsiIdentity &)> &installed_component,
+                                 CbsExecution &execution);
 Json::Value select_package_content(PackageMetadata &metadata, const CbsPackages &inventory,
                                    const std::string &root, bool install, const CbsOwners &owners);
 // The discovery indexes a package's MUM declares: PackageDetect per parent

@@ -210,6 +210,25 @@ struct PendingMofSource {
     // folded name: their digests.
     std::map<S, S> includes;
 };
+bool ngen_tickler = false; // flag_ngen_tickler()
+// What register_fusion() left for finish_fusion(): whether an assembly changed,
+// and the queues of .NETFramework\NGenQueue that got entries.
+bool gac_changed = false;
+std::set<S> native_image_queues;
+const S ngen_queue = "Microsoft\\.NETFramework\\NGenQueue\\";
+// Appends commands to a queue, whose entries are the keys Default\1, 2, ...
+void queue_native_images(HiveEdit &edit, const S &side, const std::vector<S> &commands) {
+    const S queue = ngen_queue + side + "\\Default";
+    unsigned last = 0;
+    for (const auto &key : edit.children(queue)) {
+        unsigned n = 0;
+        auto [end, error] = std::from_chars(key.data(), key.data() + key.size(), n);
+        if (error == std::errc{} && end == key.data() + key.size())
+            last = std::max(last, n);
+    }
+    for (const auto &command : commands)
+        edit.set(queue + "\\" + std::to_string(++last), "", reg_string(command));
+}
 // New sources left for compile_deferred_mofs() while defer_new_mofs(true).
 std::optional<std::vector<PendingMofSource>> deferred_new_mofs;
 // New InboxApplications registrations left for verify_deferred_inbox_apps()
@@ -299,6 +318,8 @@ struct RegistryTransaction::Impl {
         std::set<S> dropped;
     };
     std::map<S, SelectedDriverModel> selected_driver_models;
+    // WINEVT publishers registered here; commit lists them in the EventLog sessions.
+    std::set<S> written_publishers;
     unsigned control = 0;
     size_t entries = 0, keys = 0, assemblies = 0, file_refs = 0;
     // older_branches: those of newer_winners that lost to a NonSxS family's
@@ -370,6 +391,23 @@ struct RegistryTransaction::Impl {
             return;
         control = number(state("SYSTEM").edit.read("Select", "Current"));
         need(control && control <= 999, "invalid active control set");
+    }
+    // The architecture of the native components beside this one. A pure x86, an
+    // msil or a wow64 component (the .NET Framework has all three on arm64 too)
+    // does not tell it; the image's own environment does.
+    S native_arch(const S &arch) {
+        if (arch == "amd64" || arch == "arm64")
+            return arch;
+        if (arch == "arm64.x86")
+            return "arm64";
+        select_control();
+        char cs[24];
+        std::snprintf(cs, sizeof cs, "ControlSet%03u", control);
+        auto v = state("SYSTEM").edit.read(S(cs) + "\\Control\\Session Manager\\Environment", "PROCESSOR_ARCHITECTURE");
+        if (!v || (v->type != 1 && v->type != 2))
+            return arch == "wow64" ? "amd64" : "arm64";
+        const auto name = reg_text(*v); // "amd64" offline, "AMD64" once booted
+        return name == "amd64" || name == "AMD64" ? "amd64" : "arm64";
     }
     void read_runtime(const S &arch) {
         if (!layout)
@@ -582,16 +620,24 @@ void update_start_menu_shortcut(ServicingDisk &disk, const ShortcutChange &ch) {
     }
     disk.replace_start_menu(ini_rel, ini, out);
 }
-// Drop a moved service from its previous svchost group's list.
+// Drop a moved or removed service from its previous svchost group's list. A
+// group without services goes: IsoEnvBroker was the only service of its group,
+// and an online 28000.3782 system whose later updates no longer have the
+// component (its 28000.2804 is still in the store) has no such group.
 void remove_svchost_member(HiveEdit &sw, const S &group, const S &service) {
     const S key = "Microsoft\\Windows NT\\CurrentVersion\\Svchost";
     auto prior = sw.read(key, group);
-    need(prior && prior->type == 7, "moved service's previous svchost group is not registered");
+    need(prior && prior->type == 7,
+         ("previous svchost group of " + service + " is not registered: " + group).c_str());
     auto items = registry_multi_items(*prior);
     auto size = items.size();
     std::erase_if(items, [&](const Bytes &item) { return folded(reg_text({1, item})) == folded(service); });
-    need(items.size() + 1 == size, "moved service is not listed once in its previous svchost group");
-    need(!items.empty(), "moving a service empties its previous svchost group");
+    need(items.size() + 1 == size,
+         ("service " + service + " is not listed once in its previous svchost group " + group).c_str());
+    if (items.empty()) {
+        sw.retire_list(key, group);
+        return;
+    }
     Bytes encoded;
     for (const auto &item : items)
         encoded.insert(encoded.end(), item.begin(), item.end());
@@ -1067,6 +1113,114 @@ static void write_event_publisher(HiveEdit &edit, const EventProvider &p, const 
         if (!owned_now.contains(name) && edit.has_key(base + "Channels\\" + spelled.at(name)))
             edit.retire_event_channel(spelled.at(name), p.guid);
 }
+// The autologger sessions, EventLog-Application and EventLog-System among them.
+static RegistryTarget event_loggers(unsigned control) {
+    return machine_key_view("hkey_local_machine\\system\\currentcontrolset\\control\\wmi\\autologger", control, "amd64");
+}
+// The EventLog sessions list a publisher in their autologger entries; DISM drops
+// those with it (WorkFolders: EventLog-Application, though no channel imports it).
+static void retire_event_loggers(HiveEdit &sys, const S &loggers, const S &guid) {
+    if (!sys.has_key(loggers))
+        return;
+    for (const auto &session : sys.children(loggers)) {
+        const S entry = loggers + "\\" + session + "\\" + guid;
+        if (!folded(session).starts_with("eventlog-") || !sys.has_key(entry))
+            continue;
+        need(sys.children(entry).empty(), "unexpected EventLog autologger provider subkeys");
+        sys.delete_tree(entry);
+    }
+}
+// The EventLog sessions enable each publisher for the channels they collect:
+// EventLog-Application the Application channel, HardwareEvents and the enabled
+// Admin and Operational channels with Application isolation, EventLog-System the
+// System channel and those with System isolation. Channel n of the publisher's
+// table is keyword bit 63-n. This gives all 493 entries of an amd64 26200 image
+// after DISM added LCU 10253, 14 of them written by that update. Without its entry
+// a publisher's events do not reach the logs.
+static void sync_event_loggers(HiveEdit &edit, HiveEdit &sys, const S &loggers, const S &guid) {
+    const S base = "Microsoft\\Windows\\CurrentVersion\\WINEVT\\", refs = base + "Publishers\\" + guid + "\\ChannelReferences";
+    uint64_t application = 0, system = 0;
+    if (edit.has_key(refs))
+        for (const auto &slot : edit.children(refs)) {
+            auto name = edit.read(refs + "\\" + slot, "");
+            if (!name || name->type != 1 || slot.find_first_not_of("0123456789") != S::npos || slot.size() > 2 ||
+                std::stoul(slot) > 63)
+                continue;
+            const uint64_t bit = 0x8000000000000000ULL >> std::stoul(slot);
+            const auto channel = folded(reg_text(*name));
+            if (channel == "application" || channel == "hardwareevents") {
+                application |= bit;
+                continue;
+            }
+            if (channel == "system") {
+                system |= bit;
+                continue;
+            }
+            const S key = base + "Channels\\" + reg_text(*name);
+            if (!edit.has_key(key))
+                continue;
+            auto type = edit.read(key, "Type"), isolation = edit.read(key, "Isolation");
+            if (edit.read(key, "Enabled") != reg_dword(1) || (type != reg_dword(0) && type != reg_dword(1)))
+                continue;
+            if (!isolation || isolation == reg_dword(0))
+                application |= bit;
+            else if (isolation == reg_dword(1))
+                system |= bit;
+        }
+    for (const auto &[session, keywords] : {std::pair{S("EventLog-Application"), application}, {S("EventLog-System"), system}}) {
+        const S parent = loggers + "\\" + session, entry = parent + "\\" + guid;
+        if (!sys.has_key(parent))
+            continue;
+        if (!keywords) {
+            if (sys.has_key(entry)) {
+                need(sys.children(entry).empty(), "unexpected EventLog autologger provider subkeys");
+                sys.delete_tree(entry);
+            }
+            continue;
+        }
+        auto qword = [](uint64_t v) {
+            HiveValue r{11, {}};
+            for (unsigned i = 0; i < 8; ++i)
+                r.bytes.push_back(uint8_t(v >> (8 * i)));
+            return r;
+        };
+        if (sys.has_key(entry)) {
+            // Its other values may be the machine's.
+            sys.set(entry, "MatchAnyKeyword", qword(keywords));
+            continue;
+        }
+        sys.ensure(entry);
+        sys.set(entry, "Enabled", reg_dword(1));
+        sys.set(entry, "EnableLevel", reg_dword(0));
+        sys.set(entry, "LoggerName", reg_string(session));
+        sys.set(entry, "MatchAnyKeyword", qword(keywords));
+        sys.set(entry, "MatchAllKeyword", qword(0));
+        sys.set(entry, "EnableProperty", reg_dword(1));
+    }
+}
+// A provider of this component under a new GUID: the channels both declare go to
+// the new publisher with their settings, the others and the old publisher go.
+// write_event_publisher then registers the new one.
+static void replace_event_publisher(HiveEdit &edit, HiveEdit &sys, const S &loggers, const EventProvider &old,
+                                    const EventProvider &p) {
+    const S base = "Microsoft\\Windows\\CurrentVersion\\WINEVT\\", pub = base + "Publishers\\" + old.guid;
+    need(edit.read(pub, "") == reg_string(old.provider), "WINEVT publisher belongs to another provider");
+    for (const auto &ch : old.channels) {
+        const S key = base + "Channels\\" + ch.name;
+        if (ch.imported || !edit.has_key(key))
+            continue;
+        auto owner = edit.read(key, "OwningPublisher");
+        need(owner && owner->type == 1 && folded(reg_text(*owner)) == folded(old.guid),
+             "WINEVT channel is owned by another publisher");
+        if (std::any_of(p.channels.begin(), p.channels.end(),
+                        [&](const auto &c) { return !c.imported && folded(c.name) == folded(ch.name); }))
+            edit.set(key, "OwningPublisher", reg_string(p.guid));
+        else
+            edit.retire_event_channel(ch.name, old.guid);
+    }
+    retire_event_loggers(sys, loggers, old.guid);
+    edit.delete_tree(pub);
+}
 void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                                           std::span<const uint8_t> dictionary,
                                           std::vector<RegisteredTask> *feature_predecessor) {
@@ -1280,7 +1434,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         need(c.assembly.arch == "arm64.x86" || c.assembly.arch == "x86" || c.assembly.arch == "wow64",
              "shared native declaration on unknown architecture");
         native_peer = c.assembly;
-        native_peer.arch = c.assembly.arch == "wow64" ? "amd64" : "arm64"; // wow64: an x64 image
+        native_peer.arch = impl->native_arch(c.assembly.arch);
         auto &sw = impl->state("SOFTWARE").edit;
         auto expected = parse_version(c.assembly.version, 4);
         auto branch = "Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners\\" +
@@ -1462,8 +1616,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         need(!wow || ((c.assembly.arch == "arm64.x86" || c.assembly.arch == "wow64") && dest == "$(runtime.system32)\\"),
              "invalid WOW setup launcher destination");
         // On an x64 image the native owner is amd64 (appid-event 7309: srpapi.dll).
-        const S native = c.assembly.arch == "amd64" || c.assembly.arch == "wow64" ? "amd64" : "arm64";
-        const S arch = wow ? c.assembly.arch : native;
+        const S arch = wow ? c.assembly.arch : impl->native_arch(c.assembly.arch);
         need(dest == "$(runtime.system32)\\" || dest == "$(runtime.system32)\\setup\\" ||
                  dest == "$(runtime.system32)\\oobe\\" || dest == "$(runtime.drivers)\\" ||
                  dest == "$(runtime.system32)\\drivers\\umdf\\",
@@ -1960,7 +2113,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         if (old.version.empty())
             throw std::runtime_error("inherited declaration needs an existing member (" + inherited_what() + ")");
         auto previous = parse_version(old.version, 4);
-        need(std::equal(previous.begin(), previous.begin() + 3, wanted.begin()) && previous <= wanted &&
+        // A winner may be of another build of the branch (unchanged_declarations).
+        need(std::equal(previous.begin(), previous.begin() + 2, wanted.begin()) && previous <= wanted &&
                  (number(inventory.read(family + "\\v!" + old.version, "")) & 0xc0) == 0x40,
              "declaration predecessor is not staged in this build");
         auto categories = c.category_groups;
@@ -2170,7 +2324,10 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         for (const auto &[ini, classic_counter_declaration] : c.classic_counter_inis) {
             need(same_registered_file(xml, old, ini, classic_counter_declaration),
                  "classic counter installation declaration changed");
-            if (install) {
+            // Installed at this very version, its counters are registered: the
+            // .NET Framework rollup carries its nine such components again, whose
+            // INI only names another ("file=netmemorycache.ini").
+            if (install && old.version != c.assembly.version) {
                 auto incoming = c.stored_manifest;
                 if (incoming.size() >= 4 && !memcmp(incoming.data(), "DCM\1", 4))
                     incoming = decode_manifest(dictionary, incoming);
@@ -2955,7 +3112,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             if (install && std::ranges::find(differences, S("memberships")) != differences.end() &&
                 memberships_only_rename_shortcuts(xml, old, current, c.assembly))
                 for (const auto &[dir, name] : renamed_shortcut_links(xml, current))
-                    impl->disk.remove_projection(stem, name, impl->disk.destination(dir, c.assembly.arch), name);
+                    impl->disk.remove_projection(stem, name, impl->disk.destination(dir, c.assembly.arch), name,
+                                                 earlier_templates(c, name));
             // With its registry: migration rules, changed service settings (or
             // added services) the service installer writes, and descriptor
             // definitions for its keys (checked in registry_declaration_update).
@@ -3549,6 +3707,37 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 need(!edit.has_key(old_key),
                      "staged publisher change conflicts with a live registration");
         }
+        // A provider that keeps its name but gets another GUID (win32kbase 9974:
+        // Microsoft-Windows-Kernel-Clipboard {af0a42a1-...} becomes {fa8b6373-...},
+        // and DISM leaves the channel with the new one). Only a provider that this
+        // component's own signed predecessor declared, and that it no longer
+        // declares, hands its channels over; any other owner is refused below.
+        if (install && std::any_of(p.channels.begin(), p.channels.end(), [&](const auto &ch) {
+                auto owner = ch.imported ? std::nullopt : edit.read(base + "Channels\\" + ch.name, "OwningPublisher");
+                return owner && owner->type == 1 && folded(reg_text(*owner)) != folded(p.guid);
+            }))
+            if (auto winner = impl->previous_winners.find(c.identity);
+                winner != impl->previous_winners.end() && winner->second != c.assembly.version) {
+                auto old = c.assembly;
+                old.version = winner->second;
+                const auto stem = old.store_name();
+                verify_registered_components(impl->state("COMPONENTS").edit,
+                                             [&](const S &f) { return impl->disk.read(f, 256U << 20); }, {stem},
+                                             dictionary);
+                auto xml = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
+                if (xml.size() >= 4 && !memcmp(xml.data(), "DCM\1", 4))
+                    xml = decode_manifest(dictionary, xml);
+                for (const auto &before : manifest_event_publishers(xml))
+                    if (folded(before.provider) == folded(p.provider) &&
+                        edit.has_key(base + "Publishers\\" + before.guid) &&
+                        std::none_of(c.event_providers.begin(), c.event_providers.end(),
+                                     [&](const auto &q) { return folded(q.guid) == folded(before.guid); })) {
+                        impl->select_control();
+                        const auto loggers = event_loggers(impl->control);
+                        replace_event_publisher(edit, impl->state(loggers.hive).edit, loggers.key, before, p);
+                        break;
+                    }
+            }
         const bool deferred = std::any_of(p.channels.begin(), p.channels.end(),
                                           [](const auto &ch) { return ch.id == UINT32_MAX; });
         const auto leaf = folded(p.module.substr(p.module.rfind('\\') + 1));
@@ -3686,6 +3875,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 impl->pending_publishers[{c.identity, p.guid}] = p;
             } else
                 write_event_publisher(edit, p, {});
+            impl->written_publishers.insert(p.guid);
         }
     }
     // Another component's module may gain channels in this transaction
@@ -3768,8 +3958,10 @@ bool RegistryTransaction::unchanged_declarations(const CbsComponent &c, std::spa
         return true;
     }
     const auto wanted = parse_version(c.assembly.version, 4), previous = parse_version(old.version, 4);
-    if (!std::equal(previous.begin(), previous.begin() + 3, wanted.begin()) || previous > wanted)
-        return no("predecessor " + old.version + " is from another build");
+    // Another build of the same branch as well (every .NET Framework update has
+    // its own: caspol 4.0.15912.0, then 4.0.15928.121): what it declares decides.
+    if (!std::equal(previous.begin(), previous.begin() + 2, wanted.begin()) || previous > wanted)
+        return no("predecessor " + old.version + " is from another branch");
     const auto &inv = impl->state("COMPONENTS").edit;
     const auto stem = old.store_name();
     verify_registered_components(inv, [&](const S &p) { return impl->disk.read(p, 256U << 20); }, {stem},
@@ -3834,6 +4026,32 @@ bool RegistryTransaction::new_mutable_template(const CbsComponent &c, const Comp
         xml = decode_manifest(dictionary, xml);
     return !manifest_declares_file(xml, file.name);
 }
+std::vector<std::vector<uint8_t>> RegistryTransaction::earlier_templates(const CbsComponent &c, const S &file) const {
+    const auto &inv = impl->state("COMPONENTS").edit;
+    const auto family = active_component_families(inv) + "\\" + c.assembly.family_name();
+    std::vector<std::vector<uint8_t>> result;
+    if (!inv.has_key(family))
+        return result;
+    const auto wanted = parse_version(c.assembly.version, 4);
+    auto member = file;
+    std::ranges::replace(member, '\\', '/');
+    std::vector<S> paths;
+    auto old = c.assembly;
+    for (const auto &key : inv.children(family))
+        if (key.starts_with("v!") && parse_version(key.substr(2), 4) < wanted) {
+            old.version = key.substr(2);
+            paths.push_back("/Windows/WinSxS/" + old.store_name() + "/" + member);
+        }
+    impl->disk.read_files(paths, 64U << 20, [&](size_t, std::span<const uint8_t> bytes, int error) {
+        if (error || bytes.empty()) // a version without this file, or without its payload
+            return;
+        std::vector<uint8_t> data(bytes.begin(), bytes.end());
+        if (psfx::is_dcs(data))
+            data = psfx::unpack_dcs(data);
+        result.push_back(std::move(data));
+    });
+    return result;
+}
 std::vector<uint8_t>
 RegistryTransaction::mutable_template_security(const CbsComponent &c, const ComponentFile &file,
                                                std::span<const uint8_t> bytes,
@@ -3861,12 +4079,13 @@ RegistryTransaction::mutable_template_security(const CbsComponent &c, const Comp
     auto xml = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
     if (xml.size() >= 4 && !memcmp(xml.data(), "DCM\1", 4))
         xml = decode_manifest(dictionary, xml);
-    auto before = impl->disk.read("/Windows/WinSxS/" + stem + "/" + name, 16U << 20);
+    auto member = name;
+    std::ranges::replace(member, '\\', '/');
+    auto before = impl->disk.read("/Windows/WinSxS/" + stem + "/" + member, 16U << 20);
     if (psfx::is_dcs(before))
         before = psfx::unpack_dcs(before);
-    // A changed template (mmc.exe.config, the COM+ catalog) only replaces the
-    // store copy: CSI leaves the working copy alone (the Microsoft-serviced
-    // image keeps the base working copies). The predecessor must be intact.
+    // The working copy may be the machine's own by now (refresh_working_copy
+    // decides); the predecessor's store copy must be intact.
     auto require = [&](bool ok, const char *what) {
         if (!ok)
             throw std::runtime_error("mutable system template or policy differs from signed predecessor " +
@@ -4231,7 +4450,10 @@ bool RegistryTransaction::prepare_media_consumer(const CbsComponent &c,
     // (modemcsa: FULLDUPLEX.NT and HALFDUPLEX.NT in the base, 1742 and an x64
     // 9457 install, with no DriverInfFiles Configurations). Nothing compiled
     // needs rebinding; the ordinary inbox update carries those configurations.
-    if (wanted.empty())
+    // The same for a package without strings: a package a device uses has them
+    // (all 29 INFs with the value in the reference), and earlier versions of
+    // this program added the value to modemcsa.inf when they updated it.
+    if (wanted.empty() || !drv.has_key(pkg + prev + "\\Strings") || drv.values(pkg + prev + "\\Strings").empty())
         return false;
     const S old_root = pkg + prev + "\\Configurations",
             new_root = pkg + c.driver_repository + "\\Configurations";
@@ -5342,12 +5564,10 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                          folded(reg_text(*path)) == folded(svc.command),
                      "legacy driver membership does not match existing SCM registration");
             }
-            // A Win32 service that starts by itself simply does at the next boot.
-            if (svc.async_start && driver)
-                need(sys.has_key(key) && sys.read(key, "Type") == reg_dword(svc.type) &&
-                         sys.read(key, "Start") == reg_dword(svc.start) &&
-                         sys.read(key, "ImagePath") == HiveValue{2, reg_utf16(svc.command)},
-                     "live service start would require a new running driver");
+            // startAfterInstall (async_start) concerns a running system. Offline
+            // DISM registers such a service, or a driver new to the image, and
+            // no more (KB5143899: wesp and wespelam, Start 0): its start type
+            // applies at the next boot.
             if (!svc.group.empty()) {
                 auto order = sys.read(S(control) + "\\Control\\ServiceGroupOrder", "List");
                 need(order.has_value(), "missing service load order");
@@ -5375,7 +5595,10 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 const bool win32_untagged = (svc.type & 0x30) && !svc.tag;
                 // An existing driver in an unordered group without tags keeps none
                 // (WdBoot in Early-Launch: no Tag, no GroupOrderList entry).
-                const bool kept_untagged = existed && unchanged && !svc.tag && !tag_order && !sys.read(key, "Tag");
+                // DISM writes a new one just the same (wespelam 10068 on x64 26200.8037).
+                const bool kept_untagged = !svc.tag && !tag_order &&
+                                           (existed ? unchanged && !sys.read(key, "Tag")
+                                                    : folded(svc.group) == "early-launch");
                 if ((!ordered || svc.tag) && !retained_boot && !win32_untagged && !kept_untagged) {
                     // Some existing SCM groups have per-driver tag order but
                     // are not in the global service group ordering list.
@@ -5662,12 +5885,13 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 // SCM, running as LocalSystem, creates a new service's descriptor
                 // with owner and group SY and only the declared access lists: a
                 // kernel or file system driver (UCPD 8737: O:SYG:SY on an online
-                // x64 26100 store), and a Win32 service declaring a DACL alone
+                // x64 26100 store; the boot drivers wesp and wespelam 10068 with
+                // DISM on x64 26200.8037), and a Win32 service declaring a DACL alone
                 // (icssvc in an arm64 26100 image: O:SYG:SY, the DACL, no SACL),
                 // as the new PlutonQcService 9818 does. A Win32 service that has no
                 // stored descriptor yet (shpamsvc, first given one by 9818) starts
                 // from that same default. Never borrow another service's ACL.
-                const bool scm_driver = (svc.type == 1 || svc.type == 2) && (svc.start == 2 || svc.start == 3) && !svc.tag;
+                const bool scm_driver = (svc.type == 1 || svc.type == 2) && svc.start <= 3 && !svc.tag;
                 if (!old && policy.starts_with("D:") && policy.find("O:") == S::npos &&
                     policy.find("G:") == S::npos &&
                     (scm_driver ? !existed && policy.find("S:") != S::npos : !(svc.type & 3)))
@@ -6237,6 +6461,11 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
     struct CarriedSelection {
         S package;
         std::set<S> configurations, strings, descriptors; // kept hardware ids (folded)
+        std::set<S> absent; // full subkey names the replaced package does not have
+        // A device uses the INF: DriverInfFiles names its configurations and
+        // the package has their strings. DISM keeps it that way over an update
+        // (LCU 10253: 84 inbox INFs updated, 72 without the value stay without).
+        bool enabled = false;
         bool keeps(const S &hw) const {
             if (descriptors.contains(hw))
                 return true;
@@ -6270,6 +6499,16 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             if (drv.has_key(old_key + "\\Strings"))
                 for (const auto &name : drv.values(old_key + "\\Strings"))
                     carried->strings.insert(folded(name));
+            if (carried->configurations.empty())
+                carried->absent.insert(carried->package + "\\configurations");
+            if (!drv.has_key(old_key + "\\Descriptors") || drv.children(old_key + "\\Descriptors").empty())
+                carried->absent.insert(carried->package + "\\descriptors");
+            if (carried->strings.empty())
+                carried->absent.insert(carried->package + "\\strings");
+            carried->enabled = !carried->strings.empty() && drv.read(inf_key, "Configurations").has_value();
+            // An earlier version of this program added the value (modemcsa.inf).
+            if (!carried->enabled)
+                drv.retire_value(inf_key, "Configurations", true);
             // Hardware ids whose descriptor selects a kept model; DeviceIds
             // entries of this INF follow them.
             const S desc = carried->package + "\\descriptors\\";
@@ -6584,7 +6823,10 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
         if (!predecessor_read) {
             predecessor_read = true;
             auto prior = impl->previous_winners.find(c.identity);
-            if (prior != impl->previous_winners.end() && prior->second != c.assembly.version) {
+            // The same version, listed again by a newer package, declared them
+            // too: reg-folder-settings 9278 under KB5132061 must not empty the
+            // list of a 9457 image, which has this very version installed.
+            if (prior != impl->previous_winners.end()) {
                 auto id = c.assembly;
                 id.version = prior->second;
                 const auto stem = id.store_name();
@@ -6654,6 +6896,8 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             target.hive = driver_db;
         if (carried && target.hive == driver_db) {
             auto key = folded(target.key);
+            if (carried->absent.contains(key))
+                continue;
             const S configs = carried->package + "\\configurations\\";
             if (key.starts_with(configs)) {
                 auto name = key.substr(configs.size());
@@ -6792,6 +7036,9 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 continue;
             if (carried && target.hive == driver_db && folded(target.key) == carried->package + "\\strings" &&
                 !carried->strings.contains(folded(v.name)))
+                continue;
+            if (carried && !carried->enabled && target.hive == driver_db &&
+                folded(target.key) == inf_registration && folded(v.name) == "configurations")
                 continue;
             if (retained_configuration && target.hive == driver_db && folded(target.key) == inf_registration &&
                 folded(v.name) == "configurations")
@@ -7458,7 +7705,8 @@ void RegistryTransaction::stage_content(const CbsComponent &c, const std::map<S,
     // 0x100 for a BootRecovery member (LSA.Resources), 0x80 with mutable system
     // data (PowerShell module resources, the Perflib 0411 templates), as in
     // DISM's; a staged (IIS) or superseded (BootManager-EFI) one has neither.
-    if (fresh && winning && impl->superseded_components) {
+    // So does a .NET Framework rollup's (NetFx4-ServiceModel_mof_files 0x80).
+    if (fresh && winning && (impl->superseded_components || c.component_update)) {
         // A fileless member too (wow64 AppID.Resources ja-JP).
         uint32_t kind = c.boot_recovery_member ? 0x100 : 0;
         if (std::any_of(c.files.begin(), c.files.end(), [](const auto &f) { return f.second.mutable_system_data; }))
@@ -7555,9 +7803,20 @@ bool RegistryTransaction::installed_family(const CsiIdentity &id) {
         auto probe = id;
         probe.scope = scope;
         const S family = index + "\\" + probe.family_name();
-        if (inventory.has_key(family) &&
-            !staged_family_version(inventory, family, parse_version(id.version, 4)).empty())
-            return true;
+        if (!inventory.has_key(family))
+            continue;
+        // Any version of the same major.minor line: NETFX4CLIENTCoreComp
+        // 10.0.15928.129 requires NetFx4-ServiceModelReg_exe 4.0.15928.129,
+        // while its own rollup ships 4.0.15928.121 and the image has 4.0.15912.0.
+        const auto wanted = parse_version(id.version, 4);
+        for (const auto &key : inventory.children(family)) {
+            if (!key.starts_with("v!"))
+                continue;
+            auto flags = inventory.read(family + "\\" + key, "");
+            const auto v = parse_version(key.substr(2), 4);
+            if (flags && (number(flags) & 0xc0) == 0x40 && v[0] == wanted[0] && v[1] == wanted[1])
+                return true;
+        }
     }
     return false;
 }
@@ -7599,6 +7858,7 @@ bool RegistryTransaction::newer_branch_active(const CsiIdentity &id) {
     return active[0] > wanted[0] || (active[0] == wanted[0] && active[1] > wanted[1]);
 }
 void RegistryTransaction::keep_installed_actions(const S &identity) { impl->retained_actions.insert(identity); }
+void RegistryTransaction::flag_ngen_tickler(bool on) { ngen_tickler = on; }
 void RegistryTransaction::defer_new_mofs(bool on) {
     if (on)
         deferred_new_mofs.emplace();
@@ -7923,7 +8183,7 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
         std::any_of(payload.deployment_roots.begin(), payload.deployment_roots.end(),
                     [&](const auto &r) { return bundled.contains(r.identity); }))
         impl->disk.catalog_link(payload.package_identity, thumb);
-    for (const auto &[root, update, live, declared] : payload.deployment_roots) {
+    for (const auto &[root, update, live, declared, by_component] : payload.deployment_roots) {
         auto entry = bundled.find(root);
         auto &id = entry == bundled.end() ? declared : entry->second->assembly;
         auto owner = id.deployment_name();
@@ -8081,7 +8341,11 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
                 old.version = staged_family_version(
                     edit, active_component_families(edit) + "\\" + id.family_name(),
                     parse_version(id.version, 4), true);
-                if (old.version.empty()) {
+                if (by_component) {
+                    // The newest .NET Framework rollup's catalog (DISM KB5137282 on
+                    // x64 26200.8037: all 484 deployments it shares with KB5066128).
+                    edit.set(key, "CatalogThumbprint", reg_string(thumb));
+                } else if (old.version.empty()) {
                     // New in this update: the catalog that first installed it
                     // stays primary, as for the base's multi-package deployments.
                     // A new driver too: on an online x64 26100 store, hidi3c.inf
@@ -8215,7 +8479,17 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
             immutable(edit, key, "CatalogThumbprint", reg_string(thumb));
             immutable(edit, catalogs + "\\" + thumb, binding, *reverse);
         }
-        CbsSourceMark mark{payload.package_identity, update, *separator};
+        CbsSourceMark mark{payload.package_identity, update, *separator, {}};
+        if (by_component) {
+            // DISM's marks of KB5066128 and KB5137282 (1242 updates on x64) carry
+            // "8" for a deployment of one component and "9" for one of two (native
+            // and WOW64). Every arm64 deployment has one.
+            need(entry != bundled.end(), "a component update's deployment is not in its package");
+            const auto members = std::ranges::count_if(entry->second->dependencies,
+                                                       [](const CbsDependency &d) { return d.install; });
+            need(members == 1 || members == 2, "unsupported size of a component update's deployment");
+            mark.detail = members == 1 ? "8" : "9";
+        }
         immutable(edit, key, mark.key(), mark.data());
         // Every s! mark has an identical p! mark: in the 26200.8037 media (5895),
         // after DISM added KB5143899 to them (8348), in the Microsoft-serviced
@@ -8237,8 +8511,9 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
         // LanguagePack zh-CN, OpenSSH-ServerOnly-Deployment 26100.1). A
         // language pack records it on its staged deployments too and keeps it
         // equal to the primary thumbprint (ja-JP: acpi.inf-languagepack and its
-        // 733 peers, Containers-ApplicationGuard staged, c_usbfn shared).
-        const bool language_pack = impl->superseded_components;
+        // 733 peers, Containers-ApplicationGuard staged, c_usbfn shared). So does a
+        // .NET Framework rollup (all 613 deployments of KB5137282).
+        const bool language_pack = impl->superseded_components || by_component;
         if (!catalogless && ((install && live && (impl->expand_store || impl->feature)) || language_pack) &&
             edit.has_key("DerivedData\\VersionedIndex")) {
             const auto version = active_component_families(edit) + "\\" + id.family_name() + "\\v!" + id.version;
@@ -8294,11 +8569,12 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
             }
             need(edit.has_key(components + "\\" + target), "missing CSI content record");
             immutable(edit, components + "\\" + target, binding, *forward);
-            if ((impl->feature || impl->superseded_components) && dep == root) {
+            if ((impl->feature || impl->superseded_components || by_component) && dep == root) {
                 // A deployment's own component carries CF 0xc (0x4c for a driver)
                 // in the Microsoft-serviced store; DISM wrote 0xc for 26100's
                 // OpenSSH-ServerOnly-Deployment, and for a language pack's 734
-                // deployments (acpi.inf-languagepack, *-Deployment-LanguagePack).
+                // deployments (acpi.inf-languagepack, *-Deployment-LanguagePack) and
+                // a .NET Framework rollup's (129 new ones of KB5137282).
                 need(here != bundled.end() && here->second->driver_inf.empty(),
                      "Feature on Demand deployment is not a bundled non-driver component");
                 immutable(edit, components + "\\" + target, "CF", reg_dword(0xc));
@@ -8726,23 +9002,9 @@ size_t RegistryTransaction::uninstall_declarations(const CbsComponent &c, std::s
         for (const auto &ch : p.channels)
             if (!ch.imported && sw.has_key(winevt + "Channels\\" + ch.name))
                 sw.retire_event_channel(ch.name, p.guid);
-        // The EventLog sessions (EventLog-Application, EventLog-System) list
-        // the publisher in their autologger entries; DISM drops those with it
-        // (WorkFolders: EventLog-Application, though no channel imports it).
         impl->select_control();
-        auto loggers = machine_key_view("hkey_local_machine\\system\\currentcontrolset\\control\\wmi\\autologger",
-                                        impl->control, "amd64");
-        auto &sys = impl->state(loggers.hive).edit;
-        if (sys.has_key(loggers.key))
-            for (const auto &session : sys.children(loggers.key)) {
-                if (!folded(session).starts_with("eventlog-"))
-                    continue;
-                const S entry = loggers.key + "\\" + session + "\\" + p.guid;
-                if (!sys.has_key(entry))
-                    continue;
-                need(sys.children(entry).empty(), "unexpected EventLog autologger provider subkeys");
-                sys.delete_tree(entry);
-            }
+        const auto loggers = event_loggers(impl->control);
+        retire_event_loggers(impl->state(loggers.hive).edit, loggers.key, p.guid);
         sw.delete_tree(pub);
         ++n;
     }
@@ -8918,11 +9180,18 @@ void RegistryTransaction::register_fusion(const CbsComponent &c) {
     }
     if (c.gac_assemblies.empty())
         return;
+    // A component the image already has at this very version is not installed
+    // again (KB5137282 carries 180 assemblies of the rollup before it unchanged:
+    // DISM stamps and queues the 41 with a new version only).
+    const auto before = impl->previous_winners.find(c.identity);
+    const bool predecessor = before != impl->previous_winners.end();
+    if (predecessor && before->second == c.assembly.version)
+        return;
+    gac_changed = true;
     // DISM ja-JP: a CLR 4 GAC install flags the ngen tickler of its side,
     // Installers\Ngen TicklerArchNative and (x86 GAC_32) TicklerArchWoW;
-    // no language pack manifest declares <ngen>. Language packs only: no
-    // Feature on Demand reference has the key.
-    if (impl->superseded_components)
+    // no language pack manifest declares <ngen>. So do KB5143899 and KB5137282.
+    if (ngen_tickler && !impl->feature)
         for (const auto &[name, clr4] : c.gac_assemblies)
             if (clr4)
                 impl->state("COMPONENTS").edit.set("Installers\\Ngen",
@@ -8969,7 +9238,57 @@ void RegistryTransaction::register_fusion(const CbsComponent &c) {
                          (f[2].empty() ? S("Neutral") : f[2]) + ", PublicKeyToken=" + f[3] +
                          ", processorArchitecture=" + f[4] + "\\{2EC93463-B0C3-45E1-8364-327E96AEA856}",
                      "{71F8EFBF-09AF-418D-91F1-52707CDFA274}", reg_string(".NET Framework Redist Setup"));
+        // The native image of the replaced assembly goes and one of the new comes
+        // (KB5143899 and KB5137282 with DISM: an msil assembly on both sides of an
+        // x64 image). An arm64 image has WINARM64 and WIN64 queues; its WIN32 one is
+        // empty, and stays so.
+        const auto image = c.native_images.find(declared);
+        if (image == c.native_images.end())
+            continue;
+        const auto &[parameter, only_64bit] = image->second;
+        const S assembly = " \"" + f[0] + ", Version=" + f[1] + ", Culture=" + (f[2].empty() ? S("Neutral") : f[2]) +
+                           ", PublicKeyToken=" + f[3] + ", processorArchitecture=" + f[4] + "\" ";
+        std::vector<S> commands;
+        if (predecessor)
+            commands.push_back("uninstall" + assembly + parameter.substr(0, parameter.find("/queue")));
+        commands.push_back("install" + assembly + parameter);
+        for (const auto &[side, arch] : {std::pair<S, S>{"WIN32", "x86"}, {"WIN64", "amd64"}, {"WINARM64", "arm64"}}) {
+            if (f[4] != arch && (f[4] != "msil" || (only_64bit && side == "WIN32")))
+                continue;
+            if (!edit.has_key(ngen_queue + side + "\\Default") ||
+                edit.children(ngen_queue + side + "\\Default").empty())
+                continue;
+            queue_native_images(edit, side, commands);
+            native_image_queues.insert(side);
+        }
     }
+}
+// DISM ends its queue entries with "update /queue" and the 29 assemblies the
+// framework keeps in PersistedPriorities, in their order, on each side.
+bool RegistryTransaction::finish_fusion() {
+    if (!std::exchange(gac_changed, false))
+        return false;
+    auto &edit = impl->state("SOFTWARE").edit;
+    const S notifications = "Microsoft\\Fusion\\GACChangeNotification\\Default";
+    for (const S name : {"StoreChangeID", "StoreChangeIDFor32BitProcesses", "StoreChangeIDFor64BitProcesses"})
+        if (auto count = edit.read(notifications, name))
+            edit.set(notifications, name, reg_dword(number(count) + 1));
+    for (const auto &side : std::exchange(native_image_queues, {})) {
+        std::vector<S> commands{"update /queue"};
+        const S priorities = ngen_queue + side + "\\PersistedPriorities";
+        std::map<unsigned, S> ordered;
+        if (edit.has_key(priorities))
+            for (const auto &name : edit.values(priorities)) {
+                unsigned n = 0;
+                auto [end, error] = std::from_chars(name.data(), name.data() + name.size(), n);
+                if (error == std::errc{} && end == name.data() + name.size())
+                    ordered.emplace(n, ascii_sz(edit.read(priorities, name)));
+            }
+        for (auto &[_, command] : ordered)
+            commands.push_back(std::move(command));
+        queue_native_images(edit, side, commands);
+    }
+    return true;
 }
 void RegistryTransaction::register_package_indexes(const S &name, const CbsPackageAction &action) {
     auto &edit = impl->state("SOFTWARE").edit;
@@ -8980,6 +9299,9 @@ void RegistryTransaction::register_package_indexes(const S &name, const CbsPacka
         immutable(edit, root + "PackageDetect\\" + parent + "~0.0.0.0", name, reg_dword(mode));
     for (const auto &update : action.detect_updates)
         immutable(edit, root + "UpdateDetect\\" + update, name, reg_dword(0));
+    for (const auto &[family, updates] : action.detect_components)
+        for (const auto &[update, version] : updates)
+            immutable(edit, root + "ComponentDetect\\" + family, name + "." + update, reg_string(version));
     for (const auto &update : action.selectable)
         immutable(edit, pk + name + "\\Updates", update, reg_dword(255));
     for (const auto &[cap, identity] : action.capabilities)
@@ -9445,6 +9767,12 @@ Json::Value RegistryTransaction::commit() {
         std::snprintf(cs, sizeof cs, "ControlSet%03u", impl->control);
         register_perf_expansions(impl->state("SOFTWARE").edit, impl->state("SYSTEM").edit, cs,
                                  impl->perf_expansions);
+    }
+    if (!impl->written_publishers.empty()) {
+        impl->select_control();
+        const auto loggers = event_loggers(impl->control);
+        for (const auto &guid : impl->written_publishers)
+            sync_event_loggers(impl->state("SOFTWARE").edit, impl->state(loggers.hive).edit, loggers.key, guid);
     }
     Json::Value r;
     r["component_winners"] = Json::UInt64(impl->winners);

@@ -81,6 +81,11 @@ class RegistryTransaction {
     // compile_deferred_mofs(), which compiles every one of them together.
     static void defer_new_mofs(bool on);
     void compile_deferred_mofs();
+    // While on, an installed CLR 4 GAC assembly flags the ngen tickler of its
+    // side (Installers\Ngen), as DISM /Add-Package leaves it for a language
+    // pack, a cumulative update and a .NET rollup until component cleanup. No
+    // Feature on Demand reference has the key, nor does a cleaned image.
+    static void flag_ngen_tickler(bool on);
     // While on, transactions defer the duplicate-family check for newly added
     // InboxApplications until verify_deferred_inbox_apps(), so another package
     // in the same rollup can retire the superseded family first (e.g.
@@ -195,6 +200,9 @@ class RegistryTransaction {
     std::vector<uint8_t> mutable_template_security(const CbsComponent &, const ComponentFile &,
                                                   std::span<const uint8_t> bytes,
                                                   std::span<const uint8_t> dictionary, bool changed = false);
+    // The contents of this template in the store's earlier versions of the
+    // component: what a live copy holds that the machine did not change.
+    std::vector<std::vector<uint8_t>> earlier_templates(const CbsComponent &, const std::string &file) const;
     void verify_carried_recovery_file(const CbsComponent &component, const ComponentFile &file,
                                       std::span<const uint8_t> bytes,
                                       std::span<const uint8_t> dictionary);
@@ -215,7 +223,11 @@ class RegistryTransaction {
     void register_language_pack(const std::string &root, const std::vector<std::string> &packages);
     // Fusion's record of an installed component: its GAC assemblies, and a
     // StoreContent member's isolated-assembly entry.
+    // Those that want native images are queued for the .NET optimization service.
     void register_fusion(const CbsComponent &component);
+    // Once per update, after its last package: Fusion's store counters and the
+    // framework's own list of images behind the queued ones. False: nothing to do.
+    bool finish_fusion();
     // Flush any live hive changes into the disk's spilled HiveCache and release
     // all open libhivex handles to reclaim RAM before giant file operations.
     void suspend_live_hives();

@@ -183,6 +183,21 @@ int main() {
     const auto children = marks.child_values("CanonicalData\\Deployments", "p!");
     CHECK(children.size() == 1 && children[0].first == "telnet" && children[0].second.size() == 2);
     CHECK(marks.child_values("CanonicalData\\None", "p!").empty());
+    // A shared list that lost its last item goes, also one this edit shortened
+    // first and under another case; its key and the other lists stay.
+    HiveEdit lists{std::span<const uint8_t>(make_hive(5, {}))};
+    const HiveValue pair{7, {'A', 0, 0, 0, 'B', 0, 0, 0, 0, 0}}, single{7, {'B', 0, 0, 0, 0, 0}};
+    lists.set("Sub\\Svchost", "Group", pair);
+    lists.set("Sub\\Svchost", "Other", pair);
+    lists.replace("Sub\\Svchost", "Group", single);
+    lists.retire_list("sub\\svchost", "GROUP");
+    out = lists.finish();
+    HiveEdit after{std::span<const uint8_t>(out)};
+    CHECK(!after.read("Sub\\Svchost", "Group") && after.read("Sub\\Svchost", "Other") == pair);
+    after.retire_list("Sub\\Svchost", "Other");
+    out = after.finish();
+    CHECK(HiveEdit(std::span<const uint8_t>(out)).has_key("Sub\\Svchost"));
+    CHECK(HiveEdit(std::span<const uint8_t>(out)).values("Sub\\Svchost").empty());
     std::cout << "hive_compact: OK\n";
     return 0;
 }

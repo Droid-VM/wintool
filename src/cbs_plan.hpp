@@ -18,6 +18,9 @@ struct CbsPackageAction {
     std::set<std::string> selectable, detect_updates;
     std::map<std::string, uint32_t> detect_packages;
     std::map<std::string, std::string> capabilities, capability_dependencies;
+    // Component families an <updateComponent> names (ComponentDetect key) ->
+    // MUM update name -> "version@elevation".
+    std::map<std::string, std::map<std::string, std::string>> detect_components;
 };
 struct CbsExecution {
     std::map<std::string, CbsPackageAction> packages;

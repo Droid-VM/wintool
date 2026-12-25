@@ -100,6 +100,7 @@ PackageCabinet::PackageCabinet(int fd) {
         need(files.emplace(key, std::move(data)).second, "duplicate package cabinet member: " + name);
         spelled.emplace(key, slashed(name));
     }
+    held.add(total);
     ensure_update_identity_aliases(files, spelled);
 }
 PackageCabinet::PackageCabinet(std::map<std::string, std::vector<uint8_t>> members) {
@@ -112,6 +113,7 @@ PackageCabinet::PackageCabinet(std::map<std::string, std::vector<uint8_t>> membe
         need(files.emplace(key, std::move(data)).second, "duplicate package member: " + name);
         spelled.emplace(key, slashed(name));
     }
+    held.add(total);
     ensure_update_identity_aliases(files, spelled);
 }
 bool PackageCabinet::contains(const std::string &name) const {

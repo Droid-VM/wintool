@@ -23,8 +23,9 @@ struct ComponentFile {
     bool nested_print_file = false;
     uint32_t dos_attributes = 0;
     bool mutable_system_data = false;
-    // The working copy's name when the template declares another one
-    // (com-dtc-runtime: MSDTC.BIN is System32\MsDtc\MSDTC.LOG).
+    // The name at the destination when the file declares another one than its
+    // store name (com-dtc-runtime: MSDTC.BIN is System32\MsDtc\MSDTC.LOG;
+    // caspol: ARM64_CasPol.exe is FrameworkArm64\v4.0.30319\CasPol.exe).
     std::string live_name;
     // A Perflib base counter template (<lodctrDat/>, perfc.dat/perfh.dat): an
     // unchanged one needs no reload; a changed one would need lodctr.
@@ -87,7 +88,7 @@ struct ServiceEntry {
     std::string failure_command, reboot_message; // FailureCommand, RebootMessage
     // A driver without imagePath: the kernel loads System32\drivers\NAME.sys.
     bool no_image_path = false;
-    bool async_start = false, inherited_driver = false;
+    bool inherited_driver = false;
     bool verify_existing_service = false;
     bool verify_legacy_acl = false;
     bool inherited_recovery_defaults = false;
@@ -200,6 +201,7 @@ struct CbsComponent {
     std::map<std::string, uint32_t> transform_versions;
     std::set<std::string> other_actions;
     uint32_t version_index_flags = 0;
+    bool component_update = false; // of a package of component updates (CbsDeployment::by_component)
     bool stack_member = false, specialize_policy = false, device_install = false, boot_recovery = false;
     // Declared a BootRecovery member, with or without files to keep (CF 0x100).
     bool boot_recovery_member = false;
@@ -242,6 +244,9 @@ struct CbsComponent {
     // name "<name>,<version>,<culture>,<token>,<arch>"; true for a CLR 4 GAC,
     // whose assemblies also get the .NET Framework Redist Setup reference.
     std::map<std::string, bool> gac_assemblies;
+    // Those of them that declare <ngen>: its parameter ("/NoDependencies
+    // /queue:3"), and whether only a 64-bit native image is wanted.
+    std::map<std::string, std::pair<std::string, bool>> native_images;
     // Declares a <gac clrversion="2.0"> file (VersionedIndex SxS flag 0x400).
     bool clr2_gac = false;
     bool os_loader_group = false;
@@ -472,6 +477,9 @@ struct CbsDeployment {
     std::string identity, update;
     bool live;
     CsiIdentity assembly;
+    // The update applies to an installed component (<updateComponent>, the .NET
+    // Framework rollups), not to a package.
+    bool by_component = false;
 };
 struct CbsPayload {
     std::string package_identity;

@@ -9,6 +9,7 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+#include "spill_store.hpp"
 
 struct UpdateRange {
     uint64_t offset{}, length{};
@@ -142,6 +143,7 @@ class StackContents final : public PackageMetadata {
 class PackageCabinet final : public PackageMetadata {
     std::map<std::string, std::vector<uint8_t>> files; // by lowercase name
     std::map<std::string, std::string> spelled;         // lowercase name to the cabinet's
+    wt_spill::HeldMemory held;
 
   public:
     explicit PackageCabinet(int fd);
@@ -154,7 +156,12 @@ class PackageCabinet final : public PackageMetadata {
     // The package update.mum declares, by its <identity>.mum twin in the cabinet.
     std::string root_package() const;
 };
-// A complete CBS package file: a cabinet, or a WIM/ESD of one image with the
+// Every file of a cabinet with a _manifest_.cix.xml (members whole or as deltas
+// against each other), checked against its digests, by name with forward slashes.
+class Cabinet;
+std::map<std::string, std::vector<uint8_t>> expand_cix_cabinet(Cabinet &cab);
+// A complete CBS package file: a cabinet, the .msu that wraps one next to a
+// WSUSSCAN.cab (a .NET Framework update), or a WIM/ESD of one image with the
 // same members (a UUP language pack such as
 // Microsoft-Windows-Client-LanguagePack-Package~31bf3856ad364e35~amd64~zh-CN~.esd).
 std::unique_ptr<PackageCabinet> open_package_file(int fd);

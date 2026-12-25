@@ -609,6 +609,32 @@ class PagedSpillReader {
     }
 };
 
+// Memory an operation has to hold until it ends (a package's members, the
+// private sectors of a trial run). Evicting hives or caches does not free it,
+// so current_rss_mib() leaves it out: counted, a 430 MB .NET update stayed over
+// every limit and had both large hives reopened for each component.
+class HeldMemory {
+    static std::atomic<uint64_t> &all() noexcept {
+        static std::atomic<uint64_t> n{0};
+        return n;
+    }
+    uint64_t held = 0;
+
+  public:
+    HeldMemory() = default;
+    HeldMemory(const HeldMemory &) = delete;
+    HeldMemory &operator=(const HeldMemory &) = delete;
+    ~HeldMemory() {
+        all() -= held;
+    }
+    void add(uint64_t bytes) noexcept {
+        held += bytes;
+        all() += bytes;
+    }
+    static uint64_t total() noexcept {
+        return all();
+    }
+};
 inline size_t current_rss_mib() noexcept;
 
 inline void trim_heap() noexcept {
@@ -654,7 +680,8 @@ inline size_t current_rss_mib() noexcept {
     if (got != 2)
         return 0;
     static const long pg = sysconf(_SC_PAGESIZE);
-    return size_t((uint64_t(rss) * uint64_t(pg > 0 ? pg : 4096)) >> 20);
+    const uint64_t resident = uint64_t(rss) * uint64_t(pg > 0 ? pg : 4096), held = HeldMemory::total();
+    return size_t((resident > held ? resident - held : 0) >> 20);
 }
 
 inline void log_rss(const char *tag) noexcept {

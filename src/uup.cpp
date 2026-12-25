@@ -2123,6 +2123,25 @@ struct LeafProf {
     void reset() { resolve_ms = reg_apply_ms = meta_cat_ms = restore_ms = ntfs_put_ms = reg_commit_ms = 0; }
 };
 static LeafProf g_leaf_prof;
+// The catalog to store with a package's MUM. An update can bring a package the
+// image already holds, signed again: the same MUM with another catalog
+// (Undocked-Hypervisor-WINHVR zh-CN 8737 in KB5143579). DISM keeps the image's:
+// all 138 such packages of KB5143899 on x64 8037 kept their first catalog.
+std::vector<uint8_t> kept_catalog(const ServicingDisk &disk, const S &id, std::span<const uint8_t> mum,
+                                  std::vector<uint8_t> catalog) {
+    const S base = "/Windows/servicing/Packages/" + id;
+    std::array<std::vector<uint8_t>, 2> stored;
+    disk.read_files({base + ".mum", base + ".cat"}, 64U << 20,
+                    [&](size_t i, std::span<const uint8_t> bytes, int error) {
+                        require(!error || error == ENOENT, "cannot read a stored CBS package: " + id);
+                        if (!error)
+                            stored[i].assign(bytes.begin(), bytes.end());
+                    });
+    if (stored[1].empty() || stored[1] == catalog || !std::ranges::equal(stored[0], mum))
+        return catalog;
+    (void)verify_cbs_package_metadata(id, stored[0], stored[1]);
+    return std::move(stored[1]);
+}
 J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S, S> &prior,
              UupProgress progress, CbsIntent intent, const S &native,
              const CbsPackageAction *action = nullptr, bool feature = false) {
@@ -2132,8 +2151,10 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
     };
     auto t_s0 = now_tp();
     const auto &dict = source.dictionary;
-    auto payload = resolve_payload(source.metadata, dict, owner, false,
+    // A .NET rollup's packages name the servicing stack as their installer.
+    auto payload = resolve_payload(source.metadata, dict, owner, action && !action->detect_components.empty(),
                                    action ? &action->component_updates : nullptr);
+    payload.catalog = kept_catalog(trial, payload.package_identity, payload.mum, std::move(payload.catalog));
     wt_spill::log_hwm_jump("resolve:" + owner);
     // Recheck every dependency against this NTFS transaction, including those
     // produced by preceding packages. A remembered name is not proof of content.
@@ -2398,7 +2419,20 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
     if (backup)
         backup_sd = inherited_security_descriptor(trial.directory_security(backup_dir), false, "SY");
     for (auto &c : payload.components) {
-        trial.metadata("/Windows/WinSxS/Manifests", c.identity + ".manifest", c.stored_manifest);
+        // The .NET Framework rollup has plain manifests. DISM stores them
+        // compressed, so one an earlier rollup brought differs in form only.
+        bool same_content = false;
+        if (source.cabinet && c.stored_manifest.size() >= 4 && memcmp(c.stored_manifest.data(), "DCM\1", 4)) {
+            std::vector<uint8_t> present;
+            try {
+                present = trial.read("/Windows/WinSxS/Manifests/" + c.identity + ".manifest", 32U << 20);
+            } catch (const std::runtime_error &) { // a new one
+            }
+            same_content = present.size() >= 4 && !memcmp(present.data(), "DCM\1", 4) &&
+                           decode_manifest(dict, present) == c.stored_manifest;
+        }
+        if (!same_content)
+            trial.metadata("/Windows/WinSxS/Manifests", c.identity + ".manifest", c.stored_manifest);
         if (backup && c.boot_recovery && !already_stored.contains(c.identity)) {
             trial.store_file(backup_dir, c.identity + ".manifest", c.stored_manifest, backup_sd);
             backups.push_back(c.identity + ".manifest");
@@ -2546,7 +2580,8 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
             // The projected name is the last path segment (a driver's
             // "arm64\x.dll" or an app's "Pkg\Assets\x.png" under its full
             // destination directory).
-            const S leaf = nested ? file.name.substr(file.name.rfind('\\') + 1) : file.name;
+            const S leaf = !file.live_name.empty() ? file.live_name
+                           : nested ? file.name.substr(file.name.rfind('\\') + 1) : file.name;
             if (nested && !nested_driver_files.at(c.identity).at(name))
                 dest.clear(); // The driver is staged in FileRepository, not in a live spooler.
             // Driver packages can name one live file each (mdmcxhv6.inf and
@@ -2600,7 +2635,10 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                     std::ranges::equal(trial.read(trial.destination(file.destination, c.assembly.arch) + "/" + file.name,
                                                   256U << 20),
                                        mdata);
-                require((((kind == 3 || kind == 4) && !restored.has_sidecar()) ||
+                // A cabinet (the .NET Framework rollup: caspol.exe.config) has the
+                // whole file, changed or not, and no recovery data.
+                require((((kind == 3 || kind == 4 || (source.cabinet && !kind && !file.lodctr_dat)) &&
+                          !restored.has_sidecar()) ||
                          ((!file.lodctr_dat || live_current) && (kind == 1 || kind == 2) && restored.has_sidecar())) &&
                             file.links.empty() && c.driver_inf.empty(),
                         "changed mutable system template requires an explicit update policy: " + c.identity +
@@ -2644,8 +2682,10 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                     trial.versioned_file(c.identity, file.name, data, sd);
             };
             if ((!active.contains(c.identity) || source.superseded_components || reinstalled_template) &&
-                (!file.mutable_system_data || stored_template) &&
-                !nested && c.driver_inf.empty() &&
+                // A template may be nested (the .NET Framework's GAC\dfsvc.exe.config),
+                // or staged already (its vbc.rsp 10.0.27000.360 on x64 26200.8037).
+                (!file.mutable_system_data || stored_template || staged_template) &&
+                (!nested || stored_template || staged_template) && c.driver_inf.empty() &&
                 registry.keep_stored_file(c, name, active.contains(c.identity))) {
                 // Staged again; the store keeps its copy (the payload was
                 // verified above against the signed manifest's digest).
@@ -2657,8 +2697,15 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
             } else if (file.mutable_system_data) {
                 versioned_any();
                 if (fresh_template)
-                    trial.working_copy(trial.destination(file.destination, c.assembly.arch),
-                                       file.live_name.empty() ? file.name : file.live_name, materialize_data(), sd);
+                    trial.working_copy(trial.destination(file.destination, c.assembly.arch), leaf,
+                                       materialize_data(), sd);
+                // CSI updates a live copy the machine did not change: all 44 changed
+                // templates of the x64 26200.8037 media (msclmd.dll, vulkan-1.dll,
+                // Defender's PowerShell modules), and 14 of 15 after DISM added
+                // KB5143899 to it (the other, a merged desktop.ini, differed before).
+                else if (!file.lodctr_dat)
+                    trial.refresh_working_copy(trial.destination(file.destination, c.assembly.arch), leaf,
+                                               registry.earlier_templates(c, file.name), materialize_data());
                 trial.check_mutable_template(c.identity, lowercase(file.name), sd,
                                              trial.destination(file.destination, c.assembly.arch), file.live_name);
             } else if (nested) {
@@ -2669,14 +2716,14 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
             } else if (dest.empty() || !active.contains(c.identity)) {
                 versioned_any();
             } else
-                put_any(dest);
+                put_any(dest, file.live_name);
             if (active.contains(c.identity)) {
                 for (const auto &path : file.links) {
                     auto target = trial.destination(path, c.assembly.arch);
                     auto slash = target.rfind('/');
                     require(slash != S::npos && slash > 0 && slash + 1 < target.size(),
                             "invalid component link target");
-                    if (!dest.empty() && lowercase(target) == lowercase(dest + "/" + file.name))
+                    if (!dest.empty() && lowercase(target) == lowercase(dest + "/" + leaf))
                         continue;
                     require(projected.insert(lowercase(target)).second,
                             "conflicting component hardlink: " + target + " (" + file.name + ")");
@@ -2908,6 +2955,7 @@ J apply_package(LcuSource &source, const S &owner, ServicingDisk &trial, std::ma
                 if (lowercase(id) != lowercase(name))
                     throw std::runtime_error("package MUM identity mismatch");
             }
+            cat = kept_catalog(trial, id, mum, std::move(cat));
             auto self = verify_cbs_package_metadata(id, mum, cat);
             trial.metadata("/Windows/servicing/Packages", id + ".mum", mum);
             trial.package_catalog(id, cat);
@@ -2967,6 +3015,7 @@ J execute_selected(LcuSource &source, const S &name, const CbsPackageAction &act
             (void)package_indexes(mum, nullptr, &id);
             require(lowercase(id) == lowercase(name), "package MUM identity mismatch");
         }
+        cat = kept_catalog(disk, id, mum, std::move(cat));
         auto self = verify_cbs_package_metadata(id, mum, cat);
         disk.metadata("/Windows/servicing/Packages", id + ".mum", mum);
         disk.package_catalog(id, cat);
@@ -3790,6 +3839,7 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
         receipt["superseded_packages"] = superseded.supersede_installed_packages();
         std::vector<S> migration;
         receipt["superseded_content"] = retire_superseded_content(disk, superseded, source.dictionary, migration);
+        (void)superseded.finish_fusion();
         (void)superseded.commit();
         (void)disk.remove_migration_manifests(migration);
     }
@@ -8417,6 +8467,7 @@ J image_enable_feature(const std::vector<S> &a) {
         }
         RegistryTransaction registry(disk);
         registry.select_feature(f.package, f.name, content);
+        (void)registry.finish_fusion();
         J result;
         result["feature"] = f.name;
         result["package"] = f.package;
@@ -8503,7 +8554,8 @@ static std::vector<std::pair<S, S>> component_projections(const ServicingDisk &d
         // live path.
         if (!file.destination.empty())
             targets.push_back(disk.destination(file.destination, c.assembly.arch) + "/" +
-                              file.name.substr(file.name.find_last_of("/\\") + 1));
+                              (file.live_name.empty() ? file.name.substr(file.name.find_last_of("/\\") + 1)
+                                                      : file.live_name));
         for (const auto &link : file.links)
             targets.push_back(disk.destination(link, c.assembly.arch));
         for (auto &target : targets) {
@@ -8945,6 +8997,7 @@ static J install_language_pack(std::unique_ptr<PackageCabinet> contents, const S
         for (const auto &[n, action] : execution.packages)
             packages.push_back(n);
         reg.register_language_pack(name, packages);
+        (void)reg.finish_fusion();
         out["registry"] = reg.commit();
     }
     source.metadata.finish_preload();
@@ -8959,6 +9012,92 @@ static J install_language_pack(std::unique_ptr<PackageCabinet> contents, const S
     out["children"] = Json::UInt64(children.size());
     out["recovery_backups"] = std::move(backups);
     out["scope"] = "cbs_language_pack_install";
+    out["migration_manifests"] = Json::UInt64(disk.add_migration_manifests(source.migration_manifests));
+    return out;
+}
+// DISM /Add-Package of a .NET Framework cumulative update
+// (Package_for_DotNetRollup_481, e.g. KB5137299): the packages it names whose
+// parents the image has, each update installed or staged by whether the image
+// has the component it updates; an older rollup and its packages are superseded.
+static J install_dotnet_rollup(std::unique_ptr<PackageCabinet> contents, const S &root, ServicingDisk &disk) {
+    CbsPackages installed;
+    auto id = read_cbs_identity([&](const S &p) { return disk.read(p, 256U << 20); }, "", &installed);
+    require(!id["reboot_pending"].asBool() && !id["packages_pending"].asBool(), "unfinished CBS transaction");
+    const S arch = id["architecture"].asString();
+    require(lowercase(root).find("~" + arch + "~") != S::npos, ".NET update architecture mismatch");
+    auto *meta = contents.get();
+    LcuSource source(std::move(contents), installed_manifest_dictionary(disk));
+    CbsExecution execution;
+    J out;
+    {
+        HiveEdit software(disk.hive("SOFTWARE"));
+        const S winners = "Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners\\";
+        out["plan"] = select_dotnet_rollup(
+            *meta, installed, root, arch,
+            [&](const CsiIdentity &c) {
+                auto key = winners + c.family_name();
+                if (lowercase(c.scope) != "nonsxs") // side by side: one version per branch
+                    key += "\\" + c.version.substr(0, c.version.find('.', c.version.find('.') + 1));
+                return software.has_key(key);
+            },
+            execution);
+    }
+    source.index_payloads();
+    HiveCache hive_cache;
+    hive_cache.live_edits = true;
+    disk.use_hive_cache(&hive_cache);
+    struct DetachHives {
+        ServicingDisk &d;
+        ~DetachHives() { d.use_hive_cache(nullptr); }
+    } detach_hives{disk};
+    std::map<S, S> prior;
+    J backups(Json::arrayValue);
+    struct DeferMofs {
+        DeferMofs() { RegistryTransaction::defer_new_mofs(true); }
+        ~DeferMofs() { RegistryTransaction::defer_new_mofs(false); }
+    } defer_mofs;
+    for (const auto &name : execution.order) {
+        try {
+            auto r = execute_selected(source, name, execution.packages.at(name), disk, prior,
+                                      [](const char *, uint64_t, uint64_t) {}, arch);
+            for (const auto &b : r["recovery_backups"])
+                backups.append(b);
+        } catch (const std::exception &e) {
+            throw std::runtime_error(name + ": " + e.what());
+        }
+        trim_heap();
+    }
+    auto mum = meta->read(root + ".mum", 32U << 20), cat = meta->catalog(root);
+    S name = root;
+    const auto indexes = package_indexes(mum, nullptr, &name);
+    require(lowercase(name) == lowercase(root), "package MUM identity mismatch");
+    const bool self = verify_cbs_package_metadata(name, mum, cat);
+    disk.metadata("/Windows/servicing/Packages", name + ".mum", mum);
+    disk.package_catalog(name, cat);
+    {
+        RegistryTransaction reg(disk);
+        reg.compile_deferred_mofs();
+        reg.register_installed_container(name, self, execution.order, 3, true, true);
+        reg.register_package_indexes(name, indexes);
+        out["registry"] = reg.commit();
+    }
+    {
+        RegistryTransaction reg(disk);
+        out["superseded_packages"] = reg.supersede_installed_packages();
+        std::vector<S> migration;
+        out["superseded_content"] = retire_superseded_content(disk, reg, source.dictionary, migration);
+        (void)reg.finish_fusion();
+        (void)reg.commit();
+        (void)disk.remove_migration_manifests(migration);
+    }
+    source.metadata.finish_preload();
+    disk.flush_hives_and_clear(true);
+    disk.flush_retained_mofs();
+    if (!disk.fast_build())
+        disk.flush_catalogs();
+    out["children"] = Json::UInt64(execution.order.size());
+    out["recovery_backups"] = std::move(backups);
+    out["scope"] = "cbs_dotnet_rollup_install";
     out["migration_manifests"] = Json::UInt64(disk.add_migration_manifests(source.migration_manifests));
     return out;
 }
@@ -8987,19 +9126,6 @@ bool psfx_msu(int fd) {
     } catch (const std::exception &) {
         return false;
     }
-}
-bool wrapped_msu(int fd) {
-    try {
-        struct stat st{};
-        if (fstat(fd, &st) || st.st_size <= 0)
-            return false;
-        Cabinet outer(fd, 0, uint64_t(st.st_size));
-        for (size_t i = 0; i < outer.count(); ++i)
-            if (lowercase(outer.name(i)) == "wsusscan.cab")
-                return true;
-    } catch (const std::exception &) { // not a cabinet
-    }
-    return false;
 }
 J install_psfx_msu(int fd, ServicingDisk &disk) {
     auto aggregate_range = msu_member(fd, "onepackage.AggregatedMetadata.cab");
@@ -9132,6 +9258,10 @@ J image_add_package(const std::vector<S> &a) {
     require(a.size() == 3, "usage: wintool image add-package DISK PACKAGE");
     Fd cab(open(a[2].c_str(), O_RDONLY | O_CLOEXEC));
     require(cab.n >= 0, "cannot open " + a[2]);
+    struct NgenTickler {
+        NgenTickler() { RegistryTransaction::flag_ngen_tickler(true); }
+        ~NgenTickler() { RegistryTransaction::flag_ngen_tickler(false); }
+    } ngen_tickler;
     if (psfx_msu(cab.n)) {
         // No trial pass: a cumulative update's private changed sectors would
         // hold gigabytes. The installer checks the CBS state at the end; run
@@ -9149,22 +9279,22 @@ J image_add_package(const std::vector<S> &a) {
         raw->sync();
         return out;
     }
-    // The other kind of .msu wraps one package cabinet (a .NET Framework rollup).
-    require(!wrapped_msu(cab.n), "this kind of update cannot be installed offline yet: "
-                                 "only Windows' own cumulative updates and single packages can (" +
-                                     fs::path(a[2]).filename().string() + ")");
     S root;
     auto install = [&](ServicingDisk &disk) {
         std::unique_ptr<PackageCabinet> contents = open_package_file(cab.n);
         root = contents->root_package();
         if (language_pack(*contents, root))
             return install_language_pack(std::move(contents), root, disk);
+        if (lowercase(root).starts_with("package_for_dotnetrollup_"))
+            return install_dotnet_rollup(std::move(contents), root, disk);
         LcuSource source(std::move(contents), installed_manifest_dictionary(disk));
         std::map<S, S> prior;
         auto r = apply_package(source, root, disk, prior, [](const char *, uint64_t, uint64_t) {},
                                CbsIntent::install, true);
         disk.flush_catalogs();
         r["migration_manifests"] = Json::UInt64(disk.add_migration_manifests(source.migration_manifests));
+        if (RegistryTransaction reg(disk); reg.finish_fusion())
+            (void)reg.commit();
         r["lcu_reoffer"] = request_lcu_reoffer(disk, root);
         return r;
     };
@@ -9173,6 +9303,8 @@ J image_add_package(const std::vector<S> &a) {
         Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
         require(disk.n >= 0, "cannot open " + a[1]);
         ServicingDisk trial(disk.n);
+        TaskBaseline tasks(trial.hive_blob("SOFTWARE")); // as above (.NET's NGEN tasks)
+        trial.use_task_baseline(tasks);
         (void)install(trial);
         trial_bytes = trial.changed_bytes();
     }
@@ -9181,6 +9313,8 @@ J image_add_package(const std::vector<S> &a) {
     auto raw = open_writable_disk(disk.n);
     const auto layout = read_layout(*raw);
     ServicingDisk image(layout);
+    TaskBaseline tasks(image.hive_blob("SOFTWARE"));
+    image.use_task_baseline(tasks);
     J out;
     out["package"] = root;
     out["result"] = install(image);

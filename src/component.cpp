@@ -822,7 +822,6 @@ bool read_service_instance(xmlNode *id, xmlNode *instance, xmlNode *n, CbsCompon
         // the next boot.
         if (after != "asynchronous" && (after != "synchronous" || kernel || per_user))
             return false;
-        v.async_start = true;
     }
     v.default_driver_path = scm && typed && attr(n, "type") == "fileSystemDriver" &&
                             attr(n, "start") == "demand" && v.group == "Boot File System" &&
@@ -1629,6 +1628,12 @@ void append_declaration(S &text, xmlNode *node, const CsiIdentity *relative = nu
         std::map<std::pair<S, S>, S> attrs;
         for (auto a = n->properties; a; a = a->next) {
             if (optional_annotations && optional_annotations->contains(a))
+                continue;
+            // A file's directories in the build tree, and the .NET Framework's SHA-1
+            // of its content, which only its newer builds write, are no declaration.
+            if (!a->ns && is(n, asm3, "file") &&
+                std::ranges::any_of(std::initializer_list<const char *>{"hash", "hashalg", "sourcePath", "importPath"},
+                                    [&](auto name) { return xmlStrEqual(a->name, BAD_CAST name); }))
                 continue;
             auto val = take(xmlNodeListGetString(n->doc, a->children, 1));
             if (literal_descriptions && literal_descriptions->contains(a))
@@ -2490,6 +2495,28 @@ std::array<uint8_t, 32> declarations_hash(std::span<const uint8_t> manifest, con
         xmlUnlinkNode(h);
         xmlFreeNode(h);
     }
+    // Events, tasks and strings of a publisher are in its compiled module, <cmi/>
+    // standing for them (the .NET Framework's clretwrc: 4.0.15912.0 leaves them
+    // out, 4.0.15928.121 has all 213 events); its channels are registered.
+    constexpr auto evt = "http://schemas.microsoft.com/win/2004/08/events";
+    std::vector<xmlNode *> compiled;
+    for (auto f = xmlFirstElementChild(root); f; f = xmlNextElementSibling(f)) {
+        if (!is(f, asm3, "instrumentation"))
+            continue;
+        for (auto g = xmlFirstElementChild(f); g; g = xmlNextElementSibling(g))
+            for (auto p = is(g, evt, "events") ? xmlFirstElementChild(g) : nullptr; p; p = xmlNextElementSibling(p)) {
+                if (is(p, evt, "cmi"))
+                    compiled.push_back(p);
+                for (auto e = is(p, evt, "provider") ? xmlFirstElementChild(p) : nullptr; e;
+                     e = xmlNextElementSibling(e))
+                    if (!is(e, evt, "channels"))
+                        compiled.push_back(e);
+            }
+    }
+    for (auto n : compiled) {
+        xmlUnlinkNode(n);
+        xmlFreeNode(n);
+    }
     if (without_registry && !reg_sds.empty()) {
         std::vector<xmlNode *> drop_defs;
         auto walk_trust = [&](auto &self, xmlNode *n, unsigned depth) -> void {
@@ -2511,6 +2538,15 @@ std::array<uint8_t, 32> declarations_hash(std::span<const uint8_t> manifest, con
             xmlUnlinkNode(d);
             xmlFreeNode(d);
         }
+    }
+    // The order of the sections means nothing (ngentask: trustInfo before
+    // taskScheduler, or after).
+    std::multimap<std::array<uint8_t, 32>, xmlNode *> sections;
+    for (auto n = xmlFirstElementChild(root); n; n = xmlNextElementSibling(n))
+        sections.emplace(alias_hash(n, owner), n);
+    for (auto &[_, n] : sections) {
+        xmlUnlinkNode(n);
+        need(xmlAddChild(root, n), "cannot sort component declarations");
     }
     return alias_hash(root, owner);
 }
@@ -4804,7 +4840,9 @@ bool manifest_projects_file(std::span<const uint8_t> raw, const S &store, const 
     const bool native = arch.empty() && (id.arch == "arm64" || id.arch == "amd64");
     if (!native && ((arch!="arm64" && arch!="arm64.x86" && arch!="x86" && arch!="msil" && arch!="amd64" && arch!="wow64") || id.arch!=arch))
         return false;
-    if (id.token != "31bf3856ad364e35" || id.store_name() != store)
+    // The .NET Framework's components have its assemblies' tokens.
+    if ((id.token != "31bf3856ad364e35" && id.token != "b03f5f7f11d50a3a" && id.token != "b77a5c561934e089") ||
+        id.store_name() != store)
         return false;
     xmlNode *member = nullptr;
     for (auto n = xmlFirstElementChild(root); n; n = xmlNextElementSibling(n))
@@ -6533,7 +6571,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             // name= only labels the edge (Policy-System-Management-Automation-Dependency).
             if (!only_attrs(f, {"discoverable", "resourceType", "offlineInstall", "optional", "name"}) ||
                 (xmlHasProp(f, BAD_CAST "offlineInstall") && attr(f, "offlineInstall") != "true") ||
-                (xmlHasProp(f, BAD_CAST "optional") &&
+                (xmlHasProp(f, BAD_CAST "optional") && attr(f, "optional") != "false" &&
                  (attr(f, "optional") != "true" || lower(attr(f, "resourceType")) != "resources")) ||
                 !only_children(f, asm3, {"dependentAssembly"}))
                 out.other_actions.insert("conditional_dependency");
@@ -6563,8 +6601,15 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                   (prerequisite_language == "*" || prerequisite_language == "neutral")) ||
                  (!xmlHasProp(f, BAD_CAST "offlineInstall") && prerequisite_language == "neutral")) &&
                 !xmlHasProp(f, BAD_CAST "resourceType") &&
-                attr(i, "processorArchitecture") == out.assembly.arch &&
-                attr(i, "publicKeyToken") == out.assembly.token && !xmlChildElementCount(i)) {
+                // NETFX4CLIENTCoreComp (31bf3856ad364e35) requires
+                // NetFx4-ServiceModelReg_exe, a .NET Framework component; its
+                // wow64 build the x86 one.
+                ((attr(i, "processorArchitecture") == out.assembly.arch &&
+                  attr(i, "publicKeyToken") == out.assembly.token) ||
+                 ((attr(i, "processorArchitecture") == out.assembly.arch ||
+                   (attr(i, "processorArchitecture") == "x86" && out.assembly.arch == "wow64")) &&
+                  attr(i, "publicKeyToken") == "b03f5f7f11d50a3a")) &&
+                !xmlChildElementCount(i)) {
                 // The neutral component this one requires next to it offline.
                 CsiIdentity required = reference_identity(i);
                 required.language = "neutral";
@@ -6575,7 +6620,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             bool winhttp_resource = attr(i, "name") == "Microsoft.Windows.WinHTTP.Resources" &&
                                     winhttp_version(out.assembly, attr(i, "version"), "6.0.");
             // Discoverability only affects enumeration of the resource family.
-            if ((discover == "no" || discover == "yes") && (kind.empty() || lower(kind) == "prerequisite") &&
+            if (!discover.empty() && (kind.empty() || lower(kind) == "prerequisite") &&
                 lower(attr(f, "resourceType")) == "resources" && attr(i, "language") == "*" &&
                 out.assembly.language == "neutral" &&
                 (attr(i, "version") == out.assembly.version || winhttp_resource) &&
@@ -7122,11 +7167,13 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             if (tag == "application" && is(f, asm3, "application") && only_attrs(f, {}) &&
                 !xmlChildElementCount(f) && unique(root, asm3, "application") == f)
                 continue;
-            // The CLR image version of a .NET Framework 4 assembly (NetFx4 satellites:
-            // imageVersion v4.0.30319): read by the loader, nothing installs it.
+            // The CLR image version of a .NET Framework assembly (NetFx4 satellites:
+            // imageVersion v4.0.30319; WPF 3.0: v2.0.50727): read by the loader,
+            // nothing installs it.
             const bool clr_image_version = is(f, asm2, "runtime") && only_attrs(f, {"imageVersion"}) &&
                                            !xmlChildElementCount(f) && !f->children &&
-                                           attr(f, "imageVersion") == "v4.0.30319";
+                                           (attr(f, "imageVersion") == "v4.0.30319" ||
+                                            attr(f, "imageVersion") == "v2.0.50727");
             if (!is(f, asm3, "assemblyIdentity") && !is(f, asm3, "deployment") &&
                 !is(f, asm3, "localization") && !is(f, asm3, "trustInfo") && !clr_image_version)
                 out.other_actions.insert(tag);
@@ -7146,14 +7193,25 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                                   out.assembly.arch == "wow64" || // PowerShell PSGet resources (ja-JP)
                                   out.assembly.arch == "x86" || // vulkan-loader 7705 (WOW64 package)
                                   out.assembly.arch == "msil") &&
-                                 !attr(f, "destinationPath").empty() && plain_leaf(attr(f, "name")) &&
+                                 !attr(f, "destinationPath").empty() &&
+                                 // .NET's dfsvc keeps a second dfsvc.exe.config under GAC\ in its store.
+                                 plain_leaf(attr(f, "name").starts_with("GAC\\") ? attr(f, "name").substr(4)
+                                                                                 : attr(f, "name")) &&
                                  only_attrs(f, {"name", "destinationPath", "sourceName", "sourcePath",
-                                                "importPath", "writeableType", "attributes", "destinationName"}) &&
+                                                "importPath", "writeableType", "attributes", "destinationName",
+                                                "hash", "hashalg"}) &&
                                  // A working copy under another name (MSDTC.BIN as MSDTC.LOG).
                                  (!xmlHasProp(f, BAD_CAST "destinationName") || plain_leaf(attr(f, "destinationName")));
-        if ((!system_data && !only_attrs(f, {"name", "destinationPath", "sourceName", "sourcePath",
-                                             "importPath", "compress", "attributes"})) ||
-            (!attr(f, "compress").empty() && attr(f, "compress") != "false"))
+        // A .NET Framework file has a SHA-1 (hash, hashalg) besides the SHA-256 its
+        // payload is checked against. The arm64 build of a file whose directory is
+        // shared is stored as ARM64_CasPol.exe and projected as CasPol.exe.
+        const bool renamed = xmlHasProp(f, BAD_CAST "destinationName");
+        if ((!system_data && !only_attrs(f, {"name", "destinationPath", "sourceName", "sourcePath", "importPath",
+                                             "compress", "attributes", "destinationName", "hash", "hashalg"})) ||
+            (!attr(f, "compress").empty() && attr(f, "compress") != "false") ||
+            (xmlHasProp(f, BAD_CAST "hashalg") && attr(f, "hashalg") != "SHA1") ||
+            (renamed && (!plain_leaf(attr(f, "destinationName")) || attr(f, "destinationPath").empty() ||
+                         attr(f, "name").find_first_of("\\/") != S::npos)))
             out.other_actions.insert("file_attributes");
         ComponentFile file;
         S gac_version; // managedversion of a .NET 4 GAC installation
@@ -7163,6 +7221,8 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
         bool gac_msil = false; // a native component's msil module (GAC_MSIL)
         bool gac_amd64 = false; // a native component's x64 module (GAC_64)
         S legacy_gac_version;  // managedversion of a CLR 2 GAC installation
+        bool legacy_gac_amd64 = false; // its x64 module (GAC_64)
+        S gac_assembly;                // its name in gac_assemblies
         S linked_gac;          // a fileCopy="false" satellite's GAC_MSIL link (lowercase)
         if (xmlHasProp(f, BAD_CAST "attributes")) {
             const S flags = attr(f, "attributes");
@@ -7357,11 +7417,17 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             // <ver>_<culture>_<token> (Microsoft.ManagementConsole[.Resources], as in
             // the reference 1742 image).
             if (is(child, asm3, "gac") &&
-                (native_arch(out.assembly.arch) || wow_arch(out.assembly.arch) || out.assembly.arch == "msil") &&
-                only_attrs(child, {"managedversion", "managedculture"}) &&
+                (native_arch(out.assembly.arch) || wow_arch(out.assembly.arch) || out.assembly.arch == "msil" ||
+                 out.assembly.arch == "x86") &&
+                // x64 mscorlib, System.Data, System.Web and WPF 3.0 name their clrarch
+                // (on arm64 too: \Windows\assembly\GAC_64).
+                (only_attrs(child, {"managedversion", "managedculture"}) ||
+                 (only_attrs(child, {"managedversion", "clrarch"}) && attr(child, "clrarch") == "amd64" &&
+                  native_arch(out.assembly.arch))) &&
                 !xmlChildElementCount(child) &&
                 (lower(out.assembly.language) == "neutral") == attr(child, "managedculture").empty() &&
                 gac_version.empty() && legacy_gac_version.empty()) {
+                legacy_gac_amd64 = attr(child, "clrarch") == "amd64" || out.assembly.arch == "amd64";
                 legacy_gac_version = attr(child, "managedversion");
                 gac_culture = attr(child, "managedculture");
                 need(gac_culture.size() <= 32 && gac_culture.find_first_not_of(
@@ -7385,7 +7451,14 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             // .Cmdlets does in the reference 1742 image.
             const bool amd64_module = is(child, asm3, "gac") && attr(child, "clrarch") == "amd64" &&
                                       out.assembly.arch == "arm64";
-            const bool gac_arch = out.assembly.arch == "msil" || wow_arch(out.assembly.arch) ||
+            // The CLR 4 mixed-mode assemblies of an x64 image name their own architecture
+            // but no GAC directory: CustomMarshalers in GAC_64, its x86 build in GAC_32.
+            const bool own_module =
+                is(child, asm3, "gac") && !xmlHasProp(child, BAD_CAST "name") &&
+                ((out.assembly.arch == "amd64" && attr(child, "clrarch") == "amd64") ||
+                 ((out.assembly.arch == "wow64" || out.assembly.arch == "x86" || wow_arch(out.assembly.arch)) &&
+                  attr(child, "clrarch") == "x86"));
+            const bool gac_arch = out.assembly.arch == "msil" || wow_arch(out.assembly.arch) || own_module ||
                                   out.assembly.arch == "x86" || native_module || (gac_native && is(child, asm3, "ngen")) ||
                                   msil_module || (gac_msil && is(child, asm3, "ngen")) || amd64_module ||
                                   (gac_amd64 && is(child, asm3, "ngen")) ||
@@ -7401,6 +7474,7 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             if (is(child, asm3, "gac") &&
                 (msil_module    ? only_attrs(child, {"clrversion", "managedversion", "clrarch", "managedculture"})
                  : native_module ? only_attrs(child, {"clrversion", "managedversion", "clrarch", "name"})
+                 : own_module    ? only_attrs(child, {"clrversion", "managedversion", "clrarch"})
                  : amd64_module  ? only_attrs(child, {"clrversion", "managedversion", "clrarch", "managedculture", "name"})
                                  : only_attrs(child, {"clrversion", "managedversion", "managedculture", "parameter"})) &&
                 !xmlChildElementCount(child) && attr(child, "clrversion") == "4.0" && gac_arch &&
@@ -7425,18 +7499,22 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                      "invalid GAC managed version");
                 continue;
             }
-            if (is(child, asm3, "ngen") && only_attrs(child, {"managedversion", "parameter"}) &&
-                !xmlChildElementCount(child) && gac_arch)
+            // The CLR's own files (clr.dll: parameter "IssueNgenUpdate") and assemblies
+            // outside the GAC (native_images below has the others) add nothing to the
+            // queue of their own.
+            if (is(child, asm3, "ngen") && only_attrs(child, {"managedversion", "parameter", "win64targetarch"}) &&
+                !xmlChildElementCount(child))
                 continue;
             // A .NET Framework 4 satellite (NetFx4 ja-JP: System.Workflow.ComponentModel
             // .resources): fileCopy="false", its GAC_MSIL copy one of its own links,
-            // checked below once the links are read.
+            // checked below once the links are read. The framework's own msil
+            // assemblies declare the same (Accessibility: v4.0_4.0.0.0__<token>).
             if (is(child, asm3, "gac") &&
-                (out.assembly.arch == "amd64" || out.assembly.arch == "wow64" || out.assembly.arch == "x86") &&
+                (native_arch(out.assembly.arch) || out.assembly.arch == "wow64" || out.assembly.arch == "x86") &&
                 only_attrs(child, {"clrarch", "clrversion", "fileCopy", "managedculture", "managedversion"}) &&
                 !xmlChildElementCount(child) && attr(child, "clrarch") == "msil" &&
                 attr(child, "clrversion") == "4.0" && attr(child, "fileCopy") == "false" &&
-                lower(out.assembly.language) != "neutral" && !attr(child, "managedculture").empty() &&
+                (lower(out.assembly.language) == "neutral") == attr(child, "managedculture").empty() &&
                 linked_gac.empty() && gac_version.empty() && legacy_gac_version.empty()) {
                 const auto culture = attr(child, "managedculture"), version = attr(child, "managedversion");
                 need(culture.size() <= 32 &&
@@ -7459,8 +7537,8 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                     fusion_name = out.assembly.name;
                 if (lower(fusion_name).ends_with(".resources"))
                     fusion_name.replace(fusion_name.size() - 9, 9, "Resources");
-                out.gac_assemblies[fusion_name + "," + version + "," + culture + "," + out.assembly.token + ",msil"] =
-                    true;
+                gac_assembly = fusion_name + "," + version + "," + culture + "," + out.assembly.token + ",msil";
+                out.gac_assemblies[gac_assembly] = true;
                 continue;
             }
             if (is(child, asm3, "infFile") && !xmlChildElementCount(child) && only_attrs(child, {}) &&
@@ -7487,28 +7565,32 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             start = slash + 1;
         }
         file.destination = attr(f, "destinationPath");
+        file.live_name = attr(f, "destinationName");
         if (!linked_gac.empty() &&
             (file.destination.empty() || file.name.find('\\') != S::npos ||
              std::ranges::none_of(file.links, [&](const S &l) { return lower(l) == linked_gac; })))
             out.other_actions.insert("gac (" + file.name + ")");
         if (!legacy_gac_version.empty()) {
+            const bool legacy_gac_x86 = wow_arch(out.assembly.arch) || out.assembly.arch == "x86";
             auto stem = file.name.substr(0, file.name.rfind('.'));
-            need(lower(file.name).ends_with(".dll") && service_name(stem) && file.name.find('\\') == S::npos,
+            // A managed executable too (SMSvcHost.exe 10.0.27000.405, KB5137299).
+            need((lower(file.name).ends_with(".dll") || lower(file.name).ends_with(".exe")) && service_name(stem) &&
+                     file.name.find('\\') == S::npos,
                  "unsupported GAC file name: " + out.identity + "/" + file.name);
             const S dir = "$(runtime.windows)\\assembly\\" +
-                          S(out.assembly.arch == "msil"        ? "GAC_MSIL"
-                            : wow_arch(out.assembly.arch) ? "GAC_32"
-                            : out.assembly.arch == "amd64" ? "GAC_64"
-                                                                : "GAC_Arm64") +
+                          S(out.assembly.arch == "msil" ? "GAC_MSIL"
+                            : legacy_gac_x86           ? "GAC_32"
+                            : legacy_gac_amd64         ? "GAC_64"
+                                                       : "GAC_Arm64") +
                           "\\" + (gac_culture.empty() ? stem : out.assembly.name) + "\\" + legacy_gac_version + "_" +
                           gac_culture + "_" + out.assembly.token + "\\";
-            out.gac_assemblies.emplace((gac_culture.empty() ? stem : out.assembly.name) + "," + legacy_gac_version +
-                                           "," + gac_culture + "," + out.assembly.token + "," +
-                                           (out.assembly.arch == "msil"        ? "msil"
-                                            : wow_arch(out.assembly.arch) ? "x86"
-                                            : out.assembly.arch == "amd64" ? "amd64"
-                                                                                : "arm64"),
-                                       false);
+            gac_assembly = (gac_culture.empty() ? stem : out.assembly.name) + "," + legacy_gac_version + "," +
+                           gac_culture + "," + out.assembly.token + "," +
+                           (out.assembly.arch == "msil" ? "msil"
+                            : legacy_gac_x86           ? "x86"
+                            : legacy_gac_amd64         ? "amd64"
+                                                       : "arm64");
+            out.gac_assemblies.emplace(gac_assembly, false);
             // A managed assembly without its own destination lives in the GAC only.
             if (file.destination.empty())
                 file.destination = dir;
@@ -7536,14 +7618,15 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                           // it declares.
                           (gac_native || !gac_name.empty() ? gac_name : gac_culture.empty() ? stem : out.assembly.name) +
                           "\\v4.0_" + gac_version + "_" + gac_culture + "_" + out.assembly.token + "\\";
-            out.gac_assemblies[(gac_native || !gac_name.empty() ? gac_name
-                                : gac_culture.empty()           ? stem
-                                                                : out.assembly.name) +
-                               "," + gac_version + "," + gac_culture + "," + out.assembly.token + "," +
-                               (out.assembly.arch == "msil" || gac_msil      ? "msil"
-                                : gac_amd64 || out.assembly.arch == "amd64"  ? "amd64"
-                                : gac_native || native_arch(out.assembly.arch) ? "arm64"
-                                                                             : "x86")] = true;
+            gac_assembly = (gac_native || !gac_name.empty() ? gac_name
+                            : gac_culture.empty()           ? stem
+                                                            : out.assembly.name) +
+                           "," + gac_version + "," + gac_culture + "," + out.assembly.token + "," +
+                           (out.assembly.arch == "msil" || gac_msil        ? "msil"
+                            : gac_amd64 || out.assembly.arch == "amd64"    ? "amd64"
+                            : gac_native || native_arch(out.assembly.arch) ? "arm64"
+                                                                           : "x86");
+            out.gac_assemblies[gac_assembly] = true;
             // Every file of a satellite is linked into its GAC directory as well
             // (the reference keeps Appx.psd1 beside Commands.Resources.dll).
             // A native component may also carry several distinct MSIL GAC modules
@@ -7559,6 +7642,10 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             else
                 file.links.push_back(dir + (gac_native ? leaf : file.name));
         }
+        // "IssueNgenUpdate" (clr.dll) asks for no image of its own.
+        if (auto ngen = unique(f, asm3, "ngen", false); ngen && !gac_assembly.empty() &&
+            attr(ngen, "parameter").starts_with("/NoDependencies"))
+            out.native_images[gac_assembly] = {attr(ngen, "parameter"), attr(ngen, "win64targetarch") == "64bitOnly"};
         // A dual-mode print driver's architecture subdirectory: arm64\ for
         // the native driver, I386\ for the x86 one staged for x86 clients
         // (x86_dual_ntprint.inf, spool\drivers\w32x86\3).
@@ -7588,7 +7675,6 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
                                          file.name + " (" + std::to_string(xmlChildElementCount(f)) +
                                          " children, " + std::to_string(file.links.size()) + " links)");
             file.mutable_system_data = true;
-            file.live_name = attr(f, "destinationName");
             file.mutable_declaration = alias_hash(f, out.assembly);
             file.mutable_shape = shape_hash(f, out.assembly);
         }
@@ -8215,7 +8301,12 @@ CbsPayload resolve_payload(const PackageMetadata &meta, std::span<const uint8_t>
             }
             need(!up.empty() && seen_roots.emplace(name, up).second,
                  "duplicate deployment root in update");
-            roots.push_back({name, up, live, reference_identity(ref)});
+            bool by_component = false;
+            for (auto a = xmlFirstElementChild(u); a; a = xmlNextElementSibling(a))
+                for (auto g = is(a, asm3, "applicable") ? xmlFirstElementChild(a) : nullptr; g;
+                     g = xmlNextElementSibling(g))
+                    by_component = by_component || is(g, asm3, "updateComponent");
+            roots.push_back({name, up, live, reference_identity(ref), by_component});
             work.push_back(name);
         }
         need(roots.size() != before, "selected update contains no deployment");
@@ -8403,6 +8494,15 @@ CbsPayload resolve_payload(const PackageMetadata &meta, std::span<const uint8_t>
                 else
                     c.other_actions.insert("conditional_dependency (payload prerequisite " + dep.identity + ")");
             }
+    if (std::ranges::all_of(result.deployment_roots, &CbsDeployment::by_component))
+        for (auto &c : result.components) {
+            c.component_update = true;
+            // The version index of a .NET Framework rollup's side-by-side assembly
+            // (no versionScope) with files lacks 0x4: all 729 of KB5137282 on x64,
+            // and no other of its components.
+            if (c.assembly.scope.empty() && !c.files.empty())
+                c.version_index_flags &= ~0x4U;
+        }
     std::vector<S> live;
     for (const auto &root : result.deployment_roots)
         if (root.live)

@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// What declarations_hash() may ignore between two builds of a component, and what
+// it must not: an equal hash lets an update keep registrations it cannot redo.
+// Also the values of startAfterInstall a service may have.
+#include "component.hpp"
+#include <cstdlib>
+#include <iostream>
+#include <string>
+#include <sys/types.h>
+
+// The patched wimlib, here for its decompressors, asks the program for these.
+extern "C" int wt_media_dup_fd() { return -1; }
+extern "C" uint64_t wt_media_size() { return 0; }
+extern "C" int wt_media_pread(void *, size_t, off_t) { return -1; }
+extern "C" void *wt_mount_target() { return nullptr; }
+
+namespace {
+using S = std::string;
+void check(bool ok, const char *expr) {
+    if (!ok) {
+        std::cerr << "declarations FAILED: " << expr << '\n';
+        std::exit(1);
+    }
+}
+#define CHECK(expr) check((expr), #expr)
+
+const CsiIdentity owner{"Example", "neutral", "4.0.1.0", "31bf3856ad364e35", "amd64", "nonSxS", "", ""};
+S manifest(const S &body) {
+    return "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v3\" manifestVersion=\"1.0\">"
+           "<assemblyIdentity name=\"Example\" version=\"4.0.1.0\" processorArchitecture=\"amd64\" "
+           "language=\"neutral\" publicKeyToken=\"31bf3856ad364e35\" versionScope=\"nonSxS\"/>" +
+           body + "</assembly>";
+}
+bool same(const S &a, const S &b) {
+    auto hash = [](const S &body) {
+        const auto text = manifest(body);
+        return declarations_hash({reinterpret_cast<const uint8_t *>(text.data()), text.size()}, owner);
+    };
+    return hash(a) == hash(b);
+}
+S file(const S &attributes) { return "<file name=\"a.dll\" destinationPath=\"$(runtime.system32)\\\" " + attributes + "/>"; }
+S events(const S &body) {
+    return "<instrumentation><events xmlns=\"http://schemas.microsoft.com/win/2004/08/events\">" + body +
+           "</events></instrumentation>";
+}
+S provider(const S &body, const S &module = "a.dll") {
+    return "<provider name=\"P\" guid=\"{e13c0d23-ccbc-4e12-931b-d9cc2eee27e4}\" resourceFileName=\"" + module +
+           "\">" + body + "</provider>";
+}
+struct Metadata final : PackageMetadata {
+    S text;
+    explicit Metadata(S t) : text(std::move(t)) {}
+    S exact_manifest(const S &) const override { return {}; }
+    std::vector<S> names(const S &) const override { return {}; }
+    bool contains(const S &) const override { return true; }
+    std::vector<uint8_t> read(const S &, size_t) const override { return {text.begin(), text.end()}; }
+};
+// Whether a service declared with this startAfterInstall is understood.
+bool service(const S &type, const S &after) {
+    const Metadata meta(manifest(
+        "<memberships><categoryMembership><id name=\"Microsoft.Windows.Categories.Services\" version=\"4.0.1.0\" "
+        "publicKeyToken=\"31bf3856ad364e35\" typeName=\"Service\"/><categoryInstance><serviceData name=\"example\" "
+        "displayName=\"Example\" errorControl=\"normal\" start=\"boot\" type=\"" + type +
+        "\" imagePath=\"system32\\drivers\\example.sys\" startAfterInstall=\"" + after +
+        "\"/></categoryInstance></categoryMembership></memberships>"));
+    const auto c = read_component(meta, {}, owner.store_name());
+    return c.other_actions.empty() && c.services.size() == 1;
+}
+} // namespace
+
+int main() {
+    const S sddl = "<trustInfo><security/></trustInfo>", key = "<registryKeys><registryKey keyName=\"K\"/></registryKeys>";
+    // A build's own paths, a .NET file's SHA-1 and the order of the sections.
+    CHECK(same(file("sourcePath=\".\\\" importPath=\"x\\\""),
+               file("sourcePath=\"Win\\\" importPath=\"y\\\" hash=\"00\" hashalg=\"SHA1\"")));
+    CHECK(same(file("") + sddl + key, key + file("") + sddl));
+    // Where a file goes, how it is written, and which sections there are.
+    CHECK(!same(file(""), file("destinationName=\"b.dll\"")));
+    CHECK(!same(file(""), file("writeableType=\"systemData\"")));
+    CHECK(!same(file(""), "<file name=\"a.dll\" destinationPath=\"$(runtime.drivers)\\\"/>"));
+    CHECK(!same(file(""), file("") + file("")));
+    CHECK(!same(file("") + key, file("")));
+    CHECK(!same(file("") + key, file("") + "<registryKeys><registryKey keyName=\"L\"/></registryKeys>"));
+    // The events of a publisher are in its compiled module...
+    const S channel = "<channels><channel name=\"P/Operational\" type=\"Operational\"/></channels>";
+    CHECK(same(events("<cmi/>" + provider("")), events(provider("<events><event value=\"1\"/></events><keywords/>"))));
+    CHECK(same(events(provider(channel)), events(provider(channel + "<tasks/>"))));
+    // ...the publisher itself and its channels are registered.
+    CHECK(!same(events(provider(channel)), events(provider(""))));
+    CHECK(!same(events(provider(channel)),
+                events(provider("<channels><channel name=\"P/Operational\" type=\"Admin\"/></channels>"))));
+    CHECK(!same(events(provider("")), events(provider("", "b.dll"))));
+    CHECK(!same(events(provider("")), events("<cmi/>")));
+
+    CHECK(service("fileSystemDriver", "asynchronous"));
+    CHECK(!service("fileSystemDriver", "synchronous"));
+    CHECK(!service("fileSystemDriver", "now"));
+    std::cout << "declarations: passed\n";
+}
