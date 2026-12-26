@@ -1,5 +1,6 @@
 #include "disk.hpp"
 #include "crc32.hpp"
+#include "vhdx.hpp"
 #include <algorithm>
 #include <bit>
 #include <cerrno>
@@ -723,7 +724,40 @@ class Qcow final : public Disk {
         }
     }
 };
-std::unique_ptr<Disk> create_disk(int fd, u64 bytes, const std::string &format) {
+namespace {
+// What a VHDX with all its blocks in order holds; its own structures are never touched.
+class Vhdx final : public Disk {
+    int fd;
+    u64 base;
+    bool writable, owns_fd;
+
+  public:
+    Vhdx(int f, const wt_vhdx::Extent &x, bool wr, bool owns = false)
+        : Disk(x.size), fd(f), base(x.base), writable(wr), owns_fd(owns) {
+        logical_sector = x.sector;
+    }
+    ~Vhdx() override {
+        if (owns_fd)
+            close(fd);
+    }
+    void read(u64 o, void *p, size_t n) override {
+        range(o, n, size);
+        io(fd, base + o, p, n, false);
+    }
+    void write(u64 o, const void *p, size_t n) override {
+        if (!writable)
+            throw std::runtime_error("read-only verification");
+        range(o, n, size);
+        put(fd, base + o, p, n);
+    }
+    void sync() override {
+        if (writable && !deferred_durability && fsync(fd) < 0)
+            sysfail("sync VHDX");
+    }
+};
+} // namespace
+std::unique_ptr<Disk> create_disk(int fd, u64 bytes, const std::string &format, uint32_t sector,
+                                  const std::function<void(u64, u64)> &progress) {
     struct stat st{};
     if (fstat(fd, &st) < 0)
         sysfail("stat output");
@@ -735,7 +769,9 @@ std::unique_ptr<Disk> create_disk(int fd, u64 bytes, const std::string &format) 
         return std::make_unique<Raw>(fd, bytes);
     if (format == "qcow2")
         return std::make_unique<Qcow>(fd, bytes);
-    throw std::invalid_argument("format must be raw or qcow2");
+    if (format == "vhdx")
+        return std::make_unique<Vhdx>(fd, wt_vhdx::create(fd, bytes, sector, progress), true);
+    throw std::invalid_argument("format must be raw, qcow2 or vhdx");
 }
 using Guid = std::array<uint8_t, 16>;
 static Guid guid() {
@@ -955,16 +991,14 @@ static u64 claim_block_device(int fd, bool writable, uint32_t &sector) {
     sector = ss;
     return bytes;
 }
-// Only RAW and QCOW2 are understood. Any other container must not pass for RAW:
+// Only RAW, QCOW2 and a VHDX without gaps are understood. Any other container must not pass for RAW:
 // an edit would land on its own header or footer and destroy the image.
 static void refuse_foreign_container(int fd, u64 bytes) {
     uint8_t head[512], end[512];
     io(fd, 0, head, sizeof head, false);
     io(fd, bytes / 512 * 512 - 512, end, sizeof end, false);
     const char *kind = nullptr;
-    if (!memcmp(head, "vhdxfile", 8))
-        kind = "VHDX";
-    else if (!memcmp(head, "conectix", 8) || !memcmp(end, "conectix", 8))
+    if (!memcmp(head, "conectix", 8) || !memcmp(end, "conectix", 8))
         kind = "VHD"; // dynamic images start with a copy of the footer, fixed ones only end with it
     else if (!memcmp(head, "KDMV", 4) || !memcmp(head, "# Disk DescriptorFile", 21))
         kind = "VMDK";
@@ -989,6 +1023,8 @@ static std::unique_ptr<Disk> open_disk_impl(int fd, bool owns_fd, int depth) {
         throw std::runtime_error("invalid disk file");
     uint8_t b[112]{};
     io(fd, 0, b, std::min<size_t>(size_t(st.st_size), sizeof b), false);
+    if (wt_vhdx::is_vhdx(fd))
+        return std::make_unique<Vhdx>(fd, wt_vhdx::open(fd), false, owns_fd);
     if (memcmp(b, "QFI\xfb", 4)) {
         refuse_foreign_container(fd, u64(st.st_size));
         return std::make_unique<ReadDisk>(fd, owns_fd, st.st_size, st.st_size, 0, 0, 0);
@@ -1073,6 +1109,8 @@ std::unique_ptr<Disk> open_writable_disk(int fd) {
     io(fd, 0, magic, sizeof magic, false);
     if (!memcmp(magic, "QFI\xfb", 4))
         return std::make_unique<Qcow>(fd, Qcow::Existing{});
+    if (wt_vhdx::is_vhdx(fd))
+        return std::make_unique<Vhdx>(fd, wt_vhdx::open(fd), true);
     refuse_foreign_container(fd, u64(st.st_size));
     if (st.st_size % 512)
         throw std::runtime_error("invalid disk file");

@@ -1,6 +1,7 @@
 #pragma once
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -34,7 +35,10 @@ struct Layout {
     uint32_t sector = 512; // logical sector size: 512, or 4096 (4Kn, e.g. UFS)
 };
 void range(uint64_t off, uint64_t len, uint64_t size);
-std::unique_ptr<Disk> create_disk(int fd, uint64_t bytes, const std::string &format);
+// `format`: raw, qcow2, or vhdx: one with all its blocks written (see vhdx.hpp), which takes a while and
+// calls `progress`. Only a VHDX records `sector`.
+std::unique_ptr<Disk> create_disk(int fd, uint64_t bytes, const std::string &format, uint32_t sector = 512,
+                                  const std::function<void(uint64_t done, uint64_t total)> &progress = {});
 // A block device a build repartitions whole: claimed exclusively; its size and
 // logical sector size are the disk's. Bytes the build does not write keep their
 // old contents, as on any disk formatted in place: GPT, FAT and NTFS

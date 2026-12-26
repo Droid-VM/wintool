@@ -931,8 +931,8 @@ static Options options(int argc, char **argv, int start) {
             throw std::runtime_error("unknown option " + k);
     }
     if (o.mib < 512 || o.mib > 262144 ||
-        (o.format != "raw" && o.format != "qcow2" && o.format != "wim" && o.format != "esd" &&
-         o.format != "iso"))
+        (o.format != "raw" && o.format != "qcow2" && o.format != "vhdx" && o.format != "wim" &&
+         o.format != "esd" && o.format != "iso"))
         throw std::runtime_error("invalid disk format or size");
     if (o.sector != 512 && o.sector != 4096)
         throw std::runtime_error("sector size must be 512 or 4096");
@@ -4504,7 +4504,11 @@ static Json::Value build_disk(Wim &w, const Options &o, Json::Value origin = Jso
     std::set<std::string> efi_transports;
     uint64_t disk_bytes = 0;
     {
-        auto disk = dst.device ? create_device_disk(dst.fd) : create_disk(dst.fd, uint64_t(o.mib) << 20, o.format);
+        auto disk = dst.device ? create_device_disk(dst.fd) : create_disk(dst.fd, uint64_t(o.mib) << 20, o.format, o.sector,
+                                            [](uint64_t done, uint64_t total) {
+                                                checked();
+                                                phase("allocate", done, total);
+                                            });
         disk_bytes = disk->size;
         if (dst.device) {
             if (o.format_given && o.format != "raw")
@@ -5219,7 +5223,7 @@ static int usage(bool requested = false) {
            "  inspect SOURCE                        list the images of a source\n"
            "  plan SOURCE [OPTIONS]                 check a build without writing it\n"
            "  build SOURCE --output FILE [OPTIONS]  write a disk\n"
-           "      OPTIONS: --index N  --size-mib N  --format raw|qcow2|wim|esd|iso  --data-only\n"
+           "      OPTIONS: --index N  --size-mib N  --format raw|qcow2|vhdx|wim|esd|iso  --data-only\n"
            "               --sector-size 512|4096 (4096: GPT, FAT and NTFS for a 4Kn device, e.g. UFS)\n"
            "               --overwrite-device: FILE is a block device, repartitioned whole in place; its\n"
            "               size and sector size are used (raw), and it must not be in use\n"
@@ -5375,6 +5379,7 @@ static int usage(bool requested = false) {
            "                                        the installation\"): Setup state back to install.wim's,\n"
            "                                        so the next boot runs specialize again\n"
            "  Reads and set-* take a raw or a standalone QCOW2 v2/v3 disk (wintool builds v3),\n"
+           "  a VHDX with all its blocks allocated in order (as wintool builds it),\n"
            "  or a block device (opened exclusively: refused while mounted); 512- or 4096-byte sectors;\n"
            "  set-* edits the disk in place.\n"
            "\n"

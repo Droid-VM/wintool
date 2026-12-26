@@ -3454,9 +3454,9 @@ struct ComposeOptions {
                     output = v;
                 else if (k == "--format") {
                     format = lowercase(v);
-                    require(format == "qcow2" || format == "raw" || format == "wim" || format == "esd" ||
+                    require(format == "qcow2" || format == "raw" || format == "vhdx" || format == "wim" || format == "esd" ||
                                 format == "iso",
-                            "expected --format qcow2, raw, wim, esd, or iso");
+                            "expected --format qcow2, raw, vhdx, wim, esd, or iso");
                 } else if (k == "--language")
                     language = lowercase(v);
                 else if (k == "--edition")

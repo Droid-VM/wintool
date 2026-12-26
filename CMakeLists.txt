@@ -67,7 +67,7 @@ set(J "${libs}/jsoncpp")
 add_library(wt_json STATIC "${J}/src/lib_json/json_reader.cpp" "${J}/src/lib_json/json_value.cpp"
     "${J}/src/lib_json/json_writer.cpp")
 target_include_directories(wt_json PUBLIC "${J}/include")
-add_library(wt_disk STATIC src/disk.cpp)
+add_library(wt_disk STATIC src/disk.cpp src/vhdx.cpp)
 if(ZSTD_LIBRARY AND ZSTD_INCLUDE_DIR)
   target_compile_definitions(wt_disk PRIVATE WT_HAVE_ZSTD=1)
   target_include_directories(wt_disk PRIVATE "${ZSTD_INCLUDE_DIR}")
@@ -120,6 +120,9 @@ add_dependencies(hive_compact_test prepare_libs)
 target_include_directories(hive_compact_test PRIVATE src "${libs}/hivex/include")
 target_link_libraries(hive_compact_test PRIVATE "${H}/lib/.libs/libhivex.a" Threads::Threads ZLIB::ZLIB)
 add_test(NAME hive_compact COMMAND hive_compact_test)
+add_executable(vhdx_test tests/vhdx_test.cpp)
+target_link_libraries(vhdx_test PRIVATE wt_disk ZLIB::ZLIB)
+add_test(NAME vhdx COMMAND vhdx_test)
 add_executable(driver_store_components_test tests/driver_store_components_test.cpp
   src/driver_store.cpp src/inf.cpp src/driver_inf.cpp src/catalog.cpp src/driver_sig.cpp
   src/microsoft_roots.cpp src/hive_edit.cpp src/file_security.cpp)
