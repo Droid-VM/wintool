@@ -245,6 +245,21 @@ S install_section(const Inf &inf, const S &base, const Arch &arch) {
         }
     throw std::runtime_error("driver: missing install section " + base);
 }
+// FeatureScore of an install section: two hexadecimal digits that choose between equally good
+// matches, the lower the better. FF, the worst, without one.
+uint8_t feature_score(const Inf &inf, const S &section) {
+    const S text = inf.value(section, "FeatureScore");
+    if (text.empty())
+        return 0xff;
+    size_t used = 0;
+    unsigned long value = 0x100;
+    try {
+        value = std::stoul(text, &used, 16);
+    } catch (const std::exception &) {
+    }
+    need(used == text.size() && value <= 0xff, "driver: invalid FeatureScore " + text + " in [" + section + "]");
+    return uint8_t(value);
+}
 std::vector<S> directive_sections(const Inf &inf, const S &section, const S &directive) {
     std::vector<S> out;
     if (auto *s = inf.section(section))
@@ -348,7 +363,7 @@ RegLine reg_line(const Install &in, const InfLine &l) {
     std::vector<S> data(l.fields.begin() + std::min<size_t>(4, l.fields.size()), l.fields.end());
     if (flags & 0x1) { // binary data, typed by the high word
         const uint32_t type = flags >> 16;
-        if (flags == 0x00010001) {
+        if (type == 1) { // FLG_ADDREG_TYPE_DWORD, also with NOCLOBBER and the like
             r.value = reg_dword(uint32_t(number(expand(in, data.empty() ? S("0") : data[0]))));
         } else if (type == 11 && data.size() <= 1) {
             r.value = qword(number(expand(in, data.empty() ? S("0") : data[0])));
@@ -939,6 +954,7 @@ Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, 
     // ID of a model line, 2: the compatible IDs after it).
     std::vector<S> configurations;
     std::vector<std::pair<S, uint8_t>> device_ids;
+    std::map<S, uint8_t> feature_scores; // of the install section of each ID
     struct ModelLine {
         S manufacturer, description, config;
         std::vector<S> ids;
@@ -968,6 +984,7 @@ Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, 
                                                   [&](const auto &d) { return inf_fold(d.first) == inf_fold(id); }))
                         continue;
                     device_ids.emplace_back(id, uint8_t(i == 1 ? 1 : 2));
+                    feature_scores.emplace(id, feature_score(inf, config));
                 }
             }
         }
@@ -1300,7 +1317,7 @@ Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, 
     for (const auto &[id, rank] : device_ids) {
         auto idkey = db + "\\DeviceIds\\" + id;
         store.ensure(idkey);
-        store.set(idkey, published, {3, Bytes{rank, 0xff, 0, 0}});
+        store.set(idkey, published, {3, Bytes{rank, feature_scores.at(id), 0, 0}});
     }
     // The class index: DeviceIds\{ClassGuid} names every package of the class.
     const S class_key = db + "\\DeviceIds\\" + inf_fold(version.class_guid);

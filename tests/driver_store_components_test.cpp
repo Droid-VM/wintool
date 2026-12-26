@@ -190,6 +190,12 @@ DriverVer   = 06/10/2025,2.3.20306.4
 %IpfCpu.DeviceDesc% = IpfInstall_EF.NTamd64, PCI\VEN_8086&DEV_7D03
 
 [IpfInstall_EF.NTamd64]
+FeatureScore = F8
+AddReg = IpfNumbers
+
+[IpfNumbers]
+HKLM,SYSTEM\CurrentControlSet\Control\IpfTest,Plain,0x00010001,7
+HKLM,SYSTEM\CurrentControlSet\Control\IpfTest,Kept,0x00010003,0x12345678
 
 [IpfInstall_EF.NTamd64.Services]
 AddService = , 0x00000002
@@ -216,6 +222,12 @@ IpfCpu.DeviceDesc = "Intel(R) Innovation Platform Framework Processor Participan
     const S pkg = res["driver_store_name"].asString();
     const S cfg = "DriverDatabase\\DriverPackages\\" + pkg + "\\Configurations\\IpfInstall_EF.NTamd64";
     CHECK(!system.has_key(cfg + "\\Components"));
+
+    const auto match = system.read("DriverDatabase\\DeviceIds\\PCI\\VEN_8086&DEV_7D03", res["published_name"].asString());
+    CHECK(match && match->type == 3 && match->bytes == (Bytes{1, 0xf8, 0, 0}));
+    // A number stays a number when the INF also asks not to overwrite one that is there.
+    CHECK(decode_dword(system.read("ControlSet001\\Control\\IpfTest", "Plain")) == 7);
+    CHECK(decode_dword(system.read("ControlSet001\\Control\\IpfTest", "Kept")) == 0x12345678);
 
     const S dev = cfg + "\\Devices\\IpfEfExtComponent";
     CHECK(system.has_key(dev));
