@@ -382,6 +382,10 @@ struct InternalDiagState {
     std::vector<VirtioPackageDiag> virtio_packages;
 };
 
+// Without these at boot the system disk is not found: of a virtual machine, and of a disk that winvdisks
+// opens on the storage of a phone.
+constexpr const char *kBootStorageDrivers[] = {"viostor", "vioscsi", "winvdisks", "wvdufs"};
+
 void scan_driver_database(const HiveEdit &hive, const S &hive_name, InternalDiagState &st) {
     const S pkgs_root = "DriverDatabase\\DriverPackages";
     if (hive.has_key(pkgs_root)) {
@@ -450,6 +454,10 @@ void scan_driver_database(const HiveEdit &hive, const S &hive_name, InternalDiag
                 st.storage_drivers["vioscsi"].in_driver_database = true;
         }
     }
+    if (hive.has_key("DriverDatabase\\DeviceIds\\ROOT\\winvdisks"))
+        st.storage_drivers["winvdisks"].in_driver_database = true;
+    if (hive.has_key("DriverDatabase\\DeviceIds\\ACPI\\CLFN0011"))
+        st.storage_drivers["wvdufs"].in_driver_database = true;
 }
 
 void scan_critical_device_database(const HiveEdit &sys, const S &cs, InternalDiagState &st) {
@@ -916,7 +924,7 @@ J run_diagnosis_internal(const BootImageAccess &image, InternalDiagState &st) {
         }
         st.sipolicy_active = esp_pol.has_value() && !esp_pol->empty() && ssde_boot;
 
-        for (const char *drv : {"viostor", "vioscsi"}) {
+        for (const char *drv : kBootStorageDrivers) {
             auto &sd = st.storage_drivers[drv];
             const S svc_key = st.control_set + "\\Services\\" + drv;
             sd.service_present = sys->has_key(svc_key);
@@ -958,7 +966,7 @@ J run_diagnosis_internal(const BootImageAccess &image, InternalDiagState &st) {
         const bool any_virtio_storage =
             st.storage_drivers["viostor"].service_present ||
             st.storage_drivers["vioscsi"].service_present;
-        if (!any_virtio_storage) {
+        if (!any_virtio_storage && !st.storage_drivers["winvdisks"].service_present) {
             add_issue("no_virtio_storage_driver", "warning", "storage", "0x7B", false,
                       "Neither viostor nor vioscsi is registered in Services (VirtIO disk VMs will BSOD 0x7B)");
         }
@@ -1624,13 +1632,13 @@ Json::Value repair_boot_image(BootImageAccess &image, const RepairBootOptions &o
         }
     }
 
-    // 3. Repair disabled/non-boot-start viostor / vioscsi drivers (Start -> 0) in SYSTEM hive,
+    // 3. Repair disabled/non-boot-start storage drivers (Start -> 0) in SYSTEM hive,
     //    creating fixed-name backup SYSTEM.droidvm.bak before overwriting SYSTEM.
     if (st.windows && !st.control_set.empty()) {
         if (auto sys_before = image.read_hive("SYSTEM")) {
             HiveEdit sys(*sys_before);
             std::vector<J> pending_driver_actions;
-            for (const char *drv : {"viostor", "vioscsi"}) {
+            for (const char *drv : kBootStorageDrivers) {
                 const S svc_key = st.control_set + "\\Services\\" + drv;
                 if (!sys.has_key(svc_key))
                     continue;
