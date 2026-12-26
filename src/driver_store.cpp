@@ -650,7 +650,205 @@ void add_service(Install &in, const S &config, const InfLine &line) {
         apply_addreg(in, line.fields[3], in.system, log);
     }
 }
-// One configuration: Configurations\<cfg>, its services, Wdf and global AddReg.
+// One AddComponent line in [<DDInstall>.Components]:
+//   AddComponent = ComponentName, [Flags], component-install-section
+// Live Windows DriverDatabase format (verified on Windows 11 26200.9550 against
+// ipf_cpu.inf, heci.inf, dtt_ext.inf, and iigd_dch.inf):
+//   - Key: Configurations\<cfg>\Devices\<ComponentName>
+//     (for Class=Extension INFs: Devices\{<lowercase-ExtensionId>}#<ComponentName>)
+//   - HardwareIds   (REG_MULTI_SZ): SWC\<ComponentID> for each ComponentIDs entry
+//   - CompatibleIds (REG_MULTI_SZ): SWC\Generic
+//   - Description   (REG_SZ): optional; literal text or @oemN.inf,%token%;text
+void add_component(Install &in, const InfLine &line) {
+    need(line.fields.size() >= 3, "AddComponent without an install section");
+    const S name = expand(in, line.fields[0]);
+    need(!name.empty(), "AddComponent without a component name");
+    const uint32_t flags = uint32_t(number(expand(in, line.fields[1].empty() ? S("0") : line.fields[1])));
+    // TODO: Support non-zero AddComponent flags once verified against live Windows
+    // DriverDatabase output; reject rather than guess.
+    need(flags == 0, "unsupported non-zero AddComponent flags " + std::to_string(flags) + " for " + name);
+    const S section = line.fields[2];
+    need(!section.empty() && in.inf.has_section(section), "missing component install section [" + section + "]");
+
+    std::vector<S> hardware_ids;
+    auto push_id = [&](const S &raw_id) {
+        if (raw_id.empty())
+            return;
+        const S hw_id = inf_fold(raw_id).starts_with("swc\\") ? ("SWC\\" + raw_id.substr(4)) : ("SWC\\" + raw_id);
+        if (std::none_of(hardware_ids.begin(), hardware_ids.end(),
+                         [&](const S &existing) { return inf_fold(existing) == inf_fold(hw_id); }))
+            hardware_ids.push_back(hw_id);
+    };
+    if (auto *s = in.inf.section(section)) {
+        for (const auto &l : *s) {
+            if (!l.has_key || inf_fold(l.key) != "componentids")
+                continue;
+            for (size_t i = 0; i < l.fields.size(); ++i) {
+                const S expanded = expand(in, l.fields[i]);
+                if (expanded.empty())
+                    continue;
+                const bool quoted = i < l.quoted.size() && l.quoted[i];
+                if (quoted) {
+                    push_id(expanded);
+                } else {
+                    size_t pos = 0;
+                    while (pos < expanded.size()) {
+                        while (pos < expanded.size() && (expanded[pos] == ' ' || expanded[pos] == '\t'))
+                            ++pos;
+                        size_t start = pos;
+                        while (pos < expanded.size() && expanded[pos] != ' ' && expanded[pos] != '\t')
+                            ++pos;
+                        if (pos > start)
+                            push_id(expanded.substr(start, pos - start));
+                    }
+                }
+            }
+        }
+    }
+    need(!hardware_ids.empty(), "AddComponent install section [" + section + "] without ComponentIDs");
+
+    const S cls = inf_fold(expand(in, in.inf.value("Version", "Class")));
+    const S cls_guid = inf_fold(expand(in, in.inf.value("Version", "ClassGuid")));
+    const bool is_extension = cls == "extension" || cls_guid == "{e2f84ce7-8efa-411c-aa69-97454ca4cb57}";
+    S device_leaf = name;
+    if (is_extension) {
+        S ext_id = expand(in, in.inf.value("Version", "ExtensionId"));
+        if (ext_id.size() >= 2 && ext_id.front() == '"' && ext_id.back() == '"')
+            ext_id = ext_id.substr(1, ext_id.size() - 2);
+        ext_id = inf_fold(ext_id);
+        need(!ext_id.empty(), "Extension INF AddComponent without ExtensionId");
+        if (ext_id.front() != '{')
+            ext_id = "{" + ext_id;
+        if (ext_id.back() != '}')
+            ext_id += "}";
+        device_leaf = ext_id + "#" + name;
+    }
+
+    const S dev_key = in.config_key + "\\Devices\\" + device_leaf;
+    in.system.ensure(dev_key);
+    in.system.replace(dev_key, "CompatibleIds", multi_sz({"SWC\\Generic"}));
+    in.system.replace(dev_key, "HardwareIds", multi_sz(hardware_ids));
+    if (auto d = in.inf.value(section, "Description"); !d.empty())
+        in.system.replace(dev_key, "Description", indirect_string(in, d));
+}
+std::vector<S> multi_sz_items(const std::optional<HiveValue> &v) {
+    std::vector<S> out;
+    if (!v || (v->type != 7 && v->type != 1))
+        return out;
+    S cur;
+    for (size_t i = 0; i + 1 < v->bytes.size(); i += 2) {
+        char16_t c = char16_t(v->bytes[i] | v->bytes[i + 1] << 8);
+        if (!c) {
+            if (!cur.empty())
+                out.push_back(cur);
+            cur.clear();
+        } else
+            cur += char(c);
+    }
+    if (!cur.empty())
+        out.push_back(cur);
+    return out;
+}
+bool components_section_has_add_component(const Inf &inf, const S &section, std::set<S> &visited) {
+    if (!visited.insert(inf_fold(section)).second)
+        return false;
+    auto *s = inf.section(section);
+    if (!s)
+        return false;
+    for (const auto &l : *s) {
+        if (!l.has_key)
+            continue;
+        const S k = inf_fold(l.key);
+        if (k == "addcomponent")
+            return true;
+        if (k == "needs") {
+            for (const auto &f : l.fields)
+                if (!f.empty() && inf.has_section(f) && components_section_has_add_component(inf, f, visited))
+                    return true;
+        }
+    }
+    return false;
+}
+bool configurations_have_components(const Inf &inf, const std::vector<S> &configurations) {
+    for (const auto &cfg : configurations) {
+        std::set<S> visited;
+        if (components_section_has_add_component(inf, cfg + ".Components", visited))
+            return true;
+    }
+    return false;
+}
+// Mark existing ControlSet<Current>\Enum\* device instances matching any device ID
+// offered by a component-bearing INF with CONFIGFLAG_REINSTALL (0x20) so Windows PnP
+// re-binds already-installed devices on next boot and spawns their SWC\* children.
+void mark_matching_enum_reinstall(HiveEdit &system, const S &control_set,
+                                  const std::vector<std::pair<S, uint8_t>> &device_ids,
+                                  Json::Value &reinstall_marked) {
+    const S enum_root = control_set + "\\Enum";
+    if (!system.has_key(enum_root) || device_ids.empty())
+        return;
+    std::set<S> offered;
+    for (const auto &[id, rank] : device_ids)
+        if (!id.empty())
+            offered.insert(inf_fold(id));
+    if (offered.empty())
+        return;
+
+    std::vector<S> marked;
+    for (const auto &bus : system.children(enum_root)) {
+        const S bus_path = enum_root + "\\" + bus;
+        for (const auto &dev : system.children(bus_path)) {
+            const S dev_path = bus_path + "\\" + dev;
+            for (const auto &inst : system.children(dev_path)) {
+                const S inst_path = dev_path + "\\" + inst;
+                bool matched = false;
+                for (const char *prop : {"HardwareID", "CompatibleIDs"}) {
+                    for (const auto &val : multi_sz_items(system.read(inst_path, prop))) {
+                        if (offered.contains(inf_fold(val))) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if (matched)
+                        break;
+                }
+                if (!matched)
+                    continue;
+                uint32_t flags = 0;
+                if (auto cf = system.read(inst_path, "ConfigFlags"); cf && cf->type == 4 && cf->bytes.size() == 4) {
+                    flags = uint32_t(cf->bytes[0]) | (uint32_t(cf->bytes[1]) << 8) |
+                            (uint32_t(cf->bytes[2]) << 16) | (uint32_t(cf->bytes[3]) << 24);
+                }
+                if ((flags & 0x20u) != 0)
+                    continue;
+                system.replace(inst_path, "ConfigFlags", reg_dword(flags | 0x20u));
+                marked.push_back(bus + "\\" + dev + "\\" + inst);
+            }
+        }
+    }
+    std::sort(marked.begin(), marked.end());
+    for (const auto &id : marked)
+        reinstall_marked.append(id);
+}
+void expand_components_section(Install &in, const S &section, std::set<S> &visited) {
+    if (!visited.insert(inf_fold(section)).second)
+        return;
+    auto *s = in.inf.section(section);
+    if (!s)
+        return;
+    for (const auto &l : *s) {
+        if (!l.has_key)
+            continue;
+        const S k = inf_fold(l.key);
+        if (k == "addcomponent")
+            add_component(in, l);
+        else if (k == "needs") {
+            for (const auto &f : l.fields)
+                if (!f.empty() && in.inf.has_section(f))
+                    expand_components_section(in, f, visited);
+        }
+    }
+}
+// One configuration: Configurations\<cfg>, its services, Wdf, Components and global AddReg.
 void expand_configuration(Install &in, const S &config) {
     in.system.ensure(in.config_key);
     in.system.set(in.config_key, "ConfigFlags", reg_dword(0));
@@ -715,11 +913,16 @@ void expand_configuration(Install &in, const S &config) {
                 in.system.replace(key, "WdfMinorVersion",
                                   reg_dword(dot == S::npos ? 0 : uint32_t(number(version.substr(dot + 1)))));
             }
+    // DDInstall.Components: software component children (AddComponent).
+    {
+        std::set<S> visited;
+        expand_components_section(in, config + ".Components", visited);
+    }
 }
 } // namespace
 
-Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit &software, HiveEdit *drivers,
-                               const std::string &inf_path) {
+Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, HiveEdit &software, HiveEdit *drivers,
+                                    const std::string &inf_path) {
     const fs::path inf_file = fs::absolute(inf_path);
     const fs::path dir = inf_file.parent_path();
     const auto inf_bytes = read_host(inf_file);
@@ -897,6 +1100,10 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
             auto copy_secs = directive_sections(inf, config + suffix, "CopyFiles");
             if (!copy_secs.empty())
                 copies = true;
+            for (const auto &csec : copy_secs) {
+                if (!csec.empty() && csec[0] != '@' && dest_dir_id(csec) == "13")
+                    dirid13 = true;
+            }
             if (!staged) {
                 for (const auto &csec : copy_secs) {
                     if (csec.empty() || csec[0] == '@' || dest_dir_id(csec) != "11")
@@ -1121,8 +1328,13 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
         out["signature_unverified"] = failure;
     out["configurations"] = Json::arrayValue;
     out["system_drivers"] = Json::arrayValue;
-    if (staged)
+    out["reinstall_marked"] = Json::arrayValue;
+    const bool has_components = configurations_have_components(inf, configurations);
+    if (staged) {
+        if (has_components)
+            mark_matching_enum_reinstall(system, cs, device_ids, out["reinstall_marked"]);
         return out; // configured at first boot, by PnP
+    }
     for (const auto &c : configurations)
         out["configurations"].append(c);
     for (const auto &[folded, name] : system_drivers)
@@ -1135,6 +1347,8 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
         in.config_key = key + "\\Configurations\\" + config;
         expand_configuration(in, config);
     }
+    if (has_components)
+        mark_matching_enum_reinstall(system, cs, device_ids, out["reinstall_marked"]);
     std::map<S, S> strings;
     auto note = [&](const S &raw) {
         if (raw.size() > 2 && raw.front() == '%' && raw.back() == '%') {
@@ -1165,25 +1379,30 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
     return out;
 }
 
-namespace {
-std::vector<S> multi_sz_items(const std::optional<HiveValue> &v) {
-    std::vector<S> out;
-    if (!v || (v->type != 7 && v->type != 1))
-        return out;
-    S cur;
-    for (size_t i = 0; i + 1 < v->bytes.size(); i += 2) {
-        char16_t c = char16_t(v->bytes[i] | v->bytes[i + 1] << 8);
-        if (!c) {
-            if (!cur.empty())
-                out.push_back(cur);
-            cur.clear();
-        } else
-            cur += char(c); // package, INF and service names are ASCII
-    }
-    if (!cur.empty())
-        out.push_back(cur);
-    return out;
+#ifndef WINTOOL_DRIVER_STORE_CORE_ONLY
+Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit &software, HiveEdit *drivers,
+                               const std::string &inf_path) {
+    struct ServicingDiskVolume final : DriverStoreVolume {
+        ServicingDisk &disk;
+        explicit ServicingDiskVolume(ServicingDisk &d) : disk(d) {}
+        bool has_directory(const std::string &dir) const override { return disk.has_directory(dir); }
+        std::vector<std::string> list_files(const std::string &dir) const override { return disk.list_files(dir); }
+        std::vector<uint8_t> directory_security(const std::string &dir) const override {
+            return disk.directory_security(dir);
+        }
+        void directory(const std::string &dir, std::span<const uint8_t> security) override {
+            disk.directory(dir, security);
+        }
+        void store_file(const std::string &dir, const std::string &file, std::span<const uint8_t> data,
+                        std::span<const uint8_t> security) override {
+            disk.store_file(dir, file, data, security);
+        }
+    };
+    ServicingDiskVolume adapter(image);
+    return add_driver_package_into(adapter, system, software, drivers, inf_path);
 }
+
+namespace {
 // Every key under `path` (relative to it, depth first, parents before children).
 void walk_keys(const HiveEdit &hive, const S &path, const S &rel, std::vector<S> &out) {
     for (const auto &c : hive.children(path)) {
@@ -1356,6 +1575,7 @@ Json::Value remove_driver_package(ServicingDisk &image, HiveEdit &system, HiveEd
     image.remove_oem_catalog(published.substr(0, published.size() - 4) + ".cat");
     return out;
 }
+#endif // !WINTOOL_DRIVER_STORE_CORE_ONLY
 
 Json::Value add_root_device(HiveEdit &system, const HiveEdit *drivers, const std::string &hardware_id) {
     const S prefix = "root\\";

@@ -120,6 +120,15 @@ add_dependencies(hive_compact_test prepare_libs)
 target_include_directories(hive_compact_test PRIVATE src "${libs}/hivex/include")
 target_link_libraries(hive_compact_test PRIVATE "${H}/lib/.libs/libhivex.a" Threads::Threads ZLIB::ZLIB)
 add_test(NAME hive_compact COMMAND hive_compact_test)
+add_executable(driver_store_components_test tests/driver_store_components_test.cpp
+  src/driver_store.cpp src/inf.cpp src/driver_inf.cpp src/catalog.cpp src/driver_sig.cpp
+  src/microsoft_roots.cpp src/hive_edit.cpp src/file_security.cpp)
+add_dependencies(driver_store_components_test prepare_libs)
+target_compile_definitions(driver_store_components_test PRIVATE WINTOOL_DRIVER_STORE_CORE_ONLY=1)
+target_include_directories(driver_store_components_test PRIVATE src "${libs}/hivex/include")
+target_link_libraries(driver_store_components_test PRIVATE "${H}/lib/.libs/libhivex.a" wt_json
+  Threads::Threads OpenSSL::Crypto ZLIB::ZLIB)
+add_test(NAME driver_store_components COMMAND driver_store_components_test)
 add_executable(declarations_test tests/declarations_test.cpp src/component.cpp src/csi_identity.cpp src/csi_paths.cpp
   src/manifest.cpp src/catalog.cpp src/delta.cpp src/delta_lz.cpp src/delta_pe.cpp src/file_security.cpp
   src/hive_edit.cpp src/firewall_registration.cpp src/network_protocol.cpp src/winsock.cpp src/perf_counter.cpp

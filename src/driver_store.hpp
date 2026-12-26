@@ -2,7 +2,24 @@
 #include "hive_edit.hpp"
 #include "servicing_disk.hpp"
 #include <json/json.h>
+#include <span>
 #include <string>
+#include <vector>
+
+// Minimal filesystem abstraction used by add_driver_package() so unit tests can
+// exercise full INF/DriverDatabase/hive expansion without formatting an NTFS disk.
+struct DriverStoreVolume {
+    virtual ~DriverStoreVolume() = default;
+    virtual bool has_directory(const std::string &dir) const = 0;
+    virtual std::vector<std::string> list_files(const std::string &dir) const = 0;
+    virtual std::vector<uint8_t> directory_security(const std::string &dir) const = 0;
+    virtual void directory(const std::string &dir, std::span<const uint8_t> security) = 0;
+    virtual void store_file(const std::string &dir, const std::string &file, std::span<const uint8_t> data,
+                            std::span<const uint8_t> security) = 0;
+};
+
+Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, HiveEdit &software, HiveEdit *drivers,
+                                    const std::string &inf_path);
 
 // Offline DISM /Add-Driver of one INF package into an ARM64, x64 or x86 image
 // (the image's PROCESSOR_ARCHITECTURE picks the NTARM64/NTAMD64/NTX86 models),
