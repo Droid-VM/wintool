@@ -13,6 +13,7 @@
 #include "servicing_disk.hpp"
 #include "tweaks.hpp"
 #include "sipolicy.hpp"
+#include "boot_diag.hpp"
 #include "wmi_baseline.hpp"
 #include "task_registration.hpp"
 #include "registry_txn.hpp"
@@ -12276,6 +12277,8 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"sipolicy-status", image_sipolicy_status},
         {"deploy-sipolicy", image_deploy_sipolicy},
         {"remove-sipolicy", image_remove_sipolicy},
+        {"diagnose-boot", image_diagnose_boot},
+        {"repair-boot", image_repair_boot},
         {"reg-list", image_reg_list},
         {"repair-hives", image_repair_hives},
         {"reg-create-key", image_reg_create_key},

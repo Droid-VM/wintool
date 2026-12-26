@@ -91,7 +91,7 @@ add_library(wt_cab STATIC src/cabinet.cpp "${M}/system.c" "${M}/cabd.c" "${M}/ms
 target_include_directories(wt_cab PRIVATE "${M}")
 target_compile_definitions(wt_cab PRIVATE SIZEOF_OFF_T=8 _FILE_OFFSET_BITS=64 HAVE_FSEEKO=1)
 add_executable(wintool src/main.cpp src/media.cpp src/bcd.cpp src/jobs.cpp
-  src/uup.cpp src/uup_api.cpp src/uup_image.cpp src/psf.cpp src/servicing_stack.cpp src/stack_install.cpp src/pe_version.cpp src/sysprep.cpp src/manifest.cpp src/package_cabinet.cpp src/component.cpp src/csi_paths.cpp src/csi_identity.cpp src/csi_mark.cpp src/file_security.cpp src/hive_edit.cpp src/hive_log.cpp src/perf_counter.cpp src/perf_ini.cpp src/task_registration.cpp src/winsock.cpp src/network_protocol.cpp src/firewall_registration.cpp src/mof_schema.cpp src/mof_tpm.cpp src/wmi_repository.cpp src/wmi_store.cpp src/mof_compiler.cpp src/wmi_baseline.cpp src/inf_media.cpp src/driver_inf.cpp src/inf.cpp src/driver_store.cpp src/registry_action.cpp src/registry_txn.cpp src/catalog.cpp src/driver_sig.cpp src/microsoft_roots.cpp src/disk_ops.cpp src/catdb.cpp src/delta.cpp src/delta_lz.cpp src/delta_pe.cpp src/delta_cli.cpp src/reversal.cpp src/cbs.cpp src/cbs_graph.cpp src/mumx.cpp src/zip.cpp src/appx_package.cpp src/update_catalog.cpp src/image_export.cpp src/tweaks.cpp src/sipolicy.cpp src/ext2_fs.cpp src/keep_errno.c)
+  src/uup.cpp src/uup_api.cpp src/uup_image.cpp src/psf.cpp src/servicing_stack.cpp src/stack_install.cpp src/pe_version.cpp src/sysprep.cpp src/manifest.cpp src/package_cabinet.cpp src/component.cpp src/csi_paths.cpp src/csi_identity.cpp src/csi_mark.cpp src/file_security.cpp src/hive_edit.cpp src/hive_log.cpp src/perf_counter.cpp src/perf_ini.cpp src/task_registration.cpp src/winsock.cpp src/network_protocol.cpp src/firewall_registration.cpp src/mof_schema.cpp src/mof_tpm.cpp src/wmi_repository.cpp src/wmi_store.cpp src/mof_compiler.cpp src/wmi_baseline.cpp src/inf_media.cpp src/driver_inf.cpp src/inf.cpp src/driver_store.cpp src/registry_action.cpp src/registry_txn.cpp src/catalog.cpp src/driver_sig.cpp src/microsoft_roots.cpp src/disk_ops.cpp src/catdb.cpp src/delta.cpp src/delta_lz.cpp src/delta_pe.cpp src/delta_cli.cpp src/reversal.cpp src/cbs.cpp src/cbs_graph.cpp src/mumx.cpp src/zip.cpp src/appx_package.cpp src/update_catalog.cpp src/image_export.cpp src/tweaks.cpp src/sipolicy.cpp src/boot_diag.cpp src/ext2_fs.cpp src/keep_errno.c)
 target_link_options(wintool PRIVATE "LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free")
 foreach(target wt_udf wt_fat wt_ntfs wintool)
   add_dependencies(${target} prepare_libs)
@@ -145,10 +145,19 @@ target_compile_definitions(sipolicy_test PRIVATE WINTOOL_SIPOLICY_CORE_ONLY=1)
 target_include_directories(sipolicy_test PRIVATE src)
 target_link_libraries(sipolicy_test PRIVATE wt_json)
 add_test(NAME sipolicy_core COMMAND sipolicy_test)
+add_executable(boot_diag_test tests/boot_diag_test.cpp
+  src/boot_diag.cpp src/hive_edit.cpp src/hive_log.cpp src/file_security.cpp src/registry_action.cpp)
+add_dependencies(boot_diag_test prepare_libs)
+target_compile_definitions(boot_diag_test PRIVATE WINTOOL_BOOT_DIAG_CORE_ONLY=1)
+target_include_directories(boot_diag_test PRIVATE src "${libs}/hivex/include")
+target_link_libraries(boot_diag_test PRIVATE "${H}/lib/.libs/libhivex.a" wt_json Threads::Threads ZLIB::ZLIB)
+add_test(NAME boot_diag COMMAND boot_diag_test)
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_FOUND)
   add_test(NAME sipolicy_disks
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/sipolicy_disks_test.py" "$<TARGET_FILE:wintool>")
+  add_test(NAME boot_diag_disks
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/boot_diag_disks_test.py" "$<TARGET_FILE:wintool>")
   add_test(NAME fs_get_no_empty_dest
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/fs_get_test.py" "$<TARGET_FILE:wintool>")
   # Skipped unless WINTOOL_TEST_ISO_DISK names a disk built from Microsoft's media.

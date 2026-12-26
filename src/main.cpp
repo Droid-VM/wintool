@@ -1,6 +1,7 @@
 #include "disk.hpp"
 #include "media.hpp"
 #include "bcd.hpp"
+#include "boot_diag.hpp"
 #include "driver_sig.hpp"
 #include "disk_ops.hpp"
 #include "ext2_fs.hpp"
@@ -4743,7 +4744,18 @@ void write_esp_file(const std::string &disk, const std::string &path, const Byte
     {
         TargetScope scope(l, false);
         fatok(wt_fat_open());
-        int rc = wt_fat_sync(path.c_str(), data.data(), data.size());
+        std::string norm = path;
+        std::replace(norm.begin(), norm.end(), '\\', '/');
+        if (!norm.empty() && norm[0] == '/')
+            norm.erase(0, 1);
+        for (size_t slash = norm.find('/'); slash != std::string::npos; slash = norm.find('/', slash + 1)) {
+            int drc = wt_fat_dir(norm.substr(0, slash).c_str());
+            if (drc) {
+                wt_fat_close();
+                fatok(drc);
+            }
+        }
+        int rc = wt_fat_sync(norm.c_str(), data.data(), data.size());
         int closed = wt_fat_close();
         fatok(rc);
         fatok(closed);
@@ -4887,6 +4899,167 @@ bool remove_ntfs_file(const std::string &disk, const std::string &path) {
         throw std::system_error(rc < 0 ? errno : rc, std::generic_category(), "remove NTFS file " + path);
     d->sync();
     return removed > 0;
+}
+BootDiagDiskIds boot_diag_disk_ids(const std::string &disk) {
+    int f = open(disk.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (f < 0)
+        throw std::system_error(errno, std::generic_category(), "open disk");
+    struct Close {
+        int fd;
+        ~Close() { close(fd); }
+    } closefd{f};
+    auto d = open_disk(f);
+    auto l = read_layout(*d);
+    BootDiagDiskIds ids;
+    ids.valid = true;
+    ids.has_esp = l.esp.size > 0;
+    ids.disk_id = l.disk_id;
+    ids.esp_id = l.esp_id;
+    ids.os_id = l.os_id;
+    // Enumerate every non-zero GPT partition GUID on the disk so BCD repair
+    // can distinguish stale/deleted partitions from valid alternate partitions.
+    const uint64_t ss = l.sector ? uint64_t(l.sector) : 512ULL;
+    if (d->size >= 2ULL * ss) {
+        std::vector<uint8_t> hdr(ss, 0);
+        d->read(ss, hdr.data(), ss);
+        if (std::memcmp(hdr.data(), "EFI PART", 8) == 0) {
+            auto r32 = [&](size_t o) -> uint32_t {
+                return uint32_t(hdr[o]) | (uint32_t(hdr[o + 1]) << 8) |
+                       (uint32_t(hdr[o + 2]) << 16) | (uint32_t(hdr[o + 3]) << 24);
+            };
+            auto r64 = [&](size_t o) -> uint64_t {
+                return uint64_t(r32(o)) | (uint64_t(r32(o + 4)) << 32);
+            };
+            const uint64_t ent_lba = r64(72);
+            const uint32_t num_ent = std::min<uint32_t>(r32(80), 256u);
+            const uint32_t ent_sz = r32(84);
+            if (ent_sz >= 128 && ent_sz <= 512 && ent_lba <= d->size / ss &&
+                uint64_t(num_ent) * ent_sz <= d->size - ent_lba * ss) {
+                std::vector<uint8_t> ent(ent_sz);
+                for (uint32_t i = 0; i < num_ent; ++i) {
+                    d->read(ent_lba * ss + uint64_t(i) * ent_sz, ent.data(), ent_sz);
+                    bool type_zero = true;
+                    for (int j = 0; j < 16; ++j)
+                        if (ent[j]) {
+                            type_zero = false;
+                            break;
+                        }
+                    if (type_zero)
+                        continue;
+                    std::array<uint8_t, 16> pguid{};
+                    std::copy(ent.begin() + 16, ent.begin() + 32, pguid.begin());
+                    if (std::any_of(pguid.begin(), pguid.end(), [](uint8_t b) { return b != 0; }))
+                        ids.all_part_ids.push_back(pguid);
+                }
+            }
+        }
+    }
+    return ids;
+}
+BootDiagNtfsState boot_diag_probe_ntfs_state(const std::string &disk) {
+    int f = open(disk.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (f < 0)
+        throw std::system_error(errno, std::generic_category(), "open disk");
+    struct Close {
+        int fd;
+        ~Close() { close(fd); }
+    } closefd{f};
+    auto d = open_disk(f);
+    auto l = read_layout(*d);
+    TargetScope scope(l, true);
+    BootDiagNtfsState st;
+    st.in_use_state = wt_ntfs_in_use();
+    uint64_t hiber_size = 0;
+    if (wt_hibernation_file(&hiber_size, 0) == 0 && hiber_size > 0) {
+        st.hiberfil_present = true;
+        st.hiberfil_bytes = hiber_size;
+    } else if (wt_regular_file_state("/", "hiberfil.sys") == 1) {
+        st.hiberfil_present = true;
+        st.hiberfil_bytes = hiber_size;
+    }
+    return st;
+}
+BootDiagClearDirtyResult boot_diag_clear_ntfs_dirty(const std::string &disk) {
+    int f = open(disk.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK);
+    if (f < 0)
+        throw std::system_error(errno, std::generic_category(), "open disk for writing");
+    struct Close {
+        int fd;
+        ~Close() { close(fd); }
+    } closefd{f};
+    auto d = open_writable_disk(f);
+    auto l = read_layout(*d);
+    int prev_state = WT_NTFS_CLOSED;
+    int hiber_removed = 0;
+    int journal_reset = 0;
+    {
+        TargetScope scope(l, false);
+        if (wt_ntfs_clear_dirty(&prev_state, &hiber_removed, &journal_reset) != 0)
+            throw std::system_error(errno ? errno : EIO, std::generic_category(), "clear NTFS dirty state");
+    }
+    d->sync();
+    return {prev_state, hiber_removed != 0, journal_reset != 0};
+}
+std::vector<BootDiagNtfsEntry> boot_diag_list_ntfs_dir(const std::string &disk, const std::string &path) {
+    int f = open(disk.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (f < 0)
+        throw std::system_error(errno, std::generic_category(), "open disk");
+    struct Close {
+        int fd;
+        ~Close() { close(fd); }
+    } closefd{f};
+    auto d = open_disk(f);
+    auto l = read_layout(*d);
+    TargetScope scope(l, true);
+    std::vector<BootDiagNtfsEntry> out;
+    auto cb = +[](const char *name, int is_dir, uint64_t size, uint64_t mtime, void *ctx) -> int {
+        static_cast<std::vector<BootDiagNtfsEntry> *>(ctx)->push_back({name, is_dir != 0, size, mtime});
+        return 0;
+    };
+    int rc = wt_ntfs_fs_ls(path.c_str(), cb, &out);
+    if (rc != 0) {
+        const int err = rc < 0 ? errno : rc;
+        if (err == ENOENT || err == ENOTDIR)
+            return {};
+        throw std::system_error(err, std::generic_category(), "list NTFS dir " + path);
+    }
+    return out;
+}
+std::optional<Bytes> boot_diag_read_ntfs_prefix(const std::string &disk, const std::string &path, size_t max_bytes) {
+    int f = open(disk.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (f < 0)
+        throw std::system_error(errno, std::generic_category(), "open disk");
+    struct Close {
+        int fd;
+        ~Close() { close(fd); }
+    } closefd{f};
+    FILE *tmp = std::tmpfile();
+    if (!tmp)
+        throw std::system_error(errno, std::generic_category(), "tmpfile");
+    struct TmpClose {
+        FILE *fp;
+        ~TmpClose() { std::fclose(fp); }
+    } tmp_guard{tmp};
+    auto d = open_disk(f);
+    auto l = read_layout(*d);
+    uint64_t got = 0;
+    {
+        TargetScope scope(l, true);
+        int rc = wt_ntfs_fs_pread(path.c_str(), 0, max_bytes, fileno(tmp), &got);
+        if (rc != 0) {
+            const int err = rc < 0 ? errno : rc;
+            if (err == ENOENT || err == EISDIR)
+                return std::nullopt;
+            throw std::system_error(err, std::generic_category(), "pread NTFS file " + path);
+        }
+    }
+    std::fflush(tmp);
+    std::rewind(tmp);
+    Bytes out;
+    out.resize(static_cast<size_t>(got));
+    if (got > 0 && std::fread(out.data(), 1, out.size(), tmp) != out.size())
+        throw std::runtime_error("failed reading temp buffer for " + path);
+    return out;
 }
 Json::Value rebuild_esp_bcd(const std::string &disk, const std::string &description) {
     int f = open(disk.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK);
@@ -5167,6 +5340,9 @@ static int usage(bool requested = false) {
            "                                        deploy PKCS#7 v1 SiPolicy.p7b + ssde.sys + CKS offline\n"
            "  image remove-sipolicy DISK [--no-testsigning]\n"
            "                                        safely remove SiPolicy.p7b + ssde and restore testsigning\n"
+           "  image diagnose-boot DISK              offline Windows boot & BSOD diagnostics (JSON)\n"
+           "  image repair-boot DISK [--dry-run] [--apply] [--discard-hibernation] [--allow-testsigning]\n"
+           "                                        offline one-click boot repair (default: --dry-run)\n"
            "  image add-certificate DISK CERT STORE [STORE ...]\n"
            "                                        certutil -addstore for LocalMachine ROOT, CA,\n"
            "                                        TrustedPublisher, TrustedPeople or Disallowed (DER or PEM)\n"
