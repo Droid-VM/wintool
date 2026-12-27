@@ -344,7 +344,9 @@ struct RegLine {
     bool keyonly = false, noclobber = false, append = false, remove = false, named = false;
     HiveValue value;
     bool dirid = false;
+    S raw; // the first data field as written
 };
+HiveValue indirect_string(const Install &in, const S &raw);
 RegLine reg_line(const Install &in, const InfLine &l) {
     RegLine r;
     need(!l.fields.empty(), "empty AddReg line");
@@ -358,6 +360,7 @@ RegLine reg_line(const Install &in, const InfLine &l) {
         r.subkey.erase(0, 1);
     r.named = l.fields.size() > 2;
     r.name = expand(in, field(2));
+    r.raw = field(4);
     const S flag_text = field(3).empty() ? S("0") : expand(in, field(3));
     const uint32_t flags = uint32_t(number(flag_text));
     r.keyonly = flags & 0x10;
@@ -542,6 +545,46 @@ S property_key(const S &fmtid, uint32_t pid) {
     char b[8];
     snprintf(b, sizeof b, "%04x", pid);
     return "Properties\\" + inf_fold(fmtid) + "\\" + b;
+}
+// An "HKR,,NAME" of DDInstall.HW that SetupAPI takes as a property of the device,
+// kept as Windows' own packages have it (26200.10251: hidlamparray, hidi2c,
+// chargearbitration, devmap, disk, pci): the filters are values of the
+// configuration, the others DEVPKEY_Device_* {a45c254e-...}. Among the values
+// of the device key they do nothing: a driver ran without its lower filter.
+// Returns false for any other name.
+bool write_device_property(const Install &in, const RegLine &r) {
+    const S name = inf_fold(r.name);
+    if (name == "upperfilters" || name == "lowerfilters") {
+        RegLine filter = r;
+        filter.name = name == "upperfilters" ? "UpperFilters" : "LowerFilters";
+        if (r.value.type == 1)
+            filter.value = multi_sz({reg_text(r.value)});
+        need(filter.value.type == 7, "unsupported type of " + filter.name);
+        write_value(in.system, in.config_key, filter);
+        return true;
+    }
+    static const std::map<S, S> numbers{{"devicetype", "001B"}, {"devicecharacteristics", "001D"}, {"removalpolicy", "0023"}};
+    static const std::map<S, S> texts{{"friendlyname", "000E"}, {"uinumberdescformat", "001F"}};
+    S pid;
+    HiveValue value;
+    if (const auto n = numbers.find(name); n != numbers.end()) {
+        need(r.value.bytes.size() == 4, "unsupported type of " + r.name);
+        pid = n->second;
+        value = {0xffff0007, r.value.bytes};
+    } else if (name == "exclusive") { // DEVPROP_TYPE_BOOLEAN (devpkey.h); no inbox package has it
+        const auto &b = r.value.bytes;
+        pid = "001C";
+        value = {0xffff0011, Bytes{uint8_t(std::any_of(b.begin(), b.end(), [](uint8_t x) { return x != 0; }) ? 0xff : 0)}};
+    } else if (const auto t = texts.find(name); t != texts.end()) {
+        const auto text = indirect_string(in, r.raw);
+        pid = t->second;
+        value = {reg_text(text).starts_with("@") ? 0xffff0019 : 0xffff0012, text.bytes};
+    } else
+        return false;
+    const S key = in.config_key + "\\Properties\\{a45c254e-df1c-4efd-8020-67d146a850e0}\\" + pid;
+    in.system.ensure(key);
+    in.system.replace(key, "", value);
+    return true;
 }
 // The smallest Tag the group's GroupOrderList does not use (case-insensitive).
 uint32_t next_tag(HiveEdit &system, const S &control_set, const S &group) {
@@ -810,6 +853,28 @@ bool configurations_have_components(const Inf &inf, const std::vector<S> &config
     }
     return false;
 }
+constexpr const char *kExtensionClass = "{e2f84ce7-8efa-411c-aa69-97454ca4cb57}";
+// ExtensionId of an extension INF as DriverPackages\<package> keeps it: the GUID's
+// 16 bytes. Empty for any other INF, and for the class's own c_extension.inf, which
+// names none.
+Bytes extension_id(const Inf &inf, const DriverInfVersion &version) {
+    if (inf_fold(version.class_guid) != kExtensionClass)
+        return {};
+    S text = inf.expand(inf.value("Version", "ExtensionId"));
+    if (text.size() >= 2 && text.front() == '"' && text.back() == '"')
+        text = text.substr(1, text.size() - 2);
+    if (text.empty())
+        return {};
+    need(text.size() == 38 && text.front() == '{' && text.back() == '}', "malformed ExtensionId");
+    for (size_t i = 1; i < 37; ++i)
+        need((i == 9 || i == 14 || i == 19 || i == 24) ? text[i] == '-' : std::isxdigit(static_cast<unsigned char>(text[i])) != 0,
+             "malformed ExtensionId");
+    // Where the text has the two digits of each byte
+    Bytes id;
+    for (size_t at : {7, 5, 3, 1, 12, 10, 17, 15, 20, 22, 25, 27, 29, 31, 33, 35})
+        id.push_back(uint8_t(std::stoul(text.substr(at, 2), nullptr, 16)));
+    return id;
+}
 // Mark existing ControlSet<Current>\Enum\* device instances matching any device ID
 // offered by a component-bearing INF with CONFIGFLAG_REINSTALL (0x20) so Windows PnP
 // re-binds already-installed devices on next boot and spawns their SWC\* children.
@@ -903,9 +968,9 @@ void expand_configuration(Install &in, const S &config) {
             in.system.replace(k, "", property_value(in, type, l.fields[4]));
         }
     }
-    // DDInstall.HW: HKR is the device key; "HKR,,Security" is the device's
-    // security property. Values written with a directory ID are listed for
-    // path resolution.
+    // DDInstall.HW: HKR is the device key; "HKR,,Security" and its like are
+    // properties of the device, not values of it. Values written with a
+    // directory ID are listed for path resolution.
     std::map<S, std::vector<S>> resolve;
     // DDInstall.HW DelReg, recorded in the Device key before its AddReg (qcpep:
     // HKR,HWDRIPS\Sensors; rt640: HKR,"DMA Management",RemappingSupported).
@@ -919,6 +984,8 @@ void expand_configuration(Install &in, const S &config) {
             in.system.replace(k, "", {0xffff0013, device_security_descriptor(reg_text(r.value))});
             return;
         }
+        if (r.subkey.empty() && !r.keyonly && !r.remove && write_device_property(in, r))
+            return;
         write_value(in.system, join(in.config_key + "\\Device", r.subkey), r);
         if (r.dirid)
             resolve[join("Device", r.subkey)].push_back(r.name);
@@ -1101,8 +1168,26 @@ Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, 
     const bool critical = class_flag(system, cs, version.class_guid, 3) || class_flag(system, cs, version.class_guid, 9);
     const bool staged = split && !critical;
     HiveEdit &store = staged ? *drivers : system;
-    for (HiveEdit *h : {&system, drivers})
-        need(!h || !h->has_key(db + "\\DriverPackages\\" + package), "package already in the driver store: " + package);
+    const bool extension_class = inf_fold(version.class_guid) == kExtensionClass;
+    const Bytes extension = parsed([&] { return extension_id(inf, version); });
+    for (HiveEdit *h : {&system, drivers}) {
+        const S there = db + "\\DriverPackages\\" + package;
+        if (!h || !h->has_key(there))
+            continue;
+        need(!extension.empty() && !h->read(there, "ExtensionId"), "package already in the driver store: " + package);
+        // Imported before the ID was written: PnP passes such an extension over.
+        h->set(there, "ExtensionId", {3, extension});
+        Json::Value out;
+        const auto name = h->read(there, "");
+        out["published_name"] = name ? reg_text(*name) : S();
+        out["driver_store_name"] = package;
+        out["original_file_name"] = inf_name;
+        out["database"] = h == drivers ? "DRIVERS" : "SYSTEM";
+        out["repaired"].append("ExtensionId");
+        out["reinstall_marked"] = Json::arrayValue;
+        mark_matching_enum_reinstall(system, cs, device_ids, out["reinstall_marked"]);
+        return out;
+    }
     const S repository = "/Windows/System32/DriverStore/FileRepository";
     need(!image.has_directory(repository + "/" + package), "package directory already exists: " + package);
 
@@ -1331,6 +1416,8 @@ Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, 
     store.set(key, "", reg_string(published));
     store.set(key, "Catalog", reg_string(catalog));
     store.set(key, "CatalogAttributes", reg_dword(catalog_attributes));
+    if (!extension.empty())
+        store.set(key, "ExtensionId", {3, extension});
     store.set(key, "FileSize", qword(total));
     store.set(key, "ImportDate", filetime_value(now));
     store.set(key, "InfName", reg_string(inf_name));
@@ -1366,7 +1453,8 @@ Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, 
     for (const auto &[id, rank] : device_ids) {
         auto idkey = db + "\\DeviceIds\\" + id;
         store.ensure(idkey);
-        store.set(idkey, published, {3, Bytes{rank, feature_scores.at(id), 0, 0}});
+        // 3 is an extension, which PnP adds to the device's driver; with 1 or 2 it competes with that driver
+        store.set(idkey, published, {3, Bytes{extension_class ? uint8_t(3) : rank, feature_scores.at(id), 0, 0}});
     }
     // The class index: DeviceIds\{ClassGuid} names every package of the class.
     const S class_key = db + "\\DeviceIds\\" + inf_fold(version.class_guid);

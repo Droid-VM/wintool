@@ -997,6 +997,149 @@ HKR,Parameters,New,0x00010001,1
     std::cout << "PASS: test_addreg_delete\n";
 }
 
+// ExtensionId of the package, as Windows' own extensions carry it (26200.10251:
+// hidgamepad.inf, vocaeffectpack-extension.inf): REG_BINARY, the GUID in memory order.
+void test_extension_id(const fs::path &root) {
+    const fs::path d = root / "extension_id";
+    fs::create_directories(d);
+    write_file(d / "ext.cat", "cat");
+    const S inf = (d / "ext.inf").string();
+    auto body = [](const S &id, const S &cls = "Extension", const S &guid = "{e2f84ce7-8efa-411c-aa69-97454ca4cb57}") {
+        return "[Version]\nSignature = \"$WINDOWS NT$\"\nClass = " + cls + "\nClassGuid = " + guid +
+               "\nProvider = \"Test\"\n" + (id.empty() ? S() : "ExtensionId = " + id + "\n") +
+               "CatalogFile = ext.cat\nDriverVer = 12/26/2026,1.0.0.0\n[Manufacturer]\n\"Test\" = M,NTARM64\n"
+               "[M.NTARM64]\n\"Dev\" = DevInst, ACPI\\TEST0001\n[DevInst]\n";
+    };
+    const Bytes want{0x21, 0xc3, 0x58, 0x81, 0x68, 0x8a, 0xed, 0x49, 0xad, 0x72, 0x03, 0x8c, 0x6a, 0x16, 0x32, 0x7c};
+    const Bytes empty = make_empty_hive();
+
+    // Without a DRIVERS hive the package is in SYSTEM, with one in DRIVERS
+    for (const bool split : {false, true})
+        for (const S &text : {S("{8158C321-8a68-49ed-ad72-038c6a16327c}"), S("\"{8158c321-8a68-49ed-ad72-038c6a16327c}\"")}) {
+            HiveEdit system(empty), software(empty), drivers(empty);
+            init_system_hive(system);
+            init_drivers_hive(drivers);
+            FakeDriverStoreVolume vol;
+            write_file(d / "ext.inf", body(text));
+            const auto out = add_driver_package_into(vol, system, software, split ? &drivers : nullptr, inf);
+            CHECK(!out.isMember("repaired"));
+            const auto v = (split ? drivers : system)
+                               .read("DriverDatabase\\DriverPackages\\" + out["driver_store_name"].asString(), "ExtensionId");
+            CHECK(v && v->type == 3 && v->bytes == want);
+            // An extension by its device IDs too, or it would compete with the device's driver
+            const auto id = (split ? drivers : system)
+                                .read("DriverDatabase\\DeviceIds\\ACPI\\TEST0001", out["published_name"].asString());
+            CHECK(id && id->type == 3 && (id->bytes == Bytes{3, 0xff, 0, 0}));
+        }
+
+    // None for the class's own INF, nor for one of another class
+    for (const S &text : {body(""), body("{8158c321-8a68-49ed-ad72-038c6a16327c}", "System", "{4d36e97d-e325-11ce-bfc1-08002be10318}")}) {
+        HiveEdit system(empty), software(empty);
+        init_system_hive(system);
+        FakeDriverStoreVolume vol;
+        write_file(d / "ext.inf", text);
+        const auto out = add_driver_package_into(vol, system, software, nullptr, inf);
+        CHECK(!system.read("DriverDatabase\\DriverPackages\\" + out["driver_store_name"].asString(), "ExtensionId"));
+    }
+
+    // A package imported before the value was written gets it, once, and its device installs again
+    HiveEdit system(empty), software(empty), drivers(empty);
+    init_system_hive(system);
+    init_drivers_hive(drivers);
+    const S dev = "ControlSet001\\Enum\\ACPI\\TEST0001\\0";
+    system.ensure(dev);
+    system.set(dev, "HardwareID", make_multi_sz({"ACPI\\TEST0001"}));
+    system.set(dev, "ConfigFlags", reg_dword(0));
+    FakeDriverStoreVolume vol;
+    write_file(d / "ext.inf", body("{8158c321-8a68-49ed-ad72-038c6a16327c}"));
+    const auto first = add_driver_package_into(vol, system, software, &drivers, inf);
+    const S key = "DriverDatabase\\DriverPackages\\" + first["driver_store_name"].asString();
+    const auto files = vol.files;
+    drivers.begin_transaction();
+    CHECK(drivers.retire_value(key, "ExtensionId", true) && !drivers.read(key, "ExtensionId"));
+    const auto again = add_driver_package_into(vol, system, software, &drivers, inf);
+    CHECK(again["repaired"].size() == 1 && again["published_name"] == first["published_name"]);
+    CHECK(again["reinstall_marked"].size() == 1 && decode_dword(system.read(dev, "ConfigFlags")) == 0x20);
+    const auto v = drivers.read(key, "ExtensionId");
+    CHECK(v && v->bytes == want && vol.files == files);
+    auto refused = [&](const S &needle) {
+        try {
+            (void)add_driver_package_into(vol, system, software, &drivers, inf);
+        } catch (const std::runtime_error &e) {
+            return S(e.what()).find(needle) != S::npos;
+        }
+        return false;
+    };
+    CHECK(refused("already in the driver store"));
+    write_file(d / "ext.inf", body("{8158c321-8a68-49ed-ad72}"));
+    CHECK(refused("malformed ExtensionId"));
+    std::cout << "PASS: test_extension_id\n";
+}
+
+// Names under HKR of DDInstall.HW that are properties of the device, where Windows' own packages have them
+// (26200.10251: hidlamparray, hidi2c, chargearbitration, devmap, disk, cdrom, pci), not among its values.
+void test_device_properties(const fs::path &root) {
+    const fs::path d = root / "device_properties";
+    fs::create_directories(d);
+    write_file(d / "touch.cat", "cat");
+    write_file(d / "touch.inf", R"([Version]
+Signature = "$WINDOWS NT$"
+Class = System
+ClassGuid = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider = "Test"
+CatalogFile = touch.cat
+DriverVer = 12/26/2026,1.0.0.0
+[Manufacturer]
+"Test" = M,NTARM64
+[M.NTARM64]
+"Touch" = Install, ACPI\CLFN0009
+[Install.NT]
+[Install.NT.HW]
+AddReg = Touch_HW, Touch_More
+[Touch_HW]
+HKR,,"LowerFilters",0x00010000,"vhf"
+HKR,,upperfilters,0x00010008,"one"
+HKR,,UpperFilters,0x00010008,"two"
+HKR,,DeviceType,0x00010001,0x22
+HKR,,DeviceCharacteristics,0x00010001,0x0100
+HKR,,Exclusive,0x00010001,1
+HKR,,RemovalPolicy,0x00010001,3
+[Touch_More]
+HKR,,FriendlyName,,%Name%
+HKR,,UINumberDescFormat,,"Slot 1"
+HKR,,VhfMode,0x00010001,1
+HKR,Sub,LowerFilters,0x00010000,"kept"
+[Strings]
+Name = "Test Touch"
+)");
+    const Bytes empty = make_empty_hive();
+    HiveEdit system(empty), software(empty);
+    init_system_hive(system);
+    FakeDriverStoreVolume vol;
+    const auto out = add_driver_package_into(vol, system, software, nullptr, (d / "touch.inf").string());
+    const S cfg = "DriverDatabase\\DriverPackages\\" + out["driver_store_name"].asString() + "\\Configurations\\Install.NT";
+    CHECK(decode_multi_sz(system.read(cfg, "LowerFilters")) == std::vector<S>{"vhf"});
+    CHECK((decode_multi_sz(system.read(cfg, "UpperFilters")) == std::vector<S>{"one", "two"}));
+    const auto prop = [&](const S &pid) {
+        return system.read(cfg + "\\Properties\\{a45c254e-df1c-4efd-8020-67d146a850e0}\\" + pid, "");
+    };
+    const auto is = [&](const S &pid, uint32_t type, const Bytes &data) {
+        const auto v = prop(pid);
+        return v && v->type == type && v->bytes == data;
+    };
+    CHECK(is("001B", 0xffff0007, {0x22, 0, 0, 0}));
+    CHECK(is("001D", 0xffff0007, {0, 1, 0, 0}));
+    CHECK(is("0023", 0xffff0007, {3, 0, 0, 0}));
+    CHECK(is("001C", 0xffff0011, {0xff}));
+    CHECK(is("000E", 0xffff0019, reg_string("@" + out["published_name"].asString() + ",%Name%;Test Touch").bytes));
+    CHECK(is("001F", 0xffff0012, reg_string("Slot 1").bytes));
+    const auto id = system.read("DriverDatabase\\DeviceIds\\ACPI\\CLFN0009", out["published_name"].asString());
+    CHECK(id && (id->bytes == Bytes{1, 0xff, 0, 0})); // a driver of its own
+    CHECK(system.values(cfg + "\\Device") == std::vector<S>{"VhfMode"});
+    CHECK(decode_multi_sz(system.read(cfg + "\\Device\\Sub", "LowerFilters")) == std::vector<S>{"kept"});
+    std::cout << "PASS: test_device_properties\n";
+}
+
 int main() {
     const fs::path tmp = fs::temp_directory_path() / ("wintool-comp-test-" + std::to_string(::getpid()));
     fs::remove_all(tmp);
@@ -1009,6 +1152,8 @@ int main() {
     test_software_component_inf_split_and_nonsplit(tmp);
     test_negative_and_edge_cases(tmp);
     test_component_reinstall_marking_on_existing_enum(tmp);
+    test_extension_id(tmp);
+    test_device_properties(tmp);
     fs::remove_all(tmp);
     std::cout << "ALL DRIVER STORE COMPONENTS TESTS PASSED\n";
     return 0;
