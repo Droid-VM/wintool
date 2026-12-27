@@ -199,6 +199,26 @@ static void run(const fs::path &top, uint32_t sector) {
     scribble(other, theirs, 20);
     check(content(other) == theirs && content(disk) == now, "two disks from one parent");
     check(!refused([&] { wt_vhdx::derive(snap(1), other); }).empty() && content(other) == theirs, "none replaces another");
+    // Back to any snapshot of the family, and all of them stay.
+    {
+        copy_folder(dir, cut);
+        const auto c = [&](const fs::path &p) { return cut / p.filename(); };
+        wt_vhdx::revert(c(disk), c(snap(1)));
+        check(content(c(disk)) == was[0] && wt_vhdx::chain(c(disk)).size() == 2, "back to an older snapshot");
+        check(content(c(snap(4))) == was[3] && content(c(snap(3))) == was[2] && content(c(other)) == theirs, "the later ones stay");
+        wt_vhdx::revert(c(disk), c(snap(4)));
+        check(content(c(disk)) == was[3], "and forth to a later one");
+        wt_vhdx::revert(c(other), c(snap(3)));
+        check(content(c(other)) == was[2] && content(c(disk)) == was[3], "to one of another branch");
+        const auto strange = refused([&] { wt_vhdx::revert(c(disk), cut / "none.avhdx"); });
+        check(!strange.empty() && content(c(disk)) == was[3], "what is not there changes nothing");
+        fs::create_directory(cut / "apart");
+        check(!refused([&] { wt_vhdx::revert(c(disk), cut / "apart" / "s1.avhdx"); }).empty() && content(c(disk)) == was[3], "nor what is somewhere else");
+        auto written = was[3];
+        scribble(c(disk), written, 21);
+        check(!refused([&] { wt_vhdx::revert(c(disk), std::string()); }).empty() && content(c(disk)) == written, "an empty name is not the latest snapshot");
+        check(!refused([&] { wt_vhdx::revert(c(disk), c(disk)); }).empty() && content(c(disk)) == written, "nor is the disk itself");
+    }
     const auto needed = refused([&] { wt_vhdx::merge(snap(3), snap(1)); });
     check(needed.find("other.vhdx needs") != std::string::npos && content(other) == theirs && content(disk) == now, "a parent that is needed stays: " + needed);
     {

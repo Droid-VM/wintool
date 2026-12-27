@@ -710,8 +710,12 @@ void snapshot(const std::string &disk, const std::string &frozen) {
     }
 }
 
-void revert(const std::string &disk) {
-    const auto at = split(disk);
+void revert(const std::string &disk, const std::optional<std::string> &snapshot) {
+    const auto at = split(disk), to = snapshot ? split(*snapshot) : at;
+    if (at.folder != to.folder)
+        throw std::invalid_argument("a snapshot is in the folder of its disk");
+    if (snapshot && to.name == at.name)
+        throw std::invalid_argument(at.name + " is the disk itself, not a snapshot of it");
     Fd dir = claim(at.folder);
     finish(dir.fd);
     Fd file = open_in(dir.fd, at.name, O_RDWR);
@@ -721,9 +725,16 @@ void revert(const std::string &disk) {
         image.require_whole();
         if (image.parents.empty())
             throw std::runtime_error("this disk has no snapshot");
-        Fd parent = open_in(dir.fd, image.parents.front(), O_RDONLY);
+        const auto name = snapshot ? to.name : image.parents.front();
+        Fd parent = open_in(dir.fd, name, O_RDONLY);
         Image below(parent.fd, false, false);
-        make_child(draft.file.fd, below, image.parents.front());
+        // Any snapshot of the family: what they have in common is the first one.
+        const auto first = [](const std::string &self, const std::vector<std::string> &below) { return below.empty() ? self : below.back(); };
+        if (first(name, below.parents) != image.parents.back() || below->size != image->size)
+            throw std::runtime_error(name + " is no snapshot of " + at.name);
+        if (std::find(below.parents.begin(), below.parents.end(), at.name) != below.parents.end())
+            throw std::runtime_error(name + " needs " + at.name + " as it is");
+        make_child(draft.file.fd, below, name);
     }
     draft.rename_to(at.name, true);
 }

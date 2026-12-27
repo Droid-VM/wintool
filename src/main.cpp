@@ -5388,7 +5388,8 @@ static int usage(bool requested = false) {
            "Snapshots of a VHDX (files in one folder; nothing else may use them meanwhile):\n"
            "  disk layers DISK                      the files DISK consists of, as JSON\n"
            "  disk snapshot DISK NEW_SNAPSHOT       keep the content; DISK goes on in a new file\n"
-           "  disk revert DISK                      back to the latest snapshot, which stays\n"
+           "  disk revert DISK [SNAPSHOT]           back to the latest snapshot, or to another one that\n"
+           "                                        DISK or a disk of its family has; all of them stay\n"
            "  disk merge DISK SNAPSHOT              put DISK into its parent SNAPSHOT, which takes its\n"
            "                                        name: the snapshot is gone, the content is not.\n"
            "                                        DISK may be a snapshot. After an interruption, again\n"
@@ -6058,14 +6059,14 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
 // disk layers|snapshot|revert|merge|derive: the files of a VHDX and its snapshots.
 static std::optional<int> layers_command(const std::vector<std::string> &a) {
     const auto &op = a[0];
-    const bool one = op == "layers" || op == "revert";
-    if (!one && op != "snapshot" && op != "merge" && op != "derive")
+    const bool one = op == "layers" || (op == "revert" && a.size() == 2);
+    if (!one && op != "snapshot" && op != "revert" && op != "merge" && op != "derive")
         return {};
     if (a.size() != (one ? 2u : 3u))
         throw std::invalid_argument("disk " + op + (one ? " DISK" : op == "derive" ? " PARENT NEW_DISK" : " DISK SNAPSHOT"));
     std::string disk = a[1];
     if (op == "revert")
-        wt_vhdx::revert(disk);
+        wt_vhdx::revert(disk, one ? std::nullopt : std::optional(a[2]));
     else if (op == "snapshot")
         wt_vhdx::snapshot(disk, a[2]);
     else if (op == "derive")

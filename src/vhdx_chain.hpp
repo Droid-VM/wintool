@@ -3,6 +3,7 @@
 #include "disk.hpp"
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -37,8 +38,9 @@ void derive(const std::string &parent, const std::string &child, const std::func
 // Keeps what is on `disk` now as `frozen`, a new name in the same folder. A power cut leaves either the disk as
 // it was, or the snapshot and the disk on top of it.
 void snapshot(const std::string &disk, const std::string &frozen);
-// Forgets what was written to `disk` since its latest snapshot.
-void revert(const std::string &disk);
+// Forgets what was written to `disk` since its latest snapshot, or goes on from `snapshot`, any other one of its
+// family. An empty name is refused: it is a mistake, and the latest snapshot could be the wrong one.
+void revert(const std::string &disk, const std::optional<std::string> &snapshot = {});
 // Puts what `disk` has into `parent`, which takes the name of `disk`: that snapshot is no more, and everything else
 // reads as before. `disk` may be a snapshot itself. Refused when another file in the folder has that parent, or could
 // have. From the first change on the parent is no snapshot any more, so after a merge that was cut off all that would
