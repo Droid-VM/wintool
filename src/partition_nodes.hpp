@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "disk.hpp"
+#include <array>
 #include <memory>
 #include <string>
 #include <sys/stat.h>
@@ -27,6 +28,11 @@ Node node_of(const struct stat &st);
 // With `reinstall` the Windows partition may hold anything, and with `format_esp`
 // the other one too: they are formatted.
 void name_pair(const std::string &esp, const std::string &windows, bool reinstall = false, bool format_esp = false);
+// The GPT type the Windows partition is said to have (--windows-type GUID), and no
+// other is taken then. Without it, it is basic data or recovery. Not every caller
+// knows the disk as well as the one who made the partition, and it may be erased.
+void expect_type(const std::string &guid);
+const std::array<uint8_t, 16> *expected_type(); // as it is on the disk, or nullptr
 bool pair_named();
 struct Reinstall {
     std::string esp, windows;

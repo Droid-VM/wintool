@@ -1494,14 +1494,14 @@ Layout read_layout(Disk &d) {
             Slice slice;
             Guid id;
         };
-        auto find = [&](u64 start, std::initializer_list<Guid> wanted, const char *what) -> Found {
+        auto find = [&](u64 start, const std::vector<Guid> &wanted, const char *what) -> Found {
             for (uint32_t i = 0; i < a.count; i++) {
                 const uint8_t *p = a.entries.data() + u64(i) * 128;
                 if (std::all_of(p, p + 16, [](uint8_t v) { return !v; }) || rd64(p + 32) * ss != start)
                     continue;
                 if (std::none_of(wanted.begin(), wanted.end(), [&](const Guid &type) { return !memcmp(p, type.data(), 16); }))
                     throw UserError("disk_layout_unsupported",
-                                    opened_path + ": partition " + std::to_string(i + 1) + " is not marked as " + what + " in the GPT; Windows would not use it",
+                                    opened_path + ": partition " + std::to_string(i + 1) + " is not marked as " + what + " in the GPT",
                                     {{"path", opened_path}, {"expected", std::string("the partition type of ") + what}, {"found", "another partition type"}});
                 Found f{{d, start, (rd64(p + 40) - rd64(p + 32) + 1) * ss}, {}};
                 memcpy(f.id.data(), p + 16, 16);
@@ -1510,10 +1510,12 @@ Layout read_layout(Disk &d) {
             disk_damaged("gpt", "mismatch", "the GPT lists no partition where the kernel has one; read the partition table again");
         };
         // A phone's firmware may look for its modem as the only basic data partition of
-        // the disk. Windows also starts from one of the recovery type, which it is told
-        // by its id; only the caller can say that such a partition is not a WinRE.
+        // the disk. Windows finds its own by the id and starts from other types as well,
+        // but here only the caller can say that such a partition is meant for it.
+        const auto *given = wt_parts::expected_type();
         const auto e = find(d.esp_start, {esp}, "an EFI system partition"),
-                   w = find(d.windows_start, {data, recovery}, "a basic data (Windows) or recovery partition");
+                   w = given ? find(d.windows_start, {*given}, "what --windows-type says")
+                             : find(d.windows_start, {data, recovery}, "a basic data (Windows) or recovery partition");
         return {e.slice, w.slice, a.id, e.id, w.id, ss};
     }
     const auto b = read_table(last, 1);

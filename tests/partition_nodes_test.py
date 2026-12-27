@@ -189,6 +189,26 @@ def check(tmp, sector):
                 listed = ok("image", "reg-list", *pair, "HKLM\\SYSTEM\\Select")
                 assert {x["name"]: x["data"] for x in listed["values"]}["Kind"] == kind, listed
             assert outside(image, "esp", "win") == typed, "the partition table changed"
+        # Any other type only if the caller names exactly that one
+        own = "7B6E3F52-9C1D-4A8E-B0F4-2D5A61C8E973"
+        sh("sfdisk", "-q", "--no-reread", "--force", "--part-type", loop, "3", own)
+        os.sync()
+        select = "HKLM\\SYSTEM\\Select"
+        fails("disk_layout_unsupported", "image", "reg-list", *pair, select, path=win)
+        fails("disk_layout_unsupported", "image", "reg-list", *pair, "--windows-type", DATA, select, path=win)
+        assert ok("image", "reg-list", *pair, "--windows-type", own.lower(), select)["values"]
+        ok("image", "set-registry", *pair, "--windows-type", own, select, "Kind", "REG_SZ", "own")
+        for bad in (ESP, "E3C9E316-0B5C-4DB8-817D-F92DF00215AE", "0" * 8 + "-0000-0000-0000-" + "0" * 12, "ntfs", own[:-1], own + "0", ""):
+            fails("argument_invalid", "image", "reg-list", *pair, "--windows-type", bad, select, name="--windows-type")
+        fails("argument_missing", "image", "reg-list", *pair, "--windows-type", name="--windows-type")
+        fails("disk_layout_unsupported", "image", "reg-list", "--esp", esp, "--windows", other, "--windows-type", own, select, path=other)
+        # The same option for an installation, which has its own reading of the arguments
+        fails("argument_missing", "build", back, "--windows-type", own, name="--esp")
+        fails("argument_missing", "build", back, *pair, "--windows-type", name="--windows-type")
+        fails("argument_invalid", "build", back, *pair, "--windows-type", ESP, name="--windows-type")
+        fails("argument_repeated", "build", back, *pair, "--windows-type", own, "--windows-type", own, name="--windows-type")
+        sh("sfdisk", "-q", "--no-reread", "--force", "--part-type", loop, "3", DATA)
+        os.sync()
         assert outside(image, "userdata", "esp", "win") == before, "the type is as before"
 
         # Wrong nodes

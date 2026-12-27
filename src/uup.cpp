@@ -3466,7 +3466,7 @@ struct ComposeOptions {
             else {
                 static const std::set<S> known{"--cache-dir", "--output",   "--format",      "--language", "--edition",
                                                "--apps",      "--size-mib", "--sector-size", "--disk",     "--architecture",
-                                               "--catalog-build", "--esp", "--windows"};
+                                               "--catalog-build", "--esp", "--windows", "--windows-type"};
                 if (!known.count(k))
                     argument_unknown(k);
                 if (i + 1 >= a.size())
@@ -3494,6 +3494,8 @@ struct ComposeOptions {
                     anew.esp = v;
                 else if (k == "--windows" && a[0] == "build")
                     anew.windows = v;
+                else if (k == "--windows-type" && a[0] == "build")
+                    wt_parts::expect_type(v);
                 else if (k == "--cache-dir")
                     cache = v;
                 else if (k == "--output")
@@ -3539,7 +3541,7 @@ struct ComposeOptions {
         if (planning)
             return;
         // Installs into two partitions there are, instead of making a disk.
-        if (!anew.esp.empty() || !anew.windows.empty() || anew.format_esp) {
+        if (!anew.esp.empty() || !anew.windows.empty() || anew.format_esp || wt_parts::expected_type()) {
             for (const char *k : {"--output", "--format", "--size-mib", "--sector-size"})
                 if (seen.count(k))
                     argument_unknown(k);

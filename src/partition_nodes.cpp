@@ -24,6 +24,8 @@ namespace fs = std::filesystem;
 S esp_path, windows_path;
 Reinstall anew{{}, {}, false};
 bool written[2]; // the EFI system partition, the Windows one
+std::array<uint8_t, 16> windows_type{};
+bool type_given = false;
 
 struct Fd {
     int n;
@@ -173,6 +175,26 @@ void name_pair(const S &esp, const S &windows, bool reinstall, bool format_esp) 
     if (reinstall)
         anew = {esp, windows, format_esp};
 }
+void expect_type(const S &guid) {
+    // Its first three fields are little endian on the disk.
+    static constexpr int order[] = {3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15};
+    S digits;
+    bool good = guid.size() == 36;
+    for (size_t i = 0; good && i < guid.size(); i++)
+        if (i == 8 || i == 13 || i == 18 || i == 23)
+            good = guid[i] == '-';
+        else if ((good = std::isxdigit(uint8_t(guid[i]))))
+            digits += char(std::tolower(uint8_t(guid[i])));
+    // The two that no Windows can be in, and the one of an entry that is not used.
+    for (const char *other : {"c12a7328f81f11d2ba4b00a0c93ec93b", "e3c9e3160b5c4db8817df92df00215ae", "00000000000000000000000000000000"})
+        good = good && digits != other;
+    if (!good)
+        argument_invalid("--windows-type", guid, "a partition type GUID, but not that of an EFI system or a Microsoft reserved partition");
+    for (int i = 0; i < 16; i++)
+        windows_type[size_t(order[i])] = uint8_t(std::stoi(digits.substr(size_t(i) * 2, 2), nullptr, 16));
+    type_given = true;
+}
+const std::array<uint8_t, 16> *expected_type() { return type_given ? &windows_type : nullptr; }
 const Reinstall *reinstall() { return anew.windows.empty() ? nullptr : &anew; }
 const char *touched() { return written[0] ? written[1] ? "both" : "esp" : written[1] ? "windows" : "none"; }
 bool pair_named() {

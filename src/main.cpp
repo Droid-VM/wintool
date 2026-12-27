@@ -898,10 +898,16 @@ struct Options {
 static bool reinstall_option(const std::string &k, int argc, char **argv, int &i, wt_parts::Reinstall &r) {
     if (k == "--format-esp")
         return r.format_esp = true;
-    if (k != "--esp" && k != "--windows")
+    if (k != "--esp" && k != "--windows" && k != "--windows-type")
         return false;
     if (i + 1 >= argc)
         argument_missing(k);
+    if (k == "--windows-type") {
+        if (wt_parts::expected_type())
+            argument_repeated(k);
+        wt_parts::expect_type(argv[++i]);
+        return true;
+    }
     auto &path = k == "--esp" ? r.esp : r.windows;
     if (!path.empty())
         argument_repeated(k);
@@ -960,7 +966,7 @@ static Options options(int argc, char **argv, int start) {
         argument_invalid("--format", o.overwrite_device ? "raw" : o.format, "vhdx, which --dynamic is for");
     if (o.mib_given)
         o.mib = unsigned(argument_number("--size-mib", size, 512, max_disk_mib(o.dynamic)));
-    if (!anew.esp.empty() || !anew.windows.empty() || anew.format_esp) {
+    if (!anew.esp.empty() || !anew.windows.empty() || anew.format_esp || wt_parts::expected_type()) {
         for (const auto &[given, name] : {std::pair{!o.out.empty(), "--output"}, {o.format_given, "--format"}, {o.mib_given, "--size-mib"},
                                           {o.sector_given, "--sector-size"}, {o.overwrite_device, "--overwrite-device"},
                                           {o.bootable, "--bootable"}, {!o.boot, "--data-only"}})
@@ -5433,11 +5439,12 @@ static int usage(bool requested = false) {
            "               --sector-size 512|4096 (4096: GPT, FAT and NTFS for a 4Kn device, e.g. UFS)\n"
            "               --overwrite-device: FILE is a block device, repartitioned whole in place; its\n"
            "               size and sector size are used (raw), and it must not be in use\n"
-           "  build SOURCE --esp DEV --windows DEV [--index N] [--format-esp]\n"
+           "  build SOURCE --esp DEV --windows DEV [--windows-type GUID] [--index N] [--format-esp]\n"
            "                                        install into two partitions there are, and touch no other.\n"
            "                                        The Windows partition is erased. Other systems' files on\n"
            "                                        the EFI system partition stay without --format-esp.\n"
-           "                                        plan and uup build take the same three options\n"
+           "                                        Its GPT type is basic data or recovery, or exactly GUID.\n"
+           "                                        plan and uup build take the same options\n"
            "  verify DISK [--data-only]             check GPT, NTFS, BCD and boot files\n"
            "\n"
            "Offline image (DISM equivalents):\n"
@@ -5613,7 +5620,8 @@ static int usage(bool requested = false) {
            "                                        Runs until SIGTERM or the end of stdin (JSON lines)\n"
            "\n"
            "A Windows on two partitions of a disk in use (a phone's storage): in image, fs and bcd\n"
-           "commands, --esp DEV --windows DEV in place of DISK. Only these two are written.\n"
+           "commands, --esp DEV --windows DEV [--windows-type GUID] in place of DISK. Only these two\n"
+           "are written.\n"
            "\n"
            "Programs for ext4, exFAT, F2FS and Btrfs partitions come from WINTOOL_TOOLS_DIR alone when\n"
            "it is set (mke2fs, or libmke2fs.so as in an APK, ...). Android's own are never used.\n"
@@ -6343,7 +6351,14 @@ int main(int argc, char **argv) {
                 argument_missing(second);
             wt_parts::name_pair(argv[esp_first ? 4 : 6], argv[esp_first ? 6 : 4]);
             named = {argv[0], argv[1], argv[2], argv[esp_first ? 6 : 4]};
-            named.insert(named.end(), argv + 7, argv + argc);
+            int rest = 7;
+            if (argc > rest && !strcmp(argv[rest], "--windows-type")) {
+                if (argc < rest + 2)
+                    argument_missing(argv[rest]);
+                wt_parts::expect_type(argv[rest + 1]);
+                rest += 2;
+            }
+            named.insert(named.end(), argv + rest, argv + argc);
             argc = int(named.size());
             named.push_back(nullptr);
             argv = named.data();
