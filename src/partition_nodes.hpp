@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+#include "disk.hpp"
+#include <memory>
+#include <string>
+#include <sys/stat.h>
+
+// A Windows on two partitions of a disk that is in use, such as a phone's own
+// storage: the disk cannot be claimed whole, and must not be writable whole.
+// The view opened here has the size and the GPT of that disk, so everything
+// made for a disk works on it, but only the two partitions can be written, each
+// through its own device node, which is claimed exclusively. The rest is read
+// from the disk's node, opened read-only.
+namespace wt_parts {
+// What the kernel says about a partition's device node, in bytes.
+struct Node {
+    bool partition = false; // false: a whole disk, or no block device at all
+    bool partitioned = false; // a whole disk the kernel knows partitions of
+    uint64_t start = 0, size = 0;
+    std::string disk; // its disk's directory under /sys
+};
+Node node_of(const struct stat &st);
+
+// From now on open_disk() and open_writable_disk() of the node `windows` give
+// the view of the two partitions.
+void name_pair(const std::string &esp, const std::string &windows);
+bool pair_named();
+bool is_named_windows(const struct stat &st);
+std::unique_ptr<Disk> open_pair(int windows_fd, bool writable);
+} // namespace wt_parts

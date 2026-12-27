@@ -10,6 +10,7 @@
 #include "jobs.hpp"
 #include "uup.hpp"
 #include "error_json.hpp"
+#include "partition_nodes.hpp"
 #include "uup_image.hpp"
 #include "psf.hpp"
 #include "servicing_disk.hpp"
@@ -1125,6 +1126,30 @@ NtfsResizeProbe probe_slice_ntfs(Disk &disk, uint64_t start_bytes, uint64_t size
     out.error = err;
     return out;
 }
+NtfsDescription describe_slice_ntfs(Disk &disk, uint64_t start_bytes, uint64_t size_bytes, uint32_t sector_size) {
+    Layout layout{{disk, start_bytes, size_bytes}, {disk, start_bytes, size_bytes}, {}, {}, {}, sector_size};
+    TargetScope scope(layout, true);
+    wt_ntfs_volume v{};
+    if (wt_ntfs_describe(&v))
+        throw std::system_error(errno, std::generic_category(), opened_disk_path() + ": cannot read the NTFS file system");
+    NtfsDescription out;
+    out.label = v.label;
+    out.hibernated = v.state == WT_NTFS_HIBERNATED;
+    out.journal_open = v.state == WT_NTFS_JOURNAL_OPEN;
+    if (const char *why = wt_ntfs_refused_write_reason(v.state))
+        out.refused = why;
+    out.needs_check = v.needs_check != 0;
+    out.sector_size = v.sector_size;
+    out.cluster_size = v.cluster_size;
+    out.used_bytes = v.bytes - std::min(v.bytes, v.free_bytes);
+    return out;
+}
+void label_slice_ntfs(Disk &disk, uint64_t start_bytes, uint64_t size_bytes, uint32_t sector_size, const std::string &label) {
+    Layout layout{{disk, start_bytes, size_bytes}, {disk, start_bytes, size_bytes}, {}, {}, {}, sector_size};
+    TargetScope scope(layout, false);
+    if (wt_ntfs_set_label(label.c_str()))
+        throw std::system_error(errno, std::generic_category(), opened_disk_path() + ": cannot set the NTFS label");
+}
 void resize_slice_ntfs(Disk &disk, uint64_t start_bytes, uint64_t layout_size_bytes, uint64_t target_size_bytes, uint32_t sector_size) {
     Layout layout{{disk, start_bytes, layout_size_bytes}, {disk, start_bytes, layout_size_bytes}, {}, {}, {}, sector_size};
     uint8_t boot[512];
@@ -1452,6 +1477,7 @@ class ChangedSectors final : public Disk {
     wt_spill::HeldMemory held;
     explicit ChangedSectors(Disk &d) : Disk(d.size), base(d) {
         logical_sector = d.logical_sector;
+        esp_start = d.esp_start, windows_start = d.windows_start;
     }
     void read(uint64_t pos, void *p, size_t n) override {
         range(pos, n, size);
@@ -5388,6 +5414,15 @@ static int usage(bool requested = false) {
            "                                        DISK may be a snapshot. After an interruption, again\n"
            "  disk derive PARENT NEW_DISK           a disk that differs from PARENT; never write PARENT then\n"
            "\n"
+           "A Windows on two partitions of a disk in use (a phone's storage): in image, fs and bcd\n"
+           "commands, --esp DEV --windows DEV in place of DISK. Only these two are written.\n"
+           "\n"
+           "One partition's file system, by its device node; the partition table is not touched:\n"
+           "  volume info DEV                       fs, label, sizes and state (JSON)\n"
+           "  volume resize DEV --bytes N           NTFS only. Enlarge the partition before, shrink it after\n"
+           "  volume format DEV --fs ntfs|fat32 [--label TEXT]\n"
+           "  volume label DEV TEXT                 NTFS only; \"\" removes the label\n"
+           "\n"
            "UUP (Windows Update packages to a bootable disk):\n"
            "  uup updates [--architecture ARCH] [--q TEXT] [--limit N] [--cursor TOKEN]\n"
            "  uup variants UUID REV [--cache-dir DIR [--offline] [--allow-http]]\n"
@@ -5546,6 +5581,8 @@ static FsTargetSpec parse_fs_partition(const std::string &part) {
     if (p.size() > 5 && p.compare(0, 5, "part:") == 0) {
         const std::string num = p.substr(5);
         const int idx = int(argument_number("PART", num, 0, 256));
+        if (wt_parts::pair_named()) // the other partitions of that disk are not ours
+            argument_invalid("PART", part, "windows, efi");
         return {true, idx, WT_NTFS, "part:" + std::to_string(idx)};
     }
     argument_invalid("PART", part, "windows, efi, part:N");
@@ -6083,12 +6120,33 @@ int main(int argc, char **argv) {
     setlocale(LC_ALL, "");
     wimlib_set_print_errors(true);
     signal(SIGPIPE, SIG_IGN);
+    std::vector<char *> named; // argv is this below; the handler reads it too
     try {
         if (argc < 2)
             return usage();
         std::string cmd = argv[1];
         if (cmd == "help" || cmd == "--help" || cmd == "-h")
             return usage(true);
+        // COMMAND ACTION --esp DEV --windows DEV ...: a Windows on two partitions
+        // of a disk in use. The second takes the place of DISK from here on.
+        if (argc > 3 && (!strcmp(argv[3], "--esp") || !strcmp(argv[3], "--windows"))) {
+            if (cmd != "image" && cmd != "fs" && cmd != "bcd")
+                argument_unknown(argv[3]);
+            const bool esp_first = !strcmp(argv[3], "--esp");
+            const char *second = esp_first ? "--windows" : "--esp";
+            if (argc < 5)
+                argument_missing(argv[3]);
+            if (argc < 7 || strcmp(argv[5], second))
+                argument_missing(second);
+            wt_parts::name_pair(argv[esp_first ? 4 : 6], argv[esp_first ? 6 : 4]);
+            named = {argv[0], argv[1], argv[2], argv[esp_first ? 6 : 4]};
+            named.insert(named.end(), argv + 7, argv + argc);
+            argc = int(named.size());
+            named.push_back(nullptr);
+            argv = named.data();
+        }
+        if (cmd == "volume")
+            return wt_disk_ops::volume_command(argc - 1, argv + 1);
         if (cmd == "wmi")
             return wmi::wmi_command(argc - 1, argv + 1);
         if (cmd == "driver")

@@ -22,6 +22,15 @@ enum { WT_NTFS_CLOSED = 0, WT_NTFS_JOURNAL_OPEN = 1, WT_NTFS_HIBERNATED = 2 };
 int wt_ntfs_in_use(void);
 int wt_ntfs_refused_write_state(void);
 const char *wt_ntfs_refused_write_reason(int state);
+struct wt_ntfs_volume {
+    int state;            /* WT_NTFS_... */
+    int needs_check;      /* chkdsk is due */
+    uint32_t sector_size, cluster_size;
+    uint64_t bytes, free_bytes; /* of the file system, which can be smaller than its partition */
+    char label[256];      /* UTF-8 */
+};
+int wt_ntfs_describe(struct wt_ntfs_volume *out);
+int wt_ntfs_set_label(const char *label); /* "" for none */
 int wt_ntfs_clear_dirty(int *previous_state, int *hiberfil_removed, int *journal_reset);
 int wt_ntfs_resize_info(int64_t *used_bytes, int64_t *min_bytes,
                         int *is_dirty, int *is_hibernated,

@@ -14,6 +14,9 @@ class Disk {
     // the disk being partitioned. 0 for an existing image file: read_layout
     // then takes it from where the primary GPT header sits.
     uint32_t logical_sector = 0;
+    // Where the two partitions start that the user named (partition_nodes.hpp),
+    // or 0: read_layout then takes the only ones of their kinds.
+    uint64_t esp_start = 0, windows_start = 0;
     virtual ~Disk() = default;
     virtual void read(uint64_t, void *, size_t) = 0;
     virtual void write(uint64_t, const void *, size_t) = 0;
@@ -44,6 +47,11 @@ std::unique_ptr<Disk> create_disk(int fd, uint64_t bytes, const std::string &for
 // old contents, as on any disk formatted in place: GPT, FAT and NTFS
 // structures are written whole and nothing is read back as zero.
 std::unique_ptr<Disk> create_device_disk(int fd);
+// Reopens the block device exclusively in place of `fd`; its size and sector size.
+uint64_t claim_block_device(int fd, bool writable, uint32_t &sector);
+// One file system without a partition table: a partition's device node, claimed
+// exclusively, or a plain file. A whole disk with partitions is refused.
+std::unique_ptr<Disk> open_volume(int fd, bool writable);
 // GPT with one ESP, MSR and Windows partition for `sector`-byte sectors (512 or 4096).
 Layout partition_disk(Disk &d, uint32_t sector = 512);
 // Read-only inspection of a raw or standalone QCOW2 image, or of a block device.
@@ -55,4 +63,5 @@ std::unique_ptr<Disk> open_disk(int fd);
 std::unique_ptr<Disk> open_writable_disk(int fd);
 // GPT with 512- or 4096-byte sectors, one EFI system partition and one basic
 // data (Windows) partition; MSR, recovery and other partitions may be present.
+// Of a disk with esp_start and windows_start, those two, whatever else it has.
 Layout read_layout(Disk &disk);

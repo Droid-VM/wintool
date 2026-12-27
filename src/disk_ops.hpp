@@ -23,6 +23,15 @@ struct PartitionSlice {
 };
 bool resolve_partition_slice(Disk &disk, int index, PartitionSlice &out, std::string &err);
 int disk_command(int argc, char **argv);
+int volume_command(int argc, char **argv);
+struct NtfsDescription {
+    std::string label, refused; // `refused`: why it must not be written, or empty
+    bool hibernated = false, journal_open = false, needs_check = false;
+    uint32_t sector_size = 0, cluster_size = 0;
+    uint64_t used_bytes = 0;
+};
+NtfsDescription describe_slice_ntfs(Disk &disk, uint64_t start_bytes, uint64_t size_bytes, uint32_t sector_size);
+void label_slice_ntfs(Disk &disk, uint64_t start_bytes, uint64_t size_bytes, uint32_t sector_size, const std::string &label);
 // `label` must have passed check_volume_label(); empty for none.
 void format_slice_fat32(Disk &disk, uint64_t start_bytes, uint64_t size_bytes, uint32_t sector_size,
                         const std::string &label);

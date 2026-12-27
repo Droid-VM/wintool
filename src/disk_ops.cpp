@@ -3,6 +3,8 @@
 #include "crc32.hpp"
 #include "disk.hpp"
 #include "error_json.hpp"
+#include "partition_nodes.hpp"
+#include <optional>
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -2463,6 +2465,162 @@ int disk_command(int argc, char **argv) {
         return cmd_part_apply(disk_path, plan_path, fail_at_step, fail_on_data_write);
     }
     argument_unknown("disk " + sub);
+}
+
+namespace {
+// The size an NTFS volume takes, with the copy of its boot sector at the end.
+u64 ntfs_extent(Disk &d) {
+    uint8_t boot[512];
+    d.read(0, boot, sizeof boot);
+    return (rd64(boot + 0x28) + 1) * rd16(boot + 11);
+}
+// The same in whole clusters: ntfsresize puts that copy into the first sector of
+// the last cluster, so a partition cut to this size still holds all of it.
+u64 ntfs_space(Disk &d, uint32_t cluster) {
+    return std::min(d.size, (ntfs_extent(d) + cluster - 1) / cluster * cluster);
+}
+// Only NTFS that Windows closed can be changed.
+void need_closed_ntfs(const std::string &fs, const NtfsDescription &v) {
+    const auto &path = opened_disk_path();
+    if (fs != "ntfs")
+        throw UserError("disk_layout_unsupported", path + ": expected an NTFS file system, found " + fs,
+                        {{"path", path}, {"expected", "ntfs"}, {"found", fs}});
+    if (!v.refused.empty())
+        throw UserError(v.hibernated ? "ntfs_hibernated" : "ntfs_journal_open",
+                        std::string(v.hibernated ? "ntfs_hibernated: " : "ntfs_journal_open: ") + v.refused, {{"path", path}});
+}
+Json::Value volume_info(Disk &d) {
+    const auto probe = probe_fs(d, 0, d.size, false);
+    Json::Value out;
+    out["path"] = opened_disk_path();
+    out["fs"] = probe.fs;
+    out["size"] = Json::UInt64(d.size);
+    if (probe.fs != "ntfs") {
+        const auto measured = probe_fs(d, 0, d.size);
+        if (measured.used_bytes >= 0) out["used"] = Json::UInt64(measured.used_bytes);
+        return out;
+    }
+    const auto v = describe_slice_ntfs(d, 0, d.size, probe.sector_size);
+    out["label"] = v.label;
+    const u64 space = ntfs_space(d, v.cluster_size);
+    out["fs_size"] = Json::UInt64(space);
+    out["used"] = Json::UInt64(v.used_bytes);
+    out["sector_size"] = v.sector_size;
+    out["cluster_size"] = v.cluster_size;
+    out["hibernated"] = v.hibernated;
+    out["journal_open"] = v.journal_open;
+    out["needs_check"] = v.needs_check;
+    // Without a closed journal and a clean volume the smallest size is not known.
+    if (v.refused.empty() && !v.needs_check)
+        if (const auto r = probe_slice_ntfs(d, 0, d.size, probe.sector_size); r.ok && r.min_bytes > 0) {
+            out["min_size"] = Json::UInt64(std::min<u64>(r.min_bytes, space));
+            out["windows_free_bytes"] = Json::UInt64(r.windows_free_bytes);
+        }
+    return out;
+}
+} // namespace
+
+// volume info|resize|format|label DEV: the file system of one partition, through
+// its own device node. The partition table is never read or written.
+int volume_command(int argc, char **argv) {
+    const std::string sub = argc > 1 ? argv[1] : "";
+    if (sub != "info" && sub != "resize" && sub != "format" && sub != "label")
+        argument_unknown("volume" + (sub.empty() ? "" : " " + sub));
+    if (argc < 3) argument_missing("DEV");
+    const std::string path = argv[2];
+    std::string label, fs;
+    std::optional<u64> bytes;
+    int at = 3;
+    if (sub == "label") {
+        if (argc < 4) argument_missing("LABEL");
+        label = argv[at++];
+        fs = "ntfs";
+    }
+    for (; at < argc; ++at) {
+        const std::string k = argv[at];
+        const bool known = (sub == "resize" && k == "--bytes") || (sub == "format" && (k == "--fs" || k == "--label"));
+        if (!known) argument_unknown(k);
+        if (at + 1 >= argc) argument_missing(k);
+        const std::string v = argv[++at];
+        if (k == "--bytes") bytes = argument_number(k, v, 1);
+        else if (k == "--fs") fs = to_lower(v);
+        else label = v;
+    }
+    if (sub == "resize" && !bytes) argument_missing("--bytes");
+    if (sub == "format") {
+        if (fs.empty()) argument_missing("--fs");
+        if (fs != "ntfs" && fs != "fat32") argument_invalid("--fs", fs, "ntfs, fat32");
+    }
+    try {
+        check_volume_label(fs, label);
+    } catch (const std::exception &e) {
+        argument_invalid(sub == "label" ? "LABEL" : "--label", label, e.what());
+    }
+
+    const bool writing = sub != "info";
+    struct Fd {
+        int n;
+        ~Fd() { if (n >= 0) close(n); }
+    } fd{open(path.c_str(), (writing ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NONBLOCK)};
+    check_open(fd.n, path, writing);
+    struct stat st{};
+    if (fstat(fd.n, &st)) file_unreadable(path);
+    const auto node = wt_parts::node_of(st);
+    auto d = open_volume(fd.n, writing);
+
+    if (sub == "format") {
+        const uint32_t ss = d->logical_sector ? d->logical_sector : 512;
+        // FAT32 has at least 65525 clusters, and none smaller than a sector; a
+        // smaller volume would become FAT16. Two FATs and 64 other sectors.
+        const u64 least = (65525 + 64 + 2 * (65527 * 4 / ss + 1)) * u64(ss);
+        if (fs == "fat32" && d->size < least)
+            throw UserError("disk_layout_unsupported",
+                            path + " is too small for FAT32: it has " + std::to_string(d->size) + " bytes, and with " +
+                                std::to_string(ss) + "-byte sectors " + std::to_string(least) + " are needed",
+                            {{"path", path}, {"expected", least}, {"found", d->size}});
+        // What the old file system leaves at either end could be taken for it later.
+        const std::vector<uint8_t> zeros(1 << 20, 0);
+        for (const u64 from : {u64(0), d->size > zeros.size() ? d->size - zeros.size() : u64(0)})
+            d->write(from, zeros.data(), size_t(std::min<u64>(zeros.size(), d->size - from)));
+        if (fs == "ntfs") {
+            format_slice_ntfs(*d, 0, d->size, ss, label);
+            // The boot sector and its copy name the sectors before the partition.
+            if (node.partition && node.start / ss <= UINT32_MAX)
+                for (const u64 sector : {u64(0), ntfs_extent(*d) - ss}) {
+                    std::vector<uint8_t> boot(ss);
+                    d->read(sector, boot.data(), ss);
+                    wr32(boot.data() + 0x1c, uint32_t(node.start / ss));
+                    d->write(sector, boot.data(), ss);
+                }
+        } else
+            format_slice_fat32(*d, 0, d->size, ss, label);
+    } else if (writing) {
+        const auto probe = probe_fs(*d, 0, d->size, false);
+        const auto v = probe.fs == "ntfs" ? describe_slice_ntfs(*d, 0, d->size, probe.sector_size) : NtfsDescription{};
+        need_closed_ntfs(probe.fs, v);
+        if (sub == "label")
+            label_slice_ntfs(*d, 0, d->size, probe.sector_size, label);
+        else {
+            const u64 now = ntfs_space(*d, v.cluster_size);
+            if (v.needs_check)
+                throw UserError("ntfs_needs_check", path + ": Windows has to check this volume first; run chkdsk /f on it and restart Windows",
+                                {{"path", path}});
+            const auto r = probe_slice_ntfs(*d, 0, d->size, probe.sector_size);
+            if (!r.ok || r.min_bytes <= 0)
+                throw std::runtime_error(path + ": cannot measure the NTFS file system" + (r.error.empty() ? "" : ": " + r.error));
+            const u64 least = std::min<u64>(u64(r.min_bytes), now);
+            const u64 wanted = *bytes / v.cluster_size * v.cluster_size;
+            if (wanted < least || wanted > d->size)
+                bad_size("the NTFS file system", *bytes, least, d->size, now,
+                         wanted > d->size ? "make the partition larger first"
+                         : r.windows_free_bytes > 0 ? "Windows needs free space for its updates" : "");
+            if (wanted != now)
+                resize_slice_ntfs(*d, 0, d->size, wanted, probe.sector_size);
+        }
+    }
+    if (writing) d->sync();
+    std::cout << json_compact(volume_info(*d)) << '\n';
+    return 0;
 }
 
 bool resolve_partition_slice(Disk &disk, int index, PartitionSlice &out, std::string &err) {

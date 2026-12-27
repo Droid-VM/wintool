@@ -67,7 +67,7 @@ set(J "${libs}/jsoncpp")
 add_library(wt_json STATIC "${J}/src/lib_json/json_reader.cpp" "${J}/src/lib_json/json_value.cpp"
     "${J}/src/lib_json/json_writer.cpp")
 target_include_directories(wt_json PUBLIC "${J}/include")
-add_library(wt_disk STATIC src/disk.cpp src/vhdx.cpp src/vhdx_chain.cpp
+add_library(wt_disk STATIC src/disk.cpp src/partition_nodes.cpp src/vhdx.cpp src/vhdx_chain.cpp
     src/winvdisks/wvd.c src/winvdisks/fmt_vhdx.c src/winvdisks/strerror.c)
 if(ZSTD_LIBRARY AND ZSTD_INCLUDE_DIR)
   target_compile_definitions(wt_disk PRIVATE WT_HAVE_ZSTD=1)
@@ -190,6 +190,10 @@ if(Python3_FOUND)
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/uup_api_test.py" "$<TARGET_FILE:wintool>")
   add_test(NAME errors
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/error_test.py" "$<TARGET_FILE:wintool>")
+  # Skipped without root.
+  add_test(NAME partition_nodes
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/partition_nodes_test.py" "$<TARGET_FILE:wintool>")
+  set_tests_properties(partition_nodes PROPERTIES SKIP_RETURN_CODE 77)
   # Skipped unless WINTOOL_TEST_ISO_DISK names a disk built from Microsoft's media.
   add_test(NAME feature_dcs
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/feature_dcs_test.py" "$<TARGET_FILE:wintool>")

@@ -342,6 +342,47 @@ ntfs_volume *wt_mount_target(void) {
         ntfs_create_lru_caches(v);
     return v;
 }
+/* What a look at the volume tells without writing to it, also when Windows did not close it. */
+int wt_ntfs_describe(struct wt_ntfs_volume *out) {
+    memset(out, 0, sizeof *out);
+    out->state = wt_ntfs_in_use();
+    struct ntfs_device *d = wt_ntfs_device();
+    if (!d)
+        return -1;
+    ntfs_volume *v = ntfs_device_mount(d, NTFS_MNT_RDONLY);
+    if (!v) {
+        int saved = errno;
+        ntfs_device_free(d);
+        errno = saved;
+        return -1;
+    }
+    out->needs_check = (v->flags & VOLUME_IS_DIRTY) != 0;
+    out->sector_size = v->sector_size;
+    out->cluster_size = v->cluster_size;
+    out->bytes = (uint64_t)v->nr_clusters * v->cluster_size;
+    if (!ntfs_volume_get_free_space(v))
+        out->free_bytes = (uint64_t)v->free_clusters * v->cluster_size;
+    if (v->vol_name)
+        snprintf(out->label, sizeof out->label, "%s", v->vol_name);
+    return ntfs_umount(v, FALSE);
+}
+int wt_ntfs_set_label(const char *label) {
+    ntfs_volume *v = wt_mount_target();
+    if (!v)
+        return -1;
+    ntfschar *name = NULL;
+    int len = *label ? ntfs_mbstoucs(label, &name) : 0;
+    /* An empty name still needs a buffer to point to. */
+    static const ntfschar none[1];
+    int rc = len < 0 ? -1 : ntfs_volume_rename(v, name ? name : none, len), saved = errno;
+    free(name);
+    if (ntfs_umount(v, FALSE) && !rc)
+        rc = -1, saved = errno;
+    if (!rc && wt_sync())
+        rc = -1, saved = errno;
+    errno = saved;
+    return rc;
+}
 extern int wt_mkntfs(int argc, char **argv);
 int wt_format_ntfs(const char *label) {
     char sectors[32], start[32], sector_size[8];

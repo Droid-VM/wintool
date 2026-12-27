@@ -1,5 +1,6 @@
 #include "disk.hpp"
 #include "crc32.hpp"
+#include "partition_nodes.hpp"
 #include "user_error.hpp"
 #include "vhdx.hpp"
 #include "vhdx_chain.hpp"
@@ -1004,7 +1005,7 @@ class ReadDisk final : public Disk {
 // holds it, so nothing changes the disk under this edit or behind a mounted view.
 // Returns its size; `sector` gets its logical sector size, 512 or 4096 (a UFS
 // LU exported over USB mass storage is 4096).
-static u64 claim_block_device(int fd, bool writable, uint32_t &sector) {
+u64 claim_block_device(int fd, bool writable, uint32_t &sector) {
     const auto self = "/proc/self/fd/" + std::to_string(fd);
     int x = open(self.c_str(), (writable ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_EXCL);
     if (x < 0) {
@@ -1059,6 +1060,8 @@ static std::unique_ptr<Disk> open_disk_impl(int fd, bool owns_fd, int depth) {
     struct stat st{};
     check_image_file(fd, st);
     if (S_ISBLK(st.st_mode)) {
+        if (wt_parts::is_named_windows(st))
+            return wt_parts::open_pair(fd, false);
         uint32_t ss = 0;
         const auto bytes = claim_block_device(fd, false, ss);
         auto d = std::make_unique<ReadDisk>(fd, owns_fd, bytes, bytes, 0, 0, 0);
@@ -1142,10 +1145,34 @@ std::unique_ptr<Disk> create_device_disk(int fd) {
     d->logical_sector = ss;
     return d;
 }
+std::unique_ptr<Disk> open_volume(int fd, bool writable) {
+    struct stat st{};
+    check_image_file(fd, st);
+    uint32_t ss = 0;
+    u64 bytes = u64(st.st_size);
+    if (S_ISBLK(st.st_mode)) {
+        if (wt_parts::node_of(st).partitioned)
+            throw UserError("disk_layout_unsupported", opened_path + " is a whole disk with partitions, not one of them",
+                            {{"path", opened_path}, {"expected", "a partition"}, {"found", "a whole disk"}});
+        bytes = claim_block_device(fd, writable, ss);
+    } else
+        refuse_foreign_container(fd, bytes);
+    uint8_t head[4104]{};
+    io(fd, 0, head, std::min<size_t>(sizeof head, size_t(bytes)), false);
+    const bool disk = !memcmp(head + 512, "EFI PART", 8) || !memcmp(head + 4096, "EFI PART", 8);
+    if (disk || !memcmp(head, "QFI\xfb", 4) || wt_vhdx::is_vhdx(fd))
+        throw UserError("disk_layout_unsupported", opened_path + " is a disk or a disk image, not one file system",
+                        {{"path", opened_path}, {"expected", "a partition"}, {"found", "a disk"}});
+    auto d = std::make_unique<RawDisk>(fd, bytes);
+    d->logical_sector = ss;
+    return d;
+}
 std::unique_ptr<Disk> open_writable_disk(int fd) {
     struct stat st{};
     check_image_file(fd, st);
     if (S_ISBLK(st.st_mode)) {
+        if (wt_parts::is_named_windows(st))
+            return wt_parts::open_pair(fd, true);
         uint32_t ss = 0;
         const auto bytes = claim_block_device(fd, true, ss);
         auto d = std::make_unique<RawDisk>(fd, bytes);
@@ -1187,9 +1214,10 @@ Layout read_layout(Disk &d) {
         disk_damaged("gpt", "range", "the disk has " + std::to_string(d.size) + " bytes, too few for a GPT or no whole number of " + std::to_string(ss) + "-byte sectors");
     std::vector<uint8_t> m(ss);
     d.read(0, m.data(), ss);
-    if (m[510] != 0x55 || m[511] != 0xaa || m[450] != 0xee)
+    if (!d.windows_start && (m[510] != 0x55 || m[511] != 0xaa || m[450] != 0xee))
         disk_damaged("mbr", "signature", "the first sector is not the protective MBR a GPT disk has");
     const u64 last = d.size / ss - 1;
+    const bool named = d.windows_start != 0;
     struct Table {
         Guid id;
         u64 first, usable_end;
@@ -1218,7 +1246,7 @@ Layout read_layout(Disk &d) {
         const u64 table = rd64(&h[72]);
         if (ieee_crc32(h.data(), size) != sum)
             disk_damaged(part, "crc", "the header checksum of " + copy + " is wrong");
-        if (rd64(&h[24]) != cur || rd64(&h[32]) != alt)
+        if (rd64(&h[24]) != cur || (!named && rd64(&h[32]) != alt))
             disk_damaged(part, "range", copy + " places the two copies at sectors " + std::to_string(rd64(&h[24])) + " and " +
                                             std::to_string(rd64(&h[32])) + ", this disk needs " + std::to_string(cur) + " and " +
                                             std::to_string(alt) + "; the image was resized without moving the backup");
@@ -1230,7 +1258,7 @@ Layout read_layout(Disk &d) {
         // the backup table follows the last usable LBA and precedes its header.
         const bool placed = cur == 1 ? table >= 2 && table + sectors <= t.first
                                      : table > t.usable_end && table + sectors <= last;
-        if (!placed || t.first < 2 + sectors || t.first > t.usable_end || t.usable_end + sectors >= last)
+        if (!placed || t.first < 2 + sectors || t.first > t.usable_end || (named ? t.usable_end > last : t.usable_end + sectors >= last))
             disk_damaged(part, "range", copy + " puts its partition entries or usable sectors outside the disk");
         memcpy(t.id.data(), &h[56], 16);
         t.entries.resize(bytes);
@@ -1239,7 +1267,33 @@ Layout read_layout(Disk &d) {
             disk_damaged(part, "crc", "the partition entries of " + copy + " do not match their checksum");
         return t;
     };
-    auto a = read_table(1, last), b = read_table(last, 1);
+    const auto a = read_table(1, last);
+    if (named) {
+        // The table is only read here, for the ids a boot entry names, and was
+        // written by others: its backup and other entries are not looked at.
+        struct Found {
+            Slice slice;
+            Guid id;
+        };
+        auto find = [&](u64 start, const Guid &wanted, const char *what) -> Found {
+            for (uint32_t i = 0; i < a.count; i++) {
+                const uint8_t *p = a.entries.data() + u64(i) * 128;
+                if (std::all_of(p, p + 16, [](uint8_t v) { return !v; }) || rd64(p + 32) * ss != start)
+                    continue;
+                if (memcmp(p, wanted.data(), 16))
+                    throw UserError("disk_layout_unsupported",
+                                    opened_path + ": partition " + std::to_string(i + 1) + " is not marked as " + what + " in the GPT; Windows would not use it",
+                                    {{"path", opened_path}, {"expected", std::string("the partition type of ") + what}, {"found", "another partition type"}});
+                Found f{{d, start, (rd64(p + 40) - rd64(p + 32) + 1) * ss}, {}};
+                memcpy(f.id.data(), p + 16, 16);
+                return f;
+            }
+            disk_damaged("gpt", "mismatch", "the GPT lists no partition where the kernel has one; read the partition table again");
+        };
+        const auto e = find(d.esp_start, esp, "an EFI system partition"), w = find(d.windows_start, data, "a basic data (Windows) partition");
+        return {e.slice, w.slice, a.id, e.id, w.id, ss};
+    }
+    const auto b = read_table(last, 1);
     if (a.id != b.id || a.entries != b.entries || a.first != b.first || a.usable_end != b.usable_end)
         disk_damaged("gpt", "mismatch", "the primary and the backup GPT list different partitions");
     struct Part {
