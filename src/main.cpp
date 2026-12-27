@@ -4545,13 +4545,16 @@ static Json::Value build_disk(Wim &w, const Options &o, Json::Value origin = Jso
             w.w = nullptr;
         }
         if (servicing) {
-            if (!servicing->apply || !servicing->verify)
+            if (!servicing->apply != !servicing->verify || !servicing->provision != !servicing->verify_apps)
                 throw std::logic_error("incomplete offline servicing transaction");
             phase("service_windows");
             {
                 NtfsCacheGuard ntfs_cache;
                 ServicingDisk private_disk(layout,o.boot);
-                origin["checkpoints"] = servicing->apply(private_disk);
+                if (servicing->apply)
+                    origin["checkpoints"] = servicing->apply(private_disk);
+                if (servicing->provision)
+                    origin["apps"] = servicing->provision(private_disk);
                 private_disk.flush_catalogs();
                 catalog_bindings=private_disk.catalog_bindings();
                 efi_transports=private_disk.efi_transports();
@@ -4595,14 +4598,17 @@ static Json::Value build_disk(Wim &w, const Options &o, Json::Value origin = Jso
         ServicingDisk reopened(fd);
         {
             NtfsCacheGuard ntfs_cache;
-            servicing->verify(reopened);
+            if (servicing->verify)
+                servicing->verify(reopened);
+            if (servicing->verify_apps)
+                servicing->verify_apps(reopened);
             reopened.verify_catalog_bindings(catalog_bindings);
             reopened.verify_efi_transports(efi_transports);
             (void)flush_ntfs_cache_safe();
         }
         origin["verified_efi_transports"]=Json::UInt64(efi_transports.size());
         origin["verified_catalog_bindings"]=Json::UInt64(catalog_bindings.size());
-        origin["servicing_applied"] = true;
+        origin["servicing_applied"] = bool(servicing->apply);
     }
     checked();
     struct stat identity{};
@@ -5405,8 +5411,10 @@ static int usage(bool requested = false) {
            "  uup build [CATALOG LOCK] --cache-dir DIR --language LANG --edition SKU\n"
            "      --output NEW.qcow2 [--architecture arm64|amd64] [--catalog-build BUILD.REVISION]\n"
            "      [--size-mib N] [--sector-size 512|4096] [--offline] [--base-only] [--allow-http]\n"
+           "      [--apps none|preinstalled|ID,ID,...]\n"
            "      Without a catalog, the most recently listed matching update in DIR is pinned\n"
            "      (default arm64). --base-only deploys the CompDB OSVersion without a newer update.\n"
+           "      --apps adds apps the update carries (uup apps lists them); default none.\n"
            "  uup servicing-plan [CATALOG LOCK] [--disk DISK] --cache-dir DIR --language LANG\n"
            "      --edition SKU [--architecture arm64|amd64] [--catalog-build BUILD.REVISION]\n"
            "      [--offline] [--allow-http]\n"

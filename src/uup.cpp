@@ -34,6 +34,7 @@
 #include "appx_provision.hpp"
 #include "update_catalog.hpp"
 #include <malloc.h>
+#include <sys/mman.h>
 #include <dirent.h>
 #include <curl/curl.h>
 #include <libxml/parser.h>
@@ -3405,7 +3406,7 @@ J desktop_servicing_plan(Cabinet &aggregate, const S &arch, const S &base, const
     return plan;
 }
 struct ComposeOptions {
-    S cache, output, language, edition, architecture = "arm64", catalog_build, disk, format = "qcow2";
+    S cache, output, language, edition, architecture = "arm64", catalog_build, disk, format = "qcow2", apps = "none";
     bool automatic = false;
     unsigned size_mib = 40960, sector_size = 512;
     bool offline = false, allow_http = false, base_only = false;
@@ -3463,7 +3464,10 @@ struct ComposeOptions {
                     language = lowercase(v);
                 else if (k == "--edition")
                     edition = lowercase(v);
-                else if (k == "--size-mib") {
+                else if (k == "--apps" && !planning) {
+                    require(!v.empty() && v.size() <= 16384, "expected --apps none, preinstalled or a list of app ids");
+                    apps = lowercase(v);
+                } else if (k == "--size-mib") {
                     auto n = number(v);
                     require(n >= 512 && n <= 262144, "invalid virtual capacity");
                     size_mib = n;
@@ -3548,6 +3552,133 @@ J list_apps(Cabinet &aggregate, const S &arch, const S &language, const std::set
         out[app.framework ? "frameworks" : "apps"].append(std::move(row));
     }
     return out;
+}
+// The apps of a build, their packages by SHA-256, held open once downloaded.
+struct SelectedApps {
+    struct Item {
+        S family, license;
+        bool stub = false;
+        std::vector<std::pair<S, S>> packages; // lowercase full name, SHA-256; the bundle or single package first
+        std::vector<S> frameworks;             // SHA-256
+    };
+    std::vector<Item> items;
+    std::map<S, uint64_t> payload;
+    std::map<S, std::unique_ptr<Fd>> files;
+    std::vector<S> provisioned; // Applications keys, to be found again on the reopened disk
+};
+SelectedApps select_apps(const std::optional<UupApps> &apps, const S &wanted, const S &language,
+                         const std::set<S> &edition_apps) {
+    SelectedApps out;
+    if (wanted == "none")
+        return out;
+    require(apps.has_value(), "this update carries no apps; choose a feature update entry or --apps none");
+    std::set<S> families;
+    if (wanted == "preinstalled") {
+        for (const auto &f : edition_apps)
+            if (apps->find(f)) // an edition also names apps of other architectures
+                families.insert(f);
+        require(!families.empty(), "the update names no preinstalled apps for this edition");
+    } else
+        for (size_t at = 0; at <= wanted.size();) {
+            const auto end = std::min(wanted.find(',', at), wanted.size());
+            const S id = wanted.substr(at, end - at);
+            const auto *app = apps->find(id);
+            require(app && !app->framework, "the update has no app " + (id.empty() ? S("with an empty id") : id));
+            families.insert(lowercase(app->family));
+            at = end + 1;
+        }
+    auto add = [&](const UupAppPackage &p) {
+        const auto &f = p.files.at(0);
+        auto [it, fresh] = out.payload.emplace(f.sha256, f.size);
+        require(it->second == f.size, "conflicting app package size: " + p.id);
+        return f.sha256;
+    };
+    for (const auto &family : families) {
+        const auto &app = *apps->find(family);
+        const auto choice = apps->choose(app, language);
+        SelectedApps::Item item{app.family, app.license, choice.stub, {}, {}};
+        for (const auto *p : choice.packages)
+            item.packages.emplace_back(lowercase(p->id), add(*p));
+        for (const auto &d : app.dependencies)
+            for (const auto *p : apps->choose(*apps->find(d), language).packages)
+                item.frameworks.push_back(add(*p));
+        out.items.push_back(std::move(item));
+    }
+    return out;
+}
+struct MappedFile {
+    void *data = MAP_FAILED;
+    size_t size = 0;
+    explicit MappedFile(int fd) : size(file_size(fd, true)) {
+        data = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (data == MAP_FAILED)
+            throw std::system_error(errno, std::generic_category(), "map app package");
+    }
+    MappedFile(const MappedFile &) = delete;
+    ~MappedFile() {
+        munmap(data, size);
+    }
+    std::span<const uint8_t> bytes() const {
+        return {static_cast<const uint8_t *>(data), size};
+    }
+};
+J provision_apps(ServicingDisk &disk, SelectedApps &apps, UupProgress progress) {
+    J out;
+    out["installed"] = out["unlicensed"] = J(Json::arrayValue);
+    uint64_t bytes = 0;
+    AppxProvisioner provisioner(disk);
+    for (size_t i = 0; i < apps.items.size(); ++i) {
+        const auto &item = apps.items[i];
+        progress("provision_apps", i, apps.items.size());
+        std::map<S, std::unique_ptr<MappedFile>> maps;
+        auto open = [&](const S &sha) {
+            auto &m = maps[sha];
+            if (!m)
+                m = std::make_unique<MappedFile>(apps.files.at(sha)->n);
+            return m->bytes();
+        };
+        AppxSource source;
+        source.package = open(item.packages.front().second);
+        source.beside = [&](const S &, const S &full) -> std::span<const uint8_t> {
+            for (const auto &[name, sha] : item.packages)
+                if (name == lowercase(full))
+                    return open(sha);
+            return {};
+        };
+        for (const auto &sha : item.frameworks)
+            source.frameworks.push_back(open(sha));
+        source.license.assign(item.license.begin(), item.license.end());
+        source.prefer_stub = item.stub;
+        J done;
+        try {
+            done = provisioner.add(source);
+        } catch (const std::exception &e) {
+            throw std::runtime_error("app " + item.family + ": " + e.what());
+        }
+        // The bundle names what it needs; the download was chosen from the CompDB.
+        require(item.packages.size() == 1 || done["packages"].size() + 1 == item.packages.size(),
+                "app " + item.family + ": its bundle and the CompDB choose different packages");
+        if (item.license.empty())
+            out["unlicensed"].append(item.family);
+        bytes += done["bytes"].asUInt64();
+        apps.provisioned.push_back(done["provisioned"].asString());
+        out["installed"].append(item.family);
+    }
+    provisioner.finish();
+    disk.flush_hives_and_clear(true);
+    progress("provision_apps", apps.items.size(), apps.items.size());
+    out["bytes"] = Json::UInt64(bytes);
+    return out;
+}
+void verify_apps(const ServicingDisk &disk, const SelectedApps &apps) {
+    HiveEdit software(disk.hive("SOFTWARE"));
+    const auto xml = disk.appx_file("/ProgramData/Microsoft/Windows/AppxProvisioning.xml", 16U << 20);
+    const S list(xml.begin(), xml.end());
+    for (const auto &full : apps.provisioned)
+        require(software.has_key("Microsoft\\Windows\\CurrentVersion\\Appx\\AppxAllUserStore\\Applications\\" + full) &&
+                    disk.has_directory("/Program Files/WindowsApps/" + full) &&
+                    list.find("FullName=\"" + full + "\"") != S::npos,
+                "reopened disk lacks provisioned app " + full);
 }
 // Read the existing on-disk revision format; automatic selection merely names the same locked inode.
 J cached_revision(int dir, const S &name, S &lock) {
@@ -4128,6 +4259,19 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
         pin_revision(); // a build after this one takes the same revision
         return list;
     }
+    SelectedApps apps;
+    std::vector<S> app_keys;
+    if (o.apps != "none") {
+        require(metadata_fd != nullptr, "--apps requires the full revision catalog");
+        Cabinet container(metadata_fd->n);
+        apps = select_apps(revision_apps(container, arch), o.apps, o.language, edition_apps);
+        for (const auto &[sha, size] : apps.payload) {
+            auto it = keys.find(sha);
+            require(it != keys.end() && files[it->second]["size"].asUInt64() == size,
+                    "app package missing from locked revision: " + sha);
+            app_keys.push_back(it->second);
+        }
+    }
     J required_servicing;
     std::vector<std::unique_ptr<Fd>> update_bundles;
     std::unique_ptr<Fd> enablement_bundle;
@@ -4222,6 +4366,8 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
             std::sort(canonical_keys.begin(), canonical_keys.end());
             all_keys.insert(all_keys.end(), canonical_keys.begin(), canonical_keys.end());
         }
+        all_keys.insert(all_keys.end(), app_keys.begin(), app_keys.end());
+        requirements.insert(apps.payload.begin(), apps.payload.end());
         check_capacity(dir.n, requirements);
         DownloadBatch shared_batch = prepare_download_batch(files, dir.n, all_keys, progress);
         size_t all_pos = 0;
@@ -4278,8 +4424,12 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
     }
     std::sort(objects.begin(), objects.end());
     if (!batch_opt) {
-        check_capacity(dir.n, db.payload);
-        batch_opt = prepare_download_batch(files, dir.n, objects, progress);
+        auto requirements = db.payload;
+        requirements.insert(apps.payload.begin(), apps.payload.end());
+        check_capacity(dir.n, requirements);
+        auto all_keys = objects;
+        all_keys.insert(all_keys.end(), app_keys.begin(), app_keys.end());
+        batch_opt = prepare_download_batch(files, dir.n, all_keys, progress);
     }
     pin_revision();
     std::vector<std::unique_ptr<Fd>> hold;
@@ -4303,6 +4453,9 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
             progress("verified_files", i + 1, objects.size());
     }
     require(primary >= 0, "metadata ESD unavailable");
+    for (size_t i = 0; i < app_keys.size(); ++i)
+        apps.files[files[app_keys[i]]["sha256"].asString()] =
+            acquire(std::span<const S>(app_keys).subspan(i), &*batch_opt);
     // Published objects are immutable to our cache writers. Held fds keep this
     // build on the verified inodes while other workers start new downloads.
     require(flock(dir.n, LOCK_UN) == 0, "cannot release UUP cache lock");
@@ -4366,8 +4519,12 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
     objects.clear();
     locations.clear();
     trim_heap();
+    UupServicing servicing;
+    if (!apps.items.empty()) {
+        servicing.provision = [&](ServicingDisk &disk) { return provision_apps(disk, apps, progress); };
+        servicing.verify_apps = [&](const ServicingDisk &disk) { verify_apps(disk, apps); };
+    }
     if (!required_servicing.isNull()) {
-        UupServicing servicing;
         CbsPackages required;
         J installed_steps(Json::arrayValue);
         const auto &steps = required_servicing["steps"];
@@ -4484,7 +4641,7 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
                               std::move(report), &servicing, o.format);
     }
     return write_uup_disk(image->handle(), index, o.output, o.size_mib, o.sector_size, std::move(report),
-                          nullptr, o.format);
+                          apps.items.empty() ? nullptr : &servicing, o.format);
 }
 } // namespace
 std::vector<uint8_t> installed_manifest_dictionary(ServicingDisk &disk);

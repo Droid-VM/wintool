@@ -153,7 +153,8 @@ struct Package {
     std::vector<std::pair<S, const ZipEntry *>> files; // path below the package folder ('/')
     std::set<S> dirs;                                  // parents before children
 
-    Package(std::span<const uint8_t> bytes, B &&copy, const S &what) : own(std::move(copy)) {
+    // Without `contents` only the manifest is read: enough to name a framework.
+    Package(std::span<const uint8_t> bytes, B &&copy, const S &what, bool contents = true) : own(std::move(copy)) {
         zip.emplace(own.empty() ? bytes : std::span<const uint8_t>(own));
         auto doc = parse(part(*zip, "AppxManifest.xml", what), what + " AppxManifest.xml");
         const auto root = xmlDocGetRootElement(doc.get()), id = element(root, "Identity");
@@ -168,6 +169,8 @@ struct Package {
                 if (xmlStrEqual(d->name, BAD_CAST "PackageDependency"))
                     needs.push_back({prop(d, "Name"), appx_publisher_id(prop(d, "Publisher")), prop(d, "MinVersion"),
                                      version(prop(d, "MinVersion"))});
+        if (!contents)
+            return;
         const auto map = appx_block_map(part(*zip, "AppxBlockMap.xml", what));
         const std::set<S> footprint{"AppxBlockMap.xml", "AppxSignature.p7x", "AppxMetadata/CodeIntegrity.cat"};
         std::set<S> seen;
@@ -451,15 +454,15 @@ J AppxProvisioner::Impl::add(const AppxSource &source) {
             dependencies.push_back(*f);
     };
     for (const auto &bytes : source.frameworks) {
-        auto f = std::make_unique<Package>(bytes, B{}, "framework");
-        require(f->framework, f->full + " is not a framework");
-        if (f->arch != wanted && f->arch != "neutral")
+        const Package f(bytes, B{}, "framework", false);
+        require(f.framework, f.full + " is not a framework");
+        if (f.arch != wanted && f.arch != "neutral")
             continue;
-        const auto id = fields(f->full);
-        if (!framework(id[0], id[4], f->ver, wanted)) {
-            require(!image.has_directory(apps_dir + f->full), "WindowsApps\\" + f->full + " is not registered");
-            known[lower(f->full)] = {f->ver, f->full};
-            frameworks.push_back(std::move(f));
+        const auto id = fields(f.full);
+        if (!framework(id[0], id[4], f.ver, wanted)) {
+            require(!image.has_directory(apps_dir + f.full), "WindowsApps\\" + f.full + " is not registered");
+            frameworks.push_back(std::make_unique<Package>(bytes, B{}, f.full));
+            known[lower(f.full)] = {f.ver, f.full};
         }
         depend(id[0], id[4], {}, id[1]);
     }

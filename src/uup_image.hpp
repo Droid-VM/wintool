@@ -30,6 +30,10 @@ struct UupServicing {
     std::function<void()> release_source;
     std::function<Json::Value(ServicingDisk &)> apply;
     std::function<void(const ServicingDisk &)> verify;
+    // Provision apps after that, or on an image without updates, where apply
+    // and verify are empty.
+    std::function<Json::Value(ServicingDisk &)> provision;
+    std::function<void(const ServicingDisk &)> verify_apps;
 };
 // The disk writer borrows a complete resource set; it never exports install.wim.
 Json::Value write_uup_disk(WIMStruct *image, unsigned index, const std::string &output,
