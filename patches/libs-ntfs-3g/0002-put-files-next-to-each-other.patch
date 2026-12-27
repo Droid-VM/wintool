@@ -1,0 +1,18 @@
+diff --git a/libntfs-3g/lcnalloc.c b/libntfs-3g/lcnalloc.c
+--- a/libntfs-3g/lcnalloc.c
++++ b/libntfs-3g/lcnalloc.c
+@@ -53,7 +53,13 @@
+  * formula as the function of the number of extents (fragments, runs).
+  */
+ #define NTFS_LCNALLOC_BSIZE 4096
+-#define NTFS_LCNALLOC_SKIP  NTFS_LCNALLOC_BSIZE
++/*
++ * Clusters left free behind every new file, for it to grow into. Files are
++ * written here one after another and at their full size, and 16 MiB behind
++ * each of them spread a Windows over the whole disk, so that an image that
++ * grows with its content was as large as the disk.
++ */
++#define NTFS_LCNALLOC_SKIP  0
+
+ enum {
+ 	ZONE_MFT = 1,
