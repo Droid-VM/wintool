@@ -2936,22 +2936,36 @@ int wt_remove_catroot2_log(const char *name) {
         errno = saved;
     return rc;
 }
+// The file of a hive wintool reads and writes, by its name or, for a user, by
+// the path wt_visit_user_profiles() gives. Fails for any other name.
+int wt_hive_path(const char *name, char *path, size_t size) {
+    static const char *const config[] = {"COMPONENTS", "SOFTWARE", "SYSTEM", "DRIVERS",
+                                         "DEFAULT",    "SAM",      "SECURITY"};
+    int n = -1;
+    if (name && !strncmp(name, "/Users/", 7))
+        n = snprintf(path, size, "%s", name);
+    else if (name && !strcmp(name, "SCHEMA"))
+        n = snprintf(path, size, "/Windows/System32/SMI/Store/Machine/SCHEMA.DAT");
+    else if (name && !strcmp(name, "NTUSER"))
+        n = snprintf(path, size, "/Users/Default/NTUSER.DAT"); // the default user profile
+    for (size_t i = 0; name && n < 0 && i < sizeof config / sizeof config[0]; i++)
+        if (!strcmp(name, config[i]))
+            n = snprintf(path, size, "/Windows/System32/config/%s", name);
+    if (n >= 0 && (size_t)n < size)
+        return 0;
+    errno = EINVAL;
+    return -1;
+}
 int wt_replace_hive(const char *name, const void *before, size_t old_size, const void *after,
                     size_t new_size) {
-    if (wt_readonly() || !name ||
-        (strcmp(name, "COMPONENTS") && strcmp(name, "SOFTWARE") && strcmp(name, "SYSTEM") &&
-         strcmp(name, "DRIVERS") && strcmp(name, "SCHEMA") && strcmp(name, "DEFAULT") &&
-         strcmp(name, "NTUSER")) ||
-        !before || !after || old_size < 4096 || new_size < 4096 || old_size > 256U << 20 ||
+    char path[1100];
+    if (wt_hive_path(name, path, sizeof path))
+        return -1;
+    if (wt_readonly() || !before || !after || old_size < 4096 || new_size < 4096 || old_size > 256U << 20 ||
         new_size > 256U << 20) {
         errno = EINVAL;
         return -1;
     }
-    char path[80];
-    if(!strcmp(name,"SCHEMA"))strcpy(path,"/Windows/System32/SMI/Store/Machine/SCHEMA.DAT");
-    else if (!strcmp(name, "NTUSER"))
-        strcpy(path, "/Users/Default/NTUSER.DAT"); // the default user profile
-    else snprintf(path, sizeof path, "/Windows/System32/config/%s", name);
     return wt_replace_checked_file(path, before, old_size, after, new_size);
 }
 static int pread_exact_fd(int fd, off_t off, void *buf, size_t n) {
@@ -2978,25 +2992,14 @@ static int wt_fd_slice_read_cb(void *ctx, uint64_t off, void *dst, size_t n) {
 }
 int wt_replace_hive_cb(const char *name, wt_read_cb before_cb, void *before_ctx, size_t old_size,
                        wt_read_cb after_cb, void *after_ctx, size_t new_size) {
-    const int profile = name && !strncmp(name, "/Users/", 7); // a path from wt_visit_user_profiles()
-    if (wt_readonly() || !name ||
-        (!profile && strcmp(name, "COMPONENTS") && strcmp(name, "SOFTWARE") && strcmp(name, "SYSTEM") &&
-         strcmp(name, "DRIVERS") && strcmp(name, "SCHEMA") && strcmp(name, "DEFAULT") &&
-         strcmp(name, "NTUSER")) ||
-        !before_cb || !after_cb || old_size < 4096 || new_size < 4096 || old_size > (256U << 20) ||
+    char path[1100];
+    if (wt_hive_path(name, path, sizeof path))
+        return -1;
+    if (wt_readonly() || !before_cb || !after_cb || old_size < 4096 || new_size < 4096 || old_size > (256U << 20) ||
         new_size > (256U << 20)) {
         errno = EINVAL;
         return -1;
     }
-    char path[1100];
-    if (profile)
-        snprintf(path, sizeof path, "%s", name);
-    else if (!strcmp(name, "SCHEMA"))
-        strcpy(path, "/Windows/System32/SMI/Store/Machine/SCHEMA.DAT");
-    else if (!strcmp(name, "NTUSER"))
-        strcpy(path, "/Users/Default/NTUSER.DAT");
-    else
-        snprintf(path, sizeof path, "/Windows/System32/config/%s", name);
 
     ntfs_volume *v = wt_mount_windows();
     if (!v)
@@ -3181,22 +3184,14 @@ int wt_replace_catalog_db_checked_cb(int map, size_t old_size, wt_write_cb verif
 int wt_replace_hive_checked_cb(const char *name, size_t old_size, wt_write_cb verify_cb, void *verify_ctx,
                                int (*verify_done)(void *), wt_read_cb after_cb, void *after_ctx,
                                size_t new_size) {
-    if (wt_readonly() || !name ||
-        (strcmp(name, "COMPONENTS") && strcmp(name, "SOFTWARE") && strcmp(name, "SYSTEM") &&
-         strcmp(name, "DRIVERS") && strcmp(name, "SCHEMA") && strcmp(name, "DEFAULT") &&
-         strcmp(name, "NTUSER")) ||
-        !verify_cb || !verify_done || !after_cb || old_size < 4096 || new_size < 4096 ||
+    char path[1100];
+    if (wt_hive_path(name, path, sizeof path))
+        return -1;
+    if (wt_readonly() || !verify_cb || !verify_done || !after_cb || old_size < 4096 || new_size < 4096 ||
         old_size > (256U << 20) || new_size > (256U << 20)) {
         errno = EINVAL;
         return -1;
     }
-    char path[80];
-    if (!strcmp(name, "SCHEMA"))
-        strcpy(path, "/Windows/System32/SMI/Store/Machine/SCHEMA.DAT");
-    else if (!strcmp(name, "NTUSER"))
-        strcpy(path, "/Users/Default/NTUSER.DAT");
-    else
-        snprintf(path, sizeof path, "/Windows/System32/config/%s", name);
     return wt_replace_path_checked_cb(path, old_size, verify_cb, verify_ctx, verify_done, after_cb, after_ctx,
                                       new_size);
 }

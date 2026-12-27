@@ -3337,16 +3337,10 @@ std::vector<uint8_t> ServicingDisk::read(const std::string &path, size_t limit) 
 // The file of an offline hive wintool edits. DEFAULT (HKU\.DEFAULT) and NTUSER,
 // the default user profile's NTUSER.DAT, are never in the servicing hive cache.
 static std::string offline_hive_file(const std::string &name) {
-    if (name == "NTUSER")
-        return "/Users/Default/NTUSER.DAT";
-    if (name == "SCHEMA")
-        return "/Windows/System32/SMI/Store/Machine/SCHEMA.DAT";
-    if (name.starts_with("/Users/")) // a user_profile_hives() entry
-        return name;
-    return "/Windows/System32/config/" + name;
-}
-static bool user_hive(const std::string &name) {
-    return name == "DEFAULT" || name == "NTUSER" || name.starts_with("/Users/");
+    char path[1100];
+    if (wt_hive_path(name.c_str(), path, sizeof path))
+        throw std::runtime_error("cannot read or write registry hive " + name + ": not a hive wintool supports");
+    return path;
 }
 static HiveDigest digest_blob(const wt_spill::SpillBlob &blob) {
     HiveDigest d;
@@ -3368,15 +3362,12 @@ static HiveDigest digest_blob(const wt_spill::SpillBlob &blob) {
     return d;
 }
 std::shared_ptr<const wt_spill::SpillBlob> ServicingDisk::hive_blob(const std::string &name) const {
-    if (name != "COMPONENTS" && name != "SOFTWARE" && name != "SYSTEM" && name != "DRIVERS" && name != "SAM" &&
-        name != "SECURITY" && name != "SCHEMA" && !user_hive(name))
-        throw std::runtime_error("unsupported offline machine hive");
+    const std::string path = offline_hive_file(name); // refuses an unknown hive
     if (impl->hives) {
         materialize_live(*impl->hives, name, !impl->fast_build);
         if (auto it = impl->hives->current.find(name); it != impl->hives->current.end())
             return it->second;
     }
-    const std::string path = offline_hive_file(name);
     std::vector<uint8_t> bytes;
     {
         TargetScope scope(impl->layout, true);

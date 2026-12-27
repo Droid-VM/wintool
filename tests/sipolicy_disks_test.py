@@ -224,6 +224,50 @@ def check_root_values(wintool, disk):
     image("reg-delete-value", "HKLM\\SYSTEM", "x")
 
 
+# Every hive the registry commands name, and its file.
+HIVES = {
+    "HKLM\\SOFTWARE": "/Windows/System32/config/SOFTWARE",
+    "HKLM\\SYSTEM": "/Windows/System32/config/SYSTEM",
+    "HKLM\\SAM": "/Windows/System32/config/SAM",
+    "HKLM\\SECURITY": "/Windows/System32/config/SECURITY",
+    "HKLM\\COMPONENTS": "/Windows/System32/config/COMPONENTS",
+    "HKLM\\DRIVERS": "/Windows/System32/config/DRIVERS",
+    "HKU\\.DEFAULT": "/Windows/System32/config/DEFAULT",
+    "HKU\\DefaultUser": "/Users/Default/NTUSER.DAT",
+}
+
+
+def check_every_hive(wintool, disk, tmp):
+    """A hive that can be read can also be written: values and keys, each read back."""
+    hive = os.path.join(tmp, "hive")
+    with open(hive, "wb") as f:
+        f.write(make_minimal_system_hive())
+    run([wintool, "fs", "mkdir", disk, "windows", "/Users/Default", "--parents"])
+    for path in HIVES.values():
+        run([wintool, "fs", "put", disk, "windows", hive, path, "--overwrite"])
+
+    def image(*args):
+        res = run([wintool, "image", args[0], disk, *args[1:]], check=False)
+        assert res.returncode == 0, (args, res.stderr)
+        return json.loads(res.stdout)
+
+    # No new key: the small hive has no security descriptor one could inherit.
+    for root in HIVES:
+        key = root + "\\ControlSet001"
+        image("set-registry", key, "F", "REG_BINARY", "0000000000000080")
+        listed = image("reg-list", key)
+        values = [(v["name"], v["type"], v["hex"]) for v in listed["values"]]
+        assert values == [("F", "REG_BINARY", "0000000000000080")], listed
+        image("reg-delete-value", key, "F")
+        assert image("reg-list", key)["values"] == []
+        # Every write goes to its own hive: the others still have the key.
+        image("reg-delete-key", key)
+        done = list(HIVES)[: list(HIVES).index(root) + 1]
+        for other in HIVES:
+            left = ["Select"] if other in done else ["ControlSet001", "Select"]
+            assert sorted(image("reg-list", other)["subkeys"]) == left, (root, other)
+
+
 def main():
     if len(sys.argv) != 2:
         print(f"usage: {sys.argv[0]} /path/to/wintool", file=sys.stderr)
@@ -295,6 +339,9 @@ def main():
         assert win_data["custom_kernel_signers"]["enabled"] is False
 
         check_root_values(wintool, win_disk)
+        hives_disk = os.path.join(tmp, "6b-hives.img")
+        shutil.copyfile(win_disk, hives_disk)
+        check_every_hive(wintool, hives_disk, tmp)
 
         # 7. Real error cases MUST fail non-zero (missing file & corrupt QCOW2)
         missing_res = run([wintool, "image", "sipolicy-status", os.path.join(tmp, "missing.img")], check=False)

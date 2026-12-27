@@ -70,6 +70,7 @@ int wt_replace_start_menu(const char *relative, const void *before, size_t old_s
                           size_t new_size);
 typedef int (*wt_read_cb)(void *ctx, uint64_t off, void *dst, size_t n);
 typedef int (*wt_write_cb)(void *ctx, const void *src, size_t n);
+int wt_hive_path(const char *name, char *path, size_t size);
 int wt_replace_hive(const char *name, const void *before, size_t old_size, const void *after,
                     size_t new_size);
 int wt_replace_hive_cb(const char *name, wt_read_cb before_cb, void *before_ctx, size_t old_size,
