@@ -613,19 +613,42 @@ std::string self_exe_dir() {
     return p.substr(0, slash + 1);
 }
 
-std::string find_mkfs_bin(std::initializer_list<const char *> names) {
-    static const char *const kDirs[] = {"/system/bin/", "/vendor/bin/", "/sbin/", "/usr/sbin/", "/usr/bin/", "/bin/"};
+// The programs Android comes with are not trusted, whichever way wintool was
+// built: there /bin is /system/bin.
+bool on_android() {
+#ifdef __ANDROID__
+    return true;
+#else
+    return access("/system/build.prop", F_OK) == 0 || access("/system/bin/app_process", F_OK) == 0 || std::getenv("ANDROID_ROOT");
+#endif
+}
+
+// Where mke2fs and the like may come from: WINTOOL_TOOLS_DIR alone when it is
+// set; otherwise wintool's own folder, and on a usual Linux the system's.
+std::vector<std::string> tool_dirs() {
+    if (const char *own = std::getenv("WINTOOL_TOOLS_DIR"); own && *own)
+        return {std::string(own) + "/"};
+    std::vector<std::string> dirs;
     const std::string exe_dir = self_exe_dir();
-    for (const char *name : names) {
-        if (!exe_dir.empty()) {
-            std::string p = exe_dir + name;
-            if (access(p.c_str(), X_OK) == 0) return p;
-        }
-        for (const char *dir : kDirs) {
-            std::string p = std::string(dir) + name;
-            if (access(p.c_str(), X_OK) == 0) return p;
-        }
+    if (!on_android()) {
+        if (!exe_dir.empty()) dirs.push_back(exe_dir);
+        for (const char *dir : {"/sbin/", "/usr/sbin/", "/usr/bin/", "/bin/"}) dirs.emplace_back(dir);
+        return dirs;
     }
+    // Only an app's private or installed files, never a part of the system.
+    if (exe_dir.starts_with("/data/")) dirs.push_back(exe_dir);
+    return dirs;
+}
+
+// An APK installs a program only under a name such as libmke2fs.so.
+std::string find_mkfs_bin(std::initializer_list<const char *> names) {
+    for (const auto &dir : tool_dirs())
+        for (const char *name : names)
+            for (const std::string &file : {std::string(name), "lib" + std::string(name) + ".so"}) {
+                const std::string p = dir + file;
+                struct stat st{};
+                if (stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode) && access(p.c_str(), X_OK) == 0) return p;
+            }
     return {};
 }
 
@@ -643,6 +666,18 @@ Json::Value available_formatters() {
     if (!find_mkfs_bin({"mkfs.f2fs", "make_f2fs"}).empty()) out.append("f2fs");
     if (!find_mkfs_bin({"mkfs.btrfs"}).empty()) out.append("btrfs");
     return out;
+}
+
+// Refuse a file system that cannot be made here, before anything is written.
+void check_formatter(const std::string &fs_in) {
+    const std::string fs = to_lower(fs_in);
+    if (fs.empty() || fs == "none" || fs == "unformatted" || fs == "linux-swap") return;
+    std::string allowed;
+    for (const auto &f : available_formatters()) {
+        if (f.asString() == fs) return;
+        allowed += f.asString() + ", ";
+    }
+    argument_invalid("--fs", fs, allowed + "none");
 }
 
 u64 compute_min_shrink_bytes(const FsProbe &fs, u64 size_bytes) {
@@ -678,10 +713,14 @@ int run_tool(const std::vector<std::string> &argv) {
             dup2(devnull, STDERR_FILENO);
             if (devnull > 2) close(devnull);
         }
+        // Some of them look at the name they are called by: libfsck.f2fs.so is fsck.f2fs.
+        std::string name = argv[0].substr(argv[0].rfind('/') + 1);
+        if (name.starts_with("lib") && name.ends_with(".so")) name = name.substr(3, name.size() - 6);
         std::vector<char *> cargs;
         for (const auto &a : argv) cargs.push_back(const_cast<char *>(a.c_str()));
+        cargs[0] = name.data();
         cargs.push_back(nullptr);
-        execv(cargs[0], cargs.data());
+        execv(argv[0].c_str(), cargs.data());
         _exit(127);
     }
     int status = 0;
@@ -893,6 +932,7 @@ void op_init_table(Disk &d, const std::string &scheme) {
 int op_part_create(Disk &d, const std::string &work_dir, u64 start_lba, u64 size_lba, const std::string &type_spec,
                    const std::string &label, const std::string &fs, const std::string &flags_csv) {
     if (size_lba == 0) argument_missing("--size-lba");
+    check_formatter(fs);
     check_volume_label(fs, label);
     auto st = read_table_state(d);
     if (!st.is_gpt && !st.is_mbr) no_table();
@@ -985,6 +1025,7 @@ void op_part_delete(Disk &d, int part_num) {
 }
 
 void op_part_format(Disk &d, const std::string &work_dir, int part_num, const std::string &fs, const std::string &label) {
+    check_formatter(fs);
     check_volume_label(fs, label);
     auto st = read_table_state(d);
     u64 start_lba = 0, size_lba = 0;
@@ -1059,7 +1100,7 @@ void resize_ext_slice(Disk &d, const std::string &work_dir, u64 start_bytes, u64
     const auto e2fsck = find_mkfs_bin({"e2fsck", "fsck.ext4"});
     const auto resize2fs = find_mkfs_bin({"resize2fs"});
     if (e2fsck.empty() || resize2fs.empty())
-        throw std::runtime_error("e2fsck and resize2fs are required to resize ext2/3/4 safely");
+        throw std::runtime_error("resizing ext2/3/4 needs e2fsck and resize2fs, which are not in WINTOOL_TOOLS_DIR or, when that is not set, not installed");
 
     const auto fs = probe_fs(d, start_bytes, old_size_bytes);
     const u64 est_needed = (fs.used_bytes > 0 ? static_cast<u64>(fs.used_bytes) : std::min(old_size_bytes, new_size_bytes)) + (64ULL << 20);
@@ -1896,6 +1937,7 @@ int cmd_part_apply(const std::string &path, const std::string &plan_path, int fa
         } else if (op == "part-create") {
             if (!step["sizeLba"].isUInt64() || step["sizeLba"].asUInt64() == 0)
                 throw std::runtime_error("step " + std::to_string(idx) + ": sizeLba must be > 0");
+            check_formatter(step.get("fs", "none").asString());
             check_volume_label(step.get("fs", "none").asString(), step.get("label", "").asString());
         } else if (op == "part-delete" || op == "part-format" || op == "part-edit"
                    || op == "part-resize" || op == "expand-partition" || op == "part-expand") {
@@ -1905,7 +1947,7 @@ int cmd_part_apply(const std::string &path, const std::string &plan_path, int fa
             if (op == "part-resize" && (!step["sizeLba"].isUInt64() || step["sizeLba"].asUInt64() == 0))
                 throw std::runtime_error("step " + std::to_string(idx) + ": sizeLba must be > 0");
             if (op == "part-format")
-                check_volume_label(step["fs"].asString(), step.get("label", "").asString());
+                check_formatter(step["fs"].asString()), check_volume_label(step["fs"].asString(), step.get("label", "").asString());
         } else {
             throw std::runtime_error("unsupported plan op: " + op);
         }

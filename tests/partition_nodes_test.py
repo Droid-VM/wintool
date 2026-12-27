@@ -59,6 +59,53 @@ def outside(image, *names):
     return h.hexdigest()
 
 
+def same_as_image(tmp, image, pair):
+    """Every command does on the partitions what it does on an image with the same
+    content, so none gets in its own way by opening them more than once."""
+    config = "/Windows/System32/config/"
+    hive = os.path.join(tmp, "SYSTEM")
+    for name in ("SOFTWARE", "COMPONENTS", "DRIVERS", "DEFAULT", "SAM", "SECURITY"):
+        ok("fs", "put", *pair, "windows", hive, config + name)
+    ok("fs", "mkdir", *pair, "windows", "/Users/Default", "--parents")
+    ok("fs", "put", *pair, "windows", hive, "/Users/Default/NTUSER.DAT")
+    copy, disk = os.path.join(tmp, "copy.img"), pair[3][:-2]
+    for kind in (LINUX, DATA):  # an image may have one Windows partition only
+        sh("sfdisk", "-q", "--no-reread", "--force", "--part-type", disk, "4", kind)
+        os.sync()
+        if kind == LINUX:
+            sh("cp", "--sparse=always", image, copy)
+    inf = os.path.join(tmp, "x.inf")
+    with open(inf, "w") as f:
+        f.write("[Version]\nSignature=\"$WINDOWS NT$\"\n")
+    system = "HKLM\\SYSTEM\\Select"
+    commands = [[c] for c in (
+        "packages", "features", "info", "intl", "analyze-components", "check-health", "scan-health", "check-services",
+        "sp-superseded", "revert-pending", "drivers", "default-app-associations", "appx", "optimize-appx", "target-editions",
+        "reserved-storage", "capabilities", "nonremovable-apps", "retire-superseded", "get-tweaks", "sipolicy-status",
+        "remove-sipolicy", "repair-hives", "cleanup-components", "reset-specialize", "remove-default-app-associations")]
+    commands += [["add-driver", inf], ["remove-driver", "oem0.inf"], ["export-driver", os.path.join(tmp, "out")],
+                 ["add-root-device", "ROOT\\X"], ["set-timezone", "UTC"], ["set-reserved-storage", "disabled"],
+                 ["set-user-locale", "en-US"], ["set-all-intl", "en-US"], ["set-edition", "Professional"],
+                 ["enable-feature", "X"], ["disable-feature", "X"], ["remove-package", "X"], ["remove-capability", "X"],
+                 ["add-certificate", inf], ["set-tweaks", "defender=off"], ["set-unattend", inf], ["apply-unattend", inf],
+                 ["reg-create-key", system], ["set-registry", system, "A", "REG_SZ", "b"], ["reg-delete-value", system, "A"],
+                 ["diagnose-boot"], ["repair-boot"], ["repair-boot", "--apply"], ["diagnose-boot"]]
+    clean = lambda text: text.replace(pair[3], "DISK").replace(copy, "DISK")
+    worked = set()
+    for action, *more in commands:
+        a, b = run("image", action, *pair, *more), run("image", action, copy, *more)
+        assert "disk_in_use" not in a.stderr, (action, a.stderr)
+        assert a.returncode == b.returncode, (action, a.returncode, a.stderr, b.returncode, b.stderr)
+        if a.returncode:
+            x, y = (json.loads(r.stderr.splitlines()[-1]) for r in (a, b))
+            assert (x["error_code"], clean(x["error"])) == (y["error_code"], clean(y["error"])), (action, x, y)
+        else:
+            worked.add(action)
+    for action in ("diagnose-boot", "repair-boot", "get-tweaks", "drivers", "set-registry"):
+        assert action in worked, (action, sorted(worked))
+    os.unlink(copy)
+
+
 def check(tmp, sector):
     image, mount = os.path.join(tmp, f"{sector}.img"), os.path.join(tmp, f"mnt{sector}")
     os.mkdir(mount)
@@ -127,6 +174,9 @@ def check(tmp, sector):
         assert status["windows"] is True, status
         assert outside(image, "userdata", "esp", "win") == before, "something outside the two partitions changed"
 
+        same_as_image(tmp, image, pair)
+        assert outside(image, "userdata", "esp", "win") == before, "something outside the two partitions changed"
+
         # Wrong nodes
         fails("argument_missing", "image", "reg-list", "--esp", esp, "HKLM\\SYSTEM", name="--windows")
         fails("argument_unknown", "disk", "list-partitions", *pair, name="--esp")
@@ -148,6 +198,10 @@ def check(tmp, sector):
                   path=other, found="NTFS with 512-byte sectors")
 
         # Shrink the file system, then the partition; then both larger again.
+        # A volume with a SOFTWARE hive keeps gigabytes free for Windows.
+        v = ok("volume", "info", win)
+        assert v["min_size"] == v["fs_size"] and v["windows_free_bytes"] >= 4 << 30, v
+        ok("fs", "rm", *pair, "windows", "/Windows/System32/config/SOFTWARE")
         v = ok("volume", "info", win)
         fails("resize_out_of_range", "volume", "resize", win, "--bytes", v["min_size"] - MIB, min=v["min_size"], max=200 * MIB)
         fails("resize_out_of_range", "volume", "resize", win, "--bytes", 201 * MIB, max=200 * MIB, current=200 * MIB)

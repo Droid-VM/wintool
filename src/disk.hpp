@@ -48,7 +48,9 @@ std::unique_ptr<Disk> create_disk(int fd, uint64_t bytes, const std::string &for
 // structures are written whole and nothing is read back as zero.
 std::unique_ptr<Disk> create_device_disk(int fd);
 // Reopens the block device exclusively in place of `fd`; its size and sector size.
+// The device stays claimed for the whole process, which can open it again.
 uint64_t claim_block_device(int fd, bool writable, uint32_t &sector);
+void release_block_devices();
 // One file system without a partition table: a partition's device node, claimed
 // exclusively, or a plain file. A whole disk with partitions is refused.
 std::unique_ptr<Disk> open_volume(int fd, bool writable);

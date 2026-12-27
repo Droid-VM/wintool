@@ -178,6 +178,44 @@ def partitions(tmp):
         fails("disk_damaged", *read, bad, "HKLM\\SYSTEM", path=bad, part=part, reason=reason)
 
 
+def tools(tmp):
+    """Programs come from WINTOOL_TOOLS_DIR alone, also under the names an APK needs."""
+    disk = sparse(os.path.join(tmp, "tools.img"), 64 * MIB)
+    assert run(["disk", "init-table", disk, "gpt"]).returncode == 0
+    own = os.path.join(tmp, "tools")
+    os.mkdir(own)
+    before = os.environ.get("WINTOOL_TOOLS_DIR")
+    os.environ["WINTOOL_TOOLS_DIR"] = own
+    try:
+        def formatters():
+            return json.loads(run(["disk", "list-partitions", disk]).stdout)["formatters"]
+
+        create = ["disk", "part-create", disk, "--start-lba", 2048, "--size-lba", 65536, "--type", "linux", "--fs"]
+        assert formatters() == ["ntfs", "fat32", "swap"], formatters()
+        for fs in ("ext4", "f2fs", "exfat", "btrfs"):
+            fails("argument_invalid", *create, fs, name="--fs", value=fs, allowed="ntfs, fat32, swap, none")
+        assert json.loads(run(["disk", "list-partitions", disk]).stdout)["partitions"] == [], "refused after creating it"
+        # A folder, a file that is no program and another name are not the tool.
+        os.mkdir(os.path.join(own, "mkfs.exfat"))
+        sparse(os.path.join(own, "mkfs.btrfs"), 10)
+        assert formatters() == ["ntfs", "fat32", "swap"], formatters()
+        real = shutil.which("mke2fs", path="/sbin:/usr/sbin:/usr/bin:/bin")
+        with open(os.path.join(own, "libmkfs.f2fs.so"), "w") as f:
+            f.write("#!/bin/sh\nexit 1\n")
+        os.chmod(os.path.join(own, "libmkfs.f2fs.so"), 0o755)
+        assert formatters() == ["ntfs", "fat32", "swap", "f2fs"], formatters()
+        if real:
+            os.symlink(real, os.path.join(own, "libmke2fs.so"))
+            assert formatters() == ["ntfs", "fat32", "swap", "ext4", "ext3", "ext2", "f2fs"], formatters()
+            r = run([*create, "ext4"])
+            assert r.returncode == 0, r.stderr
+            assert json.loads(run(["disk", "list-partitions", disk]).stdout)["partitions"][0]["fsType"] == "ext4"
+    finally:
+        del os.environ["WINTOOL_TOOLS_DIR"]
+        if before is not None:
+            os.environ["WINTOOL_TOOLS_DIR"] = before
+
+
 def main():
     global wintool
     if len(sys.argv) != 2:
@@ -189,6 +227,7 @@ def main():
         worker(*arguments(tmp))
         images(tmp)
         partitions(tmp)
+        tools(tmp)
         drivers = os.path.join(tmp, "drivers")
         os.makedirs(os.path.join(drivers, "below"))
         fails("driver_not_found", "image", "add-driver", os.path.join(tmp, "none.img"), drivers, name=drivers, says=["--recurse"])

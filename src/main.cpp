@@ -4640,6 +4640,8 @@ static Json::Value build_disk(Wim &w, const Options &o, Json::Value origin = Jso
     Json::Value v;
     if (dst.device) {
         // Let the kernel see the new partitions (/dev/sdX3 for the Windows volume).
+        // It does not while the disk is claimed.
+        release_block_devices();
         int fd = open(o.out.c_str(), O_RDONLY | O_CLOEXEC);
         v["partitions_reread"] = fd >= 0 && ioctl(fd, BLKRRPART) == 0;
         if (fd >= 0)
@@ -5416,6 +5418,9 @@ static int usage(bool requested = false) {
            "\n"
            "A Windows on two partitions of a disk in use (a phone's storage): in image, fs and bcd\n"
            "commands, --esp DEV --windows DEV in place of DISK. Only these two are written.\n"
+           "\n"
+           "Programs for ext4, exFAT, F2FS and Btrfs partitions come from WINTOOL_TOOLS_DIR alone when\n"
+           "it is set (mke2fs, or libmke2fs.so as in an APK, ...). Android's own are never used.\n"
            "\n"
            "One partition's file system, by its device node; the partition table is not touched:\n"
            "  volume info DEV                       fs, label, sizes and state (JSON)\n"

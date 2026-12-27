@@ -1005,9 +1005,32 @@ class ReadDisk final : public Disk {
 // holds it, so nothing changes the disk under this edit or behind a mounted view.
 // Returns its size; `sector` gets its logical sector size, 512 or 4096 (a UFS
 // LU exported over USB mass storage is 4096).
+// The claim is kept until this process ends, or release_block_devices(): a
+// command may open its disk several times, also at once (boot diagnosis reads
+// files while it holds the image), and the kernel would refuse it its own claim.
+static std::vector<std::pair<dev_t, int>> claims;
+void release_block_devices() {
+    for (const auto &[dev, held] : claims)
+        close(held);
+    claims.clear();
+}
 u64 claim_block_device(int fd, bool writable, uint32_t &sector) {
+    struct stat st{};
+    if (fstat(fd, &st) < 0)
+        sysfail("stat block device");
+    const bool ours = std::any_of(claims.begin(), claims.end(), [&](const auto &c) { return c.first == st.st_rdev; });
     const auto self = "/proc/self/fd/" + std::to_string(fd);
-    int x = open(self.c_str(), (writable ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_EXCL);
+    int x = open(self.c_str(), (writable ? O_RDWR : O_RDONLY) | O_CLOEXEC | (ours ? 0 : O_EXCL));
+    if (x >= 0 && !ours) {
+        const int held = fcntl(x, F_DUPFD_CLOEXEC, 3);
+        if (held < 0) {
+            const int e = errno;
+            close(x);
+            errno = e;
+            sysfail("claim block device");
+        }
+        claims.emplace_back(st.st_rdev, held);
+    }
     if (x < 0) {
         if (errno == EBUSY)
             throw UserError("disk_in_use", opened_path + " is in use: unmount it or stop the program holding it",
