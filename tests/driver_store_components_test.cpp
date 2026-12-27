@@ -888,6 +888,80 @@ ServiceBinary = %13%\plain.sys
 
 } // namespace
 
+// AddReg can delete a value (flag 4): gone from a key in use, and kept in the package as DelReg is.
+void test_addreg_delete(const fs::path &root) {
+    const fs::path pkg_dir = root / "addreg_delete_pkg";
+    fs::create_directories(pkg_dir);
+    write_file(pkg_dir / "del.cat", "test-cat");
+    write_file(pkg_dir / "del.sys", "MZ");
+    write_file(pkg_dir / "del.inf", R"(
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = "Test"
+CatalogFile = del.cat
+DriverVer   = 12/27/2026,1.0.0.0
+
+[Manufacturer]
+"Test" = Models,NTamd64
+
+[Models.NTamd64]
+"Device" = Del, ACPI\DELETE01
+
+[DestinationDirs]
+Copy = 13
+
+[SourceDisksNames]
+1 = "Disk",,,
+
+[SourceDisksFiles]
+del.sys = 1
+
+[Del.NT]
+CopyFiles = Copy
+
+[Copy]
+del.sys
+
+[Del.NT.HW]
+AddReg = Hardware
+
+[Hardware]
+HKR,,Old,0x00000004
+HKR,,New,0x00010001,1
+
+[Del.NT.Services]
+AddService = deltest,2,Service
+
+[Service]
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %13%\del.sys
+AddReg = ServiceReg
+
+[ServiceReg]
+HKR,Parameters,Old,0x00000004
+HKR,Parameters,New,0x00010001,1
+)");
+    const S live = "ControlSet001\\Services\\deltest\\Parameters";
+    HiveEdit before(make_empty_hive()), software(make_empty_hive());
+    init_system_hive(before, "AMD64", true);
+    before.ensure(live);
+    before.replace(live, "Old", {1, {}});
+    HiveEdit system(before.finish());
+    FakeDriverStoreVolume vol;
+    const auto res = add_driver_package_into(vol, system, software, nullptr, (pkg_dir / "del.inf").string());
+    const S cfg = "DriverDatabase\\DriverPackages\\" + res["driver_store_name"].asString() + "\\Configurations\\Del.NT";
+    CHECK(!system.read(live, "Old") && system.read(live, "New"));
+    for (const S &key : {cfg + "\\Device", cfg + "\\Services\\deltest\\Parameters"}) {
+        const auto old = system.read(key, "Old");
+        CHECK(old && old->type == 0x00200000 && old->bytes.empty() && system.read(key, "New"));
+    }
+    std::cout << "PASS: test_addreg_delete\n";
+}
+
 int main() {
     const fs::path tmp = fs::temp_directory_path() / ("wintool-comp-test-" + std::to_string(::getpid()));
     fs::remove_all(tmp);
@@ -895,6 +969,7 @@ int main() {
     test_live_ipf_cpu_inf(tmp);
     test_live_dtt_ext_inf(tmp);
     test_live_heci_inf(tmp);
+    test_addreg_delete(tmp);
     test_viosock_add_component_expansion(tmp);
     test_software_component_inf_split_and_nonsplit(tmp);
     test_negative_and_edge_cases(tmp);

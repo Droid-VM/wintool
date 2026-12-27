@@ -335,7 +335,7 @@ uint64_t number(const S &s) {
 // One AddReg line: root, subkey, value name, flags, data...
 struct RegLine {
     S root, subkey, name;
-    bool keyonly = false, noclobber = false, append = false, named = false;
+    bool keyonly = false, noclobber = false, append = false, remove = false, named = false;
     HiveValue value;
     bool dirid = false;
 };
@@ -355,11 +355,16 @@ RegLine reg_line(const Install &in, const InfLine &l) {
     const S flag_text = field(3).empty() ? S("0") : expand(in, field(3));
     const uint32_t flags = uint32_t(number(flag_text));
     r.keyonly = flags & 0x10;
-    r.noclobber = flags & 0x2;
+    r.remove = flags & 0x4;
+    r.noclobber = !r.remove && flags & 0x2;
     r.append = flags & 0x8;
-    need(!(flags & 0x4), "AddReg delete flag in an install");
     if (r.keyonly)
         return r;
+    if (r.remove) { // FLG_ADDREG_DELVAL, kept in a package just as a value of DelReg
+        need(!r.name.empty(), "AddReg that deletes a key");
+        r.value = {0x00200000, {}};
+        return r;
+    }
     std::vector<S> data(l.fields.begin() + std::min<size_t>(4, l.fields.size()), l.fields.end());
     if (flags & 0x1) { // binary data, typed by the high word
         const uint32_t type = flags >> 16;
@@ -407,6 +412,13 @@ void write_value(HiveEdit &hive, const S &key, const RegLine &r) {
 S join(const S &a, const S &b) {
     return b.empty() ? a : a + "\\" + b;
 }
+// The same on a key that Windows uses, not on what a package keeps.
+void write_live(HiveEdit &hive, const S &key, const RegLine &r) {
+    if (!r.remove || r.keyonly)
+        write_value(hive, key, r);
+    else if (hive.has_key(key))
+        (void)hive.retire_value(key, r.name, true);
+}
 // A global (non-HKR) AddReg line: into SYSTEM or SOFTWARE, with its owner
 // recorded under Setup\PnpResources (one key per value).
 void write_global(Install &in, const RegLine &r, const S &raw_subkey) {
@@ -423,8 +435,8 @@ void write_global(Install &in, const RegLine &r, const S &raw_subkey) {
         key = path.substr(S("software\\").size());
     } else
         throw std::runtime_error("driver: unsupported global AddReg key HKLM\\" + path);
-    write_value(*hive, key, r);
-    if (r.keyonly)
+    write_live(*hive, key, r);
+    if (r.keyonly || r.remove)
         return;
     const S owner = "Microsoft\\Windows\\CurrentVersion\\Setup\\PnpResources\\Registry\\HKLM\\" + raw_subkey + "\\" + r.name;
     in.software.ensure(owner);
@@ -499,7 +511,7 @@ void apply_addreg(Install &in, const S &section, HiveEdit &hive, const S &hkr_ba
                     hkr(r);
                 else {
                     need(!hkr_base.empty(), "HKR AddReg without a key in [" + reg + "]");
-                    write_value(hive, join(hkr_base, r.subkey), r);
+                    (hkr_base.starts_with(in.config_key) ? write_value : write_live)(hive, join(hkr_base, r.subkey), r);
                 }
             } else
                 write_global(in, r, expand(in, l.fields.size() > 1 ? l.fields[1] : S()));
@@ -654,7 +666,7 @@ void add_service(Install &in, const S &config, const InfLine &line) {
     });
     // The service's HKR AddReg lands on the service and is kept in the package.
     apply_addreg(in, section, in.system, "", [&](const RegLine &r) {
-        write_value(in.system, join(key, r.subkey), r);
+        write_live(in.system, join(key, r.subkey), r);
         write_value(in.system, join(in.config_key + "\\Services\\" + name, r.subkey), r);
     });
     if (line.fields.size() >= 4 && !line.fields[3].empty()) {
