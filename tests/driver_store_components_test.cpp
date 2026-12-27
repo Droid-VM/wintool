@@ -4,6 +4,7 @@
 // ipf_cpu.inf, dtt_ext.inf, heci.inf) and DroidVM viosock.inf + droidvm_agent.inf (#99).
 #include "driver_store.hpp"
 #include "hive_edit.hpp"
+#include "user_error.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -650,6 +651,40 @@ DriverVer = 12/26/2026,1.0.0.0
 "Dev" = DevInst, PCI\VEN_1AF4&DEV_9999
 [DevInst]
 )";
+
+    // A driver Windows cannot use, by its code and details
+    auto expect_code = [&](const S &tag, S inf_body, const S &from, const S &to, const S &code, const S &detail, const S &value) {
+        if (!from.empty())
+            for (size_t at; (at = inf_body.find(from)) != S::npos;)
+                inf_body.replace(at, from.size(), to);
+        const fs::path d = root / ("code_" + tag);
+        fs::create_directories(d);
+        write_file(d / "bad.cat", "cat");
+        write_file(d / "bad.inf", inf_body);
+        const Bytes empty = make_empty_hive();
+        HiveEdit system(empty), software(empty);
+        init_system_hive(system, "ARM64", true);
+        FakeDriverStoreVolume vol;
+        try {
+            (void)add_driver_package_into(vol, system, software, nullptr, (d / "bad.inf").string());
+        } catch (const UserError &e) {
+            S found;
+            for (const auto &[k, v] : e.details)
+                if (k == detail)
+                    found = v.text;
+            if (e.code != code || found.find(value) == S::npos)
+                std::cerr << tag << ": " << e.code << ' ' << detail << '=' << found << ": " << e.what() << '\n';
+            CHECK(e.code == code && found.find(value) != S::npos);
+            return;
+        }
+        CHECK(!"no UserError");
+    };
+    expect_code("arch", header, "NTARM64", "NTamd64", "driver_arch_mismatch", "found", "amd64");
+    expect_code("arch2", header, "NTARM64", "NTamd64.10.0", "driver_arch_mismatch", "expected", "arm64");
+    expect_code("newer", header, "NTARM64", "NTarm64.10.0...99999", "driver_invalid", "reason", "build 99999");
+    expect_code("catalog", header, "CatalogFile = bad.cat", "", "driver_invalid", "reason", "not signed");
+    expect_code("file", header, "bad.cat", "gone.cat", "driver_invalid", "reason", "gone.cat is missing");
+    expect_code("version", header, "DriverVer = 12/26/2026,1.0.0.0", "", "driver_invalid", "name", "bad.inf");
 
     // 1. Missing component install section
     expect_throw("missing_sec",

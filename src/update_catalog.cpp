@@ -66,10 +66,9 @@ S fetch(const S &url, const S *form = nullptr) {
     c.set(CURLOPT_WRITEDATA, &data);
     auto err = curl_easy_perform(c.h.get());
     if (err != CURLE_OK)
-        throw std::runtime_error("Update Catalog transport: " + S(curl_easy_strerror(err)));
+        uup_http::network_unreachable(url, err);
     if (auto status = c.status(); status != 200)
-        throw std::runtime_error("Update Catalog HTTP " + std::to_string(status) +
-                                 (status == 302 ? " (no such update)" : ""));
+        uup_http::service_failed(url, status, status == 302 ? "no_such_update" : "");
     return data;
 }
 S escape(const S &s) {
@@ -478,10 +477,16 @@ S download(int dir, const File &f, uint64_t &size) {
         c.set(CURLOPT_WRITEDATA, &sink);
         auto err = curl_easy_perform(c.h.get());
         check(!sink.failed, "cannot write " + part);
+        if (err == CURLE_HTTP_RETURNED_ERROR)
+            throw UserError("download_failed", "cannot download " + f.name + ": HTTP " + std::to_string(c.status()),
+                            {{"file", f.name}, {"status", c.status()}});
         if (err != CURLE_OK)
-            throw std::runtime_error("download of " + f.name + ": " + curl_easy_strerror(err));
+            uup_http::network_unreachable(url, err, " (downloading " + f.name + ")");
         check(fsync(fd.n) == 0, "cannot flush " + part);
-        check(d.finish() == f.digest, f.name + ": " + S(f.sha256 ? "SHA-256" : "SHA-1") + " mismatch");
+        if (d.finish() != f.digest)
+            throw UserError("download_failed",
+                            "the downloaded " + f.name + " is damaged: wrong " + S(f.sha256 ? "SHA-256" : "SHA-1"),
+                            {{"file", f.name}, {"status", c.status()}});
         check(renameat2(dir, part.c_str(), dir, f.name.c_str(), RENAME_NOREPLACE) == 0,
               "cannot rename " + part + ": " + strerror(errno));
         size = sink.bytes;

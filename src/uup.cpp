@@ -400,29 +400,29 @@ Doc soap(const S &op, const S &body, bool secured = false) {
     c.set(CURLOPT_WRITEFUNCTION, collect);
     c.set(CURLOPT_WRITEDATA, &reply);
     auto e = curl_easy_perform(c.h.get());
-    require(e == CURLE_OK, op + ": " + curl_easy_strerror(e));
+    if (e != CURLE_OK)
+        uup_http::network_unreachable(url, e, " (" + op + ")");
     if (c.status() != 200) {
-        S fault;
+        S fault, hint;
         if (!reply.empty() && reply.front() == '<') {
             try {
                 auto xml = parse(reply);
                 auto node = child(child(xmlDocGetRootElement(xml.get()), "Body"), "Fault");
                 auto subcode = value(child(child(child(node, "Code"), "Subcode"), "Value"));
                 if (subcode == "InvalidSecurity" || subcode.ends_with(":InvalidSecurity"))
-                    fault =
-                        " (InvalidSecurity: check the system clock and WINTOOL_WU_DEVICE_TICKET_FILE)";
+                    fault = "InvalidSecurity", hint = "; check the system clock and WINTOOL_WU_DEVICE_TICKET_FILE";
                 visit(node, "ErrorCode", [&](xmlNode *n) {
                     auto code = value(n);
                     if (!code.empty() && code.size() <= 64 &&
                         code.find_first_not_of(
                             "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-.") ==
                             code.npos)
-                        fault = " (" + code + ")";
+                        fault = code, hint.clear();
                 });
             } catch (const std::runtime_error &) {
             }
         }
-        fail(op + ": Microsoft returned HTTP " + std::to_string(c.status()) + fault);
+        uup_http::service_failed(url, c.status(), fault, " to " + op + hint);
     }
     auto d = parse(reply);
     auto b = child(xmlDocGetRootElement(d.get()), "Body");
@@ -690,13 +690,21 @@ uint64_t file_size(int f, bool writable) {
             "invalid cache object");
     return st.st_size;
 }
+// One build or download at a time fills a cache directory.
+void lock_cache(int dir, const S &path, int how) {
+    if (!flock(dir, how | LOCK_NB))
+        return;
+    if (errno != EWOULDBLOCK)
+        throw std::system_error(errno, std::generic_category(), "lock the UUP cache " + path);
+    throw UserError("cache_busy", "another build or download is using the UUP cache " + path, {{"path", path}});
+}
 // Never hand wimlib an unchecked cache pathname; hold the verified descriptors for the whole inspection.
 J check_image(const J &u, const S &cache, const S &metadata, const S &which, UupProgress progress) {
     require(digest_id(metadata), "expected metadata WIM SHA-256");
     auto index = number(which);
     require(index > 0 && index <= INT32_MAX, "invalid WIM index");
     Fd dir(open(cache.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-    require(flock(dir.n, LOCK_SH | LOCK_NB) == 0, "UUP cache busy");
+    lock_cache(dir.n, cache, LOCK_SH);
     std::map<S, uint64_t> resources;
     std::set<S> cabinets;
     uint64_t other = 0;
@@ -782,9 +790,10 @@ void check_capacity(int dir, const std::map<S, uint64_t> &objects) {
     if (__builtin_mul_overflow(uint64_t(fs.f_bavail), uint64_t(fs.f_frsize), &available))
         available = UINT64_MAX;
     if (remaining > available)
-        throw std::system_error(ENOSPC, std::generic_category(),
-                                "UUP cache requires at least " + std::to_string(remaining) +
-                                    " additional bytes; available " + std::to_string(available));
+        throw UserError("disk_full",
+                        "UUP cache requires at least " + std::to_string(remaining) + " additional bytes; available " +
+                            std::to_string(available) + ": " + strerror(ENOSPC),
+                        {{"required", remaining}, {"available", available}});
 }
 static void emit_progress_json(const J &v, UupProgress fallback) {
     if (g_uup_progress_json) {
@@ -942,11 +951,16 @@ bool download(const J &u, std::span<const S> pending, int dir, Locations &loc, U
     require(digest_id(digest), "missing SHA-256");
     require(file["size"].isUInt64() && file["size"].asUInt64() <= (1ULL << 40), "invalid package size");
     auto size = file["size"].asUInt64();
+    const S display_name = file_basename(file["name"].asString());
+    auto download_failed = [&](long status, const S &why) {
+        throw UserError("download_failed", "cannot download " + display_name + ": " + why,
+                        {{"file", display_name}, {"status", status}});
+    };
     int cached = openat(dir, digest.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (cached >= 0) {
         Fd f(cached);
-        require(file_size(f.n, false) == size && hash_fd(f.n, size) == digest,
-                "corrupt published cache object");
+        if (file_size(f.n, false) != size || hash_fd(f.n, size) != digest)
+            download_failed(0, "its copy in the cache is damaged; delete " + digest + " there and try again");
         if (verified)
             *verified = std::exchange(f.n, -1);
         return false;
@@ -955,7 +969,6 @@ bool download(const J &u, std::span<const S> pending, int dir, Locations &loc, U
     if (offline)
         throw UupBuildError("cache_miss",
                             "offline cache missing: " + file["name"].asString() + " (" + digest + ")");
-    const S display_name = file_basename(file["name"].asString());
     if (batch)
         batch->current_index += 1;
     const uint64_t file_idx = batch ? batch->current_index : 1;
@@ -990,6 +1003,7 @@ bool download(const J &u, std::span<const S> pending, int dir, Locations &loc, U
     };
     S part = digest + ".part";
     Fd f(openat(dir, part.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600));
+    long last_status = 0;
     for (int retry = 0; retry < 4; ++retry) {
         auto offset = file_size(f.n, true);
         require(offset <= size, "oversized partial object");
@@ -997,7 +1011,7 @@ bool download(const J &u, std::span<const S> pending, int dir, Locations &loc, U
             emit_file_progress("verify_package", size, 0);
             if (hash_fd(f.n, size) != digest) {
                 require(ftruncate(f.n, 0) == 0, "cannot discard corrupt partial");
-                fail("SHA-256 mismatch; partial discarded");
+                download_failed(last_status, "what arrived is damaged (SHA-256 mismatch) and was discarded; try again");
             }
             require(fsync(f.n) == 0, "cannot sync downloaded object");
             require(renameat2(dir, part.c_str(), dir, digest.c_str(), RENAME_NOREPLACE) == 0 &&
@@ -1052,11 +1066,9 @@ bool download(const J &u, std::span<const S> pending, int dir, Locations &loc, U
             auto err = curl_easy_perform(c.h.get());
             if (t.error)
                 std::rethrow_exception(t.error);
-            if (err == CURLE_PEER_FAILED_VERIFICATION) {
-                auto host = cdn_host(next);
-                fail("TLS certificate verification failed for " + host + "; package not published");
-            }
-            auto status = c.status();
+            if (err == CURLE_PEER_FAILED_VERIFICATION)
+                uup_http::network_unreachable(next, err, " (downloading " + display_name + ")");
+            auto status = last_status = c.status();
             if (err == CURLE_OK && (status == 200 || status == 206) && t.begun && t.pos == size) {
                 complete = true;
                 break;
@@ -1086,15 +1098,18 @@ bool download(const J &u, std::span<const S> pending, int dir, Locations &loc, U
             if (status == 429 || status == 503) {
                 curl_off_t sec = 0;
                 curl_easy_getinfo(c.h.get(), CURLINFO_RETRY_AFTER, &sec);
-                require(sec <= 30, "delivery rate limited; retry later");
+                if (sec > 30)
+                    uup_http::service_busy(next, status, uint64_t(sec));
                 std::this_thread::sleep_for(std::chrono::seconds(std::max<curl_off_t>(1, sec)));
                 break;
             }
-            require(err != CURLE_OK || status >= 500 || status == 200 || status == 206,
-                    "delivery HTTP " + std::to_string(status));
-            if (retry == 3)
-                fail("download interrupted: HTTP " + std::to_string(status) + ", " +
-                     curl_easy_strerror(err));
+            if (err == CURLE_OK && status < 500 && status != 200 && status != 206)
+                download_failed(status, cdn_host(next) + " answered HTTP " + std::to_string(status));
+            if (retry == 3) {
+                if (err != CURLE_OK)
+                    uup_http::network_unreachable(next, err, " (downloading " + display_name + "; what arrived is kept)");
+                download_failed(status, cdn_host(next) + " answered HTTP " + std::to_string(status) + " or sent only a part");
+            }
             std::this_thread::sleep_for(1s);
             break;
         }
@@ -1103,7 +1118,9 @@ bool download(const J &u, std::span<const S> pending, int dir, Locations &loc, U
             continue;
         }
     }
-    fail("delivery retry limit reached; partial retained");
+    download_failed(last_status, "four attempts failed, the last with HTTP " + std::to_string(last_status) +
+                                     "; what arrived is kept");
+    return false; // not reached
 }
 J publish_catalog(const J &cat, const fs::path &path) {
     Fd dir(open((path.has_parent_path() ? path.parent_path() : fs::path(".")).c_str(),
@@ -3574,6 +3591,9 @@ J list_apps(Cabinet &aggregate, const S &arch, const S &language, const std::set
     }
     return out;
 }
+[[noreturn]] void app_failed(const S &id, const S &reason) {
+    throw UserError("app_failed", "cannot install the app " + id + ": " + reason, {{"id", id}, {"reason", reason}});
+}
 // The apps of a build, their packages by SHA-256, held open once downloaded.
 struct SelectedApps {
     struct Item {
@@ -3588,23 +3608,30 @@ struct SelectedApps {
     std::vector<S> provisioned; // Applications keys, to be found again on the reopened disk
 };
 SelectedApps select_apps(const std::optional<UupApps> &apps, const S &wanted, const S &language,
-                         const std::set<S> &edition_apps) {
+                         const std::set<S> &edition_apps, const S &build) {
     SelectedApps out;
     if (wanted == "none")
         return out;
-    require(apps.has_value(), "this update carries no apps; choose a feature update entry or --apps none");
+    if (!apps)
+        throw UserError("update_has_no_apps",
+                        "the update " + build + " carries no apps; choose a feature update of this version or no apps",
+                        {{"build", build}});
     std::set<S> families;
     if (wanted == "preinstalled") {
         for (const auto &f : edition_apps)
             if (apps->find(f)) // an edition also names apps of other architectures
                 families.insert(f);
-        require(!families.empty(), "the update names no preinstalled apps for this edition");
+        if (families.empty())
+            throw UserError("update_has_no_apps", "the update " + build + " names no preinstalled apps for this edition",
+                            {{"build", build}});
     } else
         for (size_t at = 0; at <= wanted.size();) {
             const auto end = std::min(wanted.find(',', at), wanted.size());
             const S id = wanted.substr(at, end - at);
             const auto *app = apps->find(id);
-            require(app && !app->framework, "the update has no app " + (id.empty() ? S("with an empty id") : id));
+            if (!app || app->framework)
+                throw UserError("app_unknown", "the update " + build + " has no app \"" + id + "\"; `wintool uup apps` lists them",
+                                {{"id", id}});
             families.insert(lowercase(app->family));
             at = end + 1;
         }
@@ -3616,7 +3643,12 @@ SelectedApps select_apps(const std::optional<UupApps> &apps, const S &wanted, co
     };
     for (const auto &family : families) {
         const auto &app = *apps->find(family);
-        const auto choice = apps->choose(app, language);
+        UupAppChoice choice;
+        try {
+            choice = apps->choose(app, language);
+        } catch (const std::exception &e) {
+            app_failed(app.family, e.what());
+        }
         SelectedApps::Item item{app.family, app.license, choice.stub, {}, {}};
         for (const auto *p : choice.packages)
             item.packages.emplace_back(lowercase(p->id), add(*p));
@@ -3674,11 +3706,14 @@ J provision_apps(ServicingDisk &disk, SelectedApps &apps, UupProgress progress) 
         try {
             done = provisioner.add(source);
         } catch (const std::exception &e) {
-            throw std::runtime_error("app " + item.family + ": " + e.what());
+            // A full or failing disk is not the app's fault, and keeps its own code.
+            if (dynamic_cast<const std::system_error *>(&e) || dynamic_cast<const UserError *>(&e))
+                throw;
+            app_failed(item.family, e.what());
         }
         // The bundle names what it needs; the download was chosen from the CompDB.
-        require(item.packages.size() == 1 || done["packages"].size() + 1 == item.packages.size(),
-                "app " + item.family + ": its bundle and the CompDB choose different packages");
+        if (item.packages.size() != 1 && done["packages"].size() + 1 != item.packages.size())
+            app_failed(item.family, "its bundle and the CompDB choose different packages");
         if (item.license.empty())
             out["unlicensed"].append(item.family);
         bytes += done["bytes"].asUInt64();
@@ -4122,11 +4157,13 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
 #endif
     }
     if (!fs::is_directory(o.cache)) {
-        require(!o.offline, "offline cache directory does not exist");
+        if (o.offline)
+            throw UserError("file_unreadable", "the cache directory does not exist, and --offline cannot fill one: " + o.cache,
+                            {{"path", o.cache}, {"reason", strerror(ENOENT)}});
         fs::create_directories(o.cache);
     }
-    Fd dir(open(o.cache.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-    require(flock(dir.n, LOCK_EX | LOCK_NB) == 0, "UUP cache busy");
+    Fd dir(o.cache, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    lock_cache(dir.n, o.cache, LOCK_EX);
     S lock, pin, key;
     J u;
     if (o.automatic || (args[0] == "variants" && uuid(args[1]))) {
@@ -4285,7 +4322,7 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
     if (o.apps != "none") {
         require(metadata_fd != nullptr, "--apps requires the full revision catalog");
         Cabinet container(metadata_fd->n);
-        apps = select_apps(revision_apps(container, arch), o.apps, o.language, edition_apps);
+        apps = select_apps(revision_apps(container, arch), o.apps, o.language, edition_apps, build);
         for (const auto &[sha, size] : apps.payload) {
             auto it = keys.find(sha);
             require(it != keys.end() && files[it->second]["size"].asUInt64() == size,
@@ -7547,14 +7584,19 @@ J image_add_driver(const std::vector<S> &a) {
     if (fs::is_directory(a[2]))
         infs = driver_infs(a[2], a.size() == 4);
     else if (ext == ".cab" || ext == ".zip") {
-        require(fs::is_regular_file(a[2]), "cannot read " + a[2]);
+        { Fd archive(a[2], O_RDONLY | O_CLOEXEC | O_NONBLOCK); }
+        require(fs::is_regular_file(a[2]), "not a regular file: " + a[2]);
         scratch.emplace();
         unpacked["archive"] = a[2];
         unpacked["members"] = Json::UInt64(unpack_driver_archive(a[2], scratch->path.string()));
         infs = driver_infs(scratch->path.string(), true);
     } else
         infs.push_back(a[2]);
-    require(!infs.empty(), "no INF found in " + a[2]);
+    if (infs.empty())
+        throw UserError("driver_not_found",
+                        "no driver (.inf file) in " + a[2] +
+                            (fs::is_directory(a[2]) && a.size() == 3 ? "; its subfolders were not searched (--recurse)" : ""),
+                        {{"name", a[2]}});
     J out = add_driver_infs(a[1], infs);
     if (scratch)
         out["unpacked"] = unpacked;
@@ -7579,7 +7621,9 @@ J image_add_catalog_driver(const std::vector<S> &a) {
         for (auto &inf : driver_infs(f["extracted"]["dir"].asString(), true))
             infs.push_back(std::move(inf));
     }
-    require(!infs.empty(), "update " + a[2] + " has no driver INF (" + update["title"].asString() + ")");
+    if (infs.empty())
+        throw UserError("driver_not_found", "no driver (.inf file) in the update " + a[2] + " (" + update["title"].asString() + ")",
+                        {{"name", update["title"].asString()}});
     J out = add_driver_infs(a[1], infs);
     out["update_id"] = update["update_id"];
     out["title"] = update["title"];
@@ -12217,8 +12261,8 @@ Json::Value run_uup(const std::vector<std::string> &args, UupProgress progress) 
     bool single = a.size() == (supplied ? 6u : 5u);
     const S &last = a.back();
     require(!single || digest_id(last), "expected package SHA-256");
-    Fd dir(open(a[3].c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-    require(flock(dir.n, LOCK_EX | LOCK_NB) == 0, "UUP cache busy");
+    Fd dir(a[3], O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    lock_cache(dir.n, a[3], LOCK_EX);
     std::map<S, uint64_t> selected;
     std::vector<S> keys;
     uint64_t total = 0;

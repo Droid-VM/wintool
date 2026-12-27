@@ -160,7 +160,7 @@ class Api {
             c.set(CURLOPT_WRITEDATA, &data);
             auto err = curl_easy_perform(c.h.get());
             if (err != CURLE_OK)
-                throw std::runtime_error("UUP API transport: " + S(curl_easy_strerror(err)));
+                uup_http::network_unreachable(base, err);
             auto status = c.status();
             curl_off_t wait = 0;
             if (status == 429 || status == 503) {
@@ -182,18 +182,16 @@ class Api {
             bool valid =
                 reader->parse(data.data(), data.data() + data.size(), &obj, &error) && obj.isObject();
             if (status != 200) {
-                S msg = "UUP API HTTP " + std::to_string(status);
-                if (valid && obj["error"].isObject() && obj["error"]["code"].isString()) {
-                    auto code = obj["error"]["code"].asString();
-                    if (code.size() <= 80 &&
-                        code.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") == code.npos)
-                        msg += " (" + code + ")";
-                }
-                if (status == 409)
-                    msg += "; catalog changed, restart the selection";
+                S code;
+                if (valid && obj["error"].isObject() && obj["error"]["code"].isString())
+                    code = obj["error"]["code"].asString();
+                if (code.size() > 80 ||
+                    code.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") != code.npos)
+                    code.clear();
                 if (wait)
-                    msg += "; the service is busy, retry in " + std::to_string(wait) + " s";
-                throw std::runtime_error(msg);
+                    uup_http::service_busy(base, status, uint64_t(wait), code);
+                uup_http::service_failed(base, status, code,
+                                         status == 409 ? "; catalog changed, restart the selection" : "");
             }
             check(valid, "invalid UUP API JSON response");
             return obj;
@@ -295,8 +293,10 @@ J select_build(const S &architecture, const S &catalog_build) {
         check(cursors.size() < 512 && cursors.insert(cursor).second, "invalid update cursor sequence");
         options.query["cursor"] = cursor;
     }
-    throw std::runtime_error("no catalog update matches " + architecture +
-                             (catalog_build.empty() ? "" : " build " + catalog_build));
+    throw UserError("update_not_found",
+                    "the catalog has no update for " + architecture +
+                        (catalog_build.empty() ? "" : " with build " + catalog_build),
+                    {{"architecture", architecture}, {"build", catalog_build}});
 }
 J browse(const std::vector<S> &a) {
     Api api(endpoint());

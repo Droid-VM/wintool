@@ -189,6 +189,11 @@ def main():
         worker(*arguments(tmp))
         images(tmp)
         partitions(tmp)
+        drivers = os.path.join(tmp, "drivers")
+        os.makedirs(os.path.join(drivers, "below"))
+        fails("driver_not_found", "image", "add-driver", os.path.join(tmp, "none.img"), drivers, name=drivers, says=["--recurse"])
+        cab = os.path.join(tmp, "none.cab")
+        fails("file_unreadable", "image", "add-driver", os.path.join(tmp, "none.img"), cab, path=cab)
         assert run(["--help"]).returncode == 0
     print("error_test: OK")
     return 0

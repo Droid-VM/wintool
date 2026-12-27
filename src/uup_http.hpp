@@ -1,4 +1,5 @@
 #pragma once
+#include "user_error.hpp"
 #include <curl/curl.h>
 #include <dirent.h>
 #include <algorithm>
@@ -98,4 +99,36 @@ struct Easy {
         return n;
     }
 };
+// "host" or "host:port" of a URL, without anything secret its query may hold.
+inline std::string host_of(const std::string &url) {
+    const auto at = url.find("://");
+    const auto start = at == std::string::npos ? 0 : at + 3;
+    auto host = url.substr(start, url.find_first_of("/?#", start) - start);
+    return host.substr(host.rfind('@') + 1);
+}
+// No answer came: no network, no DNS, a refused or cut connection, a proxy, TLS.
+[[noreturn]] inline void network_unreachable(const std::string &url, CURLcode err, const std::string &more = {}) {
+    const std::string host = host_of(url), reason = curl_easy_strerror(err);
+    if (err == CURLE_WRITE_ERROR) // our own callback refused the data
+        throw std::runtime_error("the answer of " + host + " is too large or could not be stored" + more);
+    const bool trust = err == CURLE_PEER_FAILED_VERIFICATION || err == CURLE_SSL_CACERT_BADFILE;
+    throw UserError("network_unreachable",
+                    "cannot reach " + host + ": " + reason +
+                        (trust ? "; check the system clock and whether a proxy or filter replaces certificates" : "") + more,
+                    {{"host", host}, {"reason", reason}});
+}
+[[noreturn]] inline void service_failed(const std::string &url, long status, const std::string &service_code = {},
+                                        const std::string &more = {}) {
+    throw UserError("service_failed",
+                    host_of(url) + " answered HTTP " + std::to_string(status) +
+                        (service_code.empty() ? "" : " (" + service_code + ")") + more,
+                    {{"host", host_of(url)}, {"status", status}, {"service_code", service_code}});
+}
+[[noreturn]] inline void service_busy(const std::string &url, long status, uint64_t retry_after,
+                                      const std::string &service_code = {}) {
+    throw UserError("service_busy",
+                    host_of(url) + " is busy, retry in " + std::to_string(retry_after) + " s (HTTP " + std::to_string(status) +
+                        (service_code.empty() ? "" : ", " + service_code) + ")",
+                    {{"host", host_of(url)}, {"retry_after", retry_after}, {"service_code", service_code}});
+}
 } // namespace uup_http

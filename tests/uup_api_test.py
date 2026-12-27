@@ -3,6 +3,7 @@
 """wintool and a busy UUP catalog service: it waits as long as the service asks,
 gives up when that is unreasonable, and can be cancelled while it waits."""
 
+import fcntl
 import http.server
 import json
 import os
@@ -54,10 +55,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
 def updates(wintool, script):
     s = Service(script)
     start = time.monotonic()
-    r = subprocess.run([wintool, "uup", "updates"], env={**os.environ, "WINTOOL_UUP_API": s.url},
+    r = subprocess.run([wintool, "uup", "updates"],
+                       env={**os.environ, "WINTOOL_UUP_API": s.url, "WINTOOL_JSON_ERRORS": "1"},
                        text=True, capture_output=True, timeout=60)
     s.shutdown()
     return r, s.asked, time.monotonic() - start
+
+
+def error(r, code, **details):
+    e = json.loads(r.stderr.splitlines()[-1])
+    assert r.returncode == 1 and e["error_code"] == code, (r.returncode, e)
+    assert all(e["details"].get(k) == v for k, v in details.items()), e
+    return e
+
+
+def planning(wintool, tmp, url, *more):
+    return subprocess.run([wintool, "uup", "servicing-plan", "--cache-dir", tmp, "--language", "zh-cn", "--edition",
+                           "professional", *more], text=True, capture_output=True, timeout=60,
+                          env={**os.environ, "WINTOOL_UUP_API": url, "WINTOOL_JSON_ERRORS": "1"})
 
 
 def main(wintool):
@@ -69,9 +84,27 @@ def main(wintool):
     r, asked, took = updates(wintool, [(429, 3600)])
     assert r.returncode == 1 and asked == 1 and took < 5, (r.returncode, asked, took)
     assert "user_rate_limited" in r.stderr and "3600" in r.stderr, r.stderr
+    error(r, "service_busy", retry_after=3600, service_code="user_rate_limited")
     # Other errors are not retried.
     r, asked, _ = updates(wintool, [(500, None)])
     assert r.returncode == 1 and asked == 1, (r.returncode, asked)
+    error(r, "service_failed", status=500, service_code="user_rate_limited")
+    # No service at all, an empty catalog, and a cache in use.
+    with tempfile.TemporaryDirectory() as tmp:
+        s = Service([(200, None)])
+        e = error(planning(wintool, tmp, s.url, "--architecture", "amd64", "--catalog-build", "26100.1"),
+                  "update_not_found", architecture="amd64", build="26100.1")
+        assert "26100.1" in e["error"], e
+        lock = os.open(tmp, os.O_RDONLY)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        error(planning(wintool, tmp, s.url), "cache_busy", path=tmp)
+        os.close(lock)
+        s.shutdown()
+        s.server_close()
+        e = error(planning(wintool, tmp, s.url), "network_unreachable", host=s.url.split("/")[2])
+        assert e["details"]["reason"] and e["details"]["host"] in e["error"], e
+        error(planning(wintool, tmp, "https://name.invalid/v1"), "network_unreachable", host="name.invalid")
+        error(planning(wintool, os.path.join(tmp, "none"), s.url, "--offline"), "file_unreadable")
     # Cancelling a build that is waiting for the service.
     s = Service([(429, 30)])
     with tempfile.TemporaryDirectory() as tmp:

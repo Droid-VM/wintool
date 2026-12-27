@@ -3,6 +3,7 @@
 #include "driver_inf.hpp"
 #include "file_security.hpp"
 #include "inf.hpp"
+#include "user_error.hpp"
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -14,6 +15,7 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <system_error>
 
 namespace fs = std::filesystem;
 using S = std::string;
@@ -24,9 +26,13 @@ void need(bool ok, const S &why) {
     if (!ok)
         throw std::runtime_error("driver: " + why);
 }
+[[noreturn]] void driver_invalid(const S &name, const S &reason) {
+    throw UserError("driver_invalid", "cannot use the driver " + name + ": " + reason, {{"name", name}, {"reason", reason}});
+}
 Bytes read_host(const fs::path &p) {
     std::ifstream f(p, std::ios::binary);
-    need(bool(f), "cannot read " + p.string());
+    if (!f)
+        file_unreadable(p.string());
     Bytes b((std::istreambuf_iterator<char>(f)), {});
     need(b.size() <= (1ULL << 30), "file too large: " + p.string());
     return b;
@@ -953,9 +959,16 @@ Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, 
     const fs::path inf_file = fs::absolute(inf_path);
     const fs::path dir = inf_file.parent_path();
     const auto inf_bytes = read_host(inf_file);
-    const Inf inf(inf_bytes);
-    const auto version = driver_inf_version(inf_bytes);
     const S inf_name = inf_file.filename().string();
+    auto parsed = [&](auto read) {
+        try {
+            return read();
+        } catch (const std::exception &e) {
+            driver_invalid(inf_name, e.what());
+        }
+    };
+    const Inf inf = parsed([&] { return Inf(inf_bytes); });
+    const auto version = parsed([&] { return driver_inf_version(inf_bytes); });
     auto current = system.read("Select", "Current");
     need(current && current->type == 4 && current->bytes.size() == 4, "image has no current control set");
     char cs[24];
@@ -1000,7 +1013,28 @@ Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, 
                 }
             }
         }
-    need(any_models, inf_name + " is not for the architecture of this Windows (no " + arch.nt + " models)");
+    if (!any_models) {
+        // "NTamd64.10.0...22000" names what a manufacturer's models are for.
+        std::set<S> archs;
+        unsigned build = 0;
+        if (auto *mf = inf.section("Manufacturer"))
+            for (const auto &entry : *mf)
+                for (size_t i = 1; i < entry.fields.size(); i++) {
+                    const auto d = decoration(entry.fields[i]);
+                    archs.insert(d.arch.starts_with("nt") && d.arch.size() > 2 ? d.arch.substr(2) : S("x86"));
+                    if (d.arch == inf_fold(arch.nt))
+                        build = build ? std::min(build, d.build) : d.build;
+                }
+        if (archs.count(arch.csi))
+            driver_invalid(inf_name, "it needs a newer Windows" + (build ? ", build " + std::to_string(build) + " or later" : S()));
+        S found;
+        for (const auto &a : archs)
+            found += (found.empty() ? "" : ", ") + a;
+        if (found.empty())
+            driver_invalid(inf_name, "it lists no devices");
+        throw UserError("driver_arch_mismatch", "the driver " + inf_name + " is for " + found + ", this Windows is " + arch.csi,
+                        {{"name", inf_name}, {"expected", arch.csi}, {"found", found}});
+    }
 
     // Package files: the INF, its catalog and SourceDisksFiles.
     S catalog = inf.value("Version", "CatalogFile." + arch.nt);
@@ -1008,7 +1042,8 @@ Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, 
         catalog = inf.value("Version", "CatalogFile.NT"); // qcbtfmuart_hsp8750
     if (catalog.empty())
         catalog = inf.value("Version", "CatalogFile");
-    need(!catalog.empty(), "no CatalogFile in " + inf_name);
+    if (catalog.empty())
+        driver_invalid(inf_name, "it names no catalog (CatalogFile), so it is not signed");
     // The store keeps the package's own folders. A package someone has unpacked
     // into one folder is taken as it lies there.
     struct PackageFile {
@@ -1030,7 +1065,8 @@ Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, 
             found.path = host_entry(found.path, name);
         if (found.path.empty())
             found = {host_entry(dir, name), ""};
-        need(!found.path.empty(), "package file missing: " + (folder.empty() ? "" : folder + "/") + name);
+        if (found.path.empty())
+            driver_invalid(inf_name, "its file " + (folder.empty() ? "" : folder + "/") + name + " is missing");
         files.emplace(inf_fold(name), std::move(found));
     };
     add_file(inf_name, "");
@@ -1178,7 +1214,8 @@ Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, 
                          "driver: unsupported ServiceBinary " + binary);
                     auto it = std::find_if(data.begin(), data.end(),
                                            [&](const auto &d) { return inf_fold(d.first) == inf_fold(leaf); });
-                    need(it != data.end(), "driver: service binary " + leaf + " is not a file of " + inf_name);
+                    if (it == data.end())
+                        driver_invalid(inf_name, "its service file " + leaf + " is not in the package");
                     system_drivers.emplace(inf_fold(leaf), it->first);
                 } else if (folded_bin.starts_with("%11%\\")) {
                     S leaf = binary.substr(5);
@@ -1428,7 +1465,20 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
         }
     };
     ServicingDiskVolume adapter(image);
-    return add_driver_package_into(adapter, system, software, drivers, inf_path);
+    try {
+        return add_driver_package_into(adapter, system, software, drivers, inf_path);
+    } catch (const UserError &) {
+        throw;
+    } catch (const std::system_error &) {
+        throw;
+    } catch (const std::runtime_error &e) {
+        // What need() found wrong with the package, or else with the image.
+        const S why = e.what();
+        for (const S &prefix : {S("driver: "), S("INF: ")})
+            if (why.starts_with(prefix) && !why.starts_with(prefix + "image "))
+                driver_invalid(fs::path(inf_path).filename().string(), why.substr(prefix.size()));
+        throw;
+    }
 }
 
 namespace {
@@ -1464,7 +1514,8 @@ Json::Value remove_driver_package(ServicingDisk &image, HiveEdit &system, HiveEd
     // A staged package lives in the DRIVERS DriverDatabase (see add).
     const bool staged = !system.has_key(infkey) && drivers && drivers->has_key(infkey);
     HiveEdit &store = staged ? *drivers : system;
-    need(store.has_key(infkey), "no driver package published as " + published);
+    if (!store.has_key(infkey))
+        throw UserError("driver_not_found", "this Windows has no driver " + published, {{"name", published}});
     const auto packages = multi_sz_items(store.read(infkey, ""));
     need(packages.size() == 1, "unexpected DriverInfFiles entry for " + published);
     const S package = packages[0];
