@@ -1,12 +1,14 @@
 #include "disk.hpp"
 #include "crc32.hpp"
 #include "vhdx.hpp"
+#include "vhdx_chain.hpp"
 #include <algorithm>
 #include <bit>
 #include <cerrno>
 #include <cstring>
 #include <endian.h>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <system_error>
 #include <unordered_map>
@@ -755,6 +757,17 @@ class Vhdx final : public Disk {
             sysfail("sync VHDX");
     }
 };
+// One that can be used like a raw disk is, whatever else it could be.
+std::unique_ptr<Disk> open_vhdx(int fd, bool writable, bool owns) {
+    std::optional<wt_vhdx::Extent> extent;
+    try {
+        extent = wt_vhdx::open(fd);
+    } catch (const std::runtime_error &) {
+    }
+    if (extent)
+        return std::make_unique<Vhdx>(fd, *extent, writable, owns);
+    return wt_vhdx::open_chain(fd, writable, owns);
+}
 } // namespace
 std::unique_ptr<Disk> create_disk(int fd, u64 bytes, const std::string &format, uint32_t sector,
                                   const std::function<void(u64, u64)> &progress) {
@@ -1024,7 +1037,7 @@ static std::unique_ptr<Disk> open_disk_impl(int fd, bool owns_fd, int depth) {
     uint8_t b[112]{};
     io(fd, 0, b, std::min<size_t>(size_t(st.st_size), sizeof b), false);
     if (wt_vhdx::is_vhdx(fd))
-        return std::make_unique<Vhdx>(fd, wt_vhdx::open(fd), false, owns_fd);
+        return open_vhdx(fd, false, owns_fd);
     if (memcmp(b, "QFI\xfb", 4)) {
         refuse_foreign_container(fd, u64(st.st_size));
         return std::make_unique<ReadDisk>(fd, owns_fd, st.st_size, st.st_size, 0, 0, 0);
@@ -1110,7 +1123,7 @@ std::unique_ptr<Disk> open_writable_disk(int fd) {
     if (!memcmp(magic, "QFI\xfb", 4))
         return std::make_unique<Qcow>(fd, Qcow::Existing{});
     if (wt_vhdx::is_vhdx(fd))
-        return std::make_unique<Vhdx>(fd, wt_vhdx::open(fd), true);
+        return open_vhdx(fd, true, false);
     refuse_foreign_container(fd, u64(st.st_size));
     if (st.st_size % 512)
         throw std::runtime_error("invalid disk file");

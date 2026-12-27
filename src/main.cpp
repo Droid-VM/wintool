@@ -1,3 +1,4 @@
+#include "vhdx_chain.hpp"
 #include "disk.hpp"
 #include "media.hpp"
 #include "bcd.hpp"
@@ -5379,9 +5380,18 @@ static int usage(bool requested = false) {
            "                                        the installation\"): Setup state back to install.wim's,\n"
            "                                        so the next boot runs specialize again\n"
            "  Reads and set-* take a raw or a standalone QCOW2 v2/v3 disk (wintool builds v3),\n"
-           "  a VHDX with all its blocks allocated in order (as wintool builds it),\n"
+           "  a VHDX, dynamic or with snapshots as well (those are not written to),\n"
            "  or a block device (opened exclusively: refused while mounted); 512- or 4096-byte sectors;\n"
            "  set-* edits the disk in place.\n"
+           "\n"
+           "Snapshots of a VHDX (files in one folder; nothing else may use them meanwhile):\n"
+           "  disk layers DISK                      the files DISK consists of, as JSON\n"
+           "  disk snapshot DISK NEW_SNAPSHOT       keep the content; DISK goes on in a new file\n"
+           "  disk revert DISK                      back to the latest snapshot, which stays\n"
+           "  disk merge DISK SNAPSHOT              put DISK into its parent SNAPSHOT, which takes its\n"
+           "                                        name: the snapshot is gone, the content is not.\n"
+           "                                        DISK may be a snapshot. After an interruption, again\n"
+           "  disk derive PARENT NEW_DISK           a disk that differs from PARENT; never write PARENT then\n"
            "\n"
            "UUP (Windows Update packages to a bootable disk):\n"
            "  uup updates [--architecture ARCH] [--q TEXT] [--limit N] [--cursor TOKEN]\n"
@@ -6039,6 +6049,43 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
     throw std::runtime_error("unknown fs subcommand: " + op);
 }
 
+// disk layers|snapshot|revert|merge|derive: the files of a VHDX and its snapshots.
+static std::optional<int> layers_command(const std::vector<std::string> &a) {
+    const auto &op = a[0];
+    const bool one = op == "layers" || op == "revert";
+    if (!one && op != "snapshot" && op != "merge" && op != "derive")
+        return {};
+    if (a.size() != (one ? 2u : 3u))
+        throw std::invalid_argument("disk " + op + (one ? " DISK" : op == "derive" ? " PARENT NEW_DISK" : " DISK SNAPSHOT"));
+    std::string disk = a[1];
+    if (op == "revert")
+        wt_vhdx::revert(disk);
+    else if (op == "snapshot")
+        wt_vhdx::snapshot(disk, a[2]);
+    else if (op == "derive")
+        wt_vhdx::derive(disk, a[2]), disk = a[2];
+    else if (op == "merge")
+        wt_vhdx::merge(disk, a[2], [](uint64_t done, uint64_t total) {
+            Json::Value e;
+            e["phase"] = "merge";
+            e["done"] = Json::UInt64(done);
+            e["total"] = Json::UInt64(total);
+            std::cout << json(e) << std::endl;
+        });
+    Json::Value out;
+    auto &layers = out["layers"] = Json::Value(Json::arrayValue); // the disk first, then what it stands on
+    for (const auto &l : wt_vhdx::chain(disk)) {
+        Json::Value e;
+        e["name"] = l.name;
+        e["size"] = Json::UInt64(l.size);
+        e["file_size"] = Json::UInt64(l.file_size);
+        e["allocated"] = Json::UInt64(l.allocated);
+        layers.append(std::move(e));
+    }
+    std::cout << json(out) << '\n';
+    return 0;
+}
+
 int main(int argc, char **argv) {
     setlocale(LC_ALL, "");
     wimlib_set_print_errors(true);
@@ -6054,6 +6101,9 @@ int main(int argc, char **argv) {
         if (cmd == "driver")
             return wt_driver_sig::driver_command(argc - 1, argv + 1);
         if (cmd == "disk") {
+            if (argc >= 3)
+                if (const auto done = layers_command({argv + 2, argv + argc}))
+                    return *done;
             if (argc >= 4 && std::string_view(argv[2]) == "zero-free") {
                 const std::string disk_path = argv[3];
                 int fd = open(disk_path.c_str(), O_RDWR | O_CLOEXEC);
