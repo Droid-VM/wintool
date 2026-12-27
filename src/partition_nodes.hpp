@@ -4,6 +4,7 @@
 #include <memory>
 #include <string>
 #include <sys/stat.h>
+#include <vector>
 
 // A Windows on two partitions of a disk that is in use, such as a phone's own
 // storage: the disk cannot be claimed whole, and must not be writable whole.
@@ -27,4 +28,9 @@ void name_pair(const std::string &esp, const std::string &windows);
 bool pair_named();
 bool is_named_windows(const struct stat &st);
 std::unique_ptr<Disk> open_pair(int windows_fd, bool writable);
+
+// A disk of its own made of partitions: an invented GPT, which names them as the
+// real one does, and then each partition in turn. All that is not in one of them
+// exists in memory only.
+std::unique_ptr<Disk> open_set(const std::vector<std::string> &nodes, bool writable);
 } // namespace wt_parts

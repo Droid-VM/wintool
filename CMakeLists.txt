@@ -67,7 +67,7 @@ set(J "${libs}/jsoncpp")
 add_library(wt_json STATIC "${J}/src/lib_json/json_reader.cpp" "${J}/src/lib_json/json_value.cpp"
     "${J}/src/lib_json/json_writer.cpp")
 target_include_directories(wt_json PUBLIC "${J}/include")
-add_library(wt_disk STATIC src/disk.cpp src/partition_nodes.cpp src/vhdx.cpp src/vhdx_chain.cpp
+add_library(wt_disk STATIC src/disk.cpp src/partition_nodes.cpp src/image_lock.cpp src/vhdx.cpp src/vhdx_chain.cpp
     src/winvdisks/wvd.c src/winvdisks/fmt_vhdx.c src/winvdisks/strerror.c)
 if(ZSTD_LIBRARY AND ZSTD_INCLUDE_DIR)
   target_compile_definitions(wt_disk PRIVATE WT_HAVE_ZSTD=1)
@@ -91,7 +91,7 @@ set(M "${libs}/libmspack/libmspack/mspack")
 add_library(wt_cab STATIC src/cabinet.cpp "${M}/system.c" "${M}/cabd.c" "${M}/mszipd.c" "${M}/qtmd.c" "${M}/lzxd.c")
 target_include_directories(wt_cab PRIVATE "${M}")
 target_compile_definitions(wt_cab PRIVATE SIZEOF_OFF_T=8 _FILE_OFFSET_BITS=64 HAVE_FSEEKO=1)
-add_executable(wintool src/main.cpp src/media.cpp src/bcd.cpp src/jobs.cpp
+add_executable(wintool src/main.cpp src/serve.cpp src/ublk.cpp src/media.cpp src/bcd.cpp src/jobs.cpp
   src/uup.cpp src/uup_api.cpp src/uup_apps.cpp src/uup_image.cpp src/psf.cpp src/servicing_stack.cpp src/stack_install.cpp src/pe_version.cpp src/sysprep.cpp src/manifest.cpp src/package_cabinet.cpp src/component.cpp src/csi_paths.cpp src/csi_identity.cpp src/csi_mark.cpp src/file_security.cpp src/hive_edit.cpp src/hive_log.cpp src/perf_counter.cpp src/perf_ini.cpp src/task_registration.cpp src/winsock.cpp src/network_protocol.cpp src/firewall_registration.cpp src/mof_schema.cpp src/mof_tpm.cpp src/wmi_repository.cpp src/wmi_store.cpp src/mof_compiler.cpp src/wmi_baseline.cpp src/inf_media.cpp src/driver_inf.cpp src/inf.cpp src/driver_store.cpp src/registry_action.cpp src/registry_txn.cpp src/catalog.cpp src/driver_sig.cpp src/microsoft_roots.cpp src/disk_ops.cpp src/catdb.cpp src/delta.cpp src/delta_lz.cpp src/delta_pe.cpp src/delta_cli.cpp src/reversal.cpp src/cbs.cpp src/cbs_graph.cpp src/mumx.cpp src/zip.cpp src/appx_package.cpp src/appx_provision.cpp src/update_catalog.cpp src/image_export.cpp src/tweaks.cpp src/sipolicy.cpp src/boot_diag.cpp src/ext2_fs.cpp src/keep_errno.c)
 target_link_options(wintool PRIVATE "LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free")
 foreach(target wt_udf wt_fat wt_ntfs wintool)
@@ -193,7 +193,10 @@ if(Python3_FOUND)
   # Skipped without root.
   add_test(NAME partition_nodes
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/partition_nodes_test.py" "$<TARGET_FILE:wintool>")
-  set_tests_properties(partition_nodes PROPERTIES SKIP_RETURN_CODE 77)
+  # Skipped without root and ublk. It kills servers of block devices in use: run it in a virtual machine.
+  add_test(NAME serve
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/serve_test.py" "$<TARGET_FILE:wintool>")
+  set_tests_properties(partition_nodes serve PROPERTIES SKIP_RETURN_CODE 77)
   # Skipped unless WINTOOL_TEST_ISO_DISK names a disk built from Microsoft's media.
   add_test(NAME feature_dcs
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/feature_dcs_test.py" "$<TARGET_FILE:wintool>")

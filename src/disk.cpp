@@ -1,5 +1,6 @@
 #include "disk.hpp"
 #include "crc32.hpp"
+#include "image_lock.hpp"
 #include "partition_nodes.hpp"
 #include "user_error.hpp"
 #include "vhdx.hpp"
@@ -44,7 +45,7 @@ void note_opened_disk(int fd) {
 void disk_damaged(const std::string &part, const std::string &reason, const std::string &explain) {
     throw UserError("disk_damaged", opened_path + ": " + explain, {{"path", opened_path}, {"part", part}, {"reason", reason}});
 }
-static void check_image_file(int fd, struct stat &st) {
+static void check_image_file(int fd, struct stat &st, bool writing) {
     note_opened_disk(fd);
     if (fstat(fd, &st))
         throw UserError("file_unreadable", opened_path + ": " + strerror(errno),
@@ -56,6 +57,7 @@ static void check_image_file(int fd, struct stat &st) {
                         {{"path", opened_path}, {"format", "not a file"}, {"supported", "qcow2, raw, vhdx"}});
     if (st.st_size < 512)
         disk_damaged("file", "range", "the file has only " + std::to_string(st.st_size) + " bytes, too few for a disk");
+    wt_lock::use(fd, writing ? wt_lock::Use::write : wt_lock::Use::read);
 }
 void range(u64 off, u64 n, u64 size) {
     if (off > size || n > size - off)
@@ -1081,7 +1083,7 @@ static void refuse_foreign_container(int fd, u64 bytes) {
 }
 static std::unique_ptr<Disk> open_disk_impl(int fd, bool owns_fd, int depth) {
     struct stat st{};
-    check_image_file(fd, st);
+    check_image_file(fd, st, false);
     if (S_ISBLK(st.st_mode)) {
         if (wt_parts::is_named_windows(st))
             return wt_parts::open_pair(fd, false);
@@ -1170,7 +1172,7 @@ std::unique_ptr<Disk> create_device_disk(int fd) {
 }
 std::unique_ptr<Disk> open_volume(int fd, bool writable) {
     struct stat st{};
-    check_image_file(fd, st);
+    check_image_file(fd, st, writable);
     uint32_t ss = 0;
     u64 bytes = u64(st.st_size);
     if (S_ISBLK(st.st_mode)) {
@@ -1192,7 +1194,7 @@ std::unique_ptr<Disk> open_volume(int fd, bool writable) {
 }
 std::unique_ptr<Disk> open_writable_disk(int fd) {
     struct stat st{};
-    check_image_file(fd, st);
+    check_image_file(fd, st, true);
     if (S_ISBLK(st.st_mode)) {
         if (wt_parts::is_named_windows(st))
             return wt_parts::open_pair(fd, true);

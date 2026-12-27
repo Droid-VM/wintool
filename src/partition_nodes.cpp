@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "partition_nodes.hpp"
+#include "crc32.hpp"
 #include "user_error.hpp"
 #include <algorithm>
+#include <array>
 #include <climits>
 #include <cstdlib>
 #include <cstring>
@@ -10,6 +12,7 @@
 #include <fstream>
 #include <linux/fs.h>
 #include <sys/ioctl.h>
+#include <sys/random.h>
 #include <sys/sysmacros.h>
 #include <system_error>
 #include <unistd.h>
@@ -212,5 +215,179 @@ std::unique_ptr<Disk> open_pair(int windows_fd, bool writable) {
     if (ioctl(whole.n, BLKGETSIZE64, &bytes) < 0)
         throw std::system_error(errno, std::generic_category(), "query the disk of the partitions");
     return std::make_unique<PairDisk>(bytes, sector, std::move(whole), std::move(esp_fd), esp, windows_fd, windows, writable);
+}
+
+namespace {
+constexpr uint64_t MiB = 1 << 20;
+void put(uint8_t *p, uint64_t v, int n) {
+    for (; n--; v >>= 8)
+        *p++ = uint8_t(v);
+}
+uint64_t get(const uint8_t *p, int n) {
+    uint64_t v = 0;
+    while (n--)
+        v = v << 8 | p[n];
+    return v;
+}
+// The entry of a partition in the primary GPT of its disk.
+std::array<uint8_t, 128> gpt_entry(const S &path, const Node &node, uint32_t sector) {
+    const Fd whole = open_whole(node.disk);
+    std::vector<uint8_t> h(sector);
+    transfer(whole.n, sector, h.data(), h.size(), false);
+    const auto bytes = get(&h[12], 4), count = get(&h[80], 4), crc = get(&h[16], 4);
+    if (memcmp(h.data(), "EFI PART", 8) || bytes < 92 || bytes > sector || get(&h[84], 4) != 128 || !count || count > 4096)
+        unsupported(path, "a partition of a disk with a GPT", "a disk without");
+    put(&h[16], 0, 4);
+    std::vector<uint8_t> entries(count * 128);
+    transfer(whole.n, get(&h[72], 8) * sector, entries.data(), entries.size(), false);
+    if (ieee_crc32(h.data(), bytes) != crc || ieee_crc32(entries.data(), entries.size()) != get(&h[88], 4))
+        unsupported(path, "a partition of a disk with a GPT", "one with a wrong checksum");
+    for (size_t i = 0; i < count; ++i) {
+        const uint8_t *e = &entries[i * 128];
+        if (get(e + 32, 8) * sector == node.start && (get(e + 40, 8) + 1) * sector == node.start + node.size) {
+            std::array<uint8_t, 128> out;
+            memcpy(out.data(), e, 128);
+            return out;
+        }
+    }
+    unsupported(path, "a partition as the GPT of its disk lists it", "another place or size; read the partition table again");
+}
+class SetDisk final : public Disk {
+    struct Piece {
+        uint64_t start, size;
+        Fd fd; // or, below 0:
+        std::vector<uint8_t> memory;
+    };
+    std::vector<Piece> pieces;
+    bool writable;
+
+    static uint64_t place(std::vector<Node> &nodes) {
+        uint64_t at = MiB;
+        for (auto &n : nodes) {
+            n.start = at;
+            at = (at + n.size + MiB - 1) / MiB * MiB;
+        }
+        return at + MiB; // for the backup GPT
+    }
+    template <class F> void each(uint64_t off, size_t n, F visit) {
+        range(off, n, size);
+        auto p = std::upper_bound(pieces.begin(), pieces.end(), off, [](uint64_t o, const Piece &q) { return o < q.start; }) - 1;
+        for (size_t done = 0; done < n; ++p) {
+            const uint64_t at = off + done - p->start;
+            const auto len = size_t(std::min<uint64_t>(n - done, p->size - at));
+            visit(*p, at, done, len);
+            done += len;
+        }
+    }
+
+  public:
+    // `nodes`: with their sizes; they get their places here.
+    SetDisk(std::vector<Node> nodes, std::vector<Fd> fds, const std::vector<std::array<uint8_t, 128>> &names, uint32_t sector, bool wr)
+        : Disk(place(nodes)), writable(wr) {
+        logical_sector = sector;
+        auto gap = [&](uint64_t from, uint64_t to) {
+            if (to > from)
+                pieces.push_back({from, to - from, Fd(), std::vector<uint8_t>(size_t(to - from))});
+        };
+        uint64_t end = 0;
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            gap(end, nodes[i].start);
+            pieces.push_back({nodes[i].start, nodes[i].size, std::move(fds[i]), {}});
+            end = nodes[i].start + nodes[i].size;
+        }
+        gap(end, size);
+
+        const uint64_t last = size / sector - 1, table = 128 * 128 / sector;
+        std::vector<uint8_t> entries(128 * 128), mbr(sector), id(16);
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            memcpy(&entries[i * 128], names[i].data(), 128);
+            put(&entries[i * 128 + 32], nodes[i].start / sector, 8);
+            put(&entries[i * 128 + 40], (nodes[i].start + nodes[i].size) / sector - 1, 8);
+        }
+        if (getrandom(id.data(), id.size(), 0) != ssize_t(id.size()))
+            throw std::system_error(errno, std::generic_category(), "random GUID");
+        id[7] = (id[7] & 15) | 64, id[8] = (id[8] & 63) | 128;
+        mbr[448] = 2, mbr[450] = 0xee, mbr[510] = 0x55, mbr[511] = 0xaa;
+        memset(&mbr[451], 0xff, 3);
+        put(&mbr[454], 1, 4);
+        put(&mbr[458], std::min<uint64_t>(last, UINT32_MAX), 4);
+        auto store = [&](uint64_t at, const std::vector<uint8_t> &b) {
+            each(at, b.size(), [&](Piece &p, uint64_t from, size_t done, size_t len) { memcpy(&p.memory.at(from), &b[done], len); });
+        };
+        store(0, mbr);
+        for (const bool primary : {true, false}) {
+            std::vector<uint8_t> h(sector);
+            const uint64_t here = primary ? 1 : last, there = primary ? 2 : last - table;
+            memcpy(h.data(), "EFI PART", 8);
+            put(&h[8], 0x10000, 4);
+            put(&h[12], 92, 4);
+            put(&h[24], here, 8);
+            put(&h[32], primary ? last : 1, 8);
+            put(&h[40], 2 + table, 8);
+            put(&h[48], last - table - 1, 8);
+            memcpy(&h[56], id.data(), 16);
+            put(&h[72], there, 8);
+            put(&h[80], 128, 4);
+            put(&h[84], 128, 4);
+            put(&h[88], ieee_crc32(entries.data(), entries.size()), 4);
+            put(&h[16], ieee_crc32(h.data(), 92), 4);
+            store(there * sector, entries);
+            store(here * sector, h);
+        }
+    }
+    void read(uint64_t off, void *data, size_t n) override {
+        each(off, n, [&](Piece &p, uint64_t at, size_t done, size_t len) {
+            auto *to = static_cast<uint8_t *>(data) + done;
+            if (p.fd.n < 0)
+                memcpy(to, &p.memory[at], len);
+            else
+                transfer(p.fd.n, at, to, len, false);
+        });
+    }
+    void write(uint64_t off, const void *data, size_t n) override {
+        if (!writable)
+            throw std::runtime_error("the partitions were opened read-only");
+        each(off, n, [&](Piece &p, uint64_t at, size_t done, size_t len) {
+            auto *from = static_cast<const uint8_t *>(data) + done;
+            if (p.fd.n < 0)
+                memcpy(&p.memory[at], from, len);
+            else
+                transfer(p.fd.n, at, const_cast<uint8_t *>(from), len, true);
+        });
+    }
+    void sync() override {
+        for (const auto &p : pieces)
+            if (writable && p.fd.n >= 0 && fsync(p.fd.n))
+                throw std::system_error(errno, std::generic_category(), "sync partition");
+    }
+};
+} // namespace
+
+std::unique_ptr<Disk> open_set(const std::vector<S> &paths, bool writable) {
+    if (paths.empty() || paths.size() > 128)
+        argument_invalid("--partitions", std::to_string(paths.size()) + " nodes", "1 to 128 device nodes of partitions, separated by commas");
+    std::vector<Node> nodes;
+    std::vector<Fd> fds;
+    std::vector<std::array<uint8_t, 128>> names;
+    uint32_t sector = 0;
+    for (const auto &path : paths) {
+        Fd fd(open(path.c_str(), (writable ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NONBLOCK));
+        check_open(fd.n, path, writable);
+        auto node = partition_of(fd.n, path, "--partitions");
+        for (const auto &o : nodes)
+            if (o.disk == node.disk && o.start == node.start)
+                argument_repeated(path);
+        note_opened_disk(fd.n);
+        uint32_t ss = 0;
+        if (claim_block_device(fd.n, writable, ss) != node.size)
+            unsupported(path, std::to_string(node.size) + " bytes", "a node of another size");
+        if (sector && ss != sector)
+            unsupported(path, std::to_string(sector) + "-byte sectors as on the first one", std::to_string(ss));
+        sector = ss;
+        names.push_back(gpt_entry(path, node, ss));
+        nodes.push_back(node);
+        fds.push_back(std::move(fd));
+    }
+    return std::make_unique<SetDisk>(std::move(nodes), std::move(fds), names, sector, writable);
 }
 } // namespace wt_parts

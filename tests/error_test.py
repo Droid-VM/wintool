@@ -18,6 +18,7 @@ wintool = ""
 def run(args, json_errors=True):
     env = dict(os.environ)
     env.pop("WINTOOL_JSON_ERRORS", None)
+    env["LC_ALL"] = "C"  # the system's reasons are compared in English
     if json_errors:
         env["WINTOOL_JSON_ERRORS"] = "1"
     return subprocess.run([wintool, *map(str, args)], env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)

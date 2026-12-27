@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "vhdx_chain.hpp"
+#include "image_lock.hpp"
 #include "vhdx.hpp"
 #include <algorithm>
 #include <cerrno>
@@ -75,13 +76,16 @@ Fd open_folder(const std::string &folder) {
         sysfail("open " + folder);
     return dir;
 }
-Fd open_in(int dir, const std::string &name, int flags) {
+// `look`: only at what does not change while somebody else has the file.
+Fd open_in(int dir, const std::string &name, int flags, bool look = false) {
     Fd file(openat(dir, name.c_str(), flags | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600));
     if (file.fd < 0)
         sysfail("open " + name);
     struct stat st{};
     if (fstat(file.fd, &st) || !S_ISREG(st.st_mode))
         throw std::runtime_error("not a regular file: " + name);
+    if (!look)
+        wt_lock::use(file.fd, (flags & O_ACCMODE) == O_RDONLY ? wt_lock::Use::read : wt_lock::Use::write);
     return file;
 }
 // The folder and name of an open file, from where it is now.
@@ -636,7 +640,7 @@ std::vector<Layer> chain(const std::string &path) {
     Fd dir = open_folder(at.folder);
     if (!flock(dir.fd, LOCK_EX | LOCK_NB)) // else somebody is at work, and this is as it should be
         finish(dir.fd);
-    Fd file = open_in(dir.fd, at.name, O_RDONLY);
+    Fd file = open_in(dir.fd, at.name, O_RDONLY, true);
     Image image(file.fd, false, false, true); // only names and sizes, which are right at any time
     std::vector<std::string> names{at.name};
     names.insert(names.end(), image.parents.begin(), image.parents.end());

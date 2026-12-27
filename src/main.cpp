@@ -11,6 +11,7 @@
 #include "uup.hpp"
 #include "error_json.hpp"
 #include "partition_nodes.hpp"
+#include "serve.hpp"
 #include "uup_image.hpp"
 #include "psf.hpp"
 #include "servicing_disk.hpp"
@@ -5416,6 +5417,12 @@ static int usage(bool requested = false) {
            "                                        DISK may be a snapshot. After an interruption, again\n"
            "  disk derive PARENT NEW_DISK           a disk that differs from PARENT; never write PARENT then\n"
            "\n"
+           "A disk as a block device of this computer, to hand it on by USB (needs ublk and root):\n"
+           "  disk serve DISK --read-only           any image, a VHDX with its snapshots too\n"
+           "  disk serve --partitions DEV[,DEV...] --read-only\n"
+           "                                        partitions, with a partition table made up for them\n"
+           "                                        Runs until SIGTERM or the end of stdin (JSON lines)\n"
+           "\n"
            "A Windows on two partitions of a disk in use (a phone's storage): in image, fs and bcd\n"
            "commands, --esp DEV --windows DEV in place of DISK. Only these two are written.\n"
            "\n"
@@ -6157,6 +6164,8 @@ int main(int argc, char **argv) {
         if (cmd == "driver")
             return wt_driver_sig::driver_command(argc - 1, argv + 1);
         if (cmd == "disk") {
+            if (argc >= 3 && !strcmp(argv[2], "serve"))
+                return serve_command({argv + 3, argv + argc});
             if (argc >= 3)
                 if (const auto done = layers_command({argv + 2, argv + argc}))
                     return *done;
