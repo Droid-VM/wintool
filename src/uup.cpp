@@ -1,5 +1,6 @@
 #include "uup.hpp"
 #include "user_error.hpp"
+#include "partition_nodes.hpp"
 #include "cabinet.hpp"
 #include "psf.hpp"
 #include "cbs.hpp"
@@ -3432,6 +3433,7 @@ struct ComposeOptions {
     bool automatic = false;
     unsigned size_mib = 40960, sector_size = 512;
     bool offline = false, allow_http = false, base_only = false;
+    wt_parts::Reinstall anew{{}, {}, false};
     explicit ComposeOptions(const std::vector<S> &a) {
         const bool listing = a[0] == "variants";
         const bool planning = a[0] == "servicing-plan" || a[0] == "apps";
@@ -3456,10 +3458,12 @@ struct ComposeOptions {
                 base_only = true;
             else if (k == "--allow-http")
                 allow_http = true;
+            else if (k == "--format-esp" && a[0] == "build")
+                anew.format_esp = true;
             else {
                 static const std::set<S> known{"--cache-dir", "--output",   "--format",      "--language", "--edition",
                                                "--apps",      "--size-mib", "--sector-size", "--disk",     "--architecture",
-                                               "--catalog-build"};
+                                               "--catalog-build", "--esp", "--windows"};
                 if (!known.count(k))
                     argument_unknown(k);
                 if (i + 1 >= a.size())
@@ -3483,6 +3487,10 @@ struct ComposeOptions {
                     catalog_build = v;
                 } else if (k == "--disk" && a[0] == "servicing-plan")
                     disk = v;
+                else if (k == "--esp" && a[0] == "build")
+                    anew.esp = v;
+                else if (k == "--windows" && a[0] == "build")
+                    anew.windows = v;
                 else if (k == "--cache-dir")
                     cache = v;
                 else if (k == "--output")
@@ -3523,6 +3531,19 @@ struct ComposeOptions {
         }
         if (planning)
             return;
+        // Installs into two partitions there are, instead of making a disk.
+        if (!anew.esp.empty() || !anew.windows.empty() || anew.format_esp) {
+            for (const char *k : {"--output", "--format", "--size-mib", "--sector-size"})
+                if (seen.count(k))
+                    argument_unknown(k);
+            if (anew.esp.empty())
+                argument_missing("--esp");
+            if (anew.windows.empty())
+                argument_missing("--windows");
+            wt_parts::name_pair(anew.esp, anew.windows, true, anew.format_esp);
+            output = anew.windows;
+            return;
+        }
         if (output.empty())
             argument_missing("--output");
         auto filename = fs::path(output).filename().string();
@@ -4144,7 +4165,13 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
 }
 J build_uup(const std::vector<S> &args, UupProgress progress) {
     ComposeOptions o(args);
-    if (args[0] == "build") {
+    if (wt_parts::reinstall()) {
+        // The wrong partitions are found before anything is downloaded, and the
+        // right ones stay claimed: nobody mounts them meanwhile.
+        Fd windows(o.output, O_RDWR | O_CLOEXEC | O_NONBLOCK);
+        auto disk = open_writable_disk(windows.n);
+        (void)read_layout(*disk);
+    } else if (args[0] == "build") {
         auto parent = fs::path(o.output).parent_path();
         Fd target_dir(open(parent.empty() ? "." : parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
 #ifndef __ANDROID__
@@ -4581,6 +4608,8 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
     if (!apps.items.empty()) {
         servicing.provision = [&](ServicingDisk &disk) { return provision_apps(disk, apps, progress); };
         servicing.verify_apps = [&](const ServicingDisk &disk) { verify_apps(disk, apps); };
+        for (const auto &[sha, size] : apps.payload)
+            servicing.space += size * 3; // unpacked: 508 MB became 1.3 GB
     }
     if (!required_servicing.isNull()) {
         CbsPackages required;
@@ -4693,6 +4722,12 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
                 verify_rollup_readback(proof, found->second, i + 1 < installed_steps.size(), mum, cat);
             }
         };
+        // As require_update_space() asks before each step; what one leaves is less.
+        for (size_t i = 0; i < update_bundles.size(); ++i) {
+            struct stat package{};
+            require(!fstat(update_bundles[i]->n, &package), "cannot read the update package");
+            servicing.space += uint64_t(package.st_size) / 2 * (i + 1 == update_bundles.size() ? 5 : 3);
+        }
         report["image_version"] = "10.0." + build;
         report["scope"] = "native_offline_servicing";
         return write_uup_disk(image->handle(), index, o.output, o.size_mib, o.sector_size,

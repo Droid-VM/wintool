@@ -22,6 +22,8 @@ namespace {
 using S = std::string;
 namespace fs = std::filesystem;
 S esp_path, windows_path;
+Reinstall anew{{}, {}, false};
+bool written[2]; // the EFI system partition, the Windows one
 
 struct Fd {
     int n;
@@ -118,8 +120,10 @@ class PairDisk final : public Disk {
         if (!writable)
             throw std::runtime_error("the partitions were opened read-only");
         for (const auto &q : parts)
-            if (off >= q.start && off - q.start <= q.size && n <= q.size - (off - q.start))
+            if (off >= q.start && off - q.start <= q.size && n <= q.size - (off - q.start)) {
+                written[&q - parts] = true;
                 return transfer(q.fd, off - q.start, const_cast<void *>(data), n, true);
+            }
         throw std::runtime_error("refused to write outside the two partitions, at byte " + std::to_string(off) + " of the disk");
     }
     void sync() override {
@@ -163,9 +167,13 @@ Node node_of(const struct stat &st) {
     out.disk = dir.string();
     return out;
 }
-void name_pair(const S &esp, const S &windows) {
+void name_pair(const S &esp, const S &windows, bool reinstall, bool format_esp) {
     esp_path = esp, windows_path = windows;
+    if (reinstall)
+        anew = {esp, windows, format_esp};
 }
+const Reinstall *reinstall() { return anew.windows.empty() ? nullptr : &anew; }
+const char *touched() { return written[0] ? written[1] ? "both" : "esp" : written[1] ? "windows" : "none"; }
 bool pair_named() {
     return !windows_path.empty();
 }
@@ -198,17 +206,20 @@ std::unique_ptr<Disk> open_pair(int windows_fd, bool writable) {
     // The nodes must hold what they are taken for before anything is written.
     uint8_t boot[512];
     transfer(esp_fd.n, 0, boot, sizeof boot, false);
-    if (memcmp(boot + 82, "FAT32", 5) && memcmp(boot + 54, "FAT", 3))
-        unsupported(esp_path, "a FAT file system", "none");
-    transfer(windows_fd, 0, boot, sizeof boot, false);
-    const uint32_t bytes_per_sector = boot[11] | boot[12] << 8;
-    if (!memcmp(boot + 3, "-FVE-FS-", 8))
-        unsupported(windows_path, "an NTFS file system", "BitLocker (-FVE-FS-); turn it off in Windows first");
-    if (memcmp(boot + 3, "NTFS    ", 8))
-        unsupported(windows_path, "an NTFS file system", "none");
-    if (bytes_per_sector != sector)
-        unsupported(windows_path, "NTFS made for this disk's " + std::to_string(sector) + "-byte sectors",
-                    "NTFS with " + std::to_string(bytes_per_sector) + "-byte sectors");
+    const bool fat = !memcmp(boot + 82, "FAT32", 5) || !memcmp(boot + 54, "FAT", 3);
+    if (!fat && !(reinstall() && anew.format_esp))
+        unsupported(esp_path, reinstall() ? "a FAT file system, or --format-esp to make one" : "a FAT file system", "none");
+    if (!reinstall()) {
+        transfer(windows_fd, 0, boot, sizeof boot, false);
+        const uint32_t bytes_per_sector = boot[11] | boot[12] << 8;
+        if (!memcmp(boot + 3, "-FVE-FS-", 8))
+            unsupported(windows_path, "an NTFS file system", "BitLocker (-FVE-FS-); turn it off in Windows first");
+        if (memcmp(boot + 3, "NTFS    ", 8))
+            unsupported(windows_path, "an NTFS file system", "none");
+        if (bytes_per_sector != sector)
+            unsupported(windows_path, "NTFS made for this disk's " + std::to_string(sector) + "-byte sectors",
+                        "NTFS with " + std::to_string(bytes_per_sector) + "-byte sectors");
+    }
 
     Fd whole = open_whole(windows.disk);
     uint64_t bytes = 0;

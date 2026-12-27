@@ -197,6 +197,26 @@ def check(tmp, sector):
             fails("disk_layout_unsupported", "fs", "ls", "--esp", esp, "--windows", other, "windows", "/",
                   path=other, found="NTFS with 512-byte sectors")
 
+        # A reinstall that is refused has not touched anything.
+        source = os.path.join(tmp, "none.wim")
+        with open(source, "wb") as f:
+            f.write(b"not a WIM" * 1000)
+        whole = outside(image)
+        for args, code, details in (
+                (pair, None, {"touched": "none"}),
+                (("--esp", esp), "argument_missing", {"name": "--windows"}),
+                (("--windows", win), "argument_missing", {"name": "--esp"}),
+                (("--format-esp", "--output", back), None, {}),
+                ((*pair, "--output", back), "argument_unknown", {"name": "--output"}),
+                ((*pair, "--size-mib", 65536), "argument_unknown", {"name": "--size-mib"}),
+                (("--esp", userdata, "--windows", win), None, {"touched": "none"}),
+                (("--esp", esp, "--windows", userdata), None, {"touched": "none"})):
+            r = run("build", source, *args)
+            e = json.loads(r.stderr.splitlines()[-1])
+            assert r.returncode == 1 and code in (None, e["error_code"]), (args, r.returncode, e)
+            assert all(e["details"].get(k) == v for k, v in details.items()), (args, e)
+        assert not os.path.exists(back) and outside(image) == whole, "a refused reinstall wrote something"
+
         # Shrink the file system, then the partition; then both larger again.
         # A volume with a SOFTWARE hive keeps gigabytes free for Windows.
         v = ok("volume", "info", win)

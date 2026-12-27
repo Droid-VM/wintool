@@ -597,7 +597,7 @@ int wt_fat_fs_df(uint64_t *total_out, uint64_t *free_out) {
     int err = r ? fat_to_errno(r) : 0;
     uint64_t total_bytes = 0, free_bytes = 0;
     if (!r && fs && fs->n_fatent >= 2) {
-        uint64_t clust_bytes = (uint64_t)fs->csize * 512ULL;
+        uint64_t clust_bytes = (uint64_t)fs->csize * wt_sector_size();
         total_bytes = (uint64_t)(fs->n_fatent - 2) * clust_bytes;
         free_bytes = (uint64_t)free_clust * clust_bytes;
     }

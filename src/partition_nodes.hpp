@@ -24,8 +24,18 @@ Node node_of(const struct stat &st);
 
 // From now on open_disk() and open_writable_disk() of the node `windows` give
 // the view of the two partitions.
-void name_pair(const std::string &esp, const std::string &windows);
+// With `reinstall` the Windows partition may hold anything, and with `format_esp`
+// the other one too: they are formatted.
+void name_pair(const std::string &esp, const std::string &windows, bool reinstall = false, bool format_esp = false);
 bool pair_named();
+struct Reinstall {
+    std::string esp, windows;
+    bool format_esp;
+};
+// The two while Windows is installed anew into them, else nullptr.
+const Reinstall *reinstall();
+// What this process has written to: "none", "windows", "esp" or "both".
+const char *touched();
 bool is_named_windows(const struct stat &st);
 std::unique_ptr<Disk> open_pair(int windows_fd, bool writable);
 

@@ -892,13 +892,31 @@ struct Options {
     // sector size are the disk's (--size-mib and --sector-size must agree).
     bool overwrite_device = false, mib_given = false, sector_given = false, format_given = false, bootable = false;
 };
+// "--esp DEV --windows DEV [--format-esp]" in place of an output: these two
+// partitions, and what else a new disk would need is refused.
+static bool reinstall_option(const std::string &k, int argc, char **argv, int &i, wt_parts::Reinstall &r) {
+    if (k == "--format-esp")
+        return r.format_esp = true;
+    if (k != "--esp" && k != "--windows")
+        return false;
+    if (i + 1 >= argc)
+        argument_missing(k);
+    auto &path = k == "--esp" ? r.esp : r.windows;
+    if (!path.empty())
+        argument_repeated(k);
+    path = argv[++i];
+    return true;
+}
 static Options options(int argc, char **argv, int start) {
     if (start >= argc)
         argument_missing("SOURCE");
     Options o;
+    wt_parts::Reinstall anew{{}, {}, false};
     o.src = argv[start++];
     for (int i = start; i < argc; i++) {
         std::string k = argv[i];
+        if (reinstall_option(k, argc, argv, i, anew))
+            continue;
         if (k == "--data-only") {
             o.boot = false;
             continue;
@@ -931,6 +949,20 @@ static Options options(int argc, char **argv, int start) {
                 argument_invalid(k, v, "512, 4096");
             o.sector = v == "512" ? 512 : 4096, o.sector_given = true;
         }
+    }
+    if (!anew.esp.empty() || !anew.windows.empty() || anew.format_esp) {
+        for (const auto &[given, name] : {std::pair{!o.out.empty(), "--output"}, {o.format_given, "--format"}, {o.mib_given, "--size-mib"},
+                                          {o.sector_given, "--sector-size"}, {o.overwrite_device, "--overwrite-device"},
+                                          {o.bootable, "--bootable"}, {!o.boot, "--data-only"}})
+            if (given)
+                argument_unknown(name);
+        if (anew.esp.empty())
+            argument_missing("--esp");
+        if (anew.windows.empty())
+            argument_missing("--windows");
+        wt_parts::name_pair(anew.esp, anew.windows, true, anew.format_esp);
+        o.out = anew.windows;
+        o.format = "raw";
     }
     return o;
 }
@@ -4357,7 +4389,46 @@ static void service_existing_boot_files() {
     }
     fatok(wt_fat_close());
 }
-static void install_boot(const std::string &img_name, bool is_arm64, const Layout &l) {
+// Windows' boot files on an EFI system partition that other systems use too:
+// \EFI\Microsoft is made anew. The loader the firmware starts by itself is
+// replaced only when it is Windows' own or there is none. Returns what became of
+// it: "replaced", "created" or "kept".
+static const char *make_way_for_boot(bool is_arm64) {
+    constexpr int fat_no_file = 4, fat_no_path = 5;
+    auto get = [](const char *p, Bytes &out) {
+        void *raw = nullptr;
+        size_t size = 0;
+        const int rc = wt_fat_get(p, &raw, &size, 64U << 20);
+        std::unique_ptr<void, decltype(&free)> hold(raw, free);
+        if (rc == fat_no_file || rc == fat_no_path)
+            return false;
+        fatok(rc);
+        out.assign(static_cast<uint8_t *>(raw), static_cast<uint8_t *>(raw) + size);
+        return true;
+    };
+    Bytes fallback, bootmgr;
+    fatok(wt_fat_open());
+    bool there = false, windows = false;
+    try {
+        there = get(is_arm64 ? "EFI/BOOT/BOOTAA64.EFI" : "EFI/BOOT/BOOTX64.EFI", fallback);
+        if (there && get("EFI/Microsoft/Boot/bootmgfw.efi", bootmgr))
+            windows = fallback == bootmgr;
+    } catch (...) {
+        wt_fat_close();
+        throw;
+    }
+    fatok(wt_fat_close());
+    auto names = [&](std::u16string_view text) {
+        const auto *p = reinterpret_cast<const uint8_t *>(text.data());
+        return std::search(fallback.begin(), fallback.end(), p, p + text.size() * 2) != fallback.end();
+    };
+    windows |= there && names(u"Microsoft Corporation") && (names(u"bootmgr.exe") || names(u"bootmgfw.efi"));
+    uint64_t removed = 0;
+    if (wt_fat_fs_rm("/EFI/Microsoft", 1, &removed) && errno != ENOENT)
+        throw std::system_error(errno, std::generic_category(), "remove the old Windows boot files");
+    return !there ? "created" : windows ? "replaced" : "kept";
+}
+static void install_boot(const std::string &img_name, bool is_arm64, const Layout &l, bool fallback = true) {
     auto efi = file_from_windows("/Windows/Boot/EFI/bootmgfw.efi");
     auto tpl = file_from_windows("/Windows/System32/config/BCD-Template");
     auto bcd = make_bcd(tpl, l, img_name);
@@ -4367,9 +4438,10 @@ static void install_boot(const std::string &img_name, bool is_arm64, const Layou
     copy_boot_tree("/Windows/Boot/EFI", "EFI/Microsoft/Boot", true);
     copy_boot_tree("/Windows/Boot/Fonts", "EFI/Microsoft/Boot/Fonts", false);
     copy_boot_tree("/Windows/Boot/Resources", "EFI/Microsoft/Boot/Resources", false);
-    fatok(wt_fat_put(is_arm64 ? "EFI/BOOT/BOOTAA64.EFI"
-                              : "EFI/BOOT/BOOTX64.EFI",
-                     efi.data(), efi.size()));
+    if (fallback)
+        fatok(wt_fat_sync(is_arm64 ? "EFI/BOOT/BOOTAA64.EFI"
+                                   : "EFI/BOOT/BOOTX64.EFI",
+                          efi.data(), efi.size()));
     fatok(wt_fat_put("EFI/Microsoft/Boot/BCD", bcd.data(), bcd.size()));
     fatok(wt_fat_close());
 }
@@ -4378,11 +4450,13 @@ static void verify_geometry(const Layout &l) {
     l.esp.disk.read(l.sector, h, 512);
     if (memcmp(h, "EFI PART", 8))
         disk_damaged("gpt_primary", "missing", "no GPT partition table at the start of the disk");
+    // Of partitions that were there before, the table and the FAT are not ours.
+    const bool ours = !wt_parts::pair_named();
     l.esp.disk.read(l.esp.disk.size - l.sector, h, 512);
-    if (memcmp(h, "EFI PART", 8))
+    if (ours && memcmp(h, "EFI PART", 8))
         disk_damaged("gpt_backup", "missing", "no backup GPT partition table at the end of the disk");
     l.esp.read(0, h, sizeof h);
-    if (memcmp(h + 82, "FAT32", 5))
+    if (memcmp(h + 82, "FAT32", 5) && (ours || memcmp(h + 54, "FAT", 3)))
         throw std::runtime_error("missing ESP FAT32");
     l.windows.read(0, h, sizeof h);
     if (memcmp(h + 3, "NTFS    ", 8))
@@ -4496,7 +4570,70 @@ struct Output {
         }
     }
 };
-static Json::Value verify_file(const char *, bool, bool = false);
+static Json::Value verify_file(const char *, bool, bool = false, bool fallback = true);
+// Everything that can be known to fail before the two partitions are erased.
+static void check_room(Wim &w, const Options &o, Layout &layout, const UupServicing *servicing) {
+    auto too_small = [](const std::string &path, const char *what, uint64_t required, uint64_t update, uint64_t reserve, uint64_t available) {
+        // The names and their order are those of an update that does not fit.
+        throw UserError("insufficient_space",
+                        "insufficient_space: required=" + std::to_string(required) + " update=" + std::to_string(update) + " reserve=" +
+                            std::to_string(reserve) + " available=" + std::to_string(available) + ": " + path + ", the " + what +
+                            " partition, is too small",
+                        {{"path", path}, {"partition", what}, {"required", required}, {"available", available}});
+    };
+    const auto &r = *wt_parts::reinstall();
+    auto count = [&](const char *name) { return std::strtoull(w.prop(int(o.index), name).c_str(), nullptr, 10); };
+    // Files once, rounded up to clusters, with their records.
+    const uint64_t files = count("TOTALBYTES") - std::min(count("HARDLINKBYTES"), count("TOTALBYTES")) +
+                           (count("FILECOUNT") + count("DIRCOUNT")) * 3072;
+    const uint64_t update = servicing ? servicing->space : 0, reserve = 4ULL << 30;
+    if (layout.windows.size < files + update + reserve)
+        too_small(r.windows, "Windows", files + update + reserve, update, reserve, layout.windows.size);
+
+    uint64_t boot = 0;
+    auto add = [](const wimlib_dir_entry *e, void *sum) {
+        if (!(e->attributes & WIMLIB_FILE_ATTRIBUTE_DIRECTORY))
+            *static_cast<uint64_t *>(sum) += (e->streams[0].resource.uncompressed_size + 65535) / 65536 * 65536;
+        return 0;
+    };
+    for (const char *p : {"/Windows/Boot/EFI", "/Windows/Boot/Fonts", "/Windows/Boot/Resources"})
+        wc(wimlib_iterate_dir_tree(w.w, int(o.index), p, WIMLIB_ITERATE_DIR_TREE_FLAG_RECURSIVE, add, &boot), p);
+    boot += boot / 2 + (4ULL << 20); // an update can bring larger ones; the BCD store
+    uint64_t room = layout.esp.size;
+    if (r.format_esp) {
+        // As `volume format`: FAT32 has at least 65525 clusters of a sector.
+        const uint64_t least = (65525 + 64 + 2 * (65527 * 4 / layout.sector + 1)) * uint64_t(layout.sector);
+        boot = std::max(boot, least);
+    } else {
+        TargetScope scope(layout, true);
+        uint64_t total = 0, old = 0;
+        room = 0;
+        if (wt_fat_fs_df(&total, &room))
+            throw UserError("disk_layout_unsupported",
+                            r.esp + ": its FAT file system cannot be read (" + strerror(errno) + "); --format-esp makes a new one",
+                            {{"path", r.esp}, {"expected", "a FAT file system, or --format-esp to make one"}, {"found", strerror(errno)}});
+        std::vector<std::string> dirs{"/EFI/Microsoft"};
+        struct Seen {
+            std::vector<std::string> *dirs;
+            std::string at;
+            uint64_t *bytes;
+        };
+        for (size_t i = 0; i < dirs.size() && i < 4096; ++i) {
+            Seen seen{&dirs, dirs[i], &old};
+            auto add_entry = [](const char *name, int dir, uint64_t size, uint64_t, void *ctx) {
+                auto &s = *static_cast<Seen *>(ctx);
+                *s.bytes += size;
+                if (dir)
+                    s.dirs->push_back(s.at + "/" + name);
+                return 0;
+            };
+            (void)wt_fat_fs_ls(seen.at.c_str(), add_entry, &seen);
+        }
+        room += old; // it is removed first
+    }
+    if (room < boot)
+        too_small(r.esp, "EFI system", boot, 0, 0, room);
+}
 static uint64_t host_write_bytes() {
     std::ifstream f("/proc/self/io");
     std::string key;
@@ -4514,12 +4651,14 @@ static Json::Value build_disk(Wim &w, const Options &o, Json::Value origin = Jso
     const std::string boot_name = w.prop(o.index, "NAME");
     const bool boot_arm64 = w.prop(o.index, "WINDOWS/ARCH") == "12";
     checked();
-    Output dst(o.out, o.overwrite_device);
+    const auto *anew = wt_parts::reinstall();
+    const char *fallback = "replaced";
+    Output dst(o.out, o.overwrite_device || anew);
     CatalogBindings catalog_bindings;
     std::set<std::string> efi_transports;
     uint64_t disk_bytes = 0;
     {
-        auto disk = dst.device ? create_device_disk(dst.fd) : create_disk(dst.fd, uint64_t(o.mib) << 20, o.format, o.sector,
+        auto disk = anew ? open_writable_disk(dst.fd) : dst.device ? create_device_disk(dst.fd) : create_disk(dst.fd, uint64_t(o.mib) << 20, o.format, o.sector,
                                             [](uint64_t done, uint64_t total) {
                                                 checked();
                                                 phase("allocate", done, total);
@@ -4541,11 +4680,29 @@ static Json::Value build_disk(Wim &w, const Options &o, Json::Value origin = Jso
         // btrfs). The O_TMPFILE output is discarded on any failure, so sync for
         // durability once, before verification and publishing.
         disk->deferred_durability = true;
-        phase("partition");
-        auto layout = partition_disk(*disk, sector);
+        if (!anew)
+            phase("partition");
+        auto layout = anew ? read_layout(*disk) : partition_disk(*disk, sector);
+        if (anew) {
+            if (!o.boot)
+                throw std::logic_error("a reinstallation without boot files");
+            check_room(w, o, layout, servicing);
+            checked();
+            // Up to here nothing was written.
+            phase("erase");
+        }
         TargetScope disk_scope(layout, false);
+        if (anew) {
+            // What the old file system leaves at either end could be taken for it later.
+            const std::vector<uint8_t> zeros(1 << 20);
+            layout.windows.write(0, zeros.data(), zeros.size());
+            layout.windows.write(layout.windows.size - zeros.size(), zeros.data(), zeros.size());
+        }
         phase("format");
-        fatok(wt_format_esp());
+        // Windows' own partition first: until it is complete, what else starts from
+        // the EFI system partition still does.
+        if (!anew)
+            fatok(wt_format_esp());
         if (wt_format_ntfs("Windows"))
             throw std::runtime_error("NTFS quick format failed: " + failure);
         phase("apply_windows");
@@ -4578,7 +4735,14 @@ static Json::Value build_disk(Wim &w, const Options &o, Json::Value origin = Jso
             phase("configure_boot");
             {
                 NtfsCacheGuard ntfs_cache;
-                install_boot(boot_name, boot_arm64, layout);
+                if (anew && anew->format_esp) {
+                    // The size decides about the clusters, unlike that of a new disk.
+                    const int rc = layout.esp.size < (260ULL << 20) ? wt_format_fat() : wt_format_esp();
+                    fatok(rc);
+                    fallback = "created";
+                } else if (anew)
+                    fallback = make_way_for_boot(boot_arm64);
+                install_boot(boot_name, boot_arm64, layout, strcmp(fallback, "kept") != 0);
                 if (flush_ntfs_cache_safe())
                     throw std::runtime_error("failed to flush NTFS volume after boot config");
             }
@@ -4592,7 +4756,7 @@ static Json::Value build_disk(Wim &w, const Options &o, Json::Value origin = Jso
         dst.release();
         self = o.out;
     }
-    (void)verify_file(self.c_str(), o.boot, servicing != nullptr);
+    (void)verify_file(self.c_str(), o.boot, servicing != nullptr, strcmp(fallback, "kept") != 0);
     if (servicing) {
         phase("verify_serviced_image");
         int fd = dst.device ? open(o.out.c_str(), O_RDONLY | O_CLOEXEC) : dst.fd;
@@ -4639,7 +4803,10 @@ static Json::Value build_disk(Wim &w, const Options &o, Json::Value origin = Jso
     }
     dst.publish();
     Json::Value v;
-    if (dst.device) {
+    if (anew) {
+        v["esp_formatted"] = anew->format_esp;
+        v["fallback_boot"] = fallback;
+    } else if (dst.device) {
         // Let the kernel see the new partitions (/dev/sdX3 for the Windows volume).
         // It does not while the disk is claimed.
         release_block_devices();
@@ -4650,7 +4817,11 @@ static Json::Value build_disk(Wim &w, const Options &o, Json::Value origin = Jso
         v["device_bytes"] = Json::UInt64(disk_bytes);
     }
     v["phase"] = "complete";
-    v["output"] = o.out;
+    if (anew) {
+        v["output"]["esp"] = anew->esp;
+        v["output"]["windows"] = anew->windows;
+    } else
+        v["output"] = o.out;
     v["boot_configured"] = o.boot;
     v["host_write_bytes"] = Json::UInt64(host_write_bytes() - before);
     v["allocated_bytes"] = Json::UInt64(uint64_t(identity.st_blocks) * 512);
@@ -5162,7 +5333,7 @@ Json::Value rebuild_esp_bcd(const std::string &disk, const std::string &descript
     out["loader_description"] = verified["loader_description"];
     return out;
 }
-static Json::Value verify_file(const char *path, bool boot, bool verify_resources) {
+static Json::Value verify_file(const char *path, bool boot, bool verify_resources, bool fallback) {
     int f = open(path, O_RDONLY | O_CLOEXEC);
     if (f < 0)
         throw std::system_error(errno, std::generic_category(), "open disk");
@@ -5209,7 +5380,7 @@ static Json::Value verify_file(const char *path, bool boot, bool verify_resource
         if (machine != 0xaa64 && machine != 0x8664)
             throw std::runtime_error("unsupported EFI machine");
         result["arch"] = machine == 0xaa64 ? "arm64" : "x64";
-        if (get(machine == 0xaa64 ? "EFI/BOOT/BOOTAA64.EFI" : "EFI/BOOT/BOOTX64.EFI") != bootmgr)
+        if (fallback && get(machine == 0xaa64 ? "EFI/BOOT/BOOTAA64.EFI" : "EFI/BOOT/BOOTX64.EFI") != bootmgr)
             throw std::runtime_error("fallback bootloader mismatch");
         fatok(wt_fat_close());
         auto loader = file_from_windows("/Windows/System32/winload.efi");
@@ -5250,6 +5421,11 @@ static int usage(bool requested = false) {
            "               --sector-size 512|4096 (4096: GPT, FAT and NTFS for a 4Kn device, e.g. UFS)\n"
            "               --overwrite-device: FILE is a block device, repartitioned whole in place; its\n"
            "               size and sector size are used (raw), and it must not be in use\n"
+           "  build SOURCE --esp DEV --windows DEV [--index N] [--format-esp]\n"
+           "                                        install into two partitions there are, and touch no other.\n"
+           "                                        The Windows partition is erased. Other systems' files on\n"
+           "                                        the EFI system partition stay without --format-esp.\n"
+           "                                        plan and uup build take the same three options\n"
            "  verify DISK [--data-only]             check GPT, NTFS, BCD and boot files\n"
            "\n"
            "Offline image (DISM equivalents):\n"
@@ -6141,7 +6317,9 @@ int main(int argc, char **argv) {
             return usage(true);
         // COMMAND ACTION --esp DEV --windows DEV ...: a Windows on two partitions
         // of a disk in use. The second takes the place of DISK from here on.
-        if (argc > 3 && (!strcmp(argv[3], "--esp") || !strcmp(argv[3], "--windows"))) {
+        // Builds read these options themselves, for an installation into the two.
+        const bool builds = cmd == "build" || cmd == "plan" || cmd == "uup" || cmd.ends_with("worker");
+        if (argc > 3 && !builds && (!strcmp(argv[3], "--esp") || !strcmp(argv[3], "--windows"))) {
             if (cmd != "image" && cmd != "fs" && cmd != "bcd")
                 argument_unknown(argv[3]);
             const bool esp_first = !strcmp(argv[3], "--esp");
@@ -6466,8 +6644,17 @@ int main(int argc, char **argv) {
             v["disk_mib"] = o.mib;
             v["boot_requested"] = o.boot;
             v["intermediate_images"] = 0;
-            auto fields = partition_estimate(o.mib);
-            v["partitions"] = fields;
+            if (const auto *r = wt_parts::reinstall()) {
+                const int fd = open(r->windows.c_str(), O_RDONLY | O_CLOEXEC);
+                check_open(fd, r->windows);
+                auto disk = open_disk(fd);
+                auto layout = read_layout(*disk);
+                check_room(w, o, layout, nullptr);
+                v.removeMember("disk_mib");
+                v["output"]["esp"] = r->esp;
+                v["output"]["windows"] = r->windows;
+            } else
+                v["partitions"] = partition_estimate(o.mib);
             result(v);
         } else if (cmd == "build" || uup_build) {
             if (!uup_build)
@@ -6504,6 +6691,9 @@ int main(int argc, char **argv) {
                 v["phase"] = "error";
                 v["error"] = "cancelled";
                 v["error_code"] = "cancelled";
+                for (int i = 3; i < argc; ++i)
+                    if (!strcmp(argv[i], "--windows"))
+                        v["details"]["touched"] = "none";
                 std::cout << json(v) << '\n' << std::flush;
                 return 130;
             }
@@ -6556,6 +6746,8 @@ int main(int argc, char **argv) {
                 v["error_code"] = known;
                 v["details"] = Json::Value(Json::objectValue);
             }
+            if (wt_parts::reinstall()) // is the old Windows still there?
+                v["details"]["touched"] = wt_parts::touched();
         }
         if (worker)
             std::cout << json(v) << '\n' << std::flush;
