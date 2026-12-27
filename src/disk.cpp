@@ -95,8 +95,15 @@ static void resize(int fd, u64 s) {
     if (ftruncate(fd, s) < 0)
         sysfail("resize image");
 }
+void Stored::sync(int fd, const char *what, bool data_only) {
+    if (!error && (data_only ? fdatasync(fd) : fsync(fd)))
+        error = errno;
+    if (error)
+        throw std::system_error(error, std::generic_category(), what);
+}
 class Raw final : public Disk {
     int fd;
+    Stored stored;
 
   public:
     Raw(int f, u64 n) : Disk(n), fd(f) {
@@ -111,8 +118,8 @@ class Raw final : public Disk {
         put(fd, o, p, n);
     }
     void sync() override {
-        if (!deferred_durability && fsync(fd) < 0)
-            sysfail("sync RAW");
+        if (!deferred_durability)
+            stored.sync(fd, "sync RAW");
     }
 };
 // A QCOW2 v2/v3 header with optional backing file, no encryption, no snapshots,
@@ -293,6 +300,7 @@ class Qcow final : public Disk {
     static constexpr u64 C = 65536, N = C / 8, R = C / 2, COPIED = 1ULL << 63;
     static constexpr size_t kMaxL2Slots = 128; // 128 * 64 KiB = 8 MiB max (covers 64 GiB)
     static constexpr size_t kDataSets = 128;   // 128 * 2 ways * 64 KiB = 16 MiB write-back cluster cache
+    Stored stored;                             // when it fails, no table is written that names what is lost
     struct L2Slot {
         std::vector<u64> data;
         bool dirty = false;
@@ -428,8 +436,7 @@ class Qcow final : public Disk {
             flush_refs();
             flush_rt();
         }
-        if (fdatasync(fd) < 0)
-            sysfail("sync QCOW2");
+        stored.sync(fd, "sync QCOW2", true);
     }
     // Real space for the clusters before `upto`: afterwards a full file system
     // cannot fail a write into them. The new size of the file is on the disk before
@@ -438,8 +445,7 @@ class Qcow final : public Disk {
         if (upto <= file_clusters)
             return;
         enlarge(upto);
-        if (fdatasync(fd) < 0)
-            sysfail("sync QCOW2");
+        stored.sync(fd, "sync QCOW2", true);
     }
     void enlarge(u64 upto) {
         const u64 more = std::max(upto, std::min<u64>(refs.size(), upto + 256));
@@ -840,13 +846,11 @@ class Qcow final : public Disk {
         settle();
         if (std::any_of(l2_cache.begin(), l2_cache.end(), [](const auto &s) { return s.second.dirty; })) {
             flush_l2();
-            if (fdatasync(fd) < 0)
-                sysfail("sync QCOW2");
+            stored.sync(fd, "sync QCOW2", true);
         }
         if (l1 != l1_stored) {
             put(fd, l1off, l1.data(), l1.size() * 8);
-            if (fdatasync(fd) < 0)
-                sysfail("sync QCOW2");
+            stored.sync(fd, "sync QCOW2", true);
             l1_stored = l1;
         }
         // These reach it with the next sync; until then they are counted too high.
@@ -891,8 +895,8 @@ class Qcow final : public Disk {
             resize(fd, next * C);
             file_clusters = next;
         }
-        if (!deferred_durability && fsync(fd) < 0)
-            sysfail("sync QCOW2");
+        if (!deferred_durability)
+            stored.sync(fd, "sync QCOW2");
     }
     ~Qcow() override {
         try {
@@ -915,6 +919,7 @@ class Vhdx final : public Disk {
     int fd;
     u64 base;
     bool writable, owns_fd;
+    Stored stored;
 
   public:
     Vhdx(int f, const wt_vhdx::Extent &x, bool wr, bool owns = false)
@@ -936,8 +941,8 @@ class Vhdx final : public Disk {
         put(fd, base + o, p, n);
     }
     void sync() override {
-        if (writable && !deferred_durability && fsync(fd) < 0)
-            sysfail("sync VHDX");
+        if (writable && !deferred_durability)
+            stored.sync(fd, "sync VHDX");
     }
 };
 // One that can be used like a raw disk is, whatever else it could be.
@@ -1294,6 +1299,7 @@ std::unique_ptr<Disk> open_disk(int fd) {
 namespace {
 class RawDisk final : public Disk {
     int fd;
+    Stored stored;
 
   public:
     RawDisk(int f, u64 n) : Disk(n), fd(f) {}
@@ -1306,8 +1312,8 @@ class RawDisk final : public Disk {
         io(fd, off, const_cast<void *>(buf), n, true);
     }
     void sync() override {
-        if (!deferred_durability && fsync(fd))
-            throw std::system_error(errno, std::generic_category(), "sync disk");
+        if (!deferred_durability)
+            stored.sync(fd, "sync disk");
     }
     bool discards() const override { return true; }
     void discard(u64 off, u64 n) override {

@@ -6,6 +6,14 @@
 #include <string>
 
 // One writer per job. All offsets here refer to virtual bytes, never container offsets.
+// The kernel tells only once that it could not store what was written before, and the next fsync() succeeds without
+// it. This one goes on failing: what is lost stays lost until the image is opened again.
+class Stored {
+    int error = 0;
+
+  public:
+    void sync(int fd, const char *what, bool data_only = false);
+};
 class Disk {
   public:
     explicit Disk(uint64_t size) : size(size) {}

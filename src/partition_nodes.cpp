@@ -128,9 +128,10 @@ class PairDisk final : public Disk {
     }
     void sync() override {
         for (const auto &q : parts)
-            if (writable && !deferred_durability && fsync(q.fd))
-                throw std::system_error(errno, std::generic_category(), "sync partition");
+            if (writable && !deferred_durability)
+                stored.sync(q.fd, "sync partition");
     }
+    Stored stored;
 };
 Node partition_of(int fd, const S &path, const S &argument) {
     struct stat st{};
@@ -381,9 +382,10 @@ class SetDisk final : public Disk {
     }
     void sync() override {
         for (const auto &p : pieces)
-            if (writable && p.fd.n >= 0 && fsync(p.fd.n))
-                throw std::system_error(errno, std::generic_category(), "sync partition");
+            if (writable && p.fd.n >= 0)
+                stored.sync(p.fd.n, "sync partition");
     }
+    Stored stored;
 };
 } // namespace
 

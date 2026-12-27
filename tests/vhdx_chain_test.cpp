@@ -349,12 +349,83 @@ static void dynamic(const fs::path &top, uint32_t sector) {
     fs::remove(top / "dynamic-1.avhdx");
 }
 
+// The kernel reports a loss once; whoever flushes after that must still hear of it.
+static void lost(const fs::path &top) {
+    File file(top / "stored", O_RDWR | O_CREAT);
+    int ends[2];
+    check(!pipe(ends), "make a pipe");
+    Stored stored;
+    stored.sync(file.fd, "sync");
+    const auto why = refused([&] { stored.sync(ends[0], "sync"); }); // a pipe cannot be flushed
+    check(!why.empty(), "a flush that fails is reported");
+    check(refused([&] { stored.sync(file.fd, "sync"); }) == why, "and is not forgotten with one that succeeds");
+    close(ends[0]), close(ends[1]);
+    fs::remove(top / "stored");
+}
+
+// After a write that failed, nothing goes into the file until it is opened again, and its log is still there then.
+static void broken(const fs::path &top, uint32_t sector) {
+    const auto disk = top / "broken.vhdx";
+    {
+        File f(disk, O_RDWR | O_CREAT | O_EXCL);
+        create_disk(f.fd, 1ULL << 30, "vhdx", sector, {}, true)->sync();
+    }
+    const Bytes first(8192, 1), second(8192, 2);
+    Bytes before, after;
+    const auto raw = [&] {
+        std::ifstream in(disk, std::ios::binary);
+        return Bytes(std::istreambuf_iterator<char>(in), {});
+    };
+    {
+        File f(disk, O_RDWR);
+        auto d = open_writable_disk(f.fd);
+        d->write(0, first.data(), first.size());
+        d->sync();
+        before = raw();
+        rlimit was{};
+        check(!getrlimit(RLIMIT_FSIZE, &was), "read the limit");
+        rlimit low = was;
+        low.rlim_cur = 4 * MiB; // the headers, the log and the tables are below it, and no data
+        const auto old = signal(SIGXFSZ, SIG_IGN);
+        check(!setrlimit(RLIMIT_FSIZE, &low), "set the limit");
+        const auto why = refused([&] { d->write(0, second.data(), second.size()); });
+        check(!setrlimit(RLIMIT_FSIZE, &was), "take the limit away");
+        signal(SIGXFSZ, old);
+        check(!why.empty(), "a write fails");
+        check(refused([&] { d->write(0, second.data(), second.size()); }) == why, "and so does the next");
+        check(refused([&] { d->write(40 * MiB, second.data(), second.size()); }) == why, "also one that needs a block");
+        check(!refused([&] { d->sync(); }).empty(), "and the flush");
+        Bytes got(first.size());
+        d->read(0, got.data(), got.size());
+        check(got == first, "it can still be read");
+    }
+    after = raw();
+    check(before == after, "closing it changes nothing");
+    {
+        File f(disk, O_RDWR);
+        auto d = open_writable_disk(f.fd);
+        Bytes got(first.size());
+        d->read(0, got.data(), got.size());
+        check(got == first, "what was flushed is there");
+        d->write(0, second.data(), second.size());
+        d->sync();
+    }
+    {
+        File f(disk, O_RDONLY);
+        Bytes got(second.size());
+        open_disk(f.fd)->read(0, got.data(), got.size());
+        check(got == second, "and it can be written again");
+    }
+    fs::remove(disk);
+}
+
 int main() {
     char name[] = "/tmp/wt-chain-XXXXXX";
     check(mkdtemp(name), "temporary folder");
     const fs::path top = fs::canonical(name);
+    lost(top);
     for (const uint32_t sector : {4096u, 512u})
-        run(top, sector), dynamic(top, sector);
+        run(top, sector), dynamic(top, sector), broken(top, sector);
     // Too deep a chain is refused before anything is made.
     const auto disk = top / "deep.vhdx";
     make(disk, 4096);

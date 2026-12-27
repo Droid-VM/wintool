@@ -162,10 +162,31 @@ struct File {
         if (!writable)
             return;
         source.write = [](wvd_source *s, uint64_t at, const void *buf, size_t len) {
-            return self(s)->transfer(at, const_cast<void *>(buf), len, true);
+            return self(s)->change([&](File &f) { return f.transfer(at, const_cast<void *>(buf), len, true); });
         };
-        source.flush = [](wvd_source *s) { return fdatasync(self(s)->fd) ? self(s)->failed() : WVD_OK; };
-        source.resize = [](wvd_source *s, uint64_t size) { return self(s)->extend(size); };
+        source.flush = [](wvd_source *s) {
+            return self(s)->change([](File &f) { return fdatasync(f.fd) ? f.failed() : WVD_OK; });
+        };
+        source.resize = [](wvd_source *s, uint64_t size) {
+            File &f = *self(s);
+            if (!f.stopped)
+                return f.extend(size); // one that fails leaves the file as it was
+            f.error = f.stopped_by;
+            return f.stopped;
+        };
+    }
+    // What the file holds is not known after a write or a flush that failed, and the next flush may well succeed
+    // without what the last one lost. So nothing goes into it any more, also not when it is closed: that would
+    // empty the log, which puts the tables right when the file is opened again.
+    int stopped = WVD_OK, stopped_by = 0;
+    template <class F> int change(F &&f) {
+        if (stopped) {
+            error = stopped_by;
+            return stopped;
+        }
+        if ((stopped = f(*this)))
+            stopped_by = error;
+        return stopped;
     }
     ~File() {
         if (owned)
