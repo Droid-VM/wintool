@@ -9,7 +9,7 @@
  * An image that was not closed cleanly has metadata updates in its log which must be applied before
  * anything else is read. They are kept as patches laid over the file; opening for writing applies them.
  *
- * Changes of the BAT and of sector bitmaps go through the log, one sector for each entry.
+ * Changes of the BAT and of sector bitmaps go through the log. wintool: they wait for a flush, and then go in one entry.
  */
 #include "wvd_int.h"
 
@@ -22,6 +22,7 @@
 #define MAX_DISK_SIZE (64ull << 40)
 #define BAT_CACHE_UNIT 4096u
 #define LOG_DESC_SIZE 32u
+#define LATE_SECTORS 32u                /* for one log entry; its descriptors fit into one sector */
 
 enum { BLOCK_NOT_PRESENT, BLOCK_UNDEFINED, BLOCK_ZERO, BLOCK_UNMAPPED,
        BLOCK_UNMAPPED_V095 = 5, BLOCK_FULLY_PRESENT, BLOCK_PARTIALLY_PRESENT };
@@ -69,7 +70,10 @@ typedef struct log_entry {
 typedef struct vhdx_writer {
     uint8_t header[HEADER_SIZE];        /* the current one */
     uint8_t sector[SECTOR];             /* of the BAT or a bitmap, being changed */
-    uint8_t entry[2 * SECTOR];
+    uint8_t entry[(1 + LATE_SECTORS) * SECTOR];
+    uint32_t late_count;                /* sectors of the BAT and bitmaps with changes the file does not have yet */
+    uint64_t late_at[LATE_SECTORS];     /* in the file */
+    uint8_t late[LATE_SECTORS][SECTOR];
     uint32_t slot;                      /* 1 or 2: where the current header is, in units of 64 KiB */
     vhdx_log log;
     uint32_t log_at;
@@ -141,6 +145,12 @@ static int file_read(wvd_image *img, uint64_t offset, void *buf, size_t len)
             else
                 at = p->offset + SECTOR - 5;    /* on to the trailing bytes */
         }
+    }
+    for (uint32_t i = 0; !r && s->w && i < s->w->late_count; i++) {
+        uint64_t late = s->w->late_at[i], from = WVD_MAX(late, offset), to = WVD_MIN(late + SECTOR, offset + len);
+
+        if (from < to)
+            memcpy(out + (from - offset), s->w->late[i] + (from - late), (size_t)(to - from));
     }
     return r;
 }
@@ -575,6 +585,8 @@ static int bitmap_read(wvd_image *img, uint64_t offset, void *buf, size_t len)
     return file_read(img, offset, buf, len);
 }
 
+static int commit_late(wvd_image *img);
+
 static int bat_read(wvd_image *img, uint64_t offset, void *buf, size_t len)
 {
     return file_read(img, ((vhdx_state *)img->priv)->bat_offset + offset, buf, len);
@@ -725,7 +737,7 @@ static void vhdx_close(wvd_image *img)
     vhdx_state *s = img->priv;
 
     if (s) {
-        if (s->w && s->w->begun)
+        if (s->w && s->w->begun && !commit_late(img))
             (void)put_header(img, NULL);    /* if it fails, the log is replayed next time */
         wvd_cache_free(&s->bat);
         wvd_cache_free(&s->bitmap);
@@ -860,45 +872,88 @@ static int begin_writing(wvd_image *img)
     return r;
 }
 
-/* Replace one sector of the file by w->sector, all or nothing. */
-static int log_commit(wvd_image *img, uint64_t offset)
+/* Replace count sectors of the file, at these offsets, by the ones at sectors: all or nothing. */
+static int log_commit(wvd_image *img, const uint64_t *offsets, const uint8_t *sectors, uint32_t count)
 {
     vhdx_writer *w = ((vhdx_state *)img->priv)->w;
-    uint8_t *e = w->entry, *d = e + 64, *data = e + SECTOR;
+    uint32_t length = (1 + count) * SECTOR;
+    uint8_t *e = w->entry;
     int r = img->src->flush(img->src);  /* the change before this one: it leaves the log now */
 
     if (r)
         return r;
+    if (w->log_at + length > w->log.size)       /* an entry is in one piece here */
+        w->log_at = 0;
     memset(e, 0, SECTOR);
     memcpy(e, "loge", 4);
-    wr_le32(e + 8, 2 * SECTOR);
+    wr_le32(e + 8, length);
     wr_le32(e + 12, w->log_at);
     wr_le64(e + 16, w->log_seq);
-    wr_le32(e + 24, 1);
+    wr_le32(e + 24, count);
     memcpy(e + 32, w->log.guid, 16);
     wr_le64(e + 48, img->src->size);
     wr_le64(e + 56, img->src->size);
-    memcpy(d, "desc", 4);
-    memcpy(d + 4, w->sector + SECTOR - 4, 4);
-    memcpy(d + 8, w->sector, 8);
-    wr_le64(d + 16, offset);
-    wr_le64(d + 24, w->log_seq);
-    memcpy(data, w->sector, SECTOR);
-    memcpy(data, "data", 4);
-    wr_le32(data + 4, (uint32_t)(w->log_seq >> 32));
-    wr_le32(data + SECTOR - 4, (uint32_t)w->log_seq);
-    wr_le32(e + 4, crc_blanked(e, 2 * SECTOR));
-    r = wvd_src_write(img->src, w->log.offset + w->log_at, e, 2 * SECTOR);
+    for (uint32_t i = 0; i < count; i++) {
+        const uint8_t *sector = sectors + (size_t)i * SECTOR;
+        uint8_t *d = e + 64 + (size_t)i * LOG_DESC_SIZE, *data = e + (size_t)(1 + i) * SECTOR;
+
+        memcpy(d, "desc", 4);
+        memcpy(d + 4, sector + SECTOR - 4, 4);
+        memcpy(d + 8, sector, 8);
+        wr_le64(d + 16, offsets[i]);
+        wr_le64(d + 24, w->log_seq);
+        memcpy(data, sector, SECTOR);
+        memcpy(data, "data", 4);
+        wr_le32(data + 4, (uint32_t)(w->log_seq >> 32));
+        wr_le32(data + SECTOR - 4, (uint32_t)w->log_seq);
+    }
+    wr_le32(e + 4, crc_blanked(e, length));
+    r = wvd_src_write(img->src, w->log.offset + w->log_at, e, length);
     if (!r)
         r = img->src->flush(img->src);
-    if (!r)
-        r = wvd_src_write(img->src, offset, w->sector, SECTOR);
+    for (uint32_t i = 0; !r && i < count; i++)
+        r = wvd_src_write(img->src, offsets[i], sectors + (size_t)i * SECTOR, SECTOR);
     if (r)
         return r;
-    w->log_at = (w->log_at + 2 * SECTOR) % w->log.size;
+    w->log_at = (w->log_at + length) % w->log.size;
     w->log_seq++;
     return WVD_OK;
 }
+
+/* wintool: the file gets the tables that only memory has, all of them at once and after the data they speak of. */
+static int commit_late(wvd_image *img)
+{
+    vhdx_writer *w = ((vhdx_state *)img->priv)->w;
+    int r = w->late_count ? log_commit(img, w->late_at, w->late[0], w->late_count) : WVD_OK;
+
+    if (!r)
+        w->late_count = 0;
+    return r;
+}
+
+/* wintool: w->sector is for offset, with the next flush. Until then a power cut loses writes, as it may. */
+static int put_late(wvd_image *img, uint64_t offset)
+{
+    vhdx_writer *w = ((vhdx_state *)img->priv)->w;
+    uint32_t i = 0;
+
+    while (i < w->late_count && w->late_at[i] != offset)
+        i++;
+    if (i == LATE_SECTORS) {
+        int r = commit_late(img);
+
+        if (r)
+            return r;
+        i = 0;
+    }
+    w->late_at[i] = offset;
+    memcpy(w->late[i], w->sector, SECTOR);
+    if (i == w->late_count)
+        w->late_count++;
+    return WVD_OK;
+}
+
+static int vhdx_flush(wvd_image *img) { return commit_late(img); }
 
 /* A new place at the end of the file, of size bytes, for number entry in the BAT. */
 static int add_block(wvd_image *img, uint64_t number, uint32_t size, uint32_t state)
@@ -917,7 +972,7 @@ static int add_block(wvd_image *img, uint64_t number, uint32_t size, uint32_t st
     if (r)
         return r;
     wr_le64(s->w->sector + (entry - base), at | state);
-    r = log_commit(img, s->bat_offset + base);
+    r = put_late(img, s->bat_offset + base);
     if (!r)
         wvd_cache_update(&s->bat, base, s->w->sector, SECTOR);
     return r;
@@ -945,7 +1000,7 @@ static int mark_sectors(wvd_image *img, uint64_t bitmap, uint64_t offset, uint64
         }
         if (!change)
             continue;
-        r = log_commit(img, bitmap + at);       /* flushes the data that was written first */
+        r = put_late(img, bitmap + at);
         if (r)
             return r;
         wvd_cache_update(&s->bitmap, bitmap + at, s->w->sector, SECTOR);
@@ -1041,6 +1096,7 @@ const wvd_format wvd_format_vhdx = {
     .in_place = vhdx_in_place,
     .read = vhdx_read,
     .write = vhdx_write,
+    .flush = vhdx_flush,
 };
 
 static void put_guid(uint8_t *at, const uint8_t *guid) { memcpy(at, guid, 16); }
@@ -1123,6 +1179,9 @@ int wvd_vhdx_become(wvd_image *img, const uint8_t *id)
 
     if (!w)
         return WVD_EROFS;
+    r = commit_late(img);
+    if (r)
+        return r;
     memcpy(w->header + 32, id, 16);
     memcpy(img->id, id, 16);
     r = put_header(img, NULL);

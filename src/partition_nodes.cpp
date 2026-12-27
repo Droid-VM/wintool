@@ -366,6 +366,19 @@ class SetDisk final : public Disk {
                 transfer(p.fd.n, at, const_cast<uint8_t *>(from), len, true);
         });
     }
+    bool discards() const override { return true; }
+    void discard(uint64_t off, uint64_t n) override { clear(off, n, true); }
+    void zero(uint64_t off, uint64_t n) override { clear(off, n, false); }
+    void clear(uint64_t off, uint64_t n, bool discard) {
+        if (!writable)
+            throw std::runtime_error("the partitions were opened read-only");
+        each(off, size_t(n), [&](Piece &p, uint64_t at, size_t done, size_t len) {
+            if (p.fd.n < 0)
+                memset(&p.memory[at], 0, len);
+            else if (!release_storage(p.fd.n, at, len, discard) && !discard)
+                Disk::zero(off + done, len);
+        });
+    }
     void sync() override {
         for (const auto &p : pieces)
             if (writable && p.fd.n >= 0 && fsync(p.fd.n))

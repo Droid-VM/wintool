@@ -155,8 +155,6 @@ int serve_command(const std::vector<S> &args) {
         argument_missing("DISK");
     if (!image.empty() && partitions)
         argument_unknown(image);
-    if (!read_only)
-        throw UserError("argument_missing", "this version serves disks read-only; add --read-only", {{"name", "--read-only"}});
 
     // The signals that end this are read from a descriptor, in this thread alone.
     sigset_t ends;
@@ -193,20 +191,37 @@ int serve_command(const std::vector<S> &args) {
     limits.sector = sector_of(*disk);
     limits.size = disk->size / limits.sector * limits.sector;
     limits.read_only = read_only;
+    disk->careful = true;
+    if (!read_only) {
+        limits.discard_granularity = disk->discards() ? 65536 : 0;
+        limits.write_zeroes = true;
+    }
 
     Complaints complaints;
     auto answer = [&](const wt_ublk::Request &r) {
         static const char *const names[] = {"read", "write", "flush", "discard", "", "write zeroes"};
+        if (r.op > wt_ublk::Request::write_zeroes)
+            return -EOPNOTSUPP;
         try {
             switch (r.op) {
             case wt_ublk::Request::read:
                 disk->read(r.offset, r.data, r.size);
                 return 0;
-            case wt_ublk::Request::flush:
+            case wt_ublk::Request::write:
+                disk->write(r.offset, r.data, r.size);
                 return 0;
-            default:
-                return -EOPNOTSUPP;
+            case wt_ublk::Request::flush: // answered when all of it is on the disk
+                if (!read_only)
+                    disk->sync();
+                return 0;
+            case wt_ublk::Request::discard:
+                disk->discard(r.offset, r.size);
+                return 0;
+            case wt_ublk::Request::write_zeroes:
+                disk->zero(r.offset, r.size);
+                return 0;
             }
+            return -EOPNOTSUPP;
         } catch (const std::exception &e) {
             return complaints.tell(e, names[r.op], r.offset);
         }
@@ -235,7 +250,18 @@ int serve_command(const std::vector<S> &args) {
         if (p[0].revents || p[2].revents)
             more = false;
     }
-    device.stop();
+    // The kernel hands over what it still holds, and then it is all stored.
+    // When that fails it is an error of the whole command.
+    std::exception_ptr failed;
+    try {
+        device.stop();
+    } catch (...) {
+        failed = std::current_exception();
+    }
+    if (!read_only)
+        disk->sync();
+    if (failed)
+        std::rethrow_exception(failed);
     guard.device(-1);
     disk.reset();
     Json::Value done;

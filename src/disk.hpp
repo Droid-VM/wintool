@@ -25,6 +25,16 @@ class Disk {
     // intermediate durability: a crash discards it. Each sync() then only writes
     // buffered metadata, and the caller syncs once before publishing.
     bool deferred_durability = false;
+    // A disk in use for long, by somebody who may be cut off at any moment
+    // (`disk serve`): whatever is lost then, the image stays one that is right
+    // up to the last sync(), and a full file system refuses a write before
+    // anything of the image has changed. Costs more syncs. Set before writing.
+    bool careful = false;
+    // Makes the bytes read as zeros.
+    virtual void zero(uint64_t off, uint64_t n);
+    // Nobody needs these bytes any more. True if discard() does something.
+    virtual bool discards() const { return false; }
+    virtual void discard(uint64_t, uint64_t) {}
 };
 struct Slice {
     Disk &disk;
@@ -38,6 +48,9 @@ struct Layout {
     uint32_t sector = 512; // logical sector size: 512, or 4096 (4Kn, e.g. UFS)
 };
 void range(uint64_t off, uint64_t len, uint64_t size);
+// Gives the space of a file or block device back; it reads as zeros then, except
+// that a device may keep anything after a `discard`. False if it cannot.
+bool release_storage(int fd, uint64_t off, uint64_t n, bool discard);
 // `format`: raw, qcow2, or vhdx: one with all its blocks written (see vhdx.hpp), which takes a while and
 // calls `progress`. Only a VHDX records `sector`.
 std::unique_ptr<Disk> create_disk(int fd, uint64_t bytes, const std::string &format, uint32_t sector = 512,

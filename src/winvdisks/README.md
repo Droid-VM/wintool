@@ -11,7 +11,8 @@ Taken on 2026-12-27 from `core/` of the driver's working tree, which had no comm
     30ab8b86d496c448711bc332373b0e31ca5a2974f15b54d8816d21793a3f5d00  fmt_vhdx.c
     e58833c4c47a64bddac00ff6fd62479ee38ba9b551168960183a53a0a0c17f0b  strerror.c
 
-Changed here: `wvd.c` knows only VHDX; `keep_id` and `wvd_vhdx_become()` let a parent take over from its child.
+Changed here: `wvd.c` knows only VHDX; `keep_id` and `wvd_vhdx_become()` let a parent take over from its child;
+`fmt_vhdx.c` collects changes of the BAT and the sector bitmaps until a flush.
 The platform functions are in `../vhdx_chain.cpp`.
 
 Not compared yet with differencing disks that Windows itself made: there were no samples.

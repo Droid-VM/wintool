@@ -318,6 +318,9 @@ class Qcow final : public Disk {
     std::vector<uint16_t> refs;
     std::vector<u64> rblocks; // host offset of each refcount block
     std::vector<bool> dirty_refs;
+    std::vector<u64> released; // to be counted down after the next sync
+    std::vector<u64> l1_stored; // as on the disk
+    bool releasing = false;
     static u64 ceil(u64 a, u64 b) {
         return (a + b - 1) / b;
     }
@@ -378,8 +381,11 @@ class Qcow final : public Disk {
             for (auto cur = std::next(victim); cur != l2_cache.end(); ++cur)
                 if (cur->second.tick < victim->second.tick)
                     victim = cur;
-            if (victim->second.dirty)
+            if (victim->second.dirty) {
+                if (careful)
+                    settle(); // what the table names comes first
                 put(fd, victim->first, victim->second.data.data(), C);
+            }
             l2_cache.erase(victim);
         }
         L2Slot slot;
@@ -398,7 +404,101 @@ class Qcow final : public Disk {
             }
         }
     }
+    void flush_refs() {
+        for (size_t i = 0; i < dirty_refs.size(); i++)
+            if (dirty_refs[i]) {
+                put(fd, rblocks[i], refs.data() + i * R, C);
+                dirty_refs[i] = false;
+            }
+    }
+    void flush_rt() {
+        if (!dirty_rt)
+            return;
+        std::vector<u64> rt(rblocks.size());
+        for (size_t i = 0; i < rblocks.size(); i++)
+            rt[i] = htobe64(rblocks[i]);
+        put(fd, rtoff, rt.data(), rt.size() * 8);
+        dirty_rt = false;
+    }
+    // Contents and refcounts of new clusters are on the disk before a table names
+    // them. Cut off after this, the image has clusters nobody uses, no worse.
+    void settle() {
+        flush_data();
+        if (dirty_rt || std::find(dirty_refs.begin(), dirty_refs.end(), true) != dirty_refs.end()) {
+            flush_refs();
+            flush_rt();
+        }
+        if (fdatasync(fd) < 0)
+            sysfail("sync QCOW2");
+    }
+    // Real space for the clusters before `upto`: afterwards a full file system
+    // cannot fail a write into them. The new size of the file is on the disk before
+    // any refcount of them is: with those alone the file would look cut short.
+    void reserve(u64 upto) {
+        if (upto <= file_clusters)
+            return;
+        enlarge(upto);
+        if (fdatasync(fd) < 0)
+            sysfail("sync QCOW2");
+    }
+    void enlarge(u64 upto) {
+        const u64 more = std::max(upto, std::min<u64>(refs.size(), upto + 256));
+        for (const u64 want : {more, upto}) {
+            const off_t from = off_t(file_clusters * C), len = off_t((want - file_clusters) * C);
+            if (!fallocate(fd, 0, from, len)) {
+                file_clusters = want;
+                return;
+            }
+            if (errno != ENOSPC && errno != EDQUOT) { // a file system without it
+                const std::vector<uint8_t> zeros(C);
+                try {
+                    // The end of the last cluster there was may be missing, not more.
+                    for (u64 k = std::max(file_clusters, ceil(host_end, C)); k < upto; ++k)
+                        put(fd, k * C, zeros.data(), C);
+                } catch (...) {
+                    resize(fd, std::max(file_clusters * C, host_end));
+                    throw;
+                }
+                file_clusters = upto;
+                return;
+            }
+        }
+        sysfail("enlarge QCOW2");
+    }
+    // The last cluster the refcounts cover becomes the block for the next ones, so
+    // that the file never has a cluster without a refcount.
+    u64 careful_alloc() {
+        if (next + 1 >= refs.size()) {
+            if (next >= refs.size() || rblocks.size() >= rt_clusters * N)
+                throw std::runtime_error("QCOW2 capacity exceeded");
+            reserve(next + 1);
+            const u64 block = next++;
+            const std::vector<uint8_t> zeros(C);
+            put(fd, block * C, zeros.data(), C);
+            refs[block] = htobe16(1);
+            dirty_refs[block / R] = true;
+            try {
+                settle();
+            } catch (...) { // and try again with the next write
+                refs[block] = 0;
+                next = block;
+                throw;
+            }
+            rblocks.push_back(block * C);
+            refs.resize(rblocks.size() * R, 0);
+            dirty_refs.push_back(false);
+            dirty_rt = true;
+            settle();
+        }
+        reserve(next + 1);
+        const u64 k = next++;
+        refs[k] = htobe16(1);
+        dirty_refs[k / R] = true;
+        return k * C;
+    }
     u64 alloc() {
+        if (careful && next < refs.size())
+            return careful_alloc();
         if (next >= refs.size()) {
             if (!rt_clusters || rblocks.size() >= rt_clusters * N)
                 throw std::runtime_error("QCOW2 capacity exceeded");
@@ -435,6 +535,11 @@ class Qcow final : public Disk {
             if (cur == UINT16_MAX) throw std::runtime_error("QCOW2 refcount overflow");
             cur = static_cast<uint16_t>(cur + delta);
         } else if (delta < 0) {
+            if (careful && !releasing) {
+                // Not before the tables on the disk have stopped naming it.
+                released.push_back(host_off);
+                return;
+            }
             const uint16_t dec = static_cast<uint16_t>(-delta);
             cur = cur > dec ? static_cast<uint16_t>(cur - dec) : 0;
         }
@@ -628,6 +733,7 @@ class Qcow final : public Disk {
         next = ceil(host, C);
         file_clusters = host / C;
         io(fd, l1off, l1.data(), l1.size() * 8, false);
+        l1_stored = l1;
         std::vector<u64> table(rt_clusters * N);
         io(fd, rtoff, table.data(), table.size() * 8, false);
         for (auto e : table) {
@@ -729,22 +835,58 @@ class Qcow final : public Disk {
             n -= len;
         }
     }
+    // Each table reaches the disk after what it names.
+    void careful_sync() {
+        settle();
+        if (std::any_of(l2_cache.begin(), l2_cache.end(), [](const auto &s) { return s.second.dirty; })) {
+            flush_l2();
+            if (fdatasync(fd) < 0)
+                sysfail("sync QCOW2");
+        }
+        if (l1 != l1_stored) {
+            put(fd, l1off, l1.data(), l1.size() * 8);
+            if (fdatasync(fd) < 0)
+                sysfail("sync QCOW2");
+            l1_stored = l1;
+        }
+        // These reach it with the next sync; until then they are counted too high.
+        releasing = true;
+        for (const u64 host : std::exchange(released, {}))
+            adj_ref(host, -1);
+        releasing = false;
+    }
+    bool discards() const override { return true; }
+    void discard(u64 o, u64 n) override { punch(o, n, false); }
+    void zero(u64 o, u64 n) override { punch(o, n, true); }
+    // Gives the space of whole clusters back to the file system. The clusters stay
+    // where they are and read as zeros. `must`: also the parts of clusters, and
+    // what comes from a backing file.
+    void punch(u64 o, u64 n, bool must) {
+        range(o, n, size);
+        while (n) {
+            const u64 off = o % C, len = std::min(n, C - off);
+            const auto at = addr_info(o / C, false);
+            const bool own = at.data && be16toh(refs.at(at.data / C)) == 1;
+            if (len == C && own && !fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, off_t(at.data), off_t(C))) {
+                if (auto *slot = find_data(at.data)) {
+                    memset(slot->data.get(), 0, C);
+                    slot->dirty = false;
+                }
+            } else if (must && (at.data || at.packed || (backing && !at.explicit_zero))) {
+                static const std::vector<uint8_t> zeros(C);
+                write(o, zeros.data(), size_t(len));
+            }
+            o += len, n -= len;
+        }
+    }
     void sync() override {
+        if (careful)
+            return careful_sync();
         flush_data();
         flush_l2();
         put(fd, l1off, l1.data(), l1.size() * 8);
-        if (dirty_rt) {
-            std::vector<u64> rt(rblocks.size());
-            for (size_t i = 0; i < rblocks.size(); i++)
-                rt[i] = htobe64(rblocks[i]);
-            put(fd, rtoff, rt.data(), rt.size() * 8);
-            dirty_rt = false;
-        }
-        for (size_t i = 0; i < dirty_refs.size(); i++)
-            if (dirty_refs[i]) {
-                put(fd, rblocks[i], refs.data() + i * R, C);
-                dirty_refs[i] = false;
-            }
+        flush_rt();
+        flush_refs();
         if (file_clusters != next) {
             resize(fd, next * C);
             file_clusters = next;
@@ -754,6 +896,13 @@ class Qcow final : public Disk {
     }
     ~Qcow() override {
         try {
+            if (careful) {
+                careful_sync();
+                settle(); // the clusters just released
+                if (file_clusters > next)
+                    resize(fd, next * C);
+                return;
+            }
             flush_data();
             flush_l2();
         } catch (...) {
@@ -1154,8 +1303,39 @@ class RawDisk final : public Disk {
         if (!deferred_durability && fsync(fd))
             throw std::system_error(errno, std::generic_category(), "sync disk");
     }
+    bool discards() const override { return true; }
+    void discard(u64 off, u64 n) override {
+        range(off, n, size);
+        (void)release_storage(fd, off, n, true);
+    }
+    void zero(u64 off, u64 n) override {
+        range(off, n, size);
+        if (!release_storage(fd, off, n, false))
+            Disk::zero(off, n);
+    }
 };
 } // namespace
+bool release_storage(int fd, u64 off, u64 n, bool discard) {
+    struct stat st{};
+    if (fstat(fd, &st))
+        return false;
+    if (!S_ISBLK(st.st_mode))
+        return !fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, off_t(off), off_t(n));
+    u64 what[] = {off, n};
+    return !ioctl(fd, discard ? BLKDISCARD : BLKZEROOUT, what);
+}
+void Disk::zero(u64 off, u64 n) {
+    // Nothing is stored where there are zeros already: a sparse image stays one.
+    std::vector<uint8_t> have(size_t(std::min<u64>(n, 1 << 20)));
+    static const std::vector<uint8_t> zeros(1 << 20);
+    while (n) {
+        const auto len = size_t(std::min<u64>(n, have.size()));
+        read(off, have.data(), len);
+        if (memcmp(have.data(), zeros.data(), len))
+            write(off, zeros.data(), len);
+        off += len, n -= len;
+    }
+}
 std::unique_ptr<Disk> create_device_disk(int fd) {
     struct stat st{};
     if (fstat(fd, &st) < 0)

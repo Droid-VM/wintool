@@ -5,9 +5,11 @@ keeps other programs out of the file, and goes away however the server ends.
 Needs root and ublk; skipped (77) without. Best in a virtual machine: it kills
 servers while the kernel uses their devices."""
 
+import errno
 import fcntl
 import hashlib
 import json
+import mmap
 import os
 import random
 import shutil
@@ -15,6 +17,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 MIB = 1 << 20
@@ -295,6 +298,245 @@ def partitions(tmp, sector):
         sh("losetup", "-d", loop)
 
 
+def scribble(dev, model, seed, count=250, sector=512):
+    """The same writes to the device and to `model`, large and small, direct and not."""
+    rnd = random.Random(seed)
+    direct, cached = os.open(dev, os.O_RDWR | os.O_DIRECT), os.open(dev, os.O_RDWR)
+    page = mmap.mmap(-1, 4 * MIB)
+    try:
+        for i in range(count):
+            n = rnd.choice((sector, 4096, 65536, 200000, 2 * MIB, 3 * MIB)) if i % 3 else rnd.randrange(1, 100000)
+            at = rnd.randrange(len(model) - n)
+            value = bytes(n) if i % 7 == 0 else rnd.randbytes(4096) * (n // 4096 + 1)
+            if i % 2:
+                n = max(sector, n // sector * sector)
+                at = at // sector * sector
+                page[:n] = value[:n]
+                os.fsync(cached)  # direct writes do not see what the page cache holds
+                assert os.pwrite(direct, memoryview(page)[:n], at) == n
+            else:
+                assert os.pwrite(cached, value[:n], at) == n
+            model[at:at + n] = value[:n]
+        os.fsync(cached)
+    finally:
+        os.close(direct)
+        os.close(cached)
+
+
+def same(path, model):
+    with open(path, "rb") as f:
+        for at in range(0, len(model), MIB):
+            got = f.read(MIB)
+            assert got == model[at:at + MIB], (path, f"differs in MiB {at // MIB}")
+
+
+def checked(image, leaks=False):
+    r = subprocess.run(["qemu-img", "check", image], text=True, capture_output=True)
+    assert r.returncode == 0 or (leaks and r.returncode == 3), (image, r.returncode, r.stdout, r.stderr)
+
+
+def writing(tmp, raw):
+    with open(raw, "rb") as f:
+        start = f.read()
+    d = os.path.join(tmp, "w")
+    os.mkdir(d)
+    p = lambda name: os.path.join(d, name)
+    shutil.copyfile(raw, p("w.img"))
+    sh("qemu-img", "convert", "-O", "qcow2", raw, p("w.qcow2"))
+    sh("qemu-img", "convert", "-c", "-O", "qcow2", raw, p("packed.qcow2"))
+    sh("qemu-img", "convert", "-O", "qcow2", raw, p("snap.qcow2"))
+    sh("qemu-img", "snapshot", "-c", "one", p("snap.qcow2"))
+    sh("qemu-img", "convert", "-O", "qcow2", raw, p("base.qcow2"))
+    sh("qemu-img", "create", "-q", "-f", "qcow2", "-b", p("base.qcow2"), "-F", "qcow2", p("over.qcow2"))
+    sh("qemu-img", "convert", "-O", "vhdx", "-o", "subformat=dynamic", raw, p("w.vhdx"))
+    sh("qemu-img", "convert", "-O", "vhdx", "-o", "subformat=dynamic", raw, p("child.vhdx"))
+    assert run("disk", "snapshot", p("child.vhdx"), p("parent.avhdx")).returncode == 0
+    kept = {n: digest(p(n)) for n in ("base.qcow2", "parent.avhdx")}
+    for i, name in enumerate(("w.img", "w.qcow2", "packed.qcow2", "snap.qcow2", "over.qcow2", "w.vhdx", "child.vhdx")):
+        image, model = p(name), bytearray(start)
+        with Served(image) as s:
+            assert s.ready["read_only"] is False and sh("blockdev", "--getro", s.dev).strip() == "0"
+            fails("disk_in_use", "disk", "list-partitions", image, path=image)
+            fails("disk_in_use", "disk", "serve", image, "--read-only", path=image)
+            if name.endswith("qcow2"):
+                assert subprocess.run(["qemu-img", "info", image], capture_output=True).returncode != 0, "QEMU opened it"
+            scribble(s.dev, model, i)
+            sh("blockdev", "--flushbufs", s.dev)
+            same(s.dev, model)
+            # Zeros and no longer needed: the first must read as zeros, the second may.
+            sh("blkdiscard", "-f", "-z", "-o", 8 * MIB + 4096, "-l", 9 * MIB, s.dev)
+            model[8 * MIB + 4096:17 * MIB + 4096] = bytes(9 * MIB)
+            if name in ("w.img", "w.qcow2"):
+                size = os.stat(image).st_blocks
+                sh("blkdiscard", "-f", "-o", 20 * MIB, "-l", 30 * MIB, s.dev)
+                model[20 * MIB:50 * MIB] = bytes(30 * MIB)
+                assert os.stat(image).st_blocks < size, (name, "discard gave nothing back")
+            same(s.dev, model)
+        with Served(image, "--read-only") as s:
+            same(s.dev, model)
+        if name.endswith("qcow2"):
+            checked(image)
+            back = p("back.img")
+            sh("qemu-img", "convert", "-O", "raw", image, back)
+            same(back, model)
+        # Again on top of it, with a file system of the kernel.
+        with Served(image) as s:
+            sh("mkfs.ext4", "-q", "-F", s.dev)
+            os.makedirs(p("mnt"), exist_ok=True)
+            sh("mount", s.dev, p("mnt"))
+            blob = random.Random(i).randbytes(20 * MIB)
+            with open(p("mnt/a"), "wb") as f:
+                f.write(blob)
+            sh("umount", p("mnt"))
+        with Served(image, "--read-only") as s:
+            sh("e2fsck", "-fn", s.dev)
+            sh("mount", "-o", "ro", s.dev, p("mnt"))
+            with open(p("mnt/a"), "rb") as f:
+                assert f.read() == blob, name
+            sh("umount", p("mnt"))
+        if name.endswith("qcow2"):
+            checked(image)
+    assert kept == {n: digest(p(n)) for n in kept}, "a parent was written"
+    sh("qemu-img", "convert", "-l", "one", "-O", "raw", p("snap.qcow2"), p("one.img"))
+    same(p("one.img"), start)  # the snapshot in the image is as it was
+    shutil.rmtree(d)
+
+
+def killed(tmp):
+    """Killed at any moment: what was flushed is there, and the image is right."""
+    size = 400 * MIB
+    for name, make in (("k.qcow2", ("qcow2",)), ("k.vhdx", ("vhdx", "-o", "subformat=dynamic")), ("k.raw", ("raw",))):
+        image = os.path.join(tmp, name)
+        sh("qemu-img", "create", "-q", "-f", *make, image, size)
+        model, rnd = {}, random.Random(name)
+        for turn in range(12):
+            s = Served(image)
+            fd = os.open(s.dev, os.O_RDWR | os.O_DIRECT)
+            page = mmap.mmap(-1, 65536)
+            stop = time.monotonic() + rnd.random() * 0.5 + 0.05
+            killer = threading.Timer(stop - time.monotonic(), s.p.kill)
+            killer.start()
+            pending = {}
+            try:
+                while True:
+                    for _ in range(rnd.randrange(1, 30)):
+                        at = rnd.randrange(size // 65536)
+                        value = rnd.randbytes(16) * 4096
+                        page[:] = value
+                        pending[at] = value
+                        os.pwrite(fd, page, at * 65536)
+                    os.fsync(fd)
+                    model.update({k: [v] for k, v in pending.items()})
+                    pending = {}
+            except OSError:
+                pass
+            os.close(fd)
+            killer.join()
+            s.p.communicate()
+            wait_for(lambda: not devices())
+            for k, v in pending.items():  # one or the other, or a part of it
+                model.setdefault(k, [bytes(65536)]).append(v)
+            if name.endswith("qcow2"):
+                checked(image, leaks=True)
+            with Served(image, "--read-only") as again, open(again.dev, "rb") as f:
+                for at, values in list(model.items()):
+                    f.seek(at * 65536)
+                    got = f.read(65536)
+                    ok = got in values if len(values) == 1 else all(
+                        any(got[i:i + 512] == v[i:i + 512] for v in values) for i in range(0, 65536, 512))
+                    assert ok, (name, turn, at, len(values))
+                    model[at] = [got]
+        os.unlink(image)
+
+
+def full(tmp):
+    """The file system is full: the writer is told so, and what was there before stays."""
+    room, small = os.path.join(tmp, "room.img"), os.path.join(tmp, "small")
+    os.mkdir(small)
+    for name, make in (("f.qcow2", ("qcow2",)), ("f.vhdx", ("vhdx", "-o", "subformat=dynamic")), ("f.raw", ("raw",))):
+        sparse = open(room, "wb")
+        sparse.truncate(120 * MIB)
+        sparse.close()
+        sh("mkfs.ext4", "-q", "-F", room)
+        sh("mount", "-o", "loop", room, small)
+        try:
+            image = os.path.join(small, name)
+            sh("qemu-img", "create", "-q", "-f", *make, image, 500 * MIB)
+            s = Served(image)
+            fd = os.open(s.dev, os.O_RDWR | os.O_DIRECT)
+            page = mmap.mmap(-1, MIB)
+            good = {}
+            for i in range(300):
+                value = random.Random(i).randbytes(4096) * 256
+                page[:] = value
+                try:
+                    assert os.pwrite(fd, page, i * MIB) == MIB
+                    os.fsync(fd)
+                    good[i] = value
+                except OSError as e:
+                    assert e.errno == errno.ENOSPC, (name, e)
+                    break
+            assert 40 < len(good) < 120, (name, len(good))
+            os.close(fd)
+            # What is there can still be changed.
+            with open(s.dev, "r+b", buffering=0) as f:
+                f.seek(5 * MIB)
+                f.write(bytes(range(256)) * 16)
+                os.fsync(f)
+            good[5] = bytes(range(256)) * 16 + good[5][4096:]
+            said = [json.loads(line) for line in s.end().splitlines() if line.startswith("{")]
+            assert said and said[0]["error_code"] == "disk_full" and said[0]["details"]["request"] in ("write", "flush"), (name, said)
+            if name.endswith("qcow2"):
+                checked(image, leaks=True)
+            with Served(image, "--read-only") as s, open(s.dev, "rb") as f:
+                for i, value in good.items():
+                    f.seek(i * MIB)
+                    assert f.read(MIB) == value, (name, i)
+        finally:
+            sh("umount", small)
+
+
+def written_partitions(tmp, sector):
+    image = os.path.join(tmp, f"wp{sector}.img")
+    with open(image, "wb") as f:
+        f.truncate(200 * MIB)
+    loop = sh("losetup", "-f", "--show", "-P", "-b", sector, image).strip()
+    try:
+        sh("sfdisk", "-q", loop, input=f"label: gpt\nsector-size: {sector}\n" + "".join(
+            f"start={at * MIB // sector}, size={n * MIB // sector}, type={t}\n" for at, n, t in ((1, 20, LINUX), (21, 40, ESP), (61, 100, DATA))))
+        wait_for(lambda: os.path.exists(loop + "p3"))
+        with open(image, "r+b") as f:  # everything has some content
+            table = f.read(MIB)
+            for at in range(1, 199):
+                f.seek(at * MIB)
+                f.write(random.Random(at).randbytes(512) * 2048)
+        sh("blockdev", "--flushbufs", loop)
+        with open(loop, "rb") as f:
+            real = bytearray(f.read())
+        with Served("--partitions", f"{loop}p2,{loop}p3") as s:
+            with open(s.dev, "rb") as f:
+                model = bytearray(f.read())
+            assert model[MIB:41 * MIB] == real[21 * MIB:61 * MIB] and model[41 * MIB:141 * MIB] == real[61 * MIB:161 * MIB]
+            scribble(s.dev, model, sector, sector=sector)
+            sh("blockdev", "--flushbufs", s.dev)
+            same(s.dev, model)
+            assert run("volume", "info", f"{loop}p2").returncode == 1
+            # A computer may write a new partition table: it reads it back, no more.
+            sh("sfdisk", "-q", "--no-reread", "--force", "--wipe=always", s.dev, input="label: gpt\nsize=10MiB, name=other\n")
+            assert json.loads(sh("sfdisk", "--json", s.dev))["partitiontable"]["partitions"][0]["name"] == "other"
+            with open(s.dev, "rb") as f:
+                f.seek(MIB)
+                model[MIB:141 * MIB] = f.read(140 * MIB)
+        real[21 * MIB:61 * MIB], real[61 * MIB:161 * MIB] = model[MIB:41 * MIB], model[41 * MIB:141 * MIB]
+        sh("blockdev", "--flushbufs", loop)
+        same(loop, real)
+        assert real[:MIB] == table
+        with Served("--partitions", f"{loop}p2", "--read-only") as s:
+            assert len(json.loads(sh("sfdisk", "--json", s.dev))["partitiontable"]["partitions"]) == 1
+    finally:
+        sh("losetup", "-d", loop)
+
+
 def main():
     global wintool
     if len(sys.argv) != 2:
@@ -313,7 +555,11 @@ def main():
         damage(raw)
         for sector in (512, 4096):
             partitions(tmp, sector)
-        fails("argument_missing", "disk", "serve", raw, name="--read-only")
+        writing(tmp, raw)
+        killed(tmp)
+        full(tmp)
+        for sector in (512, 4096):
+            written_partitions(tmp, sector)
         fails("argument_missing", "disk", "serve", "--read-only", name="DISK")
         fails("argument_unknown", "disk", "serve", raw, "--what", name="--what")
     print("serve_test: OK")
