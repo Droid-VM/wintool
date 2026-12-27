@@ -124,6 +124,14 @@ struct Places {
     u64 size_item = 0, block = 0, bat = 0, bat_len = 0, blocks = 0;
     bool before = false; // everything but the blocks comes before them
 };
+void zeros(int fd, u64 from, u64 to, const Progress &progress) {
+    std::vector<uint8_t> zero(4 * MiB);
+    for (u64 off = from; off < to; off += zero.size()) {
+        if (progress && (off - from) % (64 * MiB) == 0)
+            progress(off - from, to - from);
+        transfer(fd, off, zero.data(), size_t(std::min<u64>(zero.size(), to - off)), true);
+    }
+}
 void allocate(int fd, u64 from, u64 to, const Progress &progress) {
     // f2fs cleans up to get the free sections of a pinned file, and asks to try again when that was not enough.
     constexpr u64 step = 1024 * MiB;
@@ -138,12 +146,7 @@ void allocate(int fd, u64 from, u64 to, const Progress &progress) {
                 sysfail("allocate VHDX");
         }
     }
-    std::vector<uint8_t> zero(4 * MiB);
-    for (u64 off = from; off < to; off += zero.size()) {
-        if (progress && (off - from) % (64 * MiB) == 0)
-            progress(off - from, to - from);
-        transfer(fd, off, zero.data(), size_t(std::min<u64>(zero.size(), to - off)), true);
-    }
+    zeros(fd, from, to, progress);
 }
 Extent read_places(int fd, Places &places) {
     struct stat st{};
@@ -274,6 +277,8 @@ Extent grow(int fd, u64 bytes, const Progress &progress) {
     // What an attempt that was given up left behind the last block is written again.
     if (to > end)
         allocate(fd, end, to, progress);
+    // The last block goes on behind the disk, with what it held when the disk was larger.
+    zeros(fd, x.base + x.size, end, {});
     for (u64 i = p.blocks; i < blocks; i++) {
         uint8_t entry[8];
         put(entry, (x.base + i * p.block) | block_present, 8);
@@ -288,6 +293,29 @@ Extent grow(int fd, u64 bytes, const Progress &progress) {
         sysfail("sync VHDX");
     if (progress)
         progress(to - end, to - end);
+    x.size = bytes;
+    return x;
+}
+
+Extent shrink(int fd, u64 bytes) {
+    Places p;
+    Extent x = read_places(fd, p);
+    if (!bytes || bytes % x.sector || bytes >= x.size)
+        throw std::invalid_argument("a VHDX is made smaller to a whole number of sectors");
+    if (!p.before)
+        bad("its blocks are not at the end of the file");
+    const u64 blocks = (bytes - 1) / p.block + 1, chunk = chunk_blocks(x.sector, p.block);
+    uint8_t size[8];
+    put(size, bytes, 8);
+    transfer(fd, p.size_item, size, 8, true); // from here on it is the smaller disk, with something behind it
+    if (fsync(fd))
+        sysfail("sync VHDX");
+    for (u64 i = blocks; i < p.blocks; i++) {
+        uint8_t entry[8]{};
+        transfer(fd, p.bat + (i + i / chunk) * 8, entry, 8, true);
+    }
+    if (fsync(fd) || ftruncate(fd, off_t(x.base + blocks * p.block)) || fsync(fd))
+        sysfail("cut VHDX");
     x.size = bytes;
     return x;
 }

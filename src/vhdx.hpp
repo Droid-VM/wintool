@@ -22,4 +22,7 @@ Extent open(int fd);
 Extent create(int fd, uint64_t bytes, uint32_t sector, const Progress &progress);
 // Adds written zeros at the end of the disk. Until the last step the file is the disk it was.
 Extent grow(int fd, uint64_t bytes, const Progress &progress);
+// Takes away the end of the disk, and the blocks that only held that. Nothing may be there any more: neither a
+// partition nor the second partition table.
+Extent shrink(int fd, uint64_t bytes);
 }
