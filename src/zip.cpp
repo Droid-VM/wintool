@@ -1,4 +1,5 @@
 #include "zip.hpp"
+#include <algorithm>
 #include <stdexcept>
 #include <zlib.h>
 
@@ -94,7 +95,8 @@ std::vector<uint8_t> ZipArchive::read(const ZipEntry &e) const {
     if (e.method == 0)
         out.assign(in.begin(), in.end());
     else {
-        out.resize(e.size);
+        // An empty file can be deflated too, and zlib refuses a null output.
+        out.resize(std::max<uint64_t>(e.size, 1));
         z_stream z{};
         need(inflateInit2(&z, -MAX_WBITS) == Z_OK, "inflate init");
         z.next_in = const_cast<Bytef *>(in.data());
@@ -105,6 +107,7 @@ std::vector<uint8_t> ZipArchive::read(const ZipEntry &e) const {
         const auto produced = z.total_out;
         inflateEnd(&z);
         need(rc == Z_STREAM_END && produced == e.size, "corrupt deflate stream");
+        out.resize(e.size);
     }
     need(uint32_t(crc32(0, out.data(), uInt(out.size()))) == e.crc, "CRC mismatch");
     return out;

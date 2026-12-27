@@ -2093,24 +2093,27 @@ std::vector<uint8_t> ServicingDisk::appx_security(const std::string &path) const
 std::vector<uint8_t> ServicingDisk::appx_file(const std::string &path, size_t limit, bool *exists) const {
     if (!appx_path(path, true) || limit > (1U << 30))
         throw std::runtime_error("invalid AppX path: " + path);
+    if (exists) {
+        // Asked first: closing the volume can lose the ENOENT of a failed read.
+        const auto slash = path.rfind('/');
+        const auto there = has_file(path.substr(0, slash), path.substr(slash + 1));
+        if (!there)
+            throw std::runtime_error("cannot tell whether " + path + " exists");
+        if (!(*exists = *there))
+            return {};
+    }
     TargetScope scope(impl->layout, true);
     void *ptr = nullptr;
     size_t n = 0;
     errno = 0;
-    if (wt_get_ntfs_file(path.c_str(), &ptr, &n, limit) || !ptr) {
-        if (exists && errno == ENOENT) {
-            *exists = false;
-            return {};
-        }
+    if (wt_get_ntfs_file(path.c_str(), &ptr, &n, limit) || !ptr)
         throw std::system_error(errno, std::generic_category(), "read " + path);
-    }
     std::unique_ptr<void, decltype(&free)> mem(ptr, free);
-    if (exists)
-        *exists = true;
     return {(uint8_t *)ptr, (uint8_t *)ptr + n};
 }
 void ServicingDisk::appx_directory(const std::string &dir, std::span<const uint8_t> security) {
-    if (!appx_path(dir, false) || security.empty())
+    const bool licenses = dir == "/ProgramData/Microsoft/Windows/ClipSVC/Install/Apps";
+    if ((!licenses && !appx_path(dir, false)) || security.empty())
         throw std::runtime_error("invalid AppX folder: " + dir);
     if (has_directory(dir))
         throw std::runtime_error("AppX folder already exists: " + dir);
@@ -5245,8 +5248,9 @@ static int usage(bool requested = false) {
            "                                        /Remove-DefaultAppAssociations\n"
            "  image appx DISK                       /Get-ProvisionedAppxPackages\n"
            "  image remove-appx DISK PACKAGE...     /Remove-ProvisionedAppxPackage\n"
-           "  image add-appx DISK BUNDLE (--license FILE|--skip-license)\n"
-           "                                        /Add-ProvisionedAppxPackage (one .msixbundle)\n"
+           "  image add-appx DISK PACKAGE (--license FILE|--skip-license) [--dependency FILE]... [--stub]\n"
+           "                                        /Add-ProvisionedAppxPackage (a .msixbundle, with the\n"
+           "                                        packages it does not hold beside it, or one .msix)\n"
            "  image gen-langini DISK DISTRIBUTION   /Gen-LangIni (writes DISTRIBUTION/sources/lang.ini)\n"
            "  image set-setup-ui-lang DISK LANG DISTRIBUTION\n"
            "                                        /Set-SetupUILang\n"

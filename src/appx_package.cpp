@@ -61,10 +61,6 @@ uint32_t u32(std::span<const uint8_t> b, size_t at) {
     need(at + 4 <= b.size(), "truncated security descriptor");
     return uint32_t(b[at]) | uint32_t(b[at + 1]) << 8 | uint32_t(b[at + 2]) << 16 | uint32_t(b[at + 3]) << 24;
 }
-uint16_t u16(std::span<const uint8_t> b, size_t at) {
-    need(at + 2 <= b.size(), "truncated security descriptor");
-    return uint16_t(b[at] | b[at + 1] << 8);
-}
 void put16(B &b, size_t at, size_t v) {
     b[at] = uint8_t(v);
     b[at + 1] = uint8_t(v >> 8);
@@ -72,12 +68,6 @@ void put16(B &b, size_t at, size_t v) {
 void put32(B &b, size_t at, size_t v) {
     for (int i = 0; i < 4; ++i)
         b[at + i] = uint8_t(v >> (8 * i));
-}
-B sid_at(std::span<const uint8_t> b, size_t at) {
-    need(at + 8 <= b.size(), "truncated SID");
-    const size_t len = 8 + 4 * size_t(b[at + 1]);
-    need(b[at] == 1 && at + len <= b.size(), "invalid SID");
-    return B(b.begin() + at, b.begin() + at + len);
 }
 } // namespace
 
@@ -121,79 +111,95 @@ std::vector<uint8_t> appx_sysappid_condition(std::string_view family) {
         out.push_back(0);
     return out;
 }
-std::vector<uint8_t> appx_family_security(std::span<const uint8_t> tmpl, std::string_view template_family,
-                                          std::string_view family) {
-    need(tmpl.size() >= 20 && tmpl[0] == 1 && (u16(tmpl, 2) & 0x8000), "invalid template descriptor");
-    const auto owner_at = u32(tmpl, 4), group_at = u32(tmpl, 8), sacl_at = u32(tmpl, 12), dacl_at = u32(tmpl, 16);
-    need(owner_at && group_at && !sacl_at && dacl_at, "unsupported template descriptor layout");
-    const auto owner = sid_at(tmpl, owner_at), group = sid_at(tmpl, group_at);
-    const auto old_cond = appx_sysappid_condition(template_family), new_cond = appx_sysappid_condition(family);
-    const auto old_cap = capability_sid_bytes(template_family), new_cap = capability_sid_bytes(family);
-    const auto count = u16(tmpl, dacl_at + 4);
-    B acl(8);
-    acl[0] = tmpl[dacl_at];
-    size_t at = dacl_at + 8;
-    unsigned conditions = 0, capabilities = 0;
-    // The family's three ACEs come first in DISM's order: on a package folder
-    // the callback ACE, Users read, the capability SID; below it (inherited)
-    // the callback ACE, the capability SID, Users read. Templates made by
-    // setup may hold them in another order.
-    B condition_ace, capability_ace, users_ace, rest;
-    const B users{1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x21, 2, 0, 0};
-    bool inherited = false;
-    for (unsigned i = 0; i < count; ++i) {
-        const auto type = tmpl[at], flags = tmpl[at + 1];
-        const size_t size = u16(tmpl, at + 2);
-        need(size >= 16 && at + size <= tmpl.size(), "invalid template ACE");
-        const auto mask = u32(tmpl, at + 4);
-        auto sid = sid_at(tmpl, at + 8);
-        B extra(tmpl.begin() + at + 8 + sid.size(), tmpl.begin() + at + size);
-        need(type == 0 || type == 9, "unsupported template ACE type");
-        B *slot = &rest;
-        if (type == 9) {
-            need(extra == old_cond, "template callback ACE is not its package's SYSAPPID condition");
-            extra = new_cond;
-            ++conditions;
-            slot = &condition_ace;
-            inherited = flags & 0x10;
-        } else {
-            need(extra.empty(), "unexpected data after an allowed ACE");
-            if (sid == old_cap) {
-                sid = new_cap;
-                ++capabilities;
-                slot = &capability_ace;
-            } else if (sid == users && mask == 0x120089 && users_ace.empty())
-                slot = &users_ace;
-        }
-        B ace(8);
-        ace[0] = type;
-        ace[1] = flags;
-        put32(ace, 4, mask);
-        ace.insert(ace.end(), sid.begin(), sid.end());
-        ace.insert(ace.end(), extra.begin(), extra.end());
-        put16(ace, 2, ace.size());
-        slot->insert(slot->end(), ace.begin(), ace.end());
-        at += size;
+namespace {
+constexpr uint8_t object_inherit = 1, container_inherit = 2, inherited = 16;
+constexpr uint32_t full = 0x1f01ff, modify = 0x13019f, read_execute = 0x1200a9, read_only = 0x120089;
+struct Dacl {
+    B bytes = B(8);
+    uint16_t count = 0;
+    void ace(uint8_t flags, uint32_t mask, const B &sid, const B &condition = {}) {
+        B a(8);
+        a[0] = condition.empty() ? 0 : 9; // allowed, or allowed callback
+        a[1] = flags;
+        put32(a, 4, mask);
+        a.insert(a.end(), sid.begin(), sid.end());
+        a.insert(a.end(), condition.begin(), condition.end());
+        put16(a, 2, a.size());
+        bytes.insert(bytes.end(), a.begin(), a.end());
+        ++count;
     }
-    need(conditions == 1 && capabilities == 1 && !users_ace.empty(), "template descriptor lacks its package's ACEs");
-    const B *order[3] = {&condition_ace, inherited ? &capability_ace : &users_ace,
-                         inherited ? &users_ace : &capability_ace};
-    for (const B *ace : order)
-        acl.insert(acl.end(), ace->begin(), ace->end());
-    acl.insert(acl.end(), rest.begin(), rest.end());
-    put16(acl, 2, acl.size());
-    put16(acl, 4, count);
+};
+B sid(uint8_t authority, std::initializer_list<uint32_t> rids) {
+    B s{1, uint8_t(rids.size()), 0, 0, 0, 0, 0, authority};
+    for (auto r : rids) {
+        s.resize(s.size() + 4);
+        put32(s, s.size() - 4, r);
+    }
+    return s;
+}
+const B system_sid = sid(5, {18}), admins = sid(5, {32, 544}), users = sid(5, {32, 545}), everyone = sid(1, {0}),
+        clip_service = sid(5, {80, 65843127, 2189646064, 2697706863, 2125155322, 3141006483});
+B descriptor(Dacl &dacl, uint16_t control) {
+    dacl.bytes[0] = 2;
+    put16(dacl.bytes, 2, dacl.bytes.size());
+    put16(dacl.bytes, 4, dacl.count);
     B out(20);
     out[0] = 1;
-    // No SACL is written: drop SACL present / auto-inherited (DISM: 0x8404).
-    put16(out, 2, u16(tmpl, 2) & ~0x0810);
-    put32(out, 4, out.size());
-    out.insert(out.end(), owner.begin(), owner.end());
-    put32(out, 8, out.size());
-    out.insert(out.end(), group.begin(), group.end());
-    put32(out, 16, out.size());
-    out.insert(out.end(), acl.begin(), acl.end());
+    put16(out, 2, 0x8004 | control);
+    for (auto [at, bytes] : {std::pair<size_t, const B *>{4, &admins}, {8, &system_sid}, {16, &dacl.bytes}}) {
+        put32(out, at, out.size());
+        out.insert(out.end(), bytes->begin(), bytes->end());
+    }
     return out;
+}
+constexpr uint16_t auto_inherited = 0x0400, protected_dacl = 0x1000;
+} // namespace
+std::vector<uint8_t> appx_security(std::string_view family, bool framework, AppxLevel level) {
+    const uint8_t deep = level == AppxLevel::file ? 0 : object_inherit | container_inherit;
+    const uint8_t own = level == AppxLevel::package ? deep : uint8_t(deep | inherited), passed = deep | inherited;
+    Dacl d;
+    if (framework) {
+        const B packages = sid(15, {2, 1}), restricted = sid(15, {2, 2});
+        if (level == AppxLevel::package)
+            d.ace(own, read_execute, users);
+        d.ace(own, read_execute, packages);
+        d.ace(own, read_execute, restricted);
+        if (level != AppxLevel::package)
+            d.ace(own, read_execute, users);
+    } else {
+        d.ace(own, read_execute, users, appx_sysappid_condition(family));
+        if (level == AppxLevel::package)
+            d.ace(own, read_only, users);
+        d.ace(own, read_execute, capability_sid_bytes(family));
+        if (level != AppxLevel::package)
+            d.ace(own, read_only, users);
+    }
+    d.ace(passed, full, sid(5, {80, 956008885, 3418522649, 1831038044, 1853292631, 2271478464})); // TrustedInstaller
+    d.ace(passed, read_execute,
+          sid(15, {3, 1024, 3635283841, 2530182609, 996808640, 1887759898, 3848208603, 3313616867, 983405619, 2501854204}));
+    d.ace(passed, full, system_sid);
+    if (level != AppxLevel::file)
+        d.ace(container_inherit | inherited, read_execute, admins);
+    for (uint32_t account : {19, 20, 12}) // LOCAL SERVICE, NETWORK SERVICE, RESTRICTED
+        d.ace(passed, read_execute, sid(5, {account}));
+    return descriptor(d, auto_inherited);
+}
+std::vector<uint8_t> appx_license_security() {
+    constexpr uint8_t deep = object_inherit | container_inherit;
+    Dacl d;
+    d.ace(deep, read_only, everyone);
+    d.ace(deep, full, system_sid);
+    d.ace(deep, full, admins);
+    d.ace(deep, modify, clip_service);
+    return descriptor(d, protected_dacl);
+}
+std::vector<uint8_t> appx_provisioning_security() {
+    Dacl d;
+    d.ace(inherited, full, system_sid);
+    d.ace(inherited, full, admins);
+    d.ace(inherited, read_execute, users);
+    d.ace(inherited, read_execute, everyone);
+    return descriptor(d, auto_inherited);
 }
 std::map<std::string, AppxBlockMapFile> appx_block_map(std::span<const uint8_t> xml) {
     std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)> doc(

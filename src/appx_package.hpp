@@ -20,15 +20,17 @@ std::string appx_capability_sid(std::string_view family);
 // The conditional ACE application data (WIN://SYSAPPID Contains "<family>"),
 // padded to a multiple of 4 bytes, as DISM writes it.
 std::vector<uint8_t> appx_sysappid_condition(std::string_view family);
-// A WindowsApps folder or file descriptor for `family`, made from one of an
-// existing package of `template_family`: its callback ACE condition and its
-// capability SID are replaced and the family's three ACEs (callback, Users
-// read, capability) put first in DISM's order (folder: callback, Users,
-// capability; below it: callback, capability, Users); flags, owner, group and
-// the other ACEs are kept and SACL control bits dropped. Throws when the
-// template lacks them.
-std::vector<uint8_t> appx_family_security(std::span<const uint8_t> tmpl, std::string_view template_family,
-                                          std::string_view family);
+// The descriptor of a package folder below Program Files\WindowsApps, or of a
+// folder or file in it, as DISM leaves them: first the package's own ACEs (an
+// app: the callback ACE, Users read and the capability SID; a framework: Users
+// and all app packages), then what WindowsApps passes on. Owned by BA; DISM's
+// group is the servicing host's own domain users group, SY stands in for it.
+enum class AppxLevel { package, directory, file };
+std::vector<uint8_t> appx_security(std::string_view family, bool framework, AppxLevel level);
+// ...\ClipSVC\Install\Apps, which DISM creates for the first license, and
+// ProgramData\Microsoft\Windows\AppxProvisioning.xml.
+std::vector<uint8_t> appx_license_security();
+std::vector<uint8_t> appx_provisioning_security();
 // An AppxBlockMap.xml: file path ('\' kept as in the map) to its size and the
 // SHA-256 of each 64 KiB block.
 struct AppxBlockMapFile {
