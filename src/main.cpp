@@ -9,6 +9,7 @@
 #include "volumes.h"
 #include "jobs.hpp"
 #include "uup.hpp"
+#include "error_json.hpp"
 #include "uup_image.hpp"
 #include "psf.hpp"
 #include "servicing_disk.hpp"
@@ -881,13 +882,6 @@ static void preflight(Wim &w, int i, bool boot) {
                    "/Windows/System32/winload.efi"})
         wc(wimlib_iterate_dir_tree(w.w, i, p, 0, visit, nullptr), p);
 }
-static unsigned number(std::string_view s) {
-    unsigned n;
-    auto [end, e] = std::from_chars(s.data(), s.data() + s.size(), n);
-    if (e != std::errc{} || end != s.data() + s.size())
-        throw std::runtime_error("invalid unsigned integer");
-    return n;
-}
 struct Options {
     std::string src, out, format = "qcow2";
     unsigned index = 1, mib = 40960, sector = 512;
@@ -898,7 +892,7 @@ struct Options {
 };
 static Options options(int argc, char **argv, int start) {
     if (start >= argc)
-        throw std::runtime_error("missing input");
+        argument_missing("SOURCE");
     Options o;
     o.src = argv[start++];
     for (int i = start; i < argc; i++) {
@@ -915,28 +909,27 @@ static Options options(int argc, char **argv, int start) {
             o.bootable = true;
             continue;
         }
+        if (k != "--output" && k != "--format" && k != "--index" && k != "--size-mib" && k != "--sector-size")
+            argument_unknown(k);
         if (i + 1 >= argc)
-            throw std::runtime_error("option needs value: " + k);
+            argument_missing(k);
         std::string v = argv[++i];
         if (k == "--output")
             o.out = v;
-        else if (k == "--format")
+        else if (k == "--format") {
+            if (v != "raw" && v != "qcow2" && v != "vhdx" && v != "wim" && v != "esd" && v != "iso")
+                argument_invalid(k, v, "qcow2, raw, vhdx, wim, esd, iso");
             o.format = v, o.format_given = true;
-        else if (k == "--index")
-            o.index = number(v);
+        } else if (k == "--index")
+            o.index = unsigned(argument_number(k, v, 0, UINT32_MAX));
         else if (k == "--size-mib")
-            o.mib = number(v), o.mib_given = true;
-        else if (k == "--sector-size")
-            o.sector = number(v), o.sector_given = true;
-        else
-            throw std::runtime_error("unknown option " + k);
+            o.mib = unsigned(argument_number(k, v, 512, 262144)), o.mib_given = true;
+        else {
+            if (v != "512" && v != "4096")
+                argument_invalid(k, v, "512, 4096");
+            o.sector = v == "512" ? 512 : 4096, o.sector_given = true;
+        }
     }
-    if (o.mib < 512 || o.mib > 262144 ||
-        (o.format != "raw" && o.format != "qcow2" && o.format != "vhdx" && o.format != "wim" &&
-         o.format != "esd" && o.format != "iso"))
-        throw std::runtime_error("invalid disk format or size");
-    if (o.sector != 512 && o.sector != 4096)
-        throw std::runtime_error("sector size must be 512 or 4096");
     return o;
 }
 static Bytes file_from_windows(const char *path, size_t limit = 64U << 20) {
@@ -4357,10 +4350,10 @@ static void verify_geometry(const Layout &l) {
     uint8_t h[512];
     l.esp.disk.read(l.sector, h, 512);
     if (memcmp(h, "EFI PART", 8))
-        throw std::runtime_error("missing primary GPT");
+        disk_damaged("gpt_primary", "missing", "no GPT partition table at the start of the disk");
     l.esp.disk.read(l.esp.disk.size - l.sector, h, 512);
     if (memcmp(h, "EFI PART", 8))
-        throw std::runtime_error("missing backup GPT");
+        disk_damaged("gpt_backup", "missing", "no backup GPT partition table at the end of the disk");
     l.esp.read(0, h, sizeof h);
     if (memcmp(h + 82, "FAT32", 5))
         throw std::runtime_error("missing ESP FAT32");
@@ -4611,7 +4604,7 @@ static Json::Value build_disk(Wim &w, const Options &o, Json::Value origin = Jso
     receipt["identity"] = file_identity(identity.st_dev, identity.st_ino, identity.st_size);
     std::cout << json(receipt) << '\n' << std::flush;
     if (const char *ack = getenv("WINTOOL_COMMIT_FD")) {
-        int fd = number(ack);
+        int fd = int(argument_number("WINTOOL_COMMIT_FD", ack, 0, INT_MAX));
         pollfd p{fd, POLLIN, 0};
         char c = 0;
         if (poll(&p, 1, 30000) != 1 || read(fd, &c, 1) != 1 || c != 'Y')
@@ -5552,16 +5545,10 @@ static FsTargetSpec parse_fs_partition(const std::string &part) {
         return {false, -1, WT_ESP, "efi"};
     if (p.size() > 5 && p.compare(0, 5, "part:") == 0) {
         const std::string num = p.substr(5);
-        for (char c : num) {
-            if (c < '0' || c > '9')
-                throw std::runtime_error("invalid partition index: " + part);
-        }
-        int idx = std::stoi(num);
-        if (idx < 0 || idx > 256)
-            throw std::runtime_error("partition index out of range: " + part);
+        const int idx = int(argument_number("PART", num, 0, 256));
         return {true, idx, WT_NTFS, "part:" + std::to_string(idx)};
     }
-    throw std::runtime_error("unknown partition: " + part + " (expected windows, efi, or part:<N>)");
+    argument_invalid("PART", part, "windows, efi, part:N");
 }
 
 static bool fs_path_is_prefix_ci(const std::string &prefix, const std::string &path) {
@@ -5587,7 +5574,7 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
     }
     const std::string &op = args[0];
     if (args.size() < 3)
-        throw std::runtime_error("fs " + op + " requires DISK and PART");
+        argument_missing(args.size() < 2 ? "DISK" : "PART");
     const std::string &disk_path = args[1];
     const FsTargetSpec spec = parse_fs_partition(args[2]);
     const std::string part_name = spec.canonical_name;
@@ -5603,8 +5590,7 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
     if (!setlocale(LC_CTYPE, "C.UTF-8"))
         setlocale(LC_CTYPE, "");
     FdGuard disk_fd{open(disk_path.c_str(), (write_op ? O_RDWR : O_RDONLY) | O_CLOEXEC)};
-    if (disk_fd.fd < 0)
-        throw std::system_error(errno, std::generic_category(), "open " + disk_path);
+    check_open(disk_fd.fd, disk_path, write_op);
     auto disk = write_op ? open_writable_disk(disk_fd.fd) : open_disk(disk_fd.fd);
 
     FsBackend backend = FsBackend::ntfs;
@@ -5729,8 +5715,8 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
         if (args.size() != 7)
             throw std::runtime_error("usage: wintool fs pread DISK PART SRC OFFSET LENGTH DEST");
         std::string src = normalize_fs_path(args[3], backend);
-        uint64_t offset = std::stoull(args[4]);
-        uint64_t length = std::stoull(args[5]);
+        uint64_t offset = argument_number("OFFSET", args[4]);
+        uint64_t length = argument_number("LENGTH", args[5]);
         const std::string &dest = args[6];
         {
             uint64_t probe_bytes = 0;
@@ -5771,7 +5757,7 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
         bool overwrite = false;
         if (args.size() == 6) {
             if (args[5] != "--overwrite")
-                throw std::runtime_error("unknown option: " + args[5]);
+                argument_unknown(args[5]);
             overwrite = true;
         }
         const std::string &src_host = args[3];
@@ -5808,7 +5794,7 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
         bool parents = false;
         if (args.size() == 5) {
             if (args[4] != "--parents")
-                throw std::runtime_error("unknown option: " + args[4]);
+                argument_unknown(args[4]);
             parents = true;
         }
         std::string path = normalize_fs_path(args[3], backend);
@@ -5832,7 +5818,7 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
         bool recursive = false;
         if (args.size() == 5) {
             if (args[4] != "--recursive")
-                throw std::runtime_error("unknown option: " + args[4]);
+                argument_unknown(args[4]);
             recursive = true;
         }
         std::string path = normalize_fs_path(args[3], backend);
@@ -5896,7 +5882,7 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
         std::string dst = normalize_fs_path(args[4], backend);
         if (dst == "/")
             throw std::runtime_error("destination must be a file path");
-        uint64_t offset = std::stoull(args[5]);
+        uint64_t offset = argument_number("OFFSET", args[5]);
         FdGuard in_guard;
         int in_fd = STDIN_FILENO;
         if (src_host != "-") {
@@ -5926,7 +5912,7 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
         std::string path = normalize_fs_path(args[3], backend);
         if (path == "/")
             throw std::runtime_error("destination must be a file path");
-        uint64_t new_size = std::stoull(args[4]);
+        uint64_t new_size = argument_number("SIZE", args[4]);
         uint64_t final_size = 0;
         int rc = (backend == FsBackend::ntfs) ? wt_ntfs_fs_truncate(path.c_str(), new_size, &final_size)
                : (backend == FsBackend::fat)  ? wt_fat_fs_truncate(path.c_str(), new_size, &final_size)
@@ -6480,25 +6466,30 @@ int main(int argc, char **argv) {
             : (ntfs_state == WT_NTFS_JOURNAL_OPEN && ntfs_reason)
                 ? std::string("ntfs_journal_open: ") + ntfs_reason + " (" + e.what() + ")"
                 : std::string(e.what());
-        if (argc > 1 && std::string(argv[1]).ends_with("worker")) {
-            Json::Value v;
-            v["phase"] = "error";
+        const bool worker = argc > 1 && std::string(argv[1]).ends_with("worker");
+        const bool json_errors = json_errors_wanted();
+        Json::Value v;
+        if (worker || json_errors) {
+            v = error_json(e, device_error);
             v["error"] = final_err;
-            auto *sys = dynamic_cast<const std::system_error *>(&e);
-            int code = device_error ? device_error : (sys ? sys->code().value() : 0);
-            auto *uup = dynamic_cast<const UupBuildError *>(&e);
             v["failed_phase"] = active_phase;
-            v["error_code"] = stop_requested                                   ? "cancelled"
-                              : dynamic_cast<const UupHttpOptInRequired *>(&e) ? "http_opt_in_required"
-                              : uup                                            ? uup->code
-                              : ntfs_state == WT_NTFS_HIBERNATED               ? "ntfs_hibernated"
-                              : ntfs_state == WT_NTFS_JOURNAL_OPEN             ? "ntfs_journal_open"
-                              : code == ENOSPC                                 ? "disk_full"
-                              : code == EEXIST                                 ? "output_exists"
-                                                                               : "operation_failed";
-            std::cout << json(v) << '\n' << std::flush;
+            auto *uup = dynamic_cast<const UupBuildError *>(&e);
+            const char *known = stop_requested                                   ? "cancelled"
+                                : dynamic_cast<const UupHttpOptInRequired *>(&e) ? "http_opt_in_required"
+                                : uup                                            ? uup->code
+                                : ntfs_state == WT_NTFS_HIBERNATED               ? "ntfs_hibernated"
+                                : ntfs_state == WT_NTFS_JOURNAL_OPEN             ? "ntfs_journal_open"
+                                                                                 : nullptr;
+            if (known) {
+                v["error_code"] = known;
+                v["details"] = Json::Value(Json::objectValue);
+            }
         }
+        if (worker)
+            std::cout << json(v) << '\n' << std::flush;
         std::cerr << "wintool: " << final_err << '\n';
+        if (json_errors) // always the last line on stderr
+            std::cerr << json(v) << '\n';
         return stop_requested ? 130 : 1;
     }
 }

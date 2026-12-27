@@ -1,5 +1,6 @@
 #include "disk.hpp"
 #include "crc32.hpp"
+#include "user_error.hpp"
 #include "vhdx.hpp"
 #include "vhdx_chain.hpp"
 #include <algorithm>
@@ -29,6 +30,31 @@ using u64 = uint64_t;
 static constexpr uint32_t max_l1_entries = (32U << 20) / 8;
 static void sysfail(const char *msg) {
     throw std::system_error(errno, std::generic_category(), msg);
+}
+static std::string opened_path;
+const std::string &opened_disk_path() {
+    return opened_path;
+}
+void note_opened_disk(int fd) {
+    char link[4096];
+    const auto n = readlink(("/proc/self/fd/" + std::to_string(fd)).c_str(), link, sizeof link);
+    opened_path = n > 0 ? std::string(link, size_t(n)) : "disk";
+}
+void disk_damaged(const std::string &part, const std::string &reason, const std::string &explain) {
+    throw UserError("disk_damaged", opened_path + ": " + explain, {{"path", opened_path}, {"part", part}, {"reason", reason}});
+}
+static void check_image_file(int fd, struct stat &st) {
+    note_opened_disk(fd);
+    if (fstat(fd, &st))
+        throw UserError("file_unreadable", opened_path + ": " + strerror(errno),
+                        {{"path", opened_path}, {"reason", strerror(errno)}});
+    if (S_ISBLK(st.st_mode))
+        return;
+    if (!S_ISREG(st.st_mode))
+        throw UserError("disk_format_unsupported", opened_path + " is neither a file nor a block device",
+                        {{"path", opened_path}, {"format", "not a file"}, {"supported", "qcow2, raw, vhdx"}});
+    if (st.st_size < 512)
+        disk_damaged("file", "range", "the file has only " + std::to_string(st.st_size) + " bytes, too few for a disk");
 }
 void range(u64 off, u64 n, u64 size) {
     if (off > size || n > size - off)
@@ -576,21 +602,26 @@ class Qcow final : public Disk {
             sysfail("stat image");
         const u64 host = u64(st.st_size);
         if (!plain_qcow_header(h, true))
-            throw std::runtime_error("in-place servicing supports QCOW2 v2/v3 with 64 KiB clusters (standalone or backing overlay)");
+            throw UserError("disk_format_unsupported",
+                            opened_path + ": cannot write this kind of QCOW2 image; version 2 or 3 with 64 KiB clusters, "
+                                          "no encryption and no external data file is supported",
+                            {{"path", opened_path}, {"format", "qcow2 variant"}, {"supported", "qcow2 with 64 KiB clusters, raw, vhdx"}});
         host_end = host;
         compression_type = b32(4) == 3 && b32(100) >= 105 ? h[104] : 0;
         if (const u64 boff = b64(8); boff)
             backing = open_backing_disk(fd, boff, b32(16), 1);
+        if (!size || size > (256ULL << 30))
+            disk_damaged("qcow2_header", "range", "its QCOW2 header gives a virtual size of " + std::to_string(size) + " bytes; 1 byte to 256 GiB are supported");
         if (b32(36) > max_l1_entries)
-            throw std::runtime_error("invalid QCOW2 geometry");
+            disk_damaged("qcow2_header", "range", "the cluster table (L1) in its QCOW2 header is too large; qemu-img check tells more");
         l1.resize(b32(36));
         l1off = b64(40);
         rtoff = b64(48);
         rt_clusters = b32(56);
-        if (b64(24) != size || !size || size > (256ULL << 30) || l1.size() < ceil(size, C * N) || l1off % C ||
-            l1off + l1.size() * 8 > host || rtoff % C || !rt_clusters || rt_clusters > 16 ||
-            rtoff + rt_clusters * C > host)
-            throw std::runtime_error("invalid QCOW2 geometry");
+        if (b64(24) != size || l1.size() < ceil(size, C * N) || l1off % C || l1off > host || l1off + l1.size() * 8 > host)
+            disk_damaged("qcow2_header", "range", "the cluster table (L1) in its QCOW2 header does not fit the virtual size or the file; the file may be cut short");
+        if (rtoff % C || !rt_clusters || rt_clusters > 16 || rtoff > host || rtoff + rt_clusters * C > host)
+            disk_damaged("qcow2_refcount", "range", "its QCOW2 refcount table is outside the file; the file may be cut short");
         next = ceil(host, C);
         file_clusters = host / C;
         io(fd, l1off, l1.data(), l1.size() * 8, false);
@@ -601,7 +632,7 @@ class Qcow final : public Disk {
             if (!e)
                 break;
             if (e % C || e + C > host)
-                throw std::runtime_error("invalid QCOW2 refcount table");
+                disk_damaged("qcow2_refcount", "range", "a QCOW2 refcount block is outside the file; the file may be cut short");
             rblocks.push_back(e);
         }
         refs.resize(rblocks.size() * R);
@@ -609,10 +640,10 @@ class Qcow final : public Disk {
         for (size_t i = 0; i < rblocks.size(); i++)
             io(fd, rblocks[i], refs.data() + i * R, C, false);
         if (next > refs.size())
-            throw std::runtime_error("QCOW2 refcount blocks do not cover the image");
+            disk_damaged("qcow2_refcount", "range", "the QCOW2 refcounts do not cover the whole file; qemu-img check -r all may repair it");
         for (u64 k = next; k < refs.size(); k++)
             if (refs[k])
-                throw std::runtime_error("QCOW2 refcount names a cluster past the end of the file");
+                disk_damaged("qcow2_refcount", "range", "the QCOW2 refcounts name clusters past the end of the file; the file was cut short");
     }
     void read(u64 o, void *buf, size_t n) override {
         range(o, n, size);
@@ -672,7 +703,7 @@ class Qcow final : public Disk {
                 a = addr_info(o / C, true).data;
             }
             if (a && be16toh(refs.at(a / C)) != 1)
-                throw std::runtime_error("QCOW2 cluster is shared");
+                disk_damaged("qcow2_refcount", "mismatch", "a cluster has a wrong QCOW2 refcount; qemu-img check tells more");
             if (a) {
                 if (cow_from_backing) {
                     auto &slot = load_data(a, true);
@@ -978,7 +1009,8 @@ static u64 claim_block_device(int fd, bool writable, uint32_t &sector) {
     int x = open(self.c_str(), (writable ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_EXCL);
     if (x < 0) {
         if (errno == EBUSY)
-            throw std::runtime_error("block device is in use: unmount it or stop the program holding it");
+            throw UserError("disk_in_use", opened_path + " is in use: unmount it or stop the program holding it",
+                            {{"path", opened_path}});
         sysfail("open block device exclusively");
     }
     if (dup3(x, fd, O_CLOEXEC) < 0) {
@@ -996,11 +1028,12 @@ static u64 claim_block_device(int fd, bool writable, uint32_t &sector) {
         throw std::runtime_error("unsupported logical sector size " + std::to_string(ss) +
                                  " (512 or 4096)");
     if (bytes < 68ULL * ss || bytes % ss)
-        throw std::runtime_error("invalid block device size");
+        disk_damaged("device", "range", "the device has " + std::to_string(bytes) + " bytes, too few for a partitioned disk or no whole number of " + std::to_string(ss) + "-byte sectors");
     uint8_t magic[4];
     io(fd, 0, magic, sizeof magic, false);
     if (!memcmp(magic, "QFI\xfb", 4))
-        throw std::runtime_error("a QCOW2 container on a block device is not supported");
+        throw UserError("disk_format_unsupported", opened_path + ": a QCOW2 container on a block device is not supported",
+                        {{"path", opened_path}, {"format", "qcow2 on a block device"}, {"supported", "raw"}});
     sector = ss;
     return bytes;
 }
@@ -1018,13 +1051,13 @@ static void refuse_foreign_container(int fd, u64 bytes) {
     else if (!memcmp(head + 64, "\x7f\x10\xda\xbe", 4))
         kind = "VDI";
     if (kind)
-        throw std::runtime_error(std::string("unsupported disk image format ") + kind +
-                                 ": convert it to QCOW2 or RAW first");
+        throw UserError("disk_format_unsupported",
+                        opened_path + ": unsupported disk image format " + kind + ": convert it to QCOW2, RAW or VHDX first",
+                        {{"path", opened_path}, {"format", kind}, {"supported", "qcow2, raw, vhdx"}});
 }
 static std::unique_ptr<Disk> open_disk_impl(int fd, bool owns_fd, int depth) {
     struct stat st{};
-    if (fstat(fd, &st))
-        throw std::runtime_error("invalid disk file");
+    check_image_file(fd, st);
     if (S_ISBLK(st.st_mode)) {
         uint32_t ss = 0;
         const auto bytes = claim_block_device(fd, false, ss);
@@ -1032,8 +1065,6 @@ static std::unique_ptr<Disk> open_disk_impl(int fd, bool owns_fd, int depth) {
         d->logical_sector = ss;
         return d;
     }
-    if (!S_ISREG(st.st_mode) || st.st_size < 512)
-        throw std::runtime_error("invalid disk file");
     uint8_t b[112]{};
     io(fd, 0, b, std::min<size_t>(size_t(st.st_size), sizeof b), false);
     if (wt_vhdx::is_vhdx(fd))
@@ -1053,18 +1084,24 @@ static std::unique_ptr<Disk> open_disk_impl(int fd, bool owns_fd, int depth) {
         return be64toh(v);
     };
     if (!plain_qcow_header(b, false))
-        throw std::runtime_error("verify supports QCOW2 v2/v3 (standalone or backing overlay)");
+        throw UserError("disk_format_unsupported",
+                        opened_path + ": this QCOW2 uses features wintool does not support (encryption, an external data "
+                                      "file or an unknown extension); qemu-img convert makes a plain copy",
+                        {{"path", opened_path}, {"format", "qcow2 with unsupported features"}, {"supported", "qcow2 v2/v3, raw, vhdx"}});
     const uint32_t cbits = big32(20);
     const u64 cluster = 1ULL << cbits;
     const u64 l2_span = cluster * (cluster / 8);
     const auto v = big64(24);
     const auto count = big32(36);
     const auto table = big64(40);
-    if (!v || v > (256ULL << 30) || count < (v + l2_span - 1) / l2_span || count > max_l1_entries || table % cluster)
-        throw std::runtime_error("invalid QCOW2 geometry");
+    if (!v || v > (256ULL << 30))
+        disk_damaged("qcow2_header", "range", "its QCOW2 header gives a virtual size of " + std::to_string(v) + " bytes; 1 byte to 256 GiB are supported");
+    if (count < (v + l2_span - 1) / l2_span || count > max_l1_entries || table % cluster)
+        disk_damaged("qcow2_header", "range", "the cluster table (L1) in its QCOW2 header does not fit the virtual size; qemu-img check tells more");
     std::unique_ptr<Disk> backing;
     if (const u64 boff = big64(8); boff)
         backing = open_backing_disk(fd, boff, big32(16), depth + 1);
+    note_opened_disk(fd); // not the backing file
     const uint8_t ctype = (big32(4) == 3 && big32(100) >= 105) ? b[104] : 0;
     return std::make_unique<ReadDisk>(fd, owns_fd, st.st_size, v, cbits, table, count, std::move(backing), ctype);
 }
@@ -1107,8 +1144,7 @@ std::unique_ptr<Disk> create_device_disk(int fd) {
 }
 std::unique_ptr<Disk> open_writable_disk(int fd) {
     struct stat st{};
-    if (fstat(fd, &st))
-        throw std::runtime_error("invalid disk file");
+    check_image_file(fd, st);
     if (S_ISBLK(st.st_mode)) {
         uint32_t ss = 0;
         const auto bytes = claim_block_device(fd, true, ss);
@@ -1116,17 +1152,18 @@ std::unique_ptr<Disk> open_writable_disk(int fd) {
         d->logical_sector = ss;
         return d;
     }
-    if (!S_ISREG(st.st_mode) || st.st_size < 512)
-        throw std::runtime_error("invalid disk file");
     uint8_t magic[4];
     io(fd, 0, magic, sizeof magic, false);
-    if (!memcmp(magic, "QFI\xfb", 4))
-        return std::make_unique<Qcow>(fd, Qcow::Existing{});
+    if (!memcmp(magic, "QFI\xfb", 4)) {
+        auto d = std::make_unique<Qcow>(fd, Qcow::Existing{});
+        note_opened_disk(fd); // not its backing file
+        return d;
+    }
     if (wt_vhdx::is_vhdx(fd))
         return open_vhdx(fd, true, false);
     refuse_foreign_container(fd, u64(st.st_size));
     if (st.st_size % 512)
-        throw std::runtime_error("invalid disk file");
+        disk_damaged("file", "range", "a RAW disk image is a whole number of 512-byte sectors, this file has " + std::to_string(st.st_size) + " bytes");
     return std::make_unique<RawDisk>(fd, st.st_size);
 }
 // The device's sector size; for an image file, the one at which its primary GPT
@@ -1142,16 +1179,16 @@ static uint32_t gpt_sector(Disk &d) {
         if (!memcmp(sig, "EFI PART", 8))
             return ss;
     }
-    throw std::runtime_error("missing primary GPT header");
+    disk_damaged("gpt_primary", "missing", "no GPT partition table at the start of the disk; it is not partitioned, or not as GPT");
 }
 Layout read_layout(Disk &d) {
     const uint32_t ss = gpt_sector(d);
     if (d.size < 68ULL * ss || d.size % ss)
-        throw std::runtime_error("invalid GPT disk size");
+        disk_damaged("gpt", "range", "the disk has " + std::to_string(d.size) + " bytes, too few for a GPT or no whole number of " + std::to_string(ss) + "-byte sectors");
     std::vector<uint8_t> m(ss);
     d.read(0, m.data(), ss);
     if (m[510] != 0x55 || m[511] != 0xaa || m[450] != 0xee)
-        throw std::runtime_error("invalid protective MBR");
+        disk_damaged("mbr", "signature", "the first sector is not the protective MBR a GPT disk has");
     const u64 last = d.size / ss - 1;
     struct Table {
         Guid id;
@@ -1163,37 +1200,48 @@ Layout read_layout(Disk &d) {
     // checked rather than one fixed geometry, so a disk partitioned by Windows
     // Setup or diskpart opens as well as one written here.
     auto read_table = [&](u64 cur, u64 alt) {
+        const bool primary = cur == 1;
+        const std::string part = primary ? "gpt_primary" : "gpt_backup",
+                          copy = primary ? "the primary GPT" : "the backup GPT (last sector)";
         std::vector<uint8_t> h(ss);
         d.read(cur * ss, h.data(), ss);
         const auto size = rd32(&h[12]), sum = rd32(&h[16]);
-        if (memcmp(h.data(), "EFI PART", 8) || rd32(&h[8]) != 0x10000 || size < 92 || size > ss)
-            throw std::runtime_error("invalid primary or backup GPT header");
+        if (memcmp(h.data(), "EFI PART", 8))
+            disk_damaged(part, "signature", copy + " is missing" + (primary ? "" : "; the image was cut short or enlarged without moving it"));
+        if (rd32(&h[8]) != 0x10000 || size < 92 || size > ss)
+            disk_damaged(part, "range", copy + " has an unknown revision or a header of " + std::to_string(size) + " bytes");
         le32(&h[16], 0);
         Table t;
         t.first = rd64(&h[40]);
         t.usable_end = rd64(&h[48]);
         t.count = rd32(&h[80]);
         const u64 table = rd64(&h[72]);
-        if (ieee_crc32(h.data(), size) != sum || rd64(&h[24]) != cur || rd64(&h[32]) != alt ||
-            rd32(&h[84]) != 128 || !t.count || t.count > 4096)
-            throw std::runtime_error("invalid primary or backup GPT header");
+        if (ieee_crc32(h.data(), size) != sum)
+            disk_damaged(part, "crc", "the header checksum of " + copy + " is wrong");
+        if (rd64(&h[24]) != cur || rd64(&h[32]) != alt)
+            disk_damaged(part, "range", copy + " places the two copies at sectors " + std::to_string(rd64(&h[24])) + " and " +
+                                            std::to_string(rd64(&h[32])) + ", this disk needs " + std::to_string(cur) + " and " +
+                                            std::to_string(alt) + "; the image was resized without moving the backup");
+        if (rd32(&h[84]) != 128 || !t.count || t.count > 4096)
+            disk_damaged(part, "range", copy + " has " + std::to_string(t.count) + " entries of " + std::to_string(rd32(&h[84])) +
+                                            " bytes; 1 to 4096 entries of 128 bytes are supported");
         const u64 bytes = u64(t.count) * 128, sectors = (bytes + ss - 1) / ss;
         // The primary table follows its header and precedes the first usable LBA;
         // the backup table follows the last usable LBA and precedes its header.
         const bool placed = cur == 1 ? table >= 2 && table + sectors <= t.first
                                      : table > t.usable_end && table + sectors <= last;
         if (!placed || t.first < 2 + sectors || t.first > t.usable_end || t.usable_end + sectors >= last)
-            throw std::runtime_error("invalid GPT geometry");
+            disk_damaged(part, "range", copy + " puts its partition entries or usable sectors outside the disk");
         memcpy(t.id.data(), &h[56], 16);
         t.entries.resize(bytes);
         d.read(table * ss, t.entries.data(), bytes);
         if (ieee_crc32(t.entries.data(), bytes) != rd32(&h[88]))
-            throw std::runtime_error("GPT entry checksum mismatch");
+            disk_damaged(part, "crc", "the partition entries of " + copy + " do not match their checksum");
         return t;
     };
     auto a = read_table(1, last), b = read_table(last, 1);
     if (a.id != b.id || a.entries != b.entries || a.first != b.first || a.usable_end != b.usable_end)
-        throw std::runtime_error("GPT copies disagree");
+        disk_damaged("gpt", "mismatch", "the primary and the backup GPT list different partitions");
     struct Part {
         u64 start, end;
         Guid id;
@@ -1208,21 +1256,26 @@ Layout read_layout(Disk &d) {
         Part x{rd64(p + 32), rd64(p + 40), {}};
         memcpy(x.id.data(), p + 16, 16);
         if (x.start < a.first || x.end < x.start || x.end > a.usable_end || x.id == Guid{})
-            throw std::runtime_error("invalid GPT partition");
+            disk_damaged("gpt", "range", "partition " + std::to_string(i + 1) + " (sectors " + std::to_string(x.start) + " to " +
+                                             std::to_string(x.end) + ") is outside the usable sectors " + std::to_string(a.first) + " to " +
+                                             std::to_string(a.usable_end) + " or has no id");
         for (const auto &o : all)
             if ((x.start <= o.end && o.start <= x.end) || o.id == x.id)
-                throw std::runtime_error("overlapping or duplicate GPT partitions");
+                disk_damaged("gpt", "overlap", "partition " + std::to_string(i + 1) + " overlaps another one or has the same id");
         all.push_back(x);
         if (type == esp)
             esps.push_back(x);
         else if (type == data)
             windows.push_back(x);
     }
-    if (esps.size() != 1)
-        throw std::runtime_error("expected one EFI system partition, found " + std::to_string(esps.size()));
-    if (windows.size() != 1)
-        throw std::runtime_error("expected one basic data (Windows) partition, found " +
-                                 std::to_string(windows.size()));
+    auto one = [](const char *what, size_t found) {
+        if (found != 1)
+            throw UserError("disk_layout_unsupported",
+                            opened_path + ": expected one " + what + ", found " + std::to_string(found),
+                            {{"path", opened_path}, {"expected", std::string("1 ") + what}, {"found", found}});
+    };
+    one("EFI system partition", esps.size());
+    one("basic data (Windows) partition", windows.size());
     auto slice = [&](const Part &p) { return Slice{d, p.start * ss, (p.end - p.start + 1) * ss}; };
     return {slice(esps[0]), slice(windows[0]), a.id, esps[0].id, windows[0].id, ss};
 }

@@ -237,6 +237,8 @@ struct Server {
             job.view["error"] = e["error"];
             job.view["failed_phase"] = e["failed_phase"];
             job.view["error_code"] = e["error_code"];
+            if (e.isMember("details"))
+                job.view["details"] = e["details"];
         }
         for (const char *field : {"boot_configured", "allocated_bytes", "host_write_bytes",
                                   "peak_rss_kib", "elapsed_ms", "result"})

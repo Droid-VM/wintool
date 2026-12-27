@@ -188,6 +188,8 @@ if(Python3_FOUND)
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/fs_get_test.py" "$<TARGET_FILE:wintool>")
   add_test(NAME uup_api
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/uup_api_test.py" "$<TARGET_FILE:wintool>")
+  add_test(NAME errors
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/error_test.py" "$<TARGET_FILE:wintool>")
   # Skipped unless WINTOOL_TEST_ISO_DISK names a disk built from Microsoft's media.
   add_test(NAME feature_dcs
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/feature_dcs_test.py" "$<TARGET_FILE:wintool>")

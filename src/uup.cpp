@@ -1,4 +1,5 @@
 #include "uup.hpp"
+#include "user_error.hpp"
 #include "cabinet.hpp"
 #include "psf.hpp"
 #include "cbs.hpp"
@@ -109,6 +110,10 @@ struct Fd {
     explicit Fd(int f) : n(f) {
         if (f < 0)
             throw std::system_error(errno, std::generic_category(), "open UUP file");
+    }
+    // A file the user named: a failure says which one and why.
+    Fd(const S &path, int flags) : n(open(path.c_str(), flags)) {
+        check_open(n, path, (flags & O_ACCMODE) != O_RDONLY);
     }
     ~Fd() {
         close(n);
@@ -1535,7 +1540,7 @@ J apply_component(const std::vector<S> &a, UupProgress progress) {
     require((automatic || (part == "/f/") == !baseless) && part != "/r/",
             "only forward files take a basis; reverse files are not installable");
     bool direct = baseless && part != "/n/";
-    Fd msu(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    Fd msu(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     fs::path output(a.back());
     Fd dir(open(output.has_parent_path() ? output.parent_path().c_str() : ".",
                 O_DIRECTORY | O_RDONLY | O_CLOEXEC));
@@ -1570,7 +1575,7 @@ J apply_component(const std::vector<S> &a, UupProgress progress) {
     progress("reconstruct_component", 0, 0);
     std::vector<uint8_t> basis;
     if (!baseless && !store_basis) {
-        Fd base(open(a[disk_basis ? 4 : 3].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+        Fd base(a[disk_basis ? 4 : 3], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         if (disk_basis)
             basis = read_disk_basis(base.n, a[5]);
         else {
@@ -1583,7 +1588,7 @@ J apply_component(const std::vector<S> &a, UupProgress progress) {
     }
     std::vector<uint8_t> bytes;
     if (store_basis && !baseless) {
-        Fd disk(open(a[4].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+        Fd disk(a[4], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         bytes = psfx::apply_from_store(delta,
                                        [&](auto hash) { return find_store_basis(disk.n, label, hash); });
     } else
@@ -3088,7 +3093,7 @@ J verify_package_projection(const std::vector<S> &a, UupProgress progress) {
     require(a.size() >= start + 4 && a.size() <= start + 66 && (a.size() - start) % 2 == 0 &&
                 a[a.size() - 2] == "--from-disk",
             "expected [--stage-only] MSU CBS_PACKAGE [MSU CBS_PACKAGE ...] --from-disk DISK");
-    Fd disk(open(a.back().c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    Fd disk(a.back(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     ServicingDisk trial(disk.n);
     std::map<S, S> prior;
     J steps(Json::arrayValue);
@@ -3124,12 +3129,12 @@ J verify_stack_projection(const std::vector<S> &a, UupProgress progress) {
     require(a.size() >= 6 && a.size() <= 30 && (a.size() - 3) % 3 == 0 &&
                 a[a.size() - 2] == "--from-disk",
             "expected MSU STACK_SHA256 STACK_VERSION [MSU SHA256 VERSION ...] --from-disk DISK");
-    Fd fd(open(a.back().c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    Fd fd(a.back(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     ServicingDisk disk(fd.n);
     J steps(Json::arrayValue);
     for (size_t i = 1; i < a.size() - 2; i += 3) {
         require(digest_id(a[i + 1]), "expected SSU SHA-256");
-        Fd msu(open(a[i].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+        Fd msu(a[i], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         StackContents archive(msu.n, locate_msu(msu.n).stack, a[i + 1]);
         CbsPackages packages;
         auto identity =
@@ -3415,19 +3420,19 @@ struct ComposeOptions {
         const bool planning = a[0] == "servicing-plan" || a[0] == "apps";
         automatic = !listing && (a.size() == 1 || a[1].starts_with("--"));
         if (!automatic) {
-            require(a.size() >= 3, listing ? "expected update revision or catalog lock"
-                                           : "expected CATALOG LOCK or build options");
-            if (!listing)
-                require(digest_id(a[2]), "build takes options directly, or an explicit CATALOG LOCK");
+            if (a.size() < 3)
+                argument_missing(listing ? "UPDATE REVISION" : "CATALOG LOCK");
+            if (!listing && !digest_id(a[2]))
+                argument_invalid("LOCK", a[2], "the id of a catalog lock (64 hexadecimal digits)");
         }
         std::set<S> seen;
         for (size_t i = automatic ? 1 : 3; i < a.size(); ++i) {
             auto k = a[i];
-            require(!listing || k == "--offline" || k == "--allow-http" || k == "--cache-dir",
-                    "invalid cached variants option");
-            require(!planning || (k != "--output" && k != "--base-only" && k != "--size-mib" && k != "--format"),
-                    "invalid servicing plan option");
-            require(seen.insert(k).second, "repeated UUP build option: " + k);
+            if ((listing && k != "--offline" && k != "--allow-http" && k != "--cache-dir") ||
+                (planning && (k == "--output" || k == "--base-only" || k == "--size-mib" || k == "--format")))
+                argument_unknown(k);
+            if (!seen.insert(k).second)
+                argument_repeated(k);
             if (k == "--offline")
                 offline = true;
             else if (k == "--base-only")
@@ -3435,19 +3440,29 @@ struct ComposeOptions {
             else if (k == "--allow-http")
                 allow_http = true;
             else {
-                require(i + 1 < a.size(), "missing value for " + k);
+                static const std::set<S> known{"--cache-dir", "--output",   "--format",      "--language", "--edition",
+                                               "--apps",      "--size-mib", "--sector-size", "--disk",     "--architecture",
+                                               "--catalog-build"};
+                if (!known.count(k))
+                    argument_unknown(k);
+                if (i + 1 >= a.size())
+                    argument_missing(k);
                 auto v = a[++i];
                 if (k == "--architecture" && automatic) {
                     architecture = lowercase(v);
-                    require(architecture == "arm64" || architecture == "amd64",
-                            "expected --architecture arm64 or amd64");
+                    if (architecture != "arm64" && architecture != "amd64")
+                        argument_invalid(k, v, "arm64, amd64");
                 } else if (k == "--catalog-build" && automatic) {
-                    auto dot = v.find('.');
-                    require(v.size() <= 21 && dot != S::npos &&
-                                v.find_first_not_of("0123456789.") == S::npos &&
-                                number(v.substr(0, dot)) <= UINT32_MAX &&
-                                number(v.substr(dot + 1)) <= UINT32_MAX,
-                            "expected --catalog-build BUILD.REVISION");
+                    uint32_t build = 0, revision = 0;
+                    const char *end = v.data() + v.size();
+                    auto first = std::from_chars(v.data(), end, build);
+                    bool good = first.ec == std::errc{} && first.ptr != end && *first.ptr == '.';
+                    if (good) {
+                        auto second = std::from_chars(first.ptr + 1, end, revision);
+                        good = second.ec == std::errc{} && second.ptr == end;
+                    }
+                    if (!good)
+                        argument_invalid(k, v, "BUILD.REVISION, such as 26100.1");
                     catalog_build = v;
                 } else if (k == "--disk" && a[0] == "servicing-plan")
                     disk = v;
@@ -3457,44 +3472,50 @@ struct ComposeOptions {
                     output = v;
                 else if (k == "--format") {
                     format = lowercase(v);
-                    require(format == "qcow2" || format == "raw" || format == "vhdx" || format == "wim" || format == "esd" ||
-                                format == "iso",
-                            "expected --format qcow2, raw, vhdx, wim, esd, or iso");
+                    if (format != "qcow2" && format != "raw" && format != "vhdx" && format != "wim" && format != "esd" &&
+                        format != "iso")
+                        argument_invalid(k, v, "qcow2, raw, vhdx, wim, esd, iso");
                 } else if (k == "--language")
                     language = lowercase(v);
                 else if (k == "--edition")
                     edition = lowercase(v);
                 else if (k == "--apps" && !planning) {
-                    require(!v.empty() && v.size() <= 16384, "expected --apps none, preinstalled or a list of app ids");
+                    if (v.empty() || v.size() > 16384)
+                        argument_invalid(k, v, "none, preinstalled, or app ids separated by commas");
                     apps = lowercase(v);
-                } else if (k == "--size-mib") {
-                    auto n = number(v);
-                    require(n >= 512 && n <= 262144, "invalid virtual capacity");
-                    size_mib = n;
-                } else if (k == "--sector-size") {
-                    auto n = number(v);
-                    require(n == 512 || n == 4096, "sector size must be 512 or 4096");
-                    sector_size = n;
+                } else if (k == "--size-mib")
+                    size_mib = unsigned(argument_number(k, v, 512, 262144));
+                else if (k == "--sector-size") {
+                    if (v != "512" && v != "4096")
+                        argument_invalid(k, v, "512, 4096");
+                    sector_size = v == "512" ? 512 : 4096;
                 } else
-                    fail("unknown UUP build option: " + k);
+                    argument_unknown(k); // for another uup command
             }
         }
-        require(!cache.empty(), "--cache-dir required");
+        if (cache.empty())
+            argument_missing("--cache-dir");
         if (listing)
             return;
 
-        for (auto v : {language, edition})
-            require(!v.empty() && v.size() <= 96 &&
-                        v.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-_") == S::npos,
-                    "expected --language and --edition identifiers");
+        for (const auto &[k, v] : {std::pair<S, S>{"--language", language}, {"--edition", edition}}) {
+            if (v.empty())
+                argument_missing(k);
+            if (v.size() > 96 || v.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-_") != S::npos)
+                argument_invalid(k, v, "an id that `wintool uup variants` lists");
+        }
         if (planning)
             return;
-        require(!output.empty(), "--output required");
+        if (output.empty())
+            argument_missing("--output");
         auto filename = fs::path(output).filename().string();
-        require(!filename.empty() && filename != "." && filename != "..", "invalid output filename");
+        if (filename.empty() || filename == "." || filename == "..")
+            argument_invalid("--output", output, "the path of a new file");
         struct stat st{};
-        require(lstat(output.c_str(), &st) < 0 && errno == ENOENT,
-                "output already exists or is inaccessible");
+        if (!lstat(output.c_str(), &st))
+            throw UserError("output_exists", "the output file already exists: " + output, {{"path", output}});
+        if (errno != ENOENT)
+            file_unreadable(output, true);
     }
 };
 // The revision's app CompDB, or nullopt: a monthly update carries no apps.
@@ -4651,7 +4672,7 @@ namespace {
 // image's SOFTWARE hive with their state and install time (read-only).
 J image_packages(const std::vector<S> &a) {
     require(a.size() == 2, "usage: wintool image packages DISK");
-    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     ServicingDisk image(disk.n);
     HiveEdit software(image.hive("SOFTWARE"));
     const S root = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\Packages";
@@ -4849,7 +4870,7 @@ J feature_json(const OfflineFeature &f, bool detail) {
 }
 J image_features(const std::vector<S> &a) {
     require(a.size() == 2, "usage: wintool image features DISK");
-    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     ServicingDisk image(disk.n);
     J out;
     out["features"] = J(Json::arrayValue);
@@ -4862,7 +4883,7 @@ J image_features(const std::vector<S> &a) {
 J image_feature_info(const std::vector<S> &a) {
     require(a.size() == 3 && !a[2].empty() && a[2].size() <= 256,
             "usage: wintool image feature-info DISK FEATURE");
-    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     ServicingDisk image(disk.n);
     auto features = offline_features(image);
     auto it = features.find(lowercase(a[2]));
@@ -4873,7 +4894,7 @@ J image_feature_info(const std::vector<S> &a) {
 // offline image (read-only).
 J image_info(const std::vector<S> &a) {
     require(a.size() == 2, "usage: wintool image info DISK");
-    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     ServicingDisk image(disk.n);
     HiveEdit software(image.hive("SOFTWARE"));
     const S key = "Microsoft\\Windows NT\\CurrentVersion";
@@ -4896,7 +4917,7 @@ J image_package_info(const std::vector<S> &a) {
     require(a.size() == 3 && !a[2].empty() && a[2].size() <= 256 &&
                 a[2].find_first_of("/\\") == S::npos && a[2].find("..") == S::npos,
             "usage: wintool image package-info DISK PACKAGE_IDENTITY");
-    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     ServicingDisk image(disk.n);
     auto mum = image.read("/Windows/servicing/Packages/" + a[2] + ".mum", 16U << 20);
     std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)> doc(
@@ -4937,7 +4958,7 @@ J image_package_info(const std::vector<S> &a) {
 // the DRIVERS hive. Third-party packages are the ones published as oemN.inf.
 J image_drivers(const std::vector<S> &a) {
     require(a.size() == 2 || (a.size() == 3 && a[2] == "--all"), "usage: wintool image drivers DISK [--all]");
-    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     ServicingDisk image(disk.n);
     J out;
     out["drivers"] = J(Json::arrayValue);
@@ -5013,7 +5034,7 @@ J image_drivers(const std::vector<S> &a) {
 // apps that AppX registers for every user (InboxApplications).
 J image_appx(const std::vector<S> &a) {
     require(a.size() == 2, "usage: wintool image appx DISK");
-    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     ServicingDisk image(disk.n);
     HiveEdit software(image.hive("SOFTWARE"));
     const S store = "Microsoft\\Windows\\CurrentVersion\\Appx\\AppxAllUserStore";
@@ -5074,8 +5095,7 @@ J image_set_appx_data_file(const std::vector<S> &a) {
     require(fields.size() == 5 && !fields[0].empty() && !fields[4].empty() && full.find_first_of("\\/") == S::npos,
             "invalid package full name: " + full);
     const S family = lowercase(fields[0] + "_" + fields[4]);
-    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    Fd disk(a[1], O_RDWR | O_CLOEXEC | O_NONBLOCK);
     auto raw = open_writable_disk(disk.n);
     const auto layout = read_layout(*raw);
     ServicingDisk image(layout);
@@ -5132,8 +5152,7 @@ J image_set_appx_data_file(const std::vector<S> &a) {
 // and the registry is left unchanged.
 J image_optimize_appx(const std::vector<S> &a) {
     require(a.size() == 2, "usage: wintool image optimize-appx DISK");
-    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    Fd disk(a[1], O_RDWR | O_CLOEXEC | O_NONBLOCK);
     auto raw = open_writable_disk(disk.n);
     const auto layout = read_layout(*raw);
     ServicingDisk image(layout);
@@ -5228,8 +5247,7 @@ J image_optimize_appx(const std::vector<S> &a) {
 // folders and Staged entries are what that user's installation runs from.
 J image_remove_appx(const std::vector<S> &a) {
     require(a.size() >= 3, "usage: wintool image remove-appx DISK PACKAGE...");
-    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    Fd disk(a[1], O_RDWR | O_CLOEXEC | O_NONBLOCK);
     auto raw = open_writable_disk(disk.n);
     const auto layout = read_layout(*raw);
     ServicingDisk image(layout);
@@ -5419,8 +5437,7 @@ static J newly_missing_service_files(const ServicingDisk &disk, const std::map<S
 }
 J image_check_services(const std::vector<S> &a) {
     require(a.size() == 2, "usage: wintool image check-services DISK");
-    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + a[1]);
+    Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     J out;
     out["missing"] = J(Json::objectValue);
     for (const auto &[name, path] : missing_service_files(ServicingDisk(disk.n)))
@@ -5472,8 +5489,7 @@ J image_add_appx(const std::vector<S> &a) {
         return flat[file] = slurp(path.string(), 1ULL << 30);
     };
 
-    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    Fd disk(a[1], O_RDWR | O_CLOEXEC | O_NONBLOCK);
     auto raw = open_writable_disk(disk.n);
     const auto layout = read_layout(*raw);
     ServicingDisk image(layout);
@@ -5493,8 +5509,7 @@ J image_add_appx(const std::vector<S> &a) {
 J image_set_user_locale(const std::vector<S> &a) {
     require(a.size() == 3, "usage: wintool image set-user-locale DISK LOCALE");
     const auto &row = locale_row(a[2]);
-    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    Fd disk(a[1], O_RDWR | O_CLOEXEC | O_NONBLOCK);
     auto raw = open_writable_disk(disk.n);
     const auto layout = read_layout(*raw);
     ServicingDisk image(layout);
@@ -5676,8 +5691,7 @@ J image_set_input_locale(const std::vector<S> &a) {
             secondary.emplace_back(slot, p.layout);
         }
     }
-    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    Fd disk(a[1], O_RDWR | O_CLOEXEC | O_NONBLOCK);
     auto raw = open_writable_disk(disk.n);
     const auto layout = read_layout(*raw);
     ServicingDisk image(layout);
@@ -6005,8 +6019,7 @@ J image_set_sys_locale(const std::vector<S> &a) {
         oem = "1." + script;
         ansi = "0." + script;
     }
-    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    Fd disk(a[1], O_RDWR | O_CLOEXEC | O_NONBLOCK);
     auto raw = open_writable_disk(disk.n);
     const auto layout = read_layout(*raw);
     ServicingDisk image(layout);
@@ -6112,8 +6125,7 @@ J image_set_ui_lang(const std::vector<S> &a) {
         require(script.size() == 4, "no script for Unicode-only language " + name);
         ansi = "0." + script;
     }
-    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    Fd disk(a[1], O_RDWR | O_CLOEXEC | O_NONBLOCK);
     auto raw = open_writable_disk(disk.n);
     const auto layout = read_layout(*raw);
     ServicingDisk image(layout);
@@ -6202,8 +6214,7 @@ J image_set_ui_lang(const std::vector<S> &a) {
 // language is not installed"). /Set-UILang deletes the value again.
 J image_set_sys_ui_lang(const std::vector<S> &a) {
     require(a.size() == 3, "usage: wintool image set-sys-ui-lang DISK LANGUAGE");
-    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    Fd disk(a[1], O_RDWR | O_CLOEXEC | O_NONBLOCK);
     auto raw = open_writable_disk(disk.n);
     const auto layout = read_layout(*raw);
     ServicingDisk image(layout);
@@ -6247,8 +6258,7 @@ J image_set_layered_driver(const std::vector<S> &a) {
     require(a.size() == 3 && a[2].size() == 1 && a[2][0] >= '1' && a[2][0] <= '6',
             "usage: wintool image set-layered-driver DISK 1-6");
     const auto &d = kLayeredDrivers[a[2][0] - '1'];
-    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    Fd disk(a[1], O_RDWR | O_CLOEXEC | O_NONBLOCK);
     auto raw = open_writable_disk(disk.n);
     const auto layout = read_layout(*raw);
     ServicingDisk image(layout);
@@ -6284,8 +6294,7 @@ const S kUninstallBlockList = "Policies\\Microsoft\\Windows\\Appx\\EnterpriseUni
 }
 J image_nonremovable_apps(const std::vector<S> &a) {
     require(a.size() == 2, "usage: wintool image nonremovable-apps DISK");
-    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + a[1]);
+    Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     ServicingDisk image(disk.n);
     HiveEdit software(image.hive("SOFTWARE"));
     J out;
@@ -6306,8 +6315,7 @@ J image_set_nonremovable_app(const std::vector<S> &a) {
                 family.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-_") ==
                     S::npos,
             "invalid package family name: " + family);
-    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    Fd disk(a[1], O_RDWR | O_CLOEXEC | O_NONBLOCK);
     auto raw = open_writable_disk(disk.n);
     const auto layout = read_layout(*raw);
     ServicingDisk image(layout);
@@ -6350,8 +6358,7 @@ J image_set_all_intl(const std::vector<S> &a) {
     // DISM checks the UI language first and changes nothing without it
     // (en-US on a zh-CN image: error 87, hives unchanged).
     {
-        Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
-        require(disk.n >= 0, "cannot open " + a[1]);
+        Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         ServicingDisk image(disk.n);
         HiveEdit system(image.hive("SYSTEM"));
         const auto name = locale_row(a[2]).at("name");
@@ -6372,7 +6379,7 @@ J image_set_all_intl(const std::vector<S> &a) {
 // default user's locale and keyboard layouts (DEFAULT).
 J image_intl(const std::vector<S> &a) {
     require(a.size() == 2, "usage: wintool image intl DISK");
-    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     ServicingDisk image(disk.n);
     HiveEdit system(image.hive("SYSTEM"));
     auto text = [](const HiveEdit &h, const S &key, const char *name) -> S {
@@ -6487,8 +6494,7 @@ void write_lang_ini(const S &distribution, const S &text) {
 } // namespace
 J image_gen_langini(const std::vector<S> &a) {
     require(a.size() == 3, "usage: wintool image gen-langini DISK DISTRIBUTION");
-    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + a[1]);
+    Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     ServicingDisk image(disk.n);
     const auto ini = image_lang_ini(image);
     write_lang_ini(a[2], ini.text());
@@ -6506,8 +6512,7 @@ J image_gen_langini(const std::vector<S> &a) {
 // rewrote it unchanged for the only installed language, .38 rb\li).
 J image_set_setup_ui_lang(const std::vector<S> &a) {
     require(a.size() == 4, "usage: wintool image set-setup-ui-lang DISK LANGUAGE DISTRIBUTION");
-    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + a[1]);
+    Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     ServicingDisk image(disk.n);
     auto ini = image_lang_ini(image);
     bool found = false;
@@ -6532,7 +6537,7 @@ S parent_edition(const std::map<S, std::pair<S, S>> &virtuals, const S &edition)
 // Of those, offline_editions are the ones set-edition can change the image to.
 J image_target_editions(const std::vector<S> &a) {
     require(a.size() == 2, "usage: wintool image target-editions DISK");
-    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     ServicingDisk image(disk.n);
     HiveEdit software(image.hive("SOFTWARE"));
     auto current = software.read("Microsoft\\Windows NT\\CurrentVersion", "EditionID");
@@ -6593,7 +6598,7 @@ J image_target_editions(const std::vector<S> &a) {
 // reserve sizing policy (REG_QWORD byte counts).
 J image_reserved_storage(const std::vector<S> &a) {
     require(a.size() == 2, "usage: wintool image reserved-storage DISK");
-    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     ServicingDisk image(disk.n);
     HiveEdit software(image.hive("SOFTWARE"));
     const S key = "Microsoft\\Windows\\CurrentVersion\\ReserveManager";
@@ -6616,8 +6621,7 @@ J image_reserved_storage(const std::vector<S> &a) {
 // the parsed hive and returns whether it did; a change is written to NTFS,
 // read back and synced.
 template <class F> bool edit_offline_hive(const S &path, const S &name, F edit) {
-    Fd disk(open(path.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + path + " for writing");
+    Fd disk(path, O_RDWR | O_CLOEXEC | O_NONBLOCK);
     auto raw = open_writable_disk(disk.n);
     const auto layout = read_layout(*raw);
     ServicingDisk image(layout);
@@ -6678,7 +6682,7 @@ J image_set_timezone(const std::vector<S> &a) {
             "usage: wintool image set-timezone DISK \"Time Zone Name\"");
     J out;
     {
-        Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+        Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         ServicingDisk image(disk.n);
         HiveEdit software(image.hive("SOFTWARE"));
         const S zones = "Microsoft\\Windows NT\\CurrentVersion\\Time Zones";
@@ -6840,7 +6844,7 @@ J image_cleanup_components(const std::vector<S> &a) {
     const S packages = cbs + "\\Packages";
     J out;
     {
-        Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+        Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         ServicingDisk image(disk.n);
         HiveEdit software(image.hive("SOFTWARE"));
         auto cookie = software.read(sxs, "LastScavengeCookie");
@@ -6958,8 +6962,7 @@ J image_cleanup_components(const std::vector<S> &a) {
 // CorruptionFlags) stay after a clean scan and do not matter.
 J image_check_health(const std::vector<S> &a) {
     require(a.size() == 2, "usage: wintool image check-health DISK");
-    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + a[1]);
+    Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     ServicingDisk image(disk.n);
     HiveEdit software(image.hive("SOFTWARE"));
     const auto v = software.read("Microsoft\\Windows\\CurrentVersion\\SideBySide", "StoreCorruptTimestamp");
@@ -7008,8 +7011,7 @@ J image_scan_health(const std::vector<S> &a) {
         }
     };
     {
-        Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
-        require(disk.n >= 0, "cannot open " + a[1]);
+        Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         ServicingDisk image(disk.n);
         std::vector<S> components;
         {
@@ -7221,8 +7223,7 @@ J image_revert_pending(const std::vector<S> &a) {
     J out;
     out["sessions"] = J(Json::arrayValue);
     {
-        Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
-        require(disk.n >= 0, "cannot open " + a[1]);
+        Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         ServicingDisk image(disk.n);
         HiveEdit software(image.hive("SOFTWARE"));
         const auto state = software.read(cbs, "ExecuteState");
@@ -7251,7 +7252,7 @@ J image_revert_pending(const std::vector<S> &a) {
 }
 J image_analyze_components(const std::vector<S> &a) {
     require(a.size() == 2, "usage: wintool image analyze-components DISK");
-    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     ServicingDisk image(disk.n);
     J out;
     {
@@ -7511,16 +7512,14 @@ struct DriverHives {
 // DRIVERS replaced.
 J add_driver_infs(const S &disk_path, const std::vector<S> &infs) {
     {
-        Fd ro(open(disk_path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
-        require(ro.n >= 0, "cannot open " + disk_path);
+        Fd ro(disk_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         ServicingDisk trial(ro.n);
         DriverHives hives(trial);
         for (const auto &inf : infs)
             (void)add_driver_package(trial, hives.system, hives.software, hives.drivers_edit(), inf);
         hives.check();
     }
-    Fd disk(open(disk_path.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + disk_path + " for writing");
+    Fd disk(disk_path, O_RDWR | O_CLOEXEC | O_NONBLOCK);
     auto raw = open_writable_disk(disk.n);
     const auto layout = read_layout(*raw);
     ServicingDisk image(layout);
@@ -7569,8 +7568,7 @@ J image_add_catalog_driver(const std::vector<S> &a) {
     require(a.size() == 3, "usage: wintool image add-catalog-driver DISK UPDATE_ID");
     {
         // The disk must exist before anything is downloaded.
-        Fd ro(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
-        require(ro.n >= 0, "cannot open " + a[1]);
+        Fd ro(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     }
     DriverScratch scratch;
     auto update = download_update(a[2], scratch.path.string(), true);
@@ -7600,8 +7598,7 @@ J image_add_catalog_driver(const std::vector<S> &a) {
 }
 J image_remove_driver(const std::vector<S> &a) {
     require(a.size() >= 3, "usage: wintool image remove-driver DISK oemN.inf...");
-    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    Fd disk(a[1], O_RDWR | O_CLOEXEC | O_NONBLOCK);
     auto raw = open_writable_disk(disk.n);
     const auto layout = read_layout(*raw);
     ServicingDisk image(layout);
@@ -7620,8 +7617,7 @@ J image_remove_driver(const std::vector<S> &a) {
 // the driver store at first boot (see driver_store.hpp).
 J image_add_root_device(const std::vector<S> &a) {
     require(a.size() == 3, "usage: wintool image add-root-device DISK HARDWARE-ID");
-    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    Fd disk(a[1], O_RDWR | O_CLOEXEC | O_NONBLOCK);
     auto raw = open_writable_disk(disk.n);
     const auto layout = read_layout(*raw);
     ServicingDisk image(layout);
@@ -7645,7 +7641,7 @@ J image_export_driver(const std::vector<S> &a) {
     for (size_t i = 3; i < a.size(); i++)
         wanted.insert(lowercase(a[i]));
     const auto list = image_drivers({"drivers", a[1]});
-    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     ServicingDisk image(disk.n);
     J out;
     out["exported"] = J(Json::arrayValue);
@@ -7721,8 +7717,7 @@ J image_export_driver(const std::vector<S> &a) {
 // An undecorated models section is taken as x86 (no reference).
 J image_driver_info(const std::vector<S> &a) {
     require(a.size() == 3 && !a[2].empty() && a[2].size() <= 4096, "usage: wintool image driver-info DISK DRIVER");
-    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + a[1]);
+    Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     ServicingDisk image(disk.n);
     HiveEdit system(image.hive("SYSTEM"));
     const S db = "DriverDatabase";
@@ -8075,8 +8070,7 @@ J image_set_unattend(const std::vector<S> &a) {
             passes.insert(pass);
         }
     }
-    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    Fd disk(a[1], O_RDWR | O_CLOEXEC | O_NONBLOCK);
     auto raw = open_writable_disk(disk.n);
     const auto layout = read_layout(*raw);
     ServicingDisk image(layout);
@@ -8426,14 +8420,12 @@ J image_enable_feature(const std::vector<S> &a) {
     };
     uint64_t trial_bytes = 0;
     {
-        Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
-        require(disk.n >= 0, "cannot open " + a[1]);
+        Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         ServicingDisk trial(disk.n);
         (void)enable(trial);
         trial_bytes = trial.changed_bytes();
     }
-    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    Fd disk(a[1], O_RDWR | O_CLOEXEC | O_NONBLOCK);
     auto raw = open_writable_disk(disk.n);
     const auto layout = read_layout(*raw);
     ServicingDisk image(layout);
@@ -8677,16 +8669,14 @@ J image_retire_superseded(const std::vector<S> &a) {
     J out;
     uint64_t trial_bytes = 0;
     {
-        Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
-        require(disk.n >= 0, "cannot open " + a[1]);
+        Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         ServicingDisk trial(disk.n);
         out = retire(trial);
         trial_bytes = trial.changed_bytes();
     }
     if (check)
         return out;
-    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    Fd disk(a[1], O_RDWR | O_CLOEXEC | O_NONBLOCK);
     auto raw = open_writable_disk(disk.n);
     const auto layout = read_layout(*raw);
     ServicingDisk image(layout);
@@ -8803,14 +8793,12 @@ J image_disable_feature(const std::vector<S> &a) {
     };
     uint64_t trial_bytes = 0;
     {
-        Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
-        require(disk.n >= 0, "cannot open " + a[1]);
+        Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         ServicingDisk trial(disk.n);
         (void)disable(trial);
         trial_bytes = trial.changed_bytes();
     }
-    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    Fd disk(a[1], O_RDWR | O_CLOEXEC | O_NONBLOCK);
     auto raw = open_writable_disk(disk.n);
     const auto layout = read_layout(*raw);
     ServicingDisk image(layout);
@@ -9219,8 +9207,7 @@ static void require_update_space(const ServicingDisk &disk, uint64_t package, bo
 J image_add_package(const std::vector<S> &a) {
     const bool ignore_reserve = a.size() == 4 && a[3] == "--ignore-reserve";
     require(a.size() == 3 || ignore_reserve, "usage: wintool image add-package DISK PACKAGE [--ignore-reserve]");
-    Fd cab(open(a[2].c_str(), O_RDONLY | O_CLOEXEC));
-    require(cab.n >= 0, "cannot open " + a[2]);
+    Fd cab(a[2], O_RDONLY | O_CLOEXEC);
     struct NgenTickler {
         NgenTickler() { RegistryTransaction::flag_ngen_tickler(true); }
         ~NgenTickler() { RegistryTransaction::flag_ngen_tickler(false); }
@@ -9229,8 +9216,7 @@ J image_add_package(const std::vector<S> &a) {
         // No trial pass: a cumulative update's private changed sectors would
         // hold gigabytes. The installer checks the CBS state at the end; run
         // it on a copy when the image matters.
-        Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
-        require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+        Fd disk(a[1], O_RDWR | O_CLOEXEC | O_NONBLOCK);
         auto raw = open_writable_disk(disk.n);
         const auto layout = read_layout(*raw);
         ServicingDisk image(layout);
@@ -9272,16 +9258,14 @@ J image_add_package(const std::vector<S> &a) {
     };
     uint64_t trial_bytes = 0;
     {
-        Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
-        require(disk.n >= 0, "cannot open " + a[1]);
+        Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         ServicingDisk trial(disk.n);
         TaskBaseline tasks(trial.hive_blob("SOFTWARE")); // as above (.NET's NGEN tasks)
         trial.use_task_baseline(tasks);
         (void)install(trial);
         trial_bytes = trial.changed_bytes();
     }
-    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    Fd disk(a[1], O_RDWR | O_CLOEXEC | O_NONBLOCK);
     auto raw = open_writable_disk(disk.n);
     const auto layout = read_layout(*raw);
     ServicingDisk image(layout);
@@ -9325,8 +9309,7 @@ static J installed_capabilities(const HiveEdit &software) {
 }
 J image_capabilities(const std::vector<S> &a) {
     require(a.size() == 2, "usage: wintool image capabilities DISK");
-    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + a[1]);
+    Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     ServicingDisk image(disk.n);
     HiveEdit software(image.hive("SOFTWARE"));
     // DISM lists a capability once: Installed when a providing package is.
@@ -9386,8 +9369,7 @@ J image_capability_info(const std::vector<S> &args) {
     }
     require(a.size() == 3 && !a[2].empty() && a[2].size() <= 256 && a[2].find_first_of("/\\") == S::npos,
             "usage: wintool image capability-info DISK CAPABILITY [--language LANG]");
-    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + a[1]);
+    Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     ServicingDisk image(disk.n);
     HiveEdit software(image.hive("SOFTWARE"));
     const S cbs = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\";
@@ -10096,8 +10078,7 @@ static J scavenge_components(const S &path, bool check, bool reset_base) {
     J out;
     Scavenge plan;
     {
-        Fd disk(open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
-        require(disk.n >= 0, "cannot open " + path);
+        Fd disk(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         ServicingDisk image(disk.n);
         plan = plan_scavenge(image, out);
     }
@@ -10106,8 +10087,7 @@ static J scavenge_components(const S &path, bool check, bool reset_base) {
     require(!reset_base || !out["superseded_packages_kept"].asUInt64(),
             "superseded packages would stay (unverified reset base)");
     const uint64_t now = filetime_now();
-    Fd disk(open(path.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + path + " for writing");
+    Fd disk(path, O_RDWR | O_CLOEXEC | O_NONBLOCK);
     auto raw = open_writable_disk(disk.n);
     const auto layout = read_layout(*raw);
     ServicingDisk image(layout);
@@ -10130,8 +10110,7 @@ static J scavenge_components(const S &path, bool check, bool reset_base) {
 J image_remove_capability(const std::vector<S> &a) {
     require((a.size() == 3 || (a.size() == 4 && a[3] == "--plan")) && !a[2].empty() && a[2].size() <= 256,
             "usage: wintool image remove-capability DISK CAPABILITY [--plan]");
-    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + a[1]);
+    Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     ServicingDisk image(disk.n);
     auto p = capability_purge(image, a[2]);
     J out;
@@ -10190,14 +10169,12 @@ J image_remove_capability(const std::vector<S> &a) {
         return r;
     };
     {
-        Fd ro(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
-        require(ro.n >= 0, "cannot open " + a[1]);
+        Fd ro(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         ServicingDisk trial(ro.n);
         (void)uninstall(trial);
     }
     {
-        Fd rw(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
-        require(rw.n >= 0, "cannot open " + a[1] + " for writing");
+        Fd rw(a[1], O_RDWR | O_CLOEXEC | O_NONBLOCK);
         auto raw = open_writable_disk(rw.n);
         const auto layout = read_layout(*raw);
         ServicingDisk image(layout);
@@ -10293,8 +10270,7 @@ J image_remove_package(const std::vector<S> &a) {
             "usage: wintool image remove-package DISK PACKAGE [--plan]");
     S capability;
     {
-        Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
-        require(disk.n >= 0, "cannot open " + a[1]);
+        Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         ServicingDisk image(disk.n);
         HiveEdit software(image.hive("SOFTWARE"));
         const S cbs = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\";
@@ -10332,8 +10308,7 @@ J image_add_capability(const std::vector<S> &a) {
     J installed;
     S arch;
     {
-        Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
-        require(disk.n >= 0, "cannot open " + a[1]);
+        Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         ServicingDisk image(disk.n);
         HiveEdit software(image.hive("SOFTWARE"));
         installed = installed_capabilities(software);
@@ -10355,10 +10330,11 @@ J image_add_capability(const std::vector<S> &a) {
     std::vector<S> cabs;
     constexpr std::string_view satellite_tag = "<satelliteInfo";
     struct stat st{};
-    require(stat(a[3].c_str(), &st) == 0, "cannot open " + a[3]);
+    check_open(stat(a[3].c_str(), &st), a[3]);
     if (S_ISDIR(st.st_mode)) {
         std::unique_ptr<DIR, int (*)(DIR *)> dir(opendir(a[3].c_str()), closedir);
-        require(dir != nullptr, "cannot open " + a[3]);
+        if (!dir)
+            file_unreadable(a[3]);
         // Cabinets by content: a UUP download names its files by hash.
         while (auto *e = readdir(dir.get())) {
             S name = e->d_name, path = a[3] + "/" + name;
@@ -10366,7 +10342,7 @@ J image_add_capability(const std::vector<S> &a) {
             if (name == "." || name == ".." || stat(path.c_str(), &fs) != 0 || !S_ISREG(fs.st_mode) ||
                 fs.st_size < 64)
                 continue;
-            Fd fd(open(path.c_str(), O_RDONLY | O_CLOEXEC));
+            Fd fd(path, O_RDONLY | O_CLOEXEC);
             char magic[4]{};
             if (fd.n >= 0 && pread(fd.n, magic, 4, 0) == 4 && !memcmp(magic, "MSCF", 4))
                 cabs.push_back(path);
@@ -10376,7 +10352,7 @@ J image_add_capability(const std::vector<S> &a) {
         cabs.push_back(a[3]);
     require(cabs.size() <= 20000, "too many cabinets under " + a[3]);
     for (const auto &path : cabs) {
-        Fd fd(open(path.c_str(), O_RDONLY | O_CLOEXEC));
+        Fd fd(path, O_RDONLY | O_CLOEXEC);
         if (fd.n < 0)
             continue;
         std::vector<uint8_t> mum;
@@ -10615,8 +10591,7 @@ J image_reg_list(const std::vector<S> &a) {
         require(a.size() == 3, "usage: wintool image reg-list DISK KEY [--subkey-values[=Name1,Name2]]");
     }
     const auto key = offline_key(a[2]);
-    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + a[1]);
+    Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     ServicingDisk image(disk.n);
     HiveEdit h(image.hive(key.hive));
     const auto path = resolve_control_set(h, key);
@@ -10662,8 +10637,7 @@ J image_repair_hives(const std::vector<S> &a) {
     require(a.size() == 2 || (a.size() == 3 && a[2] == "--check"),
             "usage: wintool image repair-hives DISK [--check]");
     const bool check = a.size() == 3;
-    Fd disk(open(a[1].c_str(), (check ? O_RDONLY : O_RDWR) | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + a[1] + (check ? "" : " for writing"));
+    Fd disk(a[1], (check ? O_RDONLY : O_RDWR) | O_CLOEXEC | O_NONBLOCK);
     auto raw = check ? open_disk(disk.n) : open_writable_disk(disk.n);
     const auto layout = read_layout(*raw);
     ServicingDisk image(layout);
@@ -11049,8 +11023,7 @@ J image_stage_driver(const std::vector<S> &a) {
         require(inf, "no INF in " + a[i]);
         packages.push_back(std::move(p));
     }
-    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    Fd disk(a[1], O_RDWR | O_CLOEXEC | O_NONBLOCK);
     auto raw = open_writable_disk(disk.n);
     const auto layout = read_layout(*raw);
     ServicingDisk image(layout);
@@ -11178,13 +11151,12 @@ J image_component_manifest(const std::vector<S> &a) {
                               a[4].find_first_not_of("0123456789.") == S::npos),
             "usage: wintool image component-manifest DISK NAME ARCH [VERSION]\n"
             "       wintool image component-manifest DISK --decode FILE");
-    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     ServicingDisk image(disk.n);
     // A manifest outside the image (an update's DCM\1 manifest), decoded with the
     // image's installed manifest dictionary.
     if (a.size() == 4 && a[2] == "--decode") {
-        Fd file(open(a[3].c_str(), O_RDONLY | O_CLOEXEC));
-        require(file.n >= 0, "cannot open " + a[3]);
+        Fd file(a[3], O_RDONLY | O_CLOEXEC);
         struct stat st {};
         require(fstat(file.n, &st) == 0 && S_ISREG(st.st_mode) && st.st_size <= (32 << 20),
                 "not a manifest file: " + a[3]);
@@ -11428,8 +11400,7 @@ J image_apply_unattend(const std::vector<S> &a) {
     out["not_applied_settings"] = J(Json::arrayValue);
     std::vector<SettingWrite> writes;
     {
-        Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
-        require(disk.n >= 0, "cannot open " + a[1]);
+        Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         ServicingDisk image(disk.n);
         writes = offline_servicing_writes(image, root, out);
     }
@@ -11449,8 +11420,7 @@ static std::optional<std::vector<uint8_t>> read_default_associations(ServicingDi
 }
 J image_default_associations(const std::vector<S> &a) {
     require(a.size() == 2, "usage: wintool image default-app-associations DISK");
-    Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + a[1]);
+    Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     ServicingDisk image(disk.n);
     const auto xml = read_default_associations(image);
     require(bool(xml), "the image has no OEM default associations file (\\Windows\\System32\\OEMDefaultAssociations.xml)");
@@ -11488,8 +11458,7 @@ J image_import_default_associations(const std::vector<S> &a) {
     require(bool(in), "cannot read " + a[2]);
     const std::vector<uint8_t> xml((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     require(xml.size() <= (16U << 20), a[2] + " is larger than 16 MiB");
-    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    Fd disk(a[1], O_RDWR | O_CLOEXEC | O_NONBLOCK);
     auto raw = open_writable_disk(disk.n);
     const auto layout = read_layout(*raw);
     ServicingDisk image(layout);
@@ -11508,8 +11477,7 @@ J image_import_default_associations(const std::vector<S> &a) {
 }
 J image_remove_default_associations(const std::vector<S> &a) {
     require(a.size() == 2, "usage: wintool image remove-default-app-associations DISK");
-    Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
-    require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+    Fd disk(a[1], O_RDWR | O_CLOEXEC | O_NONBLOCK);
     auto raw = open_writable_disk(disk.n);
     const auto layout = read_layout(*raw);
     ServicingDisk image(layout);
@@ -11818,8 +11786,7 @@ J image_set_edition(const std::vector<S> &a) {
     std::vector<uint8_t> answer, policy;
     std::vector<SettingWrite> writes;
     {
-        Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
-        require(disk.n >= 0, "cannot open " + a[1]);
+        Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         ServicingDisk image(disk.n);
         HiveEdit software(image.hive("SOFTWARE"));
         auto edition = software.read("Microsoft\\Windows NT\\CurrentVersion", "EditionID");
@@ -11917,8 +11884,7 @@ J image_set_edition(const std::vector<S> &a) {
     out["settings"] = Json::UInt64(writes.size());
     out["changed_settings"] = apply_setting_writes(a[1], writes);
     {
-        Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
-        require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+        Fd disk(a[1], O_RDWR | O_CLOEXEC | O_NONBLOCK);
         auto raw = open_writable_disk(disk.n);
         const auto layout = read_layout(*raw);
         ServicingDisk image(layout);
@@ -11998,8 +11964,7 @@ J image_import_catroot2(const std::vector<S> &a) {
     }
     const fs::path manifest = fs::path(a[2]) / "wintool-catroot2.json";
     {
-        Fd disk(open(a[1].c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
-        require(disk.n >= 0, "cannot open " + a[1]);
+        Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         ServicingDisk image(disk.n);
         const auto current = image.catroot2_files();
         for (const auto &[name, data] : current)
@@ -12048,8 +12013,7 @@ J image_import_catroot2(const std::vector<S> &a) {
         out["manifest"] = manifest.string();
     }
     if (!pending.empty()) {
-        Fd disk(open(a[1].c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
-        require(disk.n >= 0, "cannot open " + a[1] + " for writing");
+        Fd disk(a[1], O_RDWR | O_CLOEXEC | O_NONBLOCK);
         auto raw = open_writable_disk(disk.n);
         const auto layout = read_layout(*raw);
         ServicingDisk image(layout);

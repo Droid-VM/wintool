@@ -2,6 +2,7 @@
 #include "disk_ops.hpp"
 #include "crc32.hpp"
 #include "disk.hpp"
+#include "error_json.hpp"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -501,7 +502,7 @@ void write_gpt_headers(Disk &d, uint32_t ss, const std::array<uint8_t, 16> &disk
                        const std::vector<uint8_t> &entries, uint32_t count, u64 target_disk_bytes = 0) {
     const u64 eff_size = target_disk_bytes ? target_disk_bytes : d.size;
     if (eff_size > d.size || eff_size < u64(ss) * 68)
-        throw std::runtime_error("invalid target GPT disk size");
+        disk_damaged("gpt", "range", "a disk of " + std::to_string(eff_size) + " bytes is too small for a GPT partition table");
     const u64 last = eff_size / ss - 1;
     const u64 table_secs = (u64(count) * 128 + ss - 1) / ss;
     const u64 first_usable = 2 + table_secs;
@@ -547,6 +548,31 @@ struct TableState {
     std::vector<uint8_t> gpt_entries;
     std::array<uint8_t, 512> mbr{};
 };
+
+[[noreturn]] void no_table() {
+    throw UserError("disk_layout_unsupported", opened_disk_path() + ": the disk has no GPT or MBR partition table; create one first",
+                    {{"path", opened_disk_path()}, {"expected", "a GPT or MBR partition table"}, {"found", 0}});
+}
+[[noreturn]] void no_partition(const TableState &st, int number) {
+    unsigned used = 0;
+    for (uint32_t i = 0; st.is_gpt && i < st.gpt_count; ++i)
+        used += rd64(st.gpt_entries.data() + u64(i) * 128 + 32) != 0;
+    for (int i = 0; st.is_mbr && i < 4; ++i)
+        used += st.mbr[446 + i * 16 + 4] != 0;
+    throw UserError("partition_not_found",
+                    opened_disk_path() + ": there is no partition " + std::to_string(number) + "; the disk has " +
+                        std::to_string(used),
+                    {{"path", opened_disk_path()}, {"partition", number > 0 ? number : 0}, {"count", used}});
+}
+// `what` cannot get `requested` bytes; [min, max] can be had, `current` is what it has.
+[[noreturn]] void bad_size(const std::string &what, u64 requested, u64 min, u64 max, u64 current, const std::string &why = {}) {
+    auto n = [](u64 v) { return std::to_string(v); };
+    throw UserError("resize_out_of_range",
+                    opened_disk_path() + ": cannot make " + what + " " + n(requested) + " bytes; " +
+                        (min <= max ? n(min) + " to " + n(max) + " are possible" : std::string("no size is possible")) + ", it has " +
+                        n(current) + (why.empty() ? "" : "; " + why),
+                    {{"path", opened_disk_path()}, {"requested", requested}, {"min", min}, {"max", max}, {"current", current}});
+}
 
 TableState read_table_state(Disk &d) {
     TableState st;
@@ -785,7 +811,7 @@ void format_slice_via_sparse_mkfs(Disk &d, const std::string &work_dir, u64 star
         if (!label.empty()) { argv.push_back("-L"); argv.push_back(label); }
         argv.push_back(tpath);
     } else {
-        throw std::runtime_error("unsupported filesystem for format: " + fs);
+        argument_invalid("--fs", fs, "fat32, ntfs, ext4, exfat, f2fs, btrfs, swap, none");
     }
 
     if (run_tool(argv) != 0)
@@ -858,16 +884,16 @@ void op_init_table(Disk &d, const std::string &scheme) {
         if (d.size >= u64(ss) * 2) d.write(ss, zeros.data(), ss);
         d.sync();
     } else {
-        throw std::runtime_error("unsupported partition table scheme: " + scheme);
+        argument_invalid("partition table", scheme, "gpt, mbr");
     }
 }
 
 int op_part_create(Disk &d, const std::string &work_dir, u64 start_lba, u64 size_lba, const std::string &type_spec,
                    const std::string &label, const std::string &fs, const std::string &flags_csv) {
-    if (size_lba == 0) throw std::runtime_error("partition size must be > 0");
+    if (size_lba == 0) argument_missing("--size-lba");
     check_volume_label(fs, label);
     auto st = read_table_state(d);
-    if (!st.is_gpt && !st.is_mbr) throw std::runtime_error("disk has no GPT or MBR partition table; initialize first");
+    if (!st.is_gpt && !st.is_mbr) no_table();
 
     const u64 end_lba = start_lba + size_lba - 1;
     if (st.is_gpt) {
@@ -875,7 +901,10 @@ int op_part_create(Disk &d, const std::string &work_dir, u64 start_lba, u64 size
         const u64 first_usable = 2 + table_secs;
         const u64 last_usable = (d.size / st.ss - 1) - table_secs - 1;
         if (start_lba < first_usable || end_lba > last_usable || end_lba < start_lba)
-            throw std::runtime_error("partition range exceeds usable GPT bounds");
+            throw UserError("argument_invalid",
+                            opened_disk_path() + ": a partition at sectors " + std::to_string(start_lba) + " to " + std::to_string(end_lba) +
+                                " does not fit; sectors " + std::to_string(first_usable) + " to " + std::to_string(last_usable) + " can be used",
+                            {{"name", "start"}, {"value", start_lba}, {"min", first_usable}, {"max", last_usable}});
         int free_slot = -1;
         for (uint32_t i = 0; i < st.gpt_count; ++i) {
             const uint8_t *e = st.gpt_entries.data() + u64(i) * 128;
@@ -906,7 +935,10 @@ int op_part_create(Disk &d, const std::string &work_dir, u64 start_lba, u64 size
     } else {
         const u64 max_lba = std::min<u64>(d.size / 512 - 1, UINT32_MAX);
         if (start_lba < 1 || end_lba > max_lba || end_lba < start_lba || size_lba > UINT32_MAX)
-            throw std::runtime_error("partition range exceeds usable MBR bounds");
+            throw UserError("argument_invalid",
+                            opened_disk_path() + ": a partition at sectors " + std::to_string(start_lba) + " to " + std::to_string(end_lba) +
+                                " does not fit; sectors 1 to " + std::to_string(max_lba) + " can be used on an MBR disk",
+                            {{"name", "start"}, {"value", start_lba}, {"min", 1}, {"max", max_lba}});
         int free_slot = -1;
         for (int i = 0; i < 4; ++i) {
             const uint8_t *e = st.mbr.data() + 446 + i * 16;
@@ -936,17 +968,17 @@ void op_part_delete(Disk &d, int part_num) {
     auto st = read_table_state(d);
     if (st.is_gpt) {
         if (part_num < 1 || part_num > static_cast<int>(st.gpt_count))
-            throw std::runtime_error("invalid GPT partition index");
+            no_partition(st, part_num);
         std::memset(st.gpt_entries.data() + u64(part_num - 1) * 128, 0, 128);
         write_gpt_headers(d, st.ss, st.disk_id, st.gpt_entries, st.gpt_count);
     } else if (st.is_mbr) {
         if (part_num < 1 || part_num > 4)
-            throw std::runtime_error("invalid MBR partition index (1..4)");
+            no_partition(st, part_num);
         std::memset(st.mbr.data() + 446 + (part_num - 1) * 16, 0, 16);
         d.write(0, st.mbr.data(), 512);
         d.sync();
     } else {
-        throw std::runtime_error("disk has no GPT or MBR partition table");
+        no_table();
     }
 }
 
@@ -956,27 +988,27 @@ void op_part_format(Disk &d, const std::string &work_dir, int part_num, const st
     u64 start_lba = 0, size_lba = 0;
     if (st.is_gpt) {
         if (part_num < 1 || part_num > static_cast<int>(st.gpt_count))
-            throw std::runtime_error("invalid GPT partition index");
+            no_partition(st, part_num);
         uint8_t *e = st.gpt_entries.data() + u64(part_num - 1) * 128;
         start_lba = rd64(e + 32);
         const u64 end_lba = rd64(e + 40);
-        if (start_lba == 0 || end_lba < start_lba) throw std::runtime_error("target partition slot is empty");
+        if (start_lba == 0 || end_lba < start_lba) no_partition(st, part_num);
         size_lba = end_lba - start_lba + 1;
         if (!label.empty()) {
             write_utf16le_name(e + 56, 36, label);
             write_gpt_headers(d, st.ss, st.disk_id, st.gpt_entries, st.gpt_count);
         }
     } else if (st.is_mbr) {
-        if (part_num < 1 || part_num > 4) throw std::runtime_error("invalid MBR partition index");
+        if (part_num < 1 || part_num > 4) no_partition(st, part_num);
         uint8_t *e = st.mbr.data() + 446 + (part_num - 1) * 16;
-        if (e[4] == 0) throw std::runtime_error("target MBR partition slot is empty");
+        if (e[4] == 0) no_partition(st, part_num);
         start_lba = rd32(e + 8);
         size_lba = rd32(e + 12);
         e[4] = resolve_mbr_type("", fs);
         d.write(0, st.mbr.data(), 512);
         d.sync();
     } else {
-        throw std::runtime_error("disk has no GPT or MBR partition table");
+        no_table();
     }
     format_partition_slice(d, work_dir, start_lba * st.ss, size_lba * st.ss, st.ss, fs, label);
 }
@@ -986,9 +1018,9 @@ void op_part_edit(Disk &d, int part_num, const std::string &label, bool set_labe
     auto st = read_table_state(d);
     if (st.is_gpt) {
         if (part_num < 1 || part_num > static_cast<int>(st.gpt_count))
-            throw std::runtime_error("invalid GPT partition index");
+            no_partition(st, part_num);
         uint8_t *e = st.gpt_entries.data() + u64(part_num - 1) * 128;
-        if (rd64(e + 32) == 0) throw std::runtime_error("target GPT partition slot is empty");
+        if (rd64(e + 32) == 0) no_partition(st, part_num);
         if (set_label) write_utf16le_name(e + 56, 36, label);
         if (!type_spec.empty()) {
             const auto g = resolve_gpt_type(type_spec);
@@ -997,15 +1029,15 @@ void op_part_edit(Disk &d, int part_num, const std::string &label, bool set_labe
         if (set_flags) apply_flags_gpt(e, flags_csv);
         write_gpt_headers(d, st.ss, st.disk_id, st.gpt_entries, st.gpt_count);
     } else if (st.is_mbr) {
-        if (part_num < 1 || part_num > 4) throw std::runtime_error("invalid MBR partition index");
+        if (part_num < 1 || part_num > 4) no_partition(st, part_num);
         uint8_t *e = st.mbr.data() + 446 + (part_num - 1) * 16;
-        if (e[4] == 0) throw std::runtime_error("target MBR partition slot is empty");
+        if (e[4] == 0) no_partition(st, part_num);
         if (!type_spec.empty()) e[4] = resolve_mbr_type(type_spec);
         if (set_flags) e[0] = (to_lower(flags_csv).find("boot") != std::string::npos) ? 0x80 : 0x00;
         d.write(0, st.mbr.data(), 512);
         d.sync();
     } else {
-        throw std::runtime_error("disk has no GPT or MBR partition table");
+        no_table();
     }
 }
 
@@ -1393,13 +1425,13 @@ Json::Value op_part_resize(Disk &d, const std::string &work_dir, int part_num, u
             }
         }
         if (part_num < 1 || part_num > static_cast<int>(st.gpt_count))
-            throw std::runtime_error("invalid GPT partition index");
+            no_partition(st, part_num);
         const u64 table_secs = (u64(st.gpt_count) * 128 + st.ss - 1) / st.ss;
         const u64 disk_last_usable = (d.size / st.ss - 1) - table_secs - 1;
         uint8_t *target = st.gpt_entries.data() + u64(part_num - 1) * 128;
         start_lba = rd64(target + 32);
         old_end_lba = rd64(target + 40);
-        if (start_lba == 0 || old_end_lba < start_lba) throw std::runtime_error("target partition slot is empty");
+        if (start_lba == 0 || old_end_lba < start_lba) no_partition(st, part_num);
 
         bool relocated_recovery = false;
         bool reagent_xml_updated = false;
@@ -1460,9 +1492,12 @@ Json::Value op_part_resize(Disk &d, const std::string &work_dir, int part_num, u
         }
         const u64 new_end_lba = expand_to_max ? max_end_lba : (start_lba + target_size_lba - 1);
         if (expand_to_max && new_end_lba <= old_end_lba)
-            throw std::runtime_error("no unallocated space immediately after partition");
+            bad_size("partition " + std::to_string(part_num), (old_end_lba - start_lba + 2) * st.ss, st.ss,
+                     (max_end_lba - start_lba + 1) * st.ss, (old_end_lba - start_lba + 1) * st.ss,
+                     "there is no free space right after it; enlarge the disk first");
         if (new_end_lba > max_end_lba || new_end_lba < start_lba)
-            throw std::runtime_error("requested partition size exceeds available space");
+            bad_size("partition " + std::to_string(part_num), target_size_lba * st.ss, st.ss,
+                     (max_end_lba - start_lba + 1) * st.ss, (old_end_lba - start_lba + 1) * st.ss);
         const u64 old_bytes = (old_end_lba - start_lba + 1) * st.ss;
         const u64 new_bytes = (new_end_lba - start_lba + 1) * st.ss;
         const auto ro = prepare_partition_resize(d, work_dir, start_lba * st.ss, old_bytes, new_bytes);
@@ -1499,10 +1534,10 @@ Json::Value op_part_resize(Disk &d, const std::string &work_dir, int part_num, u
                 if (en >= best_end) { best_end = en; part_num = i + 1; }
             }
         }
-        if (part_num < 1 || part_num > 4) throw std::runtime_error("invalid MBR partition index");
+        if (part_num < 1 || part_num > 4) no_partition(st, part_num);
         max_end_lba = std::min<u64>(d.size / 512 - 1, UINT32_MAX);
         uint8_t *target = st.mbr.data() + 446 + (part_num - 1) * 16;
-        if (target[4] == 0) throw std::runtime_error("target MBR partition slot is empty");
+        if (target[4] == 0) no_partition(st, part_num);
         start_lba = rd32(target + 8);
         old_end_lba = start_lba + rd32(target + 12) - 1;
         for (int i = 0; i < 4; ++i) {
@@ -1514,9 +1549,12 @@ Json::Value op_part_resize(Disk &d, const std::string &work_dir, int part_num, u
         }
         const u64 new_end_lba = expand_to_max ? max_end_lba : (start_lba + target_size_lba - 1);
         if (expand_to_max && new_end_lba <= old_end_lba)
-            throw std::runtime_error("no unallocated space immediately after partition");
+            bad_size("partition " + std::to_string(part_num), (old_end_lba - start_lba + 2) * 512, 512,
+                     (max_end_lba - start_lba + 1) * 512, (old_end_lba - start_lba + 1) * 512,
+                     "there is no free space right after it; enlarge the disk first");
         if (new_end_lba > max_end_lba || new_end_lba < start_lba)
-            throw std::runtime_error("requested partition size exceeds available space");
+            bad_size("partition " + std::to_string(part_num), target_size_lba * 512, 512,
+                     (max_end_lba - start_lba + 1) * 512, (old_end_lba - start_lba + 1) * 512);
         const u64 old_bytes = (old_end_lba - start_lba + 1) * 512;
         const u64 new_bytes = (new_end_lba - start_lba + 1) * 512;
         const auto ro = prepare_partition_resize(d, work_dir, start_lba * 512, old_bytes, new_bytes);
@@ -1537,7 +1575,7 @@ Json::Value op_part_resize(Disk &d, const std::string &work_dir, int part_num, u
         if (!ro.note.empty()) out["note"] = ro.note;
         return out;
     } else {
-        throw std::runtime_error("disk has no GPT or MBR partition table");
+        no_table();
     }
 }
 
@@ -1545,7 +1583,7 @@ Json::Value op_shrink_partition(Disk &d, const std::string &work_dir, int part_n
                                 u64 target_disk_bytes, u64 target_part_bytes, bool relocate_trailing_recovery,
                                 const std::string &winre_backup_file = "") {
     if (target_disk_bytes == 0 && target_part_bytes == 0)
-        throw std::runtime_error("shrink-partition requires --target-disk-bytes or --target-bytes");
+        argument_missing("--target-disk-bytes");
     auto st = read_table_state(d);
     if (st.is_gpt) {
         if (part_num <= 0) {
@@ -1558,11 +1596,11 @@ Json::Value op_shrink_partition(Disk &d, const std::string &work_dir, int part_n
             }
         }
         if (part_num < 1 || part_num > static_cast<int>(st.gpt_count))
-            throw std::runtime_error("invalid GPT partition index");
+            no_partition(st, part_num);
         uint8_t *target = st.gpt_entries.data() + u64(part_num - 1) * 128;
         const u64 p_start = rd64(target + 32);
         const u64 p_end = rd64(target + 40);
-        if (p_start == 0 || p_end < p_start) throw std::runtime_error("target partition slot is empty");
+        if (p_start == 0 || p_end < p_start) no_partition(st, part_num);
 
         int after_count = 0;
         int rec_idx = -1;
@@ -1600,29 +1638,35 @@ Json::Value op_shrink_partition(Disk &d, const std::string &work_dir, int part_n
 
         if (target_disk_bytes > 0) {
             new_disk_bytes = (target_disk_bytes / st.ss) * st.ss;
-            if (new_disk_bytes > d.size || new_disk_bytes < u64(st.ss) * (3 + 2 * table_secs))
-                throw std::runtime_error("invalid target disk size for shrink");
+            // One sector of the partition, the recovery partition behind it and
+            // the backup GPT; its file system can need more.
+            const u64 least = (p_start + 1 + r_secs + gpt_tail_secs) * st.ss;
+            const std::string why = "partition " + std::to_string(part_num) + " starts at " + std::to_string(p_start * st.ss) +
+                                    " and its files can need more";
+            if (new_disk_bytes > d.size || new_disk_bytes < least)
+                bad_size("the disk", target_disk_bytes, least, d.size, d.size, why);
             const u64 new_last_usable = (new_disk_bytes / st.ss - 1) - table_secs - 1;
             if (has_rec) {
                 if (new_last_usable + 1 <= p_start + r_secs)
-                    throw std::runtime_error("target disk size is too small for partitions");
+                    bad_size("the disk", target_disk_bytes, least, d.size, d.size, why);
                 new_r_start = new_last_usable - r_secs + 1;
                 const u64 aligned = (new_r_start / align_secs) * align_secs;
                 if (aligned > p_start && aligned + r_secs - 1 <= new_last_usable) new_r_start = aligned;
                 new_r_end = new_r_start + r_secs - 1;
                 if (new_r_start <= p_start)
-                    throw std::runtime_error("target disk size leaves no space for target partition");
+                    bad_size("the disk", target_disk_bytes, least, d.size, d.size, why);
                 new_p_end = std::min<u64>(p_end, new_r_start - 1);
             } else {
                 if (new_last_usable < p_start)
-                    throw std::runtime_error("target disk size is smaller than target partition start");
+                    bad_size("the disk", target_disk_bytes, least, d.size, d.size, why);
                 new_p_end = std::min<u64>(p_end, new_last_usable);
             }
         } else {
             const u64 new_p_secs = target_part_bytes / st.ss;
-            if (new_p_secs == 0) throw std::runtime_error("target partition size must be > 0");
             new_p_end = p_start + new_p_secs - 1;
-            if (new_p_end > p_end) throw std::runtime_error("target partition size exceeds current partition size");
+            if (new_p_secs == 0 || new_p_secs > p_end - p_start + 1)
+                bad_size("partition " + std::to_string(part_num), target_part_bytes, st.ss, (p_end - p_start + 1) * st.ss,
+                         (p_end - p_start + 1) * st.ss, "shrinking cannot enlarge it");
             if (has_rec) {
                 new_r_start = ((new_p_end + 1 + align_secs - 1) / align_secs) * align_secs;
                 new_r_end = new_r_start + r_secs - 1;
@@ -1694,9 +1738,9 @@ Json::Value op_shrink_partition(Disk &d, const std::string &work_dir, int part_n
                 if (en >= best_end) { best_end = en; part_num = i + 1; }
             }
         }
-        if (part_num < 1 || part_num > 4) throw std::runtime_error("invalid MBR partition index");
+        if (part_num < 1 || part_num > 4) no_partition(st, part_num);
         uint8_t *target = st.mbr.data() + 446 + (part_num - 1) * 16;
-        if (target[4] == 0) throw std::runtime_error("target MBR partition slot is empty");
+        if (target[4] == 0) no_partition(st, part_num);
         const u64 p_start = rd32(target + 8);
         const u64 p_end = p_start + rd32(target + 12) - 1;
         for (int i = 0; i < 4; ++i) {
@@ -1709,12 +1753,14 @@ Json::Value op_shrink_partition(Disk &d, const std::string &work_dir, int part_n
         u64 new_p_end = p_end;
         if (new_disk_bytes > 0) {
             if (new_disk_bytes > d.size || new_disk_bytes / 512 <= p_start)
-                throw std::runtime_error("invalid target disk size for MBR shrink");
+                bad_size("the disk", target_disk_bytes, (p_start + 1) * 512, d.size, d.size,
+                         "partition " + std::to_string(part_num) + " starts at " + std::to_string(p_start * 512) + " and its files can need more");
             new_p_end = std::min<u64>(p_end, new_disk_bytes / 512 - 1);
         } else {
             const u64 new_p_secs = target_part_bytes / 512;
             if (new_p_secs == 0 || p_start + new_p_secs - 1 > p_end)
-                throw std::runtime_error("invalid target partition size for MBR shrink");
+                bad_size("partition " + std::to_string(part_num), target_part_bytes, 512, (p_end - p_start + 1) * 512,
+                         (p_end - p_start + 1) * 512, "shrinking cannot enlarge it");
             new_p_end = p_start + new_p_secs - 1;
             new_disk_bytes = ((new_p_end + 1 + 2047) / 2048) * 2048 * 512;
             if (new_disk_bytes > d.size) new_disk_bytes = (d.size / 512) * 512;
@@ -1743,7 +1789,7 @@ Json::Value op_shrink_partition(Disk &d, const std::string &work_dir, int part_n
         if (!ro.note.empty()) out["note"] = ro.note;
         return out;
     } else {
-        throw std::runtime_error("disk has no GPT or MBR partition table");
+        no_table();
     }
 }
 
@@ -1828,7 +1874,7 @@ class DataTrackingDisk : public Disk {
 
 int cmd_part_apply(const std::string &path, const std::string &plan_path, int fail_at_step, int fail_on_data_write) {
     std::ifstream in(plan_path);
-    if (!in) throw std::runtime_error("cannot open plan JSON: " + plan_path);
+    if (!in) file_unreadable(plan_path);
     Json::CharReaderBuilder rb;
     Json::Value plan;
     std::string errs;
@@ -1864,7 +1910,7 @@ int cmd_part_apply(const std::string &path, const std::string &plan_path, int fa
     }
 
     int fd = open(path.c_str(), O_RDWR | O_CLOEXEC);
-    if (fd < 0) throw std::runtime_error("cannot open disk for write: " + path);
+    check_open(fd, path, true);
     const std::string work_dir = parent_dir_of(path);
     auto raw_disk = open_writable_disk(fd);
     const auto backup = capture_table_snapshot(*raw_disk);
@@ -1957,7 +2003,15 @@ int cmd_part_apply(const std::string &path, const std::string &plan_path, int fa
         std::string msg = e.what();
         err["error"] = msg;
         err["completedSteps"] = results;
+        // errorCode says what became of the disk; the cause is what stopped the step.
+        Json::Value cause = error_json(e);
+        cause["failed_phase"] = "part_apply";
+        err["failedStep"] = current_idx;
+        err["cause"]["error_code"] = cause["error_code"];
+        err["cause"]["details"] = cause["details"];
         std::cerr << "wintool: " << msg << '\n';
+        if (json_errors_wanted())
+            std::cerr << json_compact(cause) << '\n';
         std::cout << json_compact(err) << '\n';
         return 1;
     }
@@ -2014,7 +2068,7 @@ Json::Value op_verify_winre_backup(Disk &d, const std::string &backup_path) {
     }
 
     int bfd = open(backup_path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (bfd < 0) throw std::runtime_error("cannot open WinRE backup file: " + backup_path);
+    check_open(bfd, backup_path);
     struct stat bst{};
     if (fstat(bfd, &bst) != 0 || !S_ISREG(bst.st_mode)) {
         close(bfd);
@@ -2087,7 +2141,7 @@ Json::Value op_restore_winre_backup(Disk &d, const std::string &backup_path) {
     if (r_off + r_bytes > d.size) throw std::runtime_error("recovery partition out of disk bounds");
 
     int bfd = open(backup_path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (bfd < 0) throw std::runtime_error("cannot open WinRE backup file: " + backup_path);
+    check_open(bfd, backup_path);
     struct stat bst{};
     if (fstat(bfd, &bst) != 0 || !S_ISREG(bst.st_mode)) {
         close(bfd);
@@ -2161,9 +2215,9 @@ int disk_command(int argc, char **argv) {
     const std::string disk_path = argv[2];
 
     if (sub == "verify-winre-backup") {
-        if (argc < 4) throw std::runtime_error("usage: wintool disk verify-winre-backup DISK BACKUP_FILE");
+        if (argc < 4) argument_missing("BACKUP_FILE");
         int fd = open(disk_path.c_str(), O_RDONLY | O_CLOEXEC);
-        if (fd < 0) throw std::runtime_error("cannot open disk: " + disk_path);
+        check_open(fd, disk_path);
         auto d = open_disk(fd);
         Json::Value out = op_verify_winre_backup(*d, argv[3]);
         d.reset();
@@ -2172,9 +2226,9 @@ int disk_command(int argc, char **argv) {
         return 0;
     }
     if (sub == "restore-winre-backup") {
-        if (argc < 4) throw std::runtime_error("usage: wintool disk restore-winre-backup DISK BACKUP_FILE");
+        if (argc < 4) argument_missing("BACKUP_FILE");
         int fd = open(disk_path.c_str(), O_RDWR | O_CLOEXEC);
-        if (fd < 0) throw std::runtime_error("cannot open disk for write: " + disk_path);
+        check_open(fd, disk_path, true);
         auto d = open_writable_disk(fd);
         Json::Value out = op_restore_winre_backup(*d, argv[3]);
         d.reset();
@@ -2185,7 +2239,7 @@ int disk_command(int argc, char **argv) {
 
     if (sub == "list-partitions" || sub == "resize-plan") {
         int fd = open(disk_path.c_str(), O_RDONLY | O_CLOEXEC);
-        if (fd < 0) throw std::runtime_error("cannot open disk: " + disk_path);
+        check_open(fd, disk_path);
         auto d = open_disk(fd);
         Json::Value out = inspect_partitions(*d);
         d.reset();
@@ -2257,9 +2311,9 @@ int disk_command(int argc, char **argv) {
         return 0;
     }
     if (sub == "init-table") {
-        if (argc < 4) throw std::runtime_error("usage: wintool disk init-table DISK gpt|mbr");
+        if (argc < 4) argument_missing("gpt|mbr");
         int fd = open(disk_path.c_str(), O_RDWR | O_CLOEXEC);
-        if (fd < 0) throw std::runtime_error("cannot open disk for write: " + disk_path);
+        check_open(fd, disk_path, true);
         auto d = open_writable_disk(fd);
         op_init_table(*d, argv[3]);
         d.reset();
@@ -2272,15 +2326,15 @@ int disk_command(int argc, char **argv) {
         std::string type_spec, label, fs = "none", flags_csv;
         for (int i = 3; i + 1 < argc; ++i) {
             const std::string_view k(argv[i]);
-            if (k == "--start-lba") start_lba = std::stoull(argv[++i]);
-            else if (k == "--size-lba") size_lba = std::stoull(argv[++i]);
+            if (k == "--start-lba") start_lba = argument_number("--start-lba", argv[++i]);
+            else if (k == "--size-lba") size_lba = argument_number("--size-lba", argv[++i]);
             else if (k == "--type") type_spec = argv[++i];
             else if (k == "--label") label = argv[++i];
             else if (k == "--fs") fs = argv[++i];
             else if (k == "--flags") flags_csv = argv[++i];
         }
         int fd = open(disk_path.c_str(), O_RDWR | O_CLOEXEC);
-        if (fd < 0) throw std::runtime_error("cannot open disk for write: " + disk_path);
+        check_open(fd, disk_path, true);
         auto d = open_writable_disk(fd);
         const int idx = op_part_create(*d, parent_dir_of(disk_path), start_lba, size_lba, type_spec, label, fs, flags_csv);
         d.reset();
@@ -2294,10 +2348,10 @@ int disk_command(int argc, char **argv) {
     if (sub == "part-delete") {
         int part = 0;
         for (int i = 3; i + 1 < argc; ++i) {
-            if (std::string_view(argv[i]) == "--partition") part = std::stoi(argv[++i]);
+            if (std::string_view(argv[i]) == "--partition") part = int(argument_number("--partition", argv[++i], 0, 128));
         }
         int fd = open(disk_path.c_str(), O_RDWR | O_CLOEXEC);
-        if (fd < 0) throw std::runtime_error("cannot open disk for write: " + disk_path);
+        check_open(fd, disk_path, true);
         auto d = open_writable_disk(fd);
         op_part_delete(*d, part);
         d.reset();
@@ -2310,12 +2364,12 @@ int disk_command(int argc, char **argv) {
         std::string fs, label;
         for (int i = 3; i + 1 < argc; ++i) {
             const std::string_view k(argv[i]);
-            if (k == "--partition") part = std::stoi(argv[++i]);
+            if (k == "--partition") part = int(argument_number("--partition", argv[++i], 0, 128));
             else if (k == "--fs") fs = argv[++i];
             else if (k == "--label") label = argv[++i];
         }
         int fd = open(disk_path.c_str(), O_RDWR | O_CLOEXEC);
-        if (fd < 0) throw std::runtime_error("cannot open disk for write: " + disk_path);
+        check_open(fd, disk_path, true);
         auto d = open_writable_disk(fd);
         op_part_format(*d, parent_dir_of(disk_path), part, fs, label);
         d.reset();
@@ -2333,13 +2387,13 @@ int disk_command(int argc, char **argv) {
         bool set_label = false, set_flags = false;
         for (int i = 3; i + 1 < argc; ++i) {
             const std::string_view k(argv[i]);
-            if (k == "--partition") part = std::stoi(argv[++i]);
+            if (k == "--partition") part = int(argument_number("--partition", argv[++i], 0, 128));
             else if (k == "--label") { label = argv[++i]; set_label = true; }
             else if (k == "--type") type_spec = argv[++i];
             else if (k == "--flags") { flags_csv = argv[++i]; set_flags = true; }
         }
         int fd = open(disk_path.c_str(), O_RDWR | O_CLOEXEC);
-        if (fd < 0) throw std::runtime_error("cannot open disk for write: " + disk_path);
+        check_open(fd, disk_path, true);
         auto d = open_writable_disk(fd);
         op_part_edit(*d, part, label, set_label, type_spec, flags_csv, set_flags);
         d.reset();
@@ -2357,13 +2411,13 @@ int disk_command(int argc, char **argv) {
         std::string winre_backup_file;
         for (int i = 3; i < argc; ++i) {
             const std::string_view k(argv[i]);
-            if (k == "--partition" && i + 1 < argc) part = std::stoi(argv[++i]);
-            else if (k == "--size-lba" && i + 1 < argc) size_lba = std::stoull(argv[++i]);
+            if (k == "--partition" && i + 1 < argc) part = int(argument_number("--partition", argv[++i], 0, 128));
+            else if (k == "--size-lba" && i + 1 < argc) size_lba = argument_number("--size-lba", argv[++i]);
             else if (k == "--relocate-trailing-recovery") relocate_recovery = true;
             else if (k == "--winre-backup-file" && i + 1 < argc) winre_backup_file = argv[++i];
         }
         int fd = open(disk_path.c_str(), O_RDWR | O_CLOEXEC);
-        if (fd < 0) throw std::runtime_error("cannot open disk for write: " + disk_path);
+        check_open(fd, disk_path, true);
         auto d = open_writable_disk(fd);
         Json::Value out = op_part_resize(*d, parent_dir_of(disk_path), part, size_lba,
                                          sub == "expand-partition", relocate_recovery, winre_backup_file);
@@ -2379,14 +2433,14 @@ int disk_command(int argc, char **argv) {
         std::string winre_backup_file;
         for (int i = 3; i < argc; ++i) {
             const std::string_view k(argv[i]);
-            if (k == "--partition" && i + 1 < argc) part = std::stoi(argv[++i]);
-            else if (k == "--target-disk-bytes" && i + 1 < argc) target_disk_bytes = std::stoull(argv[++i]);
-            else if (k == "--target-bytes" && i + 1 < argc) target_part_bytes = std::stoull(argv[++i]);
+            if (k == "--partition" && i + 1 < argc) part = int(argument_number("--partition", argv[++i], 0, 128));
+            else if (k == "--target-disk-bytes" && i + 1 < argc) target_disk_bytes = argument_number("--target-disk-bytes", argv[++i]);
+            else if (k == "--target-bytes" && i + 1 < argc) target_part_bytes = argument_number("--target-bytes", argv[++i]);
             else if (k == "--relocate-trailing-recovery") relocate_recovery = true;
             else if (k == "--winre-backup-file" && i + 1 < argc) winre_backup_file = argv[++i];
         }
         int fd = open(disk_path.c_str(), O_RDWR | O_CLOEXEC);
-        if (fd < 0) throw std::runtime_error("cannot open disk for write: " + disk_path);
+        check_open(fd, disk_path, true);
         auto d = open_writable_disk(fd);
         Json::Value out = op_shrink_partition(*d, parent_dir_of(disk_path), part,
                                               target_disk_bytes, target_part_bytes, relocate_recovery, winre_backup_file);
@@ -2405,10 +2459,10 @@ int disk_command(int argc, char **argv) {
             else if (k == "--fail-at-step") fail_at_step = std::stoi(argv[++i]);
             else if (k == "--fail-on-data-write") fail_on_data_write = std::stoi(argv[++i]);
         }
-        if (plan_path.empty()) throw std::runtime_error("usage: wintool disk part-apply DISK --plan-json FILE");
+        if (plan_path.empty()) argument_missing("--plan-json");
         return cmd_part_apply(disk_path, plan_path, fail_at_step, fail_on_data_write);
     }
-    throw std::runtime_error("unknown disk subcommand: " + sub);
+    argument_unknown("disk " + sub);
 }
 
 bool resolve_partition_slice(Disk &disk, int index, PartitionSlice &out, std::string &err) {
