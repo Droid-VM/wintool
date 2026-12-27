@@ -30,6 +30,7 @@
 #include "csi_mark.hpp"
 #include "zip.hpp"
 #include "appx_package.hpp"
+#include "uup_apps.hpp"
 #include "update_catalog.hpp"
 #include <malloc.h>
 #include <dirent.h>
@@ -3409,7 +3410,7 @@ struct ComposeOptions {
     bool offline = false, allow_http = false, base_only = false;
     explicit ComposeOptions(const std::vector<S> &a) {
         const bool listing = a[0] == "variants";
-        const bool planning = a[0] == "servicing-plan";
+        const bool planning = a[0] == "servicing-plan" || a[0] == "apps";
         automatic = !listing && (a.size() == 1 || a[1].starts_with("--"));
         if (!automatic) {
             require(a.size() >= 3, listing ? "expected update revision or catalog lock"
@@ -3446,7 +3447,7 @@ struct ComposeOptions {
                                 number(v.substr(dot + 1)) <= UINT32_MAX,
                             "expected --catalog-build BUILD.REVISION");
                     catalog_build = v;
-                } else if (k == "--disk" && planning)
+                } else if (k == "--disk" && a[0] == "servicing-plan")
                     disk = v;
                 else if (k == "--cache-dir")
                     cache = v;
@@ -3491,6 +3492,62 @@ struct ComposeOptions {
                 "output already exists or is inaccessible");
     }
 };
+// The revision's app CompDB, or nullopt: a monthly update carries no apps.
+std::optional<UupApps> revision_apps(Cabinet &aggregate, const S &arch) {
+    static const S stem = "desktoptargetcompdb_app_neutral.xml";
+    for (size_t i = 0; i < aggregate.count(); ++i) {
+        const S file = aggregate.name(i);
+        if (lowercase(file) != stem + ".cab")
+            continue;
+        const auto packed = aggregate.member(file, 8U << 20);
+        Cabinet nested(packed);
+        return UupApps(nested.member(file.substr(0, file.size() - 4), max_xml), arch);
+    }
+    return std::nullopt;
+}
+// `uup apps`: the apps a build of this edition and language can include, with
+// what each adds to the download. Frameworks are listed once; several apps
+// share them. An empty list means the revision has no apps.
+J list_apps(Cabinet &aggregate, const S &arch, const S &language, const std::set<S> &edition_apps, const J &files,
+            const std::map<S, S> &keys) {
+    J out;
+    out["apps"] = out["frameworks"] = J(Json::arrayValue);
+    const auto apps = revision_apps(aggregate, arch);
+    if (!apps)
+        return out;
+    for (const auto &[key, app] : apps->all()) {
+        UupAppChoice choice;
+        try {
+            choice = apps->choose(app, language);
+        } catch (const std::runtime_error &) {
+            continue; // nothing for this architecture
+        }
+        for (const auto *p : choice.packages)
+            for (const auto &f : p->files) {
+                auto it = keys.find(f.sha256);
+                require(it != keys.end() && files[it->second]["size"].asUInt64() == f.size,
+                        "app package missing from locked revision: " + p->id);
+            }
+        J row;
+        row["id"] = app.family;
+        row["name"] = app.family.substr(0, app.family.rfind('_'));
+        const S &full = choice.packages.front()->id;
+        const auto from = full.find('_') + 1;
+        row["version"] = full.substr(from, full.find('_', from) - from);
+        row["packages"] = Json::UInt64(choice.packages.size());
+        row["download_bytes"] = Json::UInt64(choice.bytes);
+        if (!app.framework) {
+            row["preinstalled"] = edition_apps.count(key) != 0; // Microsoft's own choice for this edition
+            row["stub"] = choice.stub;                          // completed from the Store on first use
+            row["licensed"] = !app.license.empty();
+            row["dependencies"] = J(Json::arrayValue);
+            for (const auto &d : app.dependencies)
+                row["dependencies"].append(d);
+        }
+        out[app.framework ? "frameworks" : "apps"].append(std::move(row));
+    }
+    return out;
+}
 // Read the existing on-disk revision format; automatic selection merely names the same locked inode.
 J cached_revision(int dir, const S &name, S &lock) {
     auto cat = read_catalog("/proc/self/fd/" + std::to_string(dir) + "/" + name);
@@ -4005,6 +4062,7 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
     };
     progress("select_edition", 0, 0);
     Components db;
+    std::set<S> edition_apps;
     std::unique_ptr<Fd> metadata_fd;
     if (!aggregate.empty()) {
         metadata_fd = acquire(std::span<const S>(&aggregate, 1));
@@ -4016,6 +4074,7 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
         Cabinet embedded(nested);
         auto xml = embedded.member(stem, max_xml);
         db = Components(S(reinterpret_cast<const char *>(xml.data()), xml.size()));
+        edition_apps = uup_edition_apps({reinterpret_cast<const char *>(xml.data()), xml.size()});
     } else {
         // A lock produced by 'uup select' can contain a single, complete
         // edition CompDB. Its content digest and file table are covered by the lock.
@@ -4059,6 +4118,15 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
         if (fsync(dir.n) < 0 && errno != EINVAL && errno != EROFS)
             throw std::system_error(errno, std::generic_category(), "pin automatic UUP selection");
     };
+    if (args[0] == "apps") {
+        Cabinet container(metadata_fd->n);
+        auto list = list_apps(container, arch, o.language, edition_apps, files, keys);
+        list["catalog_lock"] = lock;
+        list["catalog_build"] = build;
+        list["title"] = u["title"];
+        pin_revision(); // a build after this one takes the same revision
+        return list;
+    }
     J required_servicing;
     std::vector<std::unique_ptr<Fd>> update_bundles;
     std::unique_ptr<Fd> enablement_bundle;
@@ -12299,7 +12367,7 @@ Json::Value run_uup(const std::vector<std::string> &args, UupProgress progress) 
         return verify_package_projection(a, progress);
     if (a[0] == "apply-file")
         return apply_component(a, progress);
-    if (a[0] == "build" || a[0] == "servicing-plan" || (a[0] == "variants" && a.size() > 3))
+    if (a[0] == "build" || a[0] == "servicing-plan" || a[0] == "apps" || (a[0] == "variants" && a.size() > 3))
         return build_uup(a, progress);
     if (a[0] == "updates" || a[0] == "variants" || a[0] == "packages")
         return uup_api::browse(a);

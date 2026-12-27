@@ -92,7 +92,7 @@ add_library(wt_cab STATIC src/cabinet.cpp "${M}/system.c" "${M}/cabd.c" "${M}/ms
 target_include_directories(wt_cab PRIVATE "${M}")
 target_compile_definitions(wt_cab PRIVATE SIZEOF_OFF_T=8 _FILE_OFFSET_BITS=64 HAVE_FSEEKO=1)
 add_executable(wintool src/main.cpp src/media.cpp src/bcd.cpp src/jobs.cpp
-  src/uup.cpp src/uup_api.cpp src/uup_image.cpp src/psf.cpp src/servicing_stack.cpp src/stack_install.cpp src/pe_version.cpp src/sysprep.cpp src/manifest.cpp src/package_cabinet.cpp src/component.cpp src/csi_paths.cpp src/csi_identity.cpp src/csi_mark.cpp src/file_security.cpp src/hive_edit.cpp src/hive_log.cpp src/perf_counter.cpp src/perf_ini.cpp src/task_registration.cpp src/winsock.cpp src/network_protocol.cpp src/firewall_registration.cpp src/mof_schema.cpp src/mof_tpm.cpp src/wmi_repository.cpp src/wmi_store.cpp src/mof_compiler.cpp src/wmi_baseline.cpp src/inf_media.cpp src/driver_inf.cpp src/inf.cpp src/driver_store.cpp src/registry_action.cpp src/registry_txn.cpp src/catalog.cpp src/driver_sig.cpp src/microsoft_roots.cpp src/disk_ops.cpp src/catdb.cpp src/delta.cpp src/delta_lz.cpp src/delta_pe.cpp src/delta_cli.cpp src/reversal.cpp src/cbs.cpp src/cbs_graph.cpp src/mumx.cpp src/zip.cpp src/appx_package.cpp src/update_catalog.cpp src/image_export.cpp src/tweaks.cpp src/sipolicy.cpp src/boot_diag.cpp src/ext2_fs.cpp src/keep_errno.c)
+  src/uup.cpp src/uup_api.cpp src/uup_apps.cpp src/uup_image.cpp src/psf.cpp src/servicing_stack.cpp src/stack_install.cpp src/pe_version.cpp src/sysprep.cpp src/manifest.cpp src/package_cabinet.cpp src/component.cpp src/csi_paths.cpp src/csi_identity.cpp src/csi_mark.cpp src/file_security.cpp src/hive_edit.cpp src/hive_log.cpp src/perf_counter.cpp src/perf_ini.cpp src/task_registration.cpp src/winsock.cpp src/network_protocol.cpp src/firewall_registration.cpp src/mof_schema.cpp src/mof_tpm.cpp src/wmi_repository.cpp src/wmi_store.cpp src/mof_compiler.cpp src/wmi_baseline.cpp src/inf_media.cpp src/driver_inf.cpp src/inf.cpp src/driver_store.cpp src/registry_action.cpp src/registry_txn.cpp src/catalog.cpp src/driver_sig.cpp src/microsoft_roots.cpp src/disk_ops.cpp src/catdb.cpp src/delta.cpp src/delta_lz.cpp src/delta_pe.cpp src/delta_cli.cpp src/reversal.cpp src/cbs.cpp src/cbs_graph.cpp src/mumx.cpp src/zip.cpp src/appx_package.cpp src/update_catalog.cpp src/image_export.cpp src/tweaks.cpp src/sipolicy.cpp src/boot_diag.cpp src/ext2_fs.cpp src/keep_errno.c)
 target_link_options(wintool PRIVATE "LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free")
 foreach(target wt_udf wt_fat wt_ntfs wintool)
   add_dependencies(${target} prepare_libs)
@@ -145,6 +145,10 @@ target_include_directories(declarations_test PRIVATE src "${libs}/hivex/include"
 target_link_libraries(declarations_test PRIVATE wt_cab "${H}/lib/.libs/libhivex.a" wt_json "${W}/.libs/libwim.a"
   "${N}/libntfs-3g/.libs/libntfs-3g.a" Threads::Threads OpenSSL::Crypto LibXml2::LibXml2 ZLIB::ZLIB)
 add_test(NAME declarations COMMAND declarations_test)
+add_executable(uup_apps_test tests/uup_apps_test.cpp src/uup_apps.cpp)
+target_include_directories(uup_apps_test PRIVATE src)
+target_link_libraries(uup_apps_test PRIVATE OpenSSL::Crypto LibXml2::LibXml2)
+add_test(NAME uup_apps COMMAND uup_apps_test)
 add_executable(keep_errno_test tests/keep_errno_test.c src/keep_errno.c)
 add_test(NAME keep_errno COMMAND keep_errno_test)
 add_executable(ntfs_index_bitmap_test tests/ntfs_index_bitmap_test.c)
