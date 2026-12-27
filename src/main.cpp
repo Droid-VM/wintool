@@ -6432,6 +6432,16 @@ int main(int argc, char **argv) {
                 if (errno != EINTR)
                     throw std::runtime_error("waitpid failed");
             }
+            if (WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM && stop_requested) {
+                // The worker handles the signal itself once it writes the disk. Before
+                // that, while it downloads or waits, the signal just ends it.
+                Json::Value v;
+                v["phase"] = "error";
+                v["error"] = "cancelled";
+                v["error_code"] = "cancelled";
+                std::cout << json(v) << '\n' << std::flush;
+                return 130;
+            }
             return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
         } else if (cmd == "--worker") {
             signal(SIGINT, stop);

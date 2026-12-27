@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""wintool and a busy UUP catalog service: it waits as long as the service asks,
+gives up when that is unreasonable, and can be cancelled while it waits."""
+
+import http.server
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+
+class Service(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, script):
+        super().__init__(("127.0.0.1", 0), Handler)
+        self.script = list(script)  # (status, Retry-After) per request; the last one repeats
+        self.asked = 0
+        self.first = threading.Event()
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+    @property
+    def url(self):
+        return "http://127.0.0.1:%d/v1" % self.server_address[1]
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        s = self.server
+        status, wait = s.script[min(s.asked, len(s.script) - 1)]
+        s.asked += 1
+        body = {"items": [], "total": 0, "nextCursor": None}
+        if status != 200:
+            body = {"error": {"code": "user_rate_limited", "message": "busy"}}
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        if wait is not None:
+            self.send_header("Retry-After", str(wait))
+        self.end_headers()
+        self.wfile.write(data)
+        s.first.set()
+
+    def log_message(self, *_):
+        pass
+
+
+def updates(wintool, script):
+    s = Service(script)
+    start = time.monotonic()
+    r = subprocess.run([wintool, "uup", "updates"], env={**os.environ, "WINTOOL_UUP_API": s.url},
+                       text=True, capture_output=True, timeout=60)
+    s.shutdown()
+    return r, s.asked, time.monotonic() - start
+
+
+def main(wintool):
+    # Another client's request can keep the service busy for several rounds.
+    r, asked, took = updates(wintool, [(429, 1)] * 4 + [(200, None)])
+    assert r.returncode == 0 and asked == 5, (r.returncode, asked, r.stderr)
+    assert took >= 4, took
+    # A wait of an hour is reported at once instead of being sat out or ignored.
+    r, asked, took = updates(wintool, [(429, 3600)])
+    assert r.returncode == 1 and asked == 1 and took < 5, (r.returncode, asked, took)
+    assert "user_rate_limited" in r.stderr and "3600" in r.stderr, r.stderr
+    # Other errors are not retried.
+    r, asked, _ = updates(wintool, [(500, None)])
+    assert r.returncode == 1 and asked == 1, (r.returncode, asked)
+    # Cancelling a build that is waiting for the service.
+    s = Service([(429, 30)])
+    with tempfile.TemporaryDirectory() as tmp:
+        p = subprocess.Popen([wintool, "uup", "build", "--cache-dir", tmp, "--language", "zh-CN", "--edition",
+                              "professional", "--output", os.path.join(tmp, "x.qcow2")], text=True,
+                             env={**os.environ, "WINTOOL_UUP_API": s.url}, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        assert s.first.wait(20), "the build did not ask the service"
+        start = time.monotonic()
+        p.send_signal(signal.SIGTERM)
+        out, err = p.communicate(timeout=20)
+        took = time.monotonic() - start
+        assert took < 3, took
+        last = json.loads(out.splitlines()[-1])
+        assert last["phase"] == "error" and last["error_code"] == "cancelled", (p.returncode, out, err)
+        assert p.returncode == 130, p.returncode
+    s.shutdown()
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])

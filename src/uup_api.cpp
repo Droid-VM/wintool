@@ -152,18 +152,23 @@ class Api {
         } else
             c.set(CURLOPT_HTTPGET, 1L);
         c.set(CURLOPT_HTTPHEADER, headers.get());
-        for (int attempt = 0;; attempt++) {
+        // A busy service serves one revision's links at a time, and fetching them
+        // from Microsoft can take it minutes. Outlast one such fetch.
+        curl_off_t patience = 300;
+        for (;;) {
             S data;
             c.set(CURLOPT_WRITEDATA, &data);
             auto err = curl_easy_perform(c.h.get());
             if (err != CURLE_OK)
                 throw std::runtime_error("UUP API transport: " + S(curl_easy_strerror(err)));
             auto status = c.status();
-            if ((status == 429 || status == 503) && attempt < 2) {
-                curl_off_t secs = 0;
-                curl_easy_getinfo(c.h.get(), CURLINFO_RETRY_AFTER, &secs);
-                if (secs <= 30) {
-                    std::this_thread::sleep_for(std::chrono::seconds(std::max<curl_off_t>(1, secs)));
+            curl_off_t wait = 0;
+            if (status == 429 || status == 503) {
+                curl_easy_getinfo(c.h.get(), CURLINFO_RETRY_AFTER, &wait);
+                wait = std::max<curl_off_t>(1, wait);
+                if (wait <= patience) {
+                    patience -= wait;
+                    std::this_thread::sleep_for(std::chrono::seconds(wait));
                     continue;
                 }
             }
@@ -186,6 +191,8 @@ class Api {
                 }
                 if (status == 409)
                     msg += "; catalog changed, restart the selection";
+                if (wait)
+                    msg += "; the service is busy, retry in " + std::to_string(wait) + " s";
                 throw std::runtime_error(msg);
             }
             check(valid, "invalid UUP API JSON response");
