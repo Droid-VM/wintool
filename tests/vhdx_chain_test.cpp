@@ -276,12 +276,85 @@ static void run(const fs::path &top, uint32_t sector) {
     fs::remove_all(cut);
 }
 
+// A dynamic VHDX is made and filled before it has a name, as every output is, and then gets one.
+static void dynamic(const fs::path &top, uint32_t sector) {
+    const uint64_t size = 2ULL << 40;
+    const auto disk = top / "dynamic.vhdx";
+    struct Piece {
+        uint64_t at;
+        Bytes data;
+    };
+    std::vector<Piece> pieces;
+    // The ends, over the edge between two blocks, and past what 32 bits of sectors reach.
+    for (const uint64_t at : std::initializer_list<uint64_t>{0, 32 * MiB - 5000, (1ULL << 40) + 12345, size - 20000}) {
+        pieces.push_back({at, Bytes(20000)});
+        for (auto &b : pieces.back().data)
+            b = uint8_t(rng());
+    }
+    const auto same = [&](Disk &d, const std::string &what) {
+        check(d.size == size && d.logical_sector == sector, what + ": the size");
+        for (const auto &p : pieces) {
+            Bytes got(p.data.size());
+            d.read(p.at, got.data(), got.size());
+            check(got == p.data, what + ": what was written at " + std::to_string(p.at));
+        }
+        Bytes none(100000, 1);
+        d.read(5 * MiB, none.data(), none.size()); // in a block that is there
+        check(none == Bytes(none.size()), what + ": zeros in a block");
+        none.assign(none.size(), 1);
+        d.read(300 * MiB, none.data(), none.size()); // in none
+        check(none == Bytes(none.size()), what + ": zeros without a block");
+    };
+    {
+        File f(top, O_RDWR | O_TMPFILE);
+        check(!refused([&] { create_disk(f.fd, size, "vhdx", sector); }).empty(), "a fixed one has a smaller limit");
+        check(!refused([&] { create_disk(f.fd, 1ULL << 30, "qcow2", sector, {}, true); }).empty(), "only a VHDX is dynamic");
+        check(!refused([&] { create_disk(f.fd, size + MiB, "vhdx", sector, {}, true); }).empty(), "a dynamic one has a limit");
+        check(lseek(f.fd, 0, SEEK_END) == 0, "what is refused writes nothing");
+        {
+            auto d = create_disk(f.fd, size, "vhdx", sector, {}, true);
+            d->deferred_durability = true;
+            for (const auto &p : pieces)
+                d->write(p.at, p.data.data(), p.data.size());
+            d->sync();
+            same(*d, "while it is made");
+            d->deferred_durability = false;
+            d->sync();
+        }
+        check(fcntl(f.fd, F_GETFD) >= 0, "the file is still open");
+        check(lseek(f.fd, 0, SEEK_END) < off_t(256 * MiB), "it takes only the blocks that were written");
+        const auto self = "/proc/self/fd/" + std::to_string(f.fd);
+        {
+            File again(self, O_RDONLY);
+            same(*open_disk(again.fd), "without a name");
+        }
+        check(!linkat(AT_FDCWD, self.c_str(), AT_FDCWD, disk.c_str(), AT_SYMLINK_FOLLOW), "name the disk");
+    }
+    {
+        File f(disk, O_RDWR);
+        same(*open_disk(f.fd), "with a name");
+        auto d = open_writable_disk(f.fd);
+        pieces.push_back({700 * MiB + 1, Bytes(9000, 7)}); // it goes on growing
+        d->write(pieces.back().at, pieces.back().data.data(), pieces.back().data.size());
+        d->sync();
+        same(*d, "written to again");
+    }
+    // And has snapshots like any other.
+    wt_vhdx::snapshot(disk, top / "dynamic-1.avhdx");
+    {
+        File f(disk, O_RDONLY);
+        same(*open_disk(f.fd), "over its snapshot");
+    }
+    fs::remove(disk);
+    fs::remove(top / "dynamic-1.avhdx");
+}
+
 int main() {
     char name[] = "/tmp/wt-chain-XXXXXX";
     check(mkdtemp(name), "temporary folder");
     const fs::path top = fs::canonical(name);
     for (const uint32_t sector : {4096u, 512u})
-        run(top, sector);
+        run(top, sector), dynamic(top, sector);
     // Too deep a chain is refused before anything is made.
     const auto disk = top / "deep.vhdx";
     make(disk, 4096);

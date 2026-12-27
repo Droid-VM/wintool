@@ -127,6 +127,9 @@ wintool inspect Win11_ARM64.iso
 # Build a bootable QCOW2 disk image
 wintool build Win11_ARM64.iso --index 1 --size-mib 65536 --format qcow2 --output win11.qcow2
 
+# A VHDX has its full size from the start. With --dynamic it grows, up to 2 TiB
+wintool build Win11_ARM64.iso --index 1 --size-mib 2097152 --format vhdx --dynamic --output win11.vhdx
+
 # Export as a bootable UEFI ISO or ESD
 wintool build Win11_ARM64.iso --index 1 --format iso --output out.iso
 

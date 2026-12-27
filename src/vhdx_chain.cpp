@@ -88,12 +88,18 @@ Fd open_in(int dir, const std::string &name, int flags, bool look = false) {
         wt_lock::use(file.fd, (flags & O_ACCMODE) == O_RDONLY ? wt_lock::Use::read : wt_lock::Use::write);
     return file;
 }
-// The folder and name of an open file, from where it is now.
+// The folder and name of an open file, from where it is now. Neither for one that has no name yet, as a disk has
+// none until it is complete: no other file knows it, and it has no parents.
 struct Home {
     Fd dir;
     std::string name;
 };
 Home home_of(int fd) {
+    struct stat st{};
+    if (fstat(fd, &st))
+        sysfail("stat VHDX");
+    if (!st.st_nlink)
+        return Home{Fd(), {}};
     char link[4096];
     const ssize_t n = readlink(("/proc/self/fd/" + std::to_string(fd)).c_str(), link, sizeof link);
     if (n <= 0 || size_t(n) >= sizeof link || link[0] != '/')
@@ -214,6 +220,10 @@ class Image {
         self->parent = name;
         if (name.empty() || name == "." || name == ".." || name.find('/') != std::string::npos)
             return WVD_ENOPARENT;
+        if (self->home.name.empty()) {
+            self->reason = "the VHDX itself is in no folder";
+            return WVD_ENOPARENT;
+        }
         try {
             // Under the file that goes into it, a parent reads right: that file has all that was changed.
             const auto &above = self->parents.empty() ? self->home.name : self->parents.back();
@@ -239,8 +249,9 @@ class Image {
     // `half`: also a parent that something is being merged into.
     Image(int fd, bool writable, bool owns, bool half = false)
         : home(home_of(fd)), file(std::make_unique<File>(fd, writable, false)) {
-        if (const auto child = merged_into(home.dir.fd, home.name); child && !child->empty() && !half)
-            unfinished(home.name, *child);
+        if (!home.name.empty())
+            if (const auto child = merged_into(home.dir.fd, home.name); child && !child->empty() && !half)
+                unfinished(home.name, *child);
         wvd_options options{};
         options.format = "vhdx";
         options.writable = writable;
@@ -633,6 +644,19 @@ void finish(int dir) {
 
 std::unique_ptr<Disk> open_chain(int fd, bool writable, bool owns) {
     return std::make_unique<Chain>(fd, writable, owns, size_of(fd));
+}
+
+void create_dynamic(int fd, uint64_t bytes, uint32_t sector) {
+    if ((sector != 512 && sector != 4096) || !bytes || bytes % sector)
+        throw std::invalid_argument("a VHDX has whole sectors of 512 or 4096 bytes");
+    File file(fd, true, false);
+    if (file.source.size)
+        throw std::runtime_error("expected new empty regular file");
+    std::vector<uint8_t> work(64 << 10);
+    const int r = wvd_vhdx_create(&file.source, bytes, sector, work.data());
+    if (r && file.error)
+        throw std::system_error(file.error, std::generic_category(), "create VHDX");
+    check(r, "create VHDX");
 }
 
 std::vector<Layer> chain(const std::string &path) {

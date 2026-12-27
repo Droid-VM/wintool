@@ -891,6 +891,7 @@ struct Options {
     // --output is a block device: it is repartitioned whole, and its size and
     // sector size are the disk's (--size-mib and --sector-size must agree).
     bool overwrite_device = false, mib_given = false, sector_given = false, format_given = false, bootable = false;
+    bool dynamic = false; // a VHDX that grows
 };
 // "--esp DEV --windows DEV [--format-esp]" in place of an output: these two
 // partitions, and what else a new disk would need is refused.
@@ -912,6 +913,7 @@ static Options options(int argc, char **argv, int start) {
         argument_missing("SOURCE");
     Options o;
     wt_parts::Reinstall anew{{}, {}, false};
+    std::string size;
     o.src = argv[start++];
     for (int i = start; i < argc; i++) {
         std::string k = argv[i];
@@ -929,6 +931,10 @@ static Options options(int argc, char **argv, int start) {
             o.bootable = true;
             continue;
         }
+        if (k == "--dynamic") {
+            o.dynamic = true;
+            continue;
+        }
         if (k != "--output" && k != "--format" && k != "--index" && k != "--size-mib" && k != "--sector-size")
             argument_unknown(k);
         if (i + 1 >= argc)
@@ -943,13 +949,17 @@ static Options options(int argc, char **argv, int start) {
         } else if (k == "--index")
             o.index = unsigned(argument_number(k, v, 0, UINT32_MAX));
         else if (k == "--size-mib")
-            o.mib = unsigned(argument_number(k, v, 512, 262144)), o.mib_given = true;
+            size = v, o.mib_given = true;
         else {
             if (v != "512" && v != "4096")
                 argument_invalid(k, v, "512, 4096");
             o.sector = v == "512" ? 512 : 4096, o.sector_given = true;
         }
     }
+    if (o.dynamic && (o.format != "vhdx" || o.overwrite_device))
+        argument_invalid("--format", o.overwrite_device ? "raw" : o.format, "vhdx, which --dynamic is for");
+    if (o.mib_given)
+        o.mib = unsigned(argument_number("--size-mib", size, 512, max_disk_mib(o.dynamic)));
     if (!anew.esp.empty() || !anew.windows.empty() || anew.format_esp) {
         for (const auto &[given, name] : {std::pair{!o.out.empty(), "--output"}, {o.format_given, "--format"}, {o.mib_given, "--size-mib"},
                                           {o.sector_given, "--sector-size"}, {o.overwrite_device, "--overwrite-device"},
@@ -4662,7 +4672,7 @@ static Json::Value build_disk(Wim &w, const Options &o, Json::Value origin = Jso
                                             [](uint64_t done, uint64_t total) {
                                                 checked();
                                                 phase("allocate", done, total);
-                                            });
+                                            }, o.dynamic);
         disk_bytes = disk->size;
         if (dst.device) {
             if (o.format_given && o.format != "raw")
@@ -4856,7 +4866,7 @@ static void build(const Options &o) {
 }
 Json::Value write_uup_disk(WIMStruct *image, unsigned index, const std::string &output,
                            unsigned size_mib, unsigned sector, Json::Value origin,
-                           const UupServicing *servicing, const std::string &format) {
+                           const UupServicing *servicing, const std::string &format, bool dynamic) {
     signal(SIGINT, stop);
     signal(SIGTERM, stop);
     Wim w(image);
@@ -4901,6 +4911,7 @@ Json::Value write_uup_disk(WIMStruct *image, unsigned index, const std::string &
     o.index = index;
     o.out = output;
     o.format = format.empty() ? "qcow2" : format;
+    o.dynamic = dynamic;
     o.mib = size_mib;
     o.sector = sector;
     return build_disk(w, o, std::move(origin), servicing);
@@ -5418,6 +5429,7 @@ static int usage(bool requested = false) {
            "  plan SOURCE [OPTIONS]                 check a build without writing it\n"
            "  build SOURCE --output FILE [OPTIONS]  write a disk\n"
            "      OPTIONS: --index N  --size-mib N  --format raw|qcow2|vhdx|wim|esd|iso  --data-only\n"
+           "               --dynamic: a VHDX that starts small and grows, up to 2097152 MiB (else 262144)\n"
            "               --sector-size 512|4096 (4096: GPT, FAT and NTFS for a 4Kn device, e.g. UFS)\n"
            "               --overwrite-device: FILE is a block device, repartitioned whole in place; its\n"
            "               size and sector size are used (raw), and it must not be in use\n"
@@ -5620,7 +5632,7 @@ static int usage(bool requested = false) {
            "  uup build [CATALOG LOCK] --cache-dir DIR --language LANG --edition SKU\n"
            "      --output NEW.qcow2 [--architecture arm64|amd64] [--catalog-build BUILD.REVISION]\n"
            "      [--size-mib N] [--sector-size 512|4096] [--offline] [--base-only] [--allow-http]\n"
-           "      [--apps none|preinstalled|ID,ID,...]\n"
+           "      [--format FORMAT [--dynamic]] [--apps none|preinstalled|ID,ID,...]\n"
            "      Without a catalog, the most recently listed matching update in DIR is pinned\n"
            "      (default arm64). --base-only deploys the CompDB OSVersion without a newer update.\n"
            "      --apps adds apps the update carries (uup apps lists them); default none.\n"

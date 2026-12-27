@@ -41,4 +41,4 @@ struct UupServicing {
 Json::Value write_uup_disk(WIMStruct *image, unsigned index, const std::string &output,
                            unsigned size_mib, unsigned sector, Json::Value origin,
                            const UupServicing *servicing = nullptr,
-                           const std::string &format = "qcow2");
+                           const std::string &format = "qcow2", bool dynamic = false);

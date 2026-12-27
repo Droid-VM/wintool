@@ -3432,7 +3432,7 @@ struct ComposeOptions {
     S cache, output, language, edition, architecture = "arm64", catalog_build, disk, format = "qcow2", apps = "none";
     bool automatic = false;
     unsigned size_mib = 40960, sector_size = 512;
-    bool offline = false, allow_http = false, base_only = false;
+    bool offline = false, allow_http = false, base_only = false, dynamic = false;
     wt_parts::Reinstall anew{{}, {}, false};
     explicit ComposeOptions(const std::vector<S> &a) {
         const bool listing = a[0] == "variants";
@@ -3445,6 +3445,7 @@ struct ComposeOptions {
                 argument_invalid("LOCK", a[2], "the id of a catalog lock (64 hexadecimal digits)");
         }
         std::set<S> seen;
+        S size;
         for (size_t i = automatic ? 1 : 3; i < a.size(); ++i) {
             auto k = a[i];
             if ((listing && k != "--offline" && k != "--allow-http" && k != "--cache-dir") ||
@@ -3460,6 +3461,8 @@ struct ComposeOptions {
                 allow_http = true;
             else if (k == "--format-esp" && a[0] == "build")
                 anew.format_esp = true;
+            else if (k == "--dynamic" && a[0] == "build")
+                dynamic = true;
             else {
                 static const std::set<S> known{"--cache-dir", "--output",   "--format",      "--language", "--edition",
                                                "--apps",      "--size-mib", "--sector-size", "--disk",     "--architecture",
@@ -3509,7 +3512,7 @@ struct ComposeOptions {
                         argument_invalid(k, v, "none, preinstalled, or app ids separated by commas");
                     apps = lowercase(v);
                 } else if (k == "--size-mib")
-                    size_mib = unsigned(argument_number(k, v, 512, 262144));
+                    size = v;
                 else if (k == "--sector-size") {
                     if (v != "512" && v != "4096")
                         argument_invalid(k, v, "512, 4096");
@@ -3518,6 +3521,10 @@ struct ComposeOptions {
                     argument_unknown(k); // for another uup command
             }
         }
+        if (dynamic && format != "vhdx")
+            argument_invalid("--format", format, "vhdx, which --dynamic is for");
+        if (seen.count("--size-mib"))
+            size_mib = unsigned(argument_number("--size-mib", size, 512, max_disk_mib(dynamic)));
         if (cache.empty())
             argument_missing("--cache-dir");
         if (listing)
@@ -4731,10 +4738,10 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
         report["image_version"] = "10.0." + build;
         report["scope"] = "native_offline_servicing";
         return write_uup_disk(image->handle(), index, o.output, o.size_mib, o.sector_size,
-                              std::move(report), &servicing, o.format);
+                              std::move(report), &servicing, o.format, o.dynamic);
     }
     return write_uup_disk(image->handle(), index, o.output, o.size_mib, o.sector_size, std::move(report),
-                          apps.items.empty() ? nullptr : &servicing, o.format);
+                          apps.items.empty() ? nullptr : &servicing, o.format, o.dynamic);
 }
 } // namespace
 std::vector<uint8_t> installed_manifest_dictionary(ServicingDisk &disk);

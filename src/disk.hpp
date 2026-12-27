@@ -52,9 +52,12 @@ void range(uint64_t off, uint64_t len, uint64_t size);
 // that a device may keep anything after a `discard`. False if it cannot.
 bool release_storage(int fd, uint64_t off, uint64_t n, bool discard);
 // `format`: raw, qcow2, or vhdx: one with all its blocks written (see vhdx.hpp), which takes a while and
-// calls `progress`. Only a VHDX records `sector`.
+// calls `progress`. Only a VHDX records `sector`. `dynamic`: a VHDX that starts small and grows.
 std::unique_ptr<Disk> create_disk(int fd, uint64_t bytes, const std::string &format, uint32_t sector = 512,
-                                  const std::function<void(uint64_t done, uint64_t total)> &progress = {});
+                                  const std::function<void(uint64_t done, uint64_t total)> &progress = {},
+                                  bool dynamic = false);
+// The largest disk that create_disk makes.
+constexpr unsigned max_disk_mib(bool dynamic) { return dynamic ? 2U << 20 : 256U << 10; }
 // A block device a build repartitions whole: claimed exclusively; its size and
 // logical sector size are the disk's. Bytes the build does not write keep their
 // old contents, as on any disk formatted in place: GPT, FAT and NTFS

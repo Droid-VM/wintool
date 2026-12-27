@@ -114,6 +114,9 @@ wintool inspect Win11_ARM64.iso
 # 构建可启动的 QCOW2 磁盘镜像
 wintool build Win11_ARM64.iso --index 1 --size-mib 65536 --format qcow2 --output win11.qcow2
 
+# VHDX 默认一开始就占满全部大小；加上 --dynamic 则按需增长，最大 2 TiB
+wintool build Win11_ARM64.iso --index 1 --size-mib 2097152 --format vhdx --dynamic --output win11.vhdx
+
 # 导出为可启动 UEFI ISO 或 ESD
 wintool build Win11_ARM64.iso --index 1 --format iso --output out.iso
 

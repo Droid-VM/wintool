@@ -953,18 +953,24 @@ std::unique_ptr<Disk> open_vhdx(int fd, bool writable, bool owns) {
 }
 } // namespace
 std::unique_ptr<Disk> create_disk(int fd, u64 bytes, const std::string &format, uint32_t sector,
-                                  const std::function<void(u64, u64)> &progress) {
+                                  const std::function<void(u64, u64)> &progress, bool dynamic) {
     struct stat st{};
     if (fstat(fd, &st) < 0)
         sysfail("stat output");
     if (!S_ISREG(st.st_mode) || st.st_size != 0)
         throw std::runtime_error("expected new empty regular file");
-    if (bytes < (512ULL << 20) || bytes > (256ULL << 30) || bytes % 512)
-        throw std::runtime_error("disk size must be sector aligned, 512 MiB to 256 GiB");
+    if (dynamic && format != "vhdx")
+        throw std::invalid_argument("only a VHDX can be dynamic");
+    if (bytes < (512ULL << 20) || bytes > u64(max_disk_mib(dynamic)) << 20 || bytes % 512)
+        throw std::runtime_error("disk size must be sector aligned, 512 MiB to " + std::to_string(max_disk_mib(dynamic) >> 10) + " GiB");
     if (format == "raw")
         return std::make_unique<Raw>(fd, bytes);
     if (format == "qcow2")
         return std::make_unique<Qcow>(fd, bytes);
+    if (dynamic) {
+        wt_vhdx::create_dynamic(fd, bytes, sector);
+        return wt_vhdx::open_chain(fd, true, false);
+    }
     if (format == "vhdx")
         return std::make_unique<Vhdx>(fd, wt_vhdx::create(fd, bytes, sector, progress), true);
     throw std::invalid_argument("format must be raw, qcow2 or vhdx");

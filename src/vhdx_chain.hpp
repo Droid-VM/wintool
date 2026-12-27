@@ -28,6 +28,8 @@ struct Layer {
 
 // `owns`: close fd with the disk, and when this throws leave it open.
 std::unique_ptr<Disk> open_chain(int fd, bool writable, bool owns);
+// Makes the empty regular file a VHDX of `bytes` that has no blocks yet, and gets each with the first write to it.
+void create_dynamic(int fd, uint64_t bytes, uint32_t sector);
 // The file itself first, then its parents.
 std::vector<Layer> chain(const std::string &path);
 
