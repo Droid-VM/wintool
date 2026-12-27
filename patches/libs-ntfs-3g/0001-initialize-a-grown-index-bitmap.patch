@@ -1,0 +1,27 @@
+diff --git a/libntfs-3g/index.c b/libntfs-3g/index.c
+index e48d6aa..db9fe04 100644
+--- a/libntfs-3g/index.c
++++ b/libntfs-3g/index.c
+@@ -1035,6 +1035,22 @@ static int ntfs_ibm_modify(ntfs_index_context *icx, VCN vcn, int set)
+ 		goto err_na;
+ 	}
+ 
++	/*
++	 * The bitmap grows by 8 bytes, of which only one is written here. Once
++	 * it is non-resident, the others would stay beyond its initialized
++	 * size, and chkdsk reports the $I30 index of the directory as damaged.
++	 */
++	while (set && na->initialized_size < na->data_size) {
++		static const u8 zeros[8];
++		s64 init = na->initialized_size;
++		s64 len = min(na->data_size - init, (s64)sizeof(zeros));
++
++		if (ntfs_attr_pwrite(na, init, len, zeros) != len) {
++			ntfs_log_perror("Failed to initialize $Bitmap");
++			goto err_na;
++		}
++	}
++
+ 	ret = STATUS_OK;
+ err_na:
+ 	ntfs_attr_close(na);
