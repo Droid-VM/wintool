@@ -1010,6 +1010,8 @@ static const Guid msr = {0x16, 0xe3, 0xc9, 0xe3, 0x5c, 0x0b, 0xb8, 0x4d,
                          0x81, 0x7d, 0xf9, 0x2d, 0xf0, 0x02, 0x15, 0xae};
 static const Guid data = {0xa2, 0xa0, 0xd0, 0xeb, 0xe5, 0xb9, 0x33, 0x44,
                           0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7};
+static const Guid recovery = {0xa4, 0xbb, 0x94, 0xde, 0xd1, 0x06, 0x40, 0x4d,
+                              0xa1, 0x6a, 0xbf, 0xd5, 0x01, 0x79, 0xd6, 0xac};
 // GPT for `sector`-byte logical sectors: 512, or 4096 for a disk that goes to a
 // 4Kn device (UFS). Partitions start on MiB boundaries either way; the
 // 128-entry table takes 32 or 4 sectors. With 512 the layout is unchanged.
@@ -1492,12 +1494,12 @@ Layout read_layout(Disk &d) {
             Slice slice;
             Guid id;
         };
-        auto find = [&](u64 start, const Guid &wanted, const char *what) -> Found {
+        auto find = [&](u64 start, std::initializer_list<Guid> wanted, const char *what) -> Found {
             for (uint32_t i = 0; i < a.count; i++) {
                 const uint8_t *p = a.entries.data() + u64(i) * 128;
                 if (std::all_of(p, p + 16, [](uint8_t v) { return !v; }) || rd64(p + 32) * ss != start)
                     continue;
-                if (memcmp(p, wanted.data(), 16))
+                if (std::none_of(wanted.begin(), wanted.end(), [&](const Guid &type) { return !memcmp(p, type.data(), 16); }))
                     throw UserError("disk_layout_unsupported",
                                     opened_path + ": partition " + std::to_string(i + 1) + " is not marked as " + what + " in the GPT; Windows would not use it",
                                     {{"path", opened_path}, {"expected", std::string("the partition type of ") + what}, {"found", "another partition type"}});
@@ -1507,7 +1509,11 @@ Layout read_layout(Disk &d) {
             }
             disk_damaged("gpt", "mismatch", "the GPT lists no partition where the kernel has one; read the partition table again");
         };
-        const auto e = find(d.esp_start, esp, "an EFI system partition"), w = find(d.windows_start, data, "a basic data (Windows) partition");
+        // A phone's firmware may look for its modem as the only basic data partition of
+        // the disk. Windows also starts from one of the recovery type, which it is told
+        // by its id; only the caller can say that such a partition is not a WinRE.
+        const auto e = find(d.esp_start, {esp}, "an EFI system partition"),
+                   w = find(d.windows_start, {data, recovery}, "a basic data (Windows) or recovery partition");
         return {e.slice, w.slice, a.id, e.id, w.id, ss};
     }
     const auto b = read_table(last, 1);

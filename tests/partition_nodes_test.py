@@ -17,7 +17,7 @@ MIB = 1 << 20
 SIZE = 801 * MIB
 # Partition: name, first MiB, MiB, type. "win" has free space behind it.
 ESP, DATA = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B", "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"
-LINUX = "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+LINUX, RECOVERY = "0FC63DAF-8483-4772-8E79-3D69D8477DE4", "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC"
 PARTS = (("userdata", 1, 64, LINUX), ("esp", 65, 260, ESP), ("win", 325, 200, DATA), ("other", 625, 175, DATA))
 WIN = 325
 wintool = ""
@@ -176,6 +176,20 @@ def check(tmp, sector):
 
         same_as_image(tmp, image, pair)
         assert outside(image, "userdata", "esp", "win") == before, "something outside the two partitions changed"
+
+        # A Windows partition may have the recovery type if it is named, but no other type
+        for kind in (RECOVERY, LINUX, DATA):
+            sh("sfdisk", "-q", "--no-reread", "--force", "--part-type", loop, "3", kind)
+            os.sync()
+            typed = outside(image, "esp", "win")
+            if kind == LINUX:
+                fails("disk_layout_unsupported", "image", "reg-list", *pair, "HKLM\\SYSTEM\\Select", path=win)
+            else:
+                ok("image", "set-registry", *pair, "HKLM\\SYSTEM\\Select", "Kind", "REG_SZ", kind)
+                listed = ok("image", "reg-list", *pair, "HKLM\\SYSTEM\\Select")
+                assert {x["name"]: x["data"] for x in listed["values"]}["Kind"] == kind, listed
+            assert outside(image, "esp", "win") == typed, "the partition table changed"
+        assert outside(image, "userdata", "esp", "win") == before, "the type is as before"
 
         # Wrong nodes
         fails("argument_missing", "image", "reg-list", "--esp", esp, "HKLM\\SYSTEM", name="--windows")
