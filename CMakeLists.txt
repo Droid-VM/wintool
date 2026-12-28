@@ -220,7 +220,9 @@ if(Python3_FOUND)
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/disk_resize_test.py" "$<TARGET_FILE:wintool>")
   add_test(NAME stop
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/stop_test.py" "$<TARGET_FILE:wintool>")
-  set_tests_properties(disk_inspect disk_resize stop PROPERTIES SKIP_RETURN_CODE 77)
+  add_test(NAME part_table
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/part_table_test.py" "$<TARGET_FILE:wintool>")
+  set_tests_properties(disk_inspect disk_resize stop part_table PROPERTIES SKIP_RETURN_CODE 77)
   # Skipped without wimlib-imagex or openssl.
   add_test(NAME driver_pack
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/driver_pack_test.py" "$<TARGET_FILE:wintool>")

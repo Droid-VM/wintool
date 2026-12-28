@@ -506,45 +506,36 @@ Json::Value inspect_partitions(Disk &d, bool measure = true) {
     return root;
 }
 
-void write_gpt_headers(Disk &d, uint32_t ss, const std::array<uint8_t, 16> &disk_id,
-                       const std::vector<uint8_t> &entries, uint32_t count, u64 target_disk_bytes = 0) {
-    const u64 eff_size = target_disk_bytes ? target_disk_bytes : d.size;
-    if (eff_size > d.size || eff_size < u64(ss) * 68)
-        disk_damaged("gpt", "range", "a disk of " + std::to_string(eff_size) + " bytes is too small for a GPT partition table");
-    const u64 last = eff_size / ss - 1;
-    const u64 table_secs = (u64(count) * 128 + ss - 1) / ss;
-    const u64 first_usable = 2 + table_secs;
-    const u64 last_usable = last - table_secs - 1;
-
-    std::vector<uint8_t> mbr(ss, 0);
-    mbr[447] = 0; mbr[448] = 2; mbr[450] = 0xee;
-    std::memset(&mbr[451], 0xff, 3);
-    wr32(&mbr[454], 1);
-    wr32(&mbr[458], static_cast<uint32_t>(std::min<u64>(last, UINT32_MAX)));
-    mbr[510] = 0x55; mbr[511] = 0xaa;
-    d.write(0, mbr.data(), ss);
-
-    auto emit = [&](u64 cur, u64 alt, u64 ent_lba) {
-        std::vector<uint8_t> h(ss, 0);
-        std::memcpy(h.data(), "EFI PART", 8);
-        wr32(&h[8], 0x10000);
-        wr32(&h[12], 92);
-        wr64(&h[24], cur);
-        wr64(&h[32], alt);
-        wr64(&h[40], first_usable);
-        wr64(&h[48], last_usable);
-        std::memcpy(&h[56], disk_id.data(), 16);
-        wr64(&h[72], ent_lba);
-        wr32(&h[80], count);
-        wr32(&h[84], 128);
-        wr32(&h[88], ieee_crc32(entries.data(), entries.size()));
-        wr32(&h[16], ieee_crc32(h.data(), 92));
-        d.write(ent_lba * ss, entries.data(), entries.size());
-        d.write(cur * ss, h.data(), ss);
-    };
-    emit(1, last, 2);
-    emit(last, 1, last - table_secs);
-    d.sync();
+// One of the two copies of a GPT: its header is at sector `at`.
+struct GptCopy {
+    bool sound = false;
+    u64 other = 0; // where it says that the other copy is
+    u64 table = 0, first_usable = 0;
+    uint32_t count = 0, each = 0;
+    std::array<uint8_t, 16> id{};
+    std::string disk_guid;
+    std::vector<uint8_t> entries;
+};
+GptCopy read_gpt_copy(Disk &d, uint32_t ss, u64 at) {
+    GptCopy out;
+    if (at < 1 || at >= d.size / ss) return out;
+    std::vector<uint8_t> h(ss);
+    d.read(at * ss, h.data(), ss);
+    if (std::memcmp(h.data(), "EFI PART", 8) != 0) return out;
+    const uint32_t length = rd32(&h[12]);
+    out.count = rd32(&h[80]), out.each = rd32(&h[84]);
+    out.table = rd64(&h[72]), out.first_usable = rd64(&h[40]);
+    out.other = rd64(&h[32]);
+    if (length < 92 || length > ss || rd64(&h[24]) != at || out.each < 128 || out.each > 4096 || !out.count || out.count > 4096
+        || out.table < 2 || out.table > d.size / ss || u64(out.count) * out.each > d.size - out.table * ss) return out;
+    std::memcpy(out.id.data(), &h[56], 16);
+    out.disk_guid = format_guid(&h[56]);
+    out.entries.resize(size_t(out.count) * out.each);
+    d.read(out.table * ss, out.entries.data(), out.entries.size());
+    const uint32_t crc = rd32(&h[16]);
+    std::memset(&h[16], 0, 4);
+    out.sound = crc == ieee_crc32(h.data(), length) && rd32(&h[88]) == ieee_crc32(out.entries.data(), out.entries.size());
+    return out;
 }
 
 struct TableState {
@@ -553,9 +544,67 @@ struct TableState {
     uint32_t ss = 512;
     std::array<uint8_t, 16> disk_id{};
     uint32_t gpt_count = 128;
+    u64 gpt_table = 2, first_usable = 0; // where they are on this disk: boards have their loader around them
     std::vector<uint8_t> gpt_entries;
     std::array<uint8_t, 512> mbr{};
 };
+
+// The sector before a GPT: the code in it, which a BIOS starts, stays, and so does an MBR that lists more than the GPT.
+void write_protective_mbr(Disk &d, uint32_t ss, u64 last) {
+    std::vector<uint8_t> mbr(ss);
+    d.read(0, mbr.data(), ss);
+    int used = 0, protective = -1;
+    for (int i = 0; i < 4; ++i)
+        if (const uint8_t type = mbr[450 + i * 16]) {
+            ++used;
+            if (type == 0xee) protective = i;
+        }
+    const bool there = mbr[510] == 0x55 && mbr[511] == 0xaa && protective >= 0;
+    if (there && used > 1) return;
+    uint8_t *e = &mbr[446 + (there ? protective : 0) * 16];
+    if (!there) {
+        std::memset(&mbr[446], 0, 64);
+        e[2] = 2, e[4] = 0xee;
+        std::memset(e + 5, 0xff, 3);
+        wr32(e + 8, 1);
+        mbr[510] = 0x55, mbr[511] = 0xaa;
+    }
+    wr32(e + 12, static_cast<uint32_t>(std::min<u64>(last, UINT32_MAX)));
+    d.write(0, mbr.data(), ss);
+}
+
+// Both copies, the one at the end first: until it is on the disk, the first one is as it was.
+void write_gpt(Disk &d, const TableState &st, u64 target_disk_bytes = 0) {
+    const uint32_t ss = st.ss;
+    const u64 eff_size = target_disk_bytes ? target_disk_bytes : d.size;
+    if (eff_size > d.size || eff_size < u64(ss) * 68)
+        disk_damaged("gpt", "range", "a disk of " + std::to_string(eff_size) + " bytes is too small for a GPT partition table");
+    const u64 last = eff_size / ss - 1;
+    const u64 table_secs = (u64(st.gpt_count) * 128 + ss - 1) / ss;
+    auto emit = [&](u64 cur, u64 alt, u64 ent_lba) {
+        std::vector<uint8_t> h(ss, 0);
+        std::memcpy(h.data(), "EFI PART", 8);
+        wr32(&h[8], 0x10000);
+        wr32(&h[12], 92);
+        wr64(&h[24], cur);
+        wr64(&h[32], alt);
+        wr64(&h[40], st.first_usable ? st.first_usable : 2 + table_secs);
+        wr64(&h[48], last - table_secs - 1);
+        std::memcpy(&h[56], st.disk_id.data(), 16);
+        wr64(&h[72], ent_lba);
+        wr32(&h[80], st.gpt_count);
+        wr32(&h[84], 128);
+        wr32(&h[88], ieee_crc32(st.gpt_entries.data(), st.gpt_entries.size()));
+        wr32(&h[16], ieee_crc32(h.data(), 92));
+        d.write(ent_lba * ss, st.gpt_entries.data(), st.gpt_entries.size());
+        d.write(cur * ss, h.data(), ss);
+    };
+    emit(last, 1, last - table_secs);
+    d.sync();
+    write_protective_mbr(d, ss, last);
+    emit(1, last, st.gpt_table);
+    d.sync();
+}
 
 [[noreturn]] void no_table() {
     throw UserError("disk_layout_unsupported", opened_disk_path() + ": the disk has no GPT or MBR partition table; create one first",
@@ -582,31 +631,81 @@ struct TableState {
                     {{"path", opened_disk_path()}, {"requested", requested}, {"min", min}, {"max", max}, {"current", current}});
 }
 
-TableState read_table_state(Disk &d) {
+void take_gpt(TableState &st, const GptCopy &from) {
+    if (from.each != 128)
+        throw UserError("disk_layout_unsupported", opened_disk_path() + ": its GPT has entries of " + std::to_string(from.each) + " bytes",
+                        {{"path", opened_disk_path()}, {"expected", "entries of 128 bytes"}, {"found", from.each}});
+    st.is_gpt = true;
+    st.gpt_count = from.count;
+    st.disk_id = from.id;
+    st.gpt_entries = from.entries;
+    st.first_usable = from.first_usable;
+}
+// The table that is to be changed. One that is damaged is not: what is written then would also go over the copy that is
+// whole. [whole] false: only what is there, as far as it can be told.
+TableState read_table_state(Disk &d, bool whole = true) {
     TableState st;
     st.ss = d.logical_sector ? d.logical_sector : 512;
     for (uint32_t cand : {st.ss, 512u, 4096u}) {
         if (d.size < u64(cand) * 68) continue;
         std::vector<uint8_t> hdr(cand);
         d.read(cand, hdr.data(), cand);
-        if (std::memcmp(hdr.data(), "EFI PART", 8) == 0) {
-            st.is_gpt = true;
-            st.ss = cand;
-            st.gpt_count = std::min<uint32_t>(rd32(hdr.data() + 80), 256);
-            if (st.gpt_count < 4) st.gpt_count = 128;
-            const u64 part_lba = rd64(hdr.data() + 72);
-            std::memcpy(st.disk_id.data(), hdr.data() + 56, 16);
-            st.gpt_entries.assign(u64(st.gpt_count) * 128, 0);
-            d.read(part_lba * st.ss, st.gpt_entries.data(), st.gpt_entries.size());
+        if (std::memcmp(hdr.data(), "EFI PART", 8) != 0) continue;
+        st.ss = cand;
+        const auto first = read_gpt_copy(d, cand, 1);
+        if (first.sound) {
+            take_gpt(st, first);
+            st.gpt_table = first.table;
             return st;
         }
+        if (whole)
+            disk_damaged("gpt_primary", "checksum", "its GPT partition table is damaged; `disk repair-table` takes it from the copy at the end");
+        st.is_gpt = true;
+        st.gpt_entries.assign(u64(st.gpt_count) * 128, 0);
+        return st;
     }
     d.read(0, st.mbr.data(), 512);
     if (st.mbr[510] == 0x55 && st.mbr[511] == 0xaa) {
+        for (int i = 0; whole && i < 4; ++i)
+            if (st.mbr[450 + i * 16] == 0xee)
+                disk_damaged("gpt_primary", "missing", "its MBR belongs to a GPT that is not there; `disk repair-table` takes it from the copy at the end");
         st.is_mbr = true;
         st.ss = 512;
     }
     return st;
+}
+
+// disk repair-table DISK: a GPT with one copy damaged, or not at the end of the disk, from the one that is whole.
+Json::Value op_repair_table(Disk &d) {
+    // A copy at the end alone may be left from before the disk got an MBR, or a file system without any table.
+    const auto st = read_table_state(d, false);
+    if (!st.is_gpt && (!st.is_mbr || (st.mbr[450] != 0xee && st.mbr[466] != 0xee && st.mbr[482] != 0xee && st.mbr[498] != 0xee)))
+        throw UserError("disk_layout_unsupported", opened_disk_path() + ": the disk has no GPT",
+                        {{"path", opened_disk_path()}, {"expected", "a GPT"}, {"found", st.is_mbr ? "an MBR" : "no partition table"}});
+    for (uint32_t ss : {d.logical_sector ? d.logical_sector : 512u, 512u, 4096u}) {
+        if (d.size < u64(ss) * 68) continue;
+        const u64 end = d.size / ss - 1;
+        const auto first = read_gpt_copy(d, ss, 1);
+        auto second = read_gpt_copy(d, ss, first.sound ? first.other : end);
+        const bool at_end = !first.sound || first.other == end;
+        if (!first.sound && !second.sound) continue;
+        TableState st;
+        st.ss = ss;
+        take_gpt(st, first.sound ? first : second);
+        if (first.sound) st.gpt_table = first.table;
+        const u64 last_usable = end - (u64(st.gpt_count) * 128 + ss - 1) / ss - 1;
+        for (uint32_t i = 0; i < st.gpt_count; ++i)
+            if (const u64 last = rd64(st.gpt_entries.data() + u64(i) * 128 + 40); last > last_usable)
+                disk_damaged("gpt", "range", "partition " + std::to_string(i + 1) + " ends after the end of the disk");
+        Json::Value out(Json::objectValue);
+        out["ok"] = true;
+        out["source"] = first.sound ? "primary" : "backup";
+        const bool good = first.sound && second.sound && at_end && first.id == second.id && first.entries == second.entries;
+        out["changed"] = !good;
+        if (!good) write_gpt(d, st);
+        return out;
+    }
+    disk_damaged("gpt", "checksum", "neither copy of its GPT partition table is whole");
 }
 
 std::string self_exe_dir() {
@@ -919,16 +1018,26 @@ void apply_flags_gpt(uint8_t *entry, const std::string &flags_csv) {
 void op_init_table(Disk &d, const std::string &scheme) {
     const uint32_t ss = d.logical_sector ? d.logical_sector : 512;
     if (scheme == "gpt") {
-        std::vector<uint8_t> entries(128 * 128, 0);
-        write_gpt_headers(d, ss, random_guid(), entries, 128);
+        TableState st;
+        st.ss = ss;
+        st.disk_id = random_guid();
+        st.gpt_entries.assign(size_t(st.gpt_count) * 128, 0);
+        std::vector<uint8_t> none(ss, 0); // no code of a system that was there before
+        d.write(0, none.data(), ss);
+        write_gpt(d, st);
     } else if (scheme == "mbr") {
         std::vector<uint8_t> mbr(ss, 0);
         mbr[510] = 0x55;
         mbr[511] = 0xaa;
         d.write(0, mbr.data(), ss);
-        // Clear LBA 1 so stale GPT header is not left behind.
-        std::vector<uint8_t> zeros(ss, 0);
+        // Clear LBA 1 so stale GPT header is not left behind, and the one at the end.
+        std::vector<uint8_t> zeros(ss, 0), end(ss);
         if (d.size >= u64(ss) * 2) d.write(ss, zeros.data(), ss);
+        if (d.size >= u64(ss) * 68) {
+            const u64 at = (d.size / ss - 1) * ss;
+            d.read(at, end.data(), ss);
+            if (std::memcmp(end.data(), "EFI PART", 8) == 0) d.write(at, zeros.data(), ss);
+        }
         d.sync();
     } else {
         argument_invalid("partition table", scheme, "gpt, mbr");
@@ -977,7 +1086,7 @@ int op_part_create(Disk &d, const std::string &work_dir, u64 start_lba, u64 size
         wr64(dst + 40, end_lba);
         if (!label.empty()) write_utf16le_name(dst + 56, 36, label);
         if (!flags_csv.empty()) apply_flags_gpt(dst, flags_csv);
-        write_gpt_headers(d, st.ss, st.disk_id, st.gpt_entries, st.gpt_count);
+        write_gpt(d, st);
         format_partition_slice(d, work_dir, start_lba * st.ss, size_lba * st.ss, st.ss, fs, label);
         return free_slot + 1;
     } else {
@@ -1019,7 +1128,7 @@ void op_part_delete(Disk &d, int part_num) {
             no_partition(st, part_num);
         if (rd64(st.gpt_entries.data() + u64(part_num - 1) * 128 + 32) == 0) no_partition(st, part_num);
         std::memset(st.gpt_entries.data() + u64(part_num - 1) * 128, 0, 128);
-        write_gpt_headers(d, st.ss, st.disk_id, st.gpt_entries, st.gpt_count);
+        write_gpt(d, st);
     } else if (st.is_mbr) {
         if (part_num < 1 || part_num > 4)
             no_partition(st, part_num);
@@ -1047,7 +1156,7 @@ void op_part_format(Disk &d, const std::string &work_dir, int part_num, const st
         size_lba = end_lba - start_lba + 1;
         if (!label.empty()) {
             write_utf16le_name(e + 56, 36, label);
-            write_gpt_headers(d, st.ss, st.disk_id, st.gpt_entries, st.gpt_count);
+            write_gpt(d, st);
         }
     } else if (st.is_mbr) {
         if (part_num < 1 || part_num > 4) no_partition(st, part_num);
@@ -1078,7 +1187,7 @@ void op_part_edit(Disk &d, int part_num, const std::string &label, bool set_labe
             std::memcpy(e, g.data(), 16);
         }
         if (set_flags) apply_flags_gpt(e, flags_csv);
-        write_gpt_headers(d, st.ss, st.disk_id, st.gpt_entries, st.gpt_count);
+        write_gpt(d, st);
     } else if (st.is_mbr) {
         if (part_num < 1 || part_num > 4) no_partition(st, part_num);
         uint8_t *e = st.mbr.data() + 446 + (part_num - 1) * 16;
@@ -1518,7 +1627,7 @@ Json::Value op_part_resize(Disk &d, const std::string &work_dir, int part_num, u
                                               winre_sha256, winre_backup_file);
                         wr64(re + 32, nr_start);
                         wr64(re + 40, nr_end);
-                        write_gpt_headers(d, st.ss, st.disk_id, st.gpt_entries, st.gpt_count);
+                        write_gpt(d, st);
                         relocated_recovery = true;
                         recovery_part = rec_idx + 1;
                         rec_old_start = r_start;
@@ -1553,7 +1662,7 @@ Json::Value op_part_resize(Disk &d, const std::string &work_dir, int part_num, u
         const u64 new_bytes = (new_end_lba - start_lba + 1) * st.ss;
         const auto ro = prepare_partition_resize(d, work_dir, start_lba * st.ss, old_bytes, new_bytes);
         wr64(target + 40, new_end_lba);
-        write_gpt_headers(d, st.ss, st.disk_id, st.gpt_entries, st.gpt_count);
+        write_gpt(d, st);
         Json::Value out(Json::objectValue);
         out["ok"] = true;
         out["partition"] = part_num;
@@ -1757,7 +1866,7 @@ Json::Value op_shrink_partition(Disk &d, const std::string &work_dir, int part_n
             relocated_recovery = true;
         }
 
-        write_gpt_headers(d, st.ss, st.disk_id, st.gpt_entries, st.gpt_count, new_disk_bytes);
+        write_gpt(d, st, new_disk_bytes);
 
         Json::Value out(Json::objectValue);
         out["ok"] = true;
@@ -1887,7 +1996,7 @@ class DataTrackingDisk : public Disk {
         refresh_table_bounds();
     }
     void refresh_table_bounds() {
-        const auto st = read_table_state(inner_);
+        const auto st = read_table_state(inner_, false);
         if (st.is_gpt) {
             const u64 table_secs = (u64(st.gpt_count) * 128 + st.ss - 1) / st.ss;
             head_end_ = (2 + table_secs) * st.ss;
@@ -2284,6 +2393,62 @@ void print_result(const Json::Value &out) {
     std::cout << json_compact(last) << '\n';
 }
 
+// Whether everything from `from` on is zeros. False also where that would take long to find out.
+bool only_zeros(Disk &d, u64 from) {
+    std::vector<uint8_t> have(1 << 20);
+    for (u64 at = d.next_stored(from), looked = 0; at < d.size; at = d.next_stored(at)) {
+        const size_t n = size_t(std::min<u64>(have.size(), d.size - at));
+        if ((looked += n) > (256ULL << 20)) return false;
+        d.read(at, have.data(), n);
+        if (std::any_of(have.begin(), have.begin() + long(n), [](uint8_t b) { return b != 0; })) return false;
+        at += n;
+    }
+    return true;
+}
+
+// `cut` of `disk resize-plan`: what a disk `loses` with its end, without a change to its last partition.
+//   none       nothing that is known is there from `min` on; a GPT needs `disk repair-table` afterwards
+//   table      its GPT is damaged: the copy at the end may be the only one
+//   filesystem the whole disk is one file system, `fs`
+//   unknown    there is something that is not known
+Json::Value cut_plan(Disk &d, const Json::Value &plan, const std::string &whole_fs) {
+    Json::Value out(Json::objectValue);
+    const u64 ss = plan["sectorSize"].asUInt64();
+    const auto &parts = plan["partitions"];
+    u64 least = 1;
+    if (plan["tableType"] == "gpt") {
+        const auto table = read_gpt_copy(d, uint32_t(ss), 1);
+        if (!table.sound) {
+            out["loses"] = "table";
+            return out;
+        }
+        u64 end = table.first_usable;
+        for (size_t at = 0; at < table.entries.size(); at += table.each)
+            if (const uint8_t *e = &table.entries[at]; std::any_of(e, e + 16, [](uint8_t b) { return b != 0; }))
+                end = std::max(end, rd64(e + 40) + 1);
+        const u64 copy = (u64(table.count) * table.each + ss - 1) / ss + 1;
+        least = end > d.size / ss ? d.size : (end + copy) * ss;
+    } else {
+        for (const auto &p : parts) {
+            if (p["mbrType"].asInt() == 0xee) {
+                out["loses"] = "table";
+                return out;
+            }
+            least = std::max(least, (p["endLba"].asUInt64() + 1) * ss);
+        }
+        // Partitions and a file system from the first sector on: one of the two is left from before.
+        if (!whole_fs.empty() || (parts.empty() && !plan["isBlank"].asBool())) {
+            out["loses"] = !whole_fs.empty() && parts.empty() ? "filesystem" : "unknown";
+            if (parts.empty() && !whole_fs.empty()) out["fs"] = whole_fs;
+            return out;
+        }
+    }
+    constexpr u64 mib = 1 << 20;
+    out["loses"] = "none";
+    out["min"] = Json::UInt64(std::min(d.size, (least + mib - 1) / mib * mib));
+    return out;
+}
+
 // What `disk resize-plan` says: which partition grows and shrinks with the disk, and how small it can get.
 Json::Value resize_plan(Disk &d) {
     Json::Value out = inspect_partitions(d);
@@ -2298,20 +2463,18 @@ Json::Value resize_plan(Disk &d) {
     u64 trailing_rec_bytes = 0;
     int non_rec_after_target = 0;
     // One file system from the first sector on has no partition, whatever its boot sector looks like: it stays as it is.
-    bool blank = false;
-    if (out["tableType"] != "gpt") {
+    bool blank = out["tableType"] == "gpt";
+    std::string whole_fs;
+    if (!blank) {
         const auto whole = probe_fs(d, 0, d.size, false);
         if (whole.fs == "ntfs" || whole.bitlocker) out["partitions"] = Json::Value(Json::arrayValue);
         any_bitlocker = whole.bitlocker;
-        blank = whole.fs == "unknown";
-        if (out["tableType"] == "none") { // of something that is not known here
-            std::vector<uint8_t> head(std::min<u64>(d.size, 128 << 10));
-            d.read(0, head.data(), head.size());
-            blank = blank && std::all_of(head.begin(), head.end(), [](uint8_t b) { return b == 0; });
-        }
-    } else
-        blank = true;
+        whole_fs = whole.bitlocker ? "bitlocker" : whole.fs == "unknown" ? "" : whole.fs;
+        // What is not known here may start anywhere, and a GPT can have its copy at the end left.
+        blank = whole_fs.empty() && out["partitions"].empty() && only_zeros(d, out["tableType"] == "mbr" ? 512 : 0);
+    }
     out["isBlank"] = blank && out["partitions"].empty(); // nothing on it
+    out["cut"] = cut_plan(d, out, whole_fs);
     const auto &parts = out["partitions"];
     if (parts.isArray() && !parts.empty()) {
         for (const auto &p : parts) {
@@ -2457,33 +2620,6 @@ Json::Value op_disk_resize(const std::string &path, u64 bytes) {
     return out;
 }
 
-// One of the two copies of a GPT: its header is at sector `at`.
-struct GptCopy {
-    bool sound = false;
-    u64 other = 0; // where it says that the other copy is
-    std::string disk_guid;
-    std::vector<uint8_t> entries;
-};
-GptCopy read_gpt_copy(Disk &d, uint32_t ss, u64 at) {
-    GptCopy out;
-    if (at < 1 || at >= d.size / ss) return out;
-    std::vector<uint8_t> h(ss);
-    d.read(at * ss, h.data(), ss);
-    if (std::memcmp(h.data(), "EFI PART", 8) != 0) return out;
-    const uint32_t length = rd32(&h[12]), count = rd32(&h[80]), each = rd32(&h[84]);
-    const u64 table = rd64(&h[72]);
-    out.other = rd64(&h[32]);
-    if (length < 92 || length > ss || rd64(&h[24]) != at || each < 128 || each > 4096 || !count || count > 4096
-        || table < 2 || table > d.size / ss || u64(count) * each > d.size - table * ss) return out;
-    out.disk_guid = format_guid(&h[56]);
-    out.entries.resize(size_t(count) * each);
-    d.read(table * ss, out.entries.data(), out.entries.size());
-    const uint32_t crc = rd32(&h[16]);
-    std::memset(&h[16], 0, 4);
-    out.sound = crc == ieee_crc32(h.data(), length) && rd32(&h[88]) == ieee_crc32(out.entries.data(), out.entries.size());
-    return out;
-}
-
 // What a VHDX was left with when nobody closed it. Both headers count; the later one that is whole says it.
 bool vhdx_log_pending(int fd) {
     u64 newest = 0;
@@ -2561,6 +2697,10 @@ Json::Value op_inspect(Disk &d, int fd, const std::string &path, bool resize) {
         if (!second.sound) issue("gpt_backup_damaged");
         else if (first.sound && (first.disk_guid != second.disk_guid || first.entries != second.entries)) issue("gpt_backup_differs");
         if (first.sound && second.sound && at != end) issue("gpt_backup_not_at_end");
+    } else if (std::any_of(table["partitions"].begin(), table["partitions"].end(), [](const Json::Value &p) { return p["mbrType"].asInt() == 0xee; })) {
+        // The MBR of a GPT, whose header is gone.
+        issue("gpt_damaged");
+        if (!read_gpt_copy(d, 512, d.size / 512 - 1).sound && !read_gpt_copy(d, 4096, d.size / 4096 - 1).sound) issue("gpt_backup_damaged");
     }
 
     // The volume that a Windows starts from, when the disk has one that this can service.
@@ -2688,7 +2828,7 @@ Json::Value op_inspect(Disk &d, int fd, const std::string &path, bool resize) {
 
 int disk_command(int argc, char **argv) {
     if (argc < 3) {
-        std::cerr << "usage: wintool disk <inspect|list-partitions|resize-plan|resize|init-table|part-create|part-delete|part-format|part-resize|part-edit|expand-partition|shrink-partition|part-apply|verify-winre-backup|restore-winre-backup> DISK ...\n";
+        std::cerr << "usage: wintool disk <inspect|list-partitions|resize-plan|resize|repair-table|init-table|part-create|part-delete|part-format|part-resize|part-edit|expand-partition|shrink-partition|part-apply|verify-winre-backup|restore-winre-backup> DISK ...\n";
         return 2;
     }
     const std::string sub = argv[1];
@@ -2755,6 +2895,16 @@ int disk_command(int argc, char **argv) {
         d.reset();
         close(fd);
         std::cout << json_compact(out) << '\n';
+        return 0;
+    }
+    if (sub == "repair-table") {
+        if (argc > 3) argument_unknown(argv[3]);
+        const int fd = open(disk_path.c_str(), O_RDWR | O_CLOEXEC);
+        check_open(fd, disk_path, true);
+        auto d = open_writable_disk(fd);
+        print_result(op_repair_table(*d));
+        d.reset();
+        close(fd);
         return 0;
     }
     if (sub == "init-table") {

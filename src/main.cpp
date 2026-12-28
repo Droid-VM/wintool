@@ -5893,6 +5893,8 @@ static int usage(bool requested = false) {
            "  disk resize DISK --bytes N [--progress]\n"
            "                                        a raw image or a VHDX without snapshots, with its last\n"
            "                                        partition and the file system in it\n"
+           "  disk repair-table DISK                a GPT with one copy damaged, or not at the end of the\n"
+           "                                        disk, from the one that is whole\n"
            "\n"
            "Snapshots of a VHDX (files in one folder; nothing else may use them meanwhile):\n"
            "  disk layers DISK                      the files DISK consists of, as JSON\n"

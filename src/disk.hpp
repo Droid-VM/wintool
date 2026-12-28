@@ -44,6 +44,9 @@ class Disk {
     // Nobody needs these bytes any more. True if discard() does something.
     virtual bool discards() const { return false; }
     virtual void discard(uint64_t, uint64_t) {}
+    // From `off` on, where the next bytes are that something is stored for, or `size`: all before
+    // it are zeros. `off` itself where that is not known.
+    virtual uint64_t next_stored(uint64_t off) { return off; }
 };
 struct Slice {
     Disk &disk;

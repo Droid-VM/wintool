@@ -114,6 +114,7 @@ def main(wintool):
             fails("resize_out_of_range", whole, "disk", "resize", whole, "--bytes", 40 * MIB)
             [plan] = ok("disk", "resize-plan", whole)
             assert plan["partitions"] == [] and not plan["isBlank"] and not plan["canSafeShrink"], (make, plan)
+            assert plan["cut"]["loses"] == ("filesystem" if make else "unknown") and "min" not in plan["cut"], (make, plan)
             [out] = ok("disk", "inspect", whole, "--resize")
             assert not out["resize"]["can_shrink"] and "min_size" not in out["resize"], (make, out)
             head = open(whole, "rb").read()
@@ -124,6 +125,43 @@ def main(wintool):
             f.truncate(64 * MIB)
         ok("disk", "resize", whole, "--bytes", 40 * MIB)
         assert os.path.getsize(whole) == 40 * MIB
+        os.unlink(whole)
+
+        # What a disk loses with its end, whatever file it is in.
+        def cut(change=None, label=None):
+            with open(whole, "wb") as f:
+                f.truncate(64 * MIB)
+            if label:
+                run(["sfdisk", "-q", whole], input_text=label)
+            if change:
+                with open(whole, "r+b") as f:
+                    f.seek(change[0])
+                    f.write(change[1])
+            plans = [ok("disk", "resize-plan", whole)[0]]
+            for kind in ("vhdx", "qcow2"):
+                run(["qemu-img", "convert", "-O", kind, whole, path("cut." + kind)])
+                plans += ok("disk", "resize-plan", path("cut." + kind))
+            assert plans[0]["cut"] == plans[1]["cut"] == plans[2]["cut"], plans
+            assert len({p["isBlank"] for p in plans}) == 1, plans
+            return plans[0]["cut"], plans[0]["isBlank"]
+
+        nothing = lambda least: {"loses": "none", "min": least * MIB}
+        assert cut() == (nothing(1), True)
+        # Zeros that are written are zeros too.
+        assert cut((20 * MIB, bytes(4 * MIB))) == (nothing(1), True)
+        for at in (4096, 200 << 10, 40 * MIB, 64 * MIB - 1):
+            assert cut((at, b"x")) == ({"loses": "unknown"}, False), at
+        for kind in ("gpt", "dos"):
+            assert cut(label="label: %s\n" % kind)[1], kind
+            # 16 MiB from the second one on; behind it a GPT has its copy.
+            table = "label: %s\nstart=2048, size=32768\n" % kind
+            assert cut(label=table) == (nothing(18 if kind == "gpt" else 17), False), kind
+            assert cut((40 * MIB, b"x"), table) == (nothing(18 if kind == "gpt" else 17), False), kind
+        # A GPT with one good copy only, that at the end.
+        table = "label: gpt\nstart=2048, size=32768\n"
+        for change in ((512 + 40, b"\xff"), (512, bytes(512)), (512, b"\xff" * 512)):
+            assert cut(change, table) == ({"loses": "table"}, False), change
+        assert cut((0, bytes(MIB)), table) == ({"loses": "unknown"}, False)
         os.unlink(whole)
 
         run(["qemu-img", "convert", "-O", "qcow2", path("a.vhdx"), path("a.qcow2")])

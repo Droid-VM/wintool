@@ -318,6 +318,15 @@ class Chain final : public Disk {
         range(at, len, size);
         image.read(at, buf, len);
     }
+    u64 next_stored(u64 at) override {
+        wvd_extent part{};
+        for (; at < size; at += part.length) {
+            image.fail(wvd_map(image.get(), at, size - at, &part), "read VHDX");
+            if (part.type != WVD_EXT_ZERO)
+                return at;
+        }
+        return size;
+    }
     void write(u64 at, const void *buf, size_t len) override {
         if (!writable)
             throw std::runtime_error("read-only verification");

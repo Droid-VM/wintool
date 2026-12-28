@@ -1164,6 +1164,32 @@ class ReadDisk final : public Disk {
         throw std::runtime_error("read-only verification");
     }
     void sync() override {}
+    u64 next_stored(u64 off) override {
+        if (off >= size)
+            return size;
+        if (!cluster) {
+            const off_t at = lseek(fd, off_t(off), SEEK_DATA);
+            return at >= 0 ? std::min(u64(at), size) : errno == ENXIO ? size : off;
+        }
+        if (backing)
+            return off;
+        const u64 slots = cluster / 8;
+        std::vector<u64> table(size_t(slots), 0);
+        for (u64 i = off / cluster; i * cluster < size; i = (i / slots + 1) * slots) {
+            const u64 l2 = be64toh(l1.at(i / slots)) & ~(1ULL << 63);
+            if (!l2)
+                continue;
+            range(l2, cluster, phys);
+            io(fd, l2, table.data(), size_t(cluster), false);
+            for (u64 j = i % slots; j < slots; ++j) {
+                const u64 raw = be64toh(table[size_t(j)]);
+                // Bit 0 of a cluster that is not compressed: it reads as zeros.
+                if ((raw & (1ULL << 62)) || ((raw & ~(1ULL << 63)) && !(raw & 1)))
+                    return std::min(size, std::max(off, (i / slots * slots + j) * cluster));
+            }
+        }
+        return size;
+    }
 };
 } // namespace
 // A block device is reopened exclusively (O_EXCL on the device node) in place of
