@@ -7,7 +7,7 @@
 class Disk;
 
 extern "C" {
-typedef int (*wt_fs_entry_cb)(const char *name, int is_dir, uint64_t size, uint64_t mtime, void *ctx);
+typedef int (*wt_fs_entry_cb)(const char *name, int is_dir, uint64_t size, uint64_t mtime, uint32_t attributes, void *ctx);
 }
 
 namespace wt_ext2_fs {

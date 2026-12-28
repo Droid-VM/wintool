@@ -3,6 +3,7 @@
 """Regression test for E3(3): `wintool fs get` and `fs pread` must verify the
 source exists before opening/truncating DEST, leaving no empty file on failure."""
 
+import json
 import os
 import shutil
 import subprocess
@@ -77,6 +78,35 @@ def verify_partition(wintool, disk, part, tmp, tag):
     assert open(ok_pread, "rb").read() == b"wintool"
 
 
+def listed(wintool, disk, part, path):
+    return json.loads(run([wintool, "fs", "ls", disk, part, path]).stdout)["entries"]
+
+
+def verify_preview(wintool, disk, part, tmp):
+    """The start of a file as text, whatever it is written in, and never half a character."""
+    text = "wintool 中文 \U0001f600\r\n"
+    for name, data, encoding, shown in (
+        ("a", text.encode(), "utf-8", text), ("b", b"\xef\xbb\xbf" + text.encode(), "utf-8", text),
+        ("c", b"\xff\xfe" + text.encode("utf-16-le"), "utf-16le", text), ("d", b"\xfe\xff" + text.encode("utf-16-be"), "utf-16be", text),
+        ("e", "[Version]\r\n".encode("utf-16-le"), "utf-16le", "[Version]\r\n"), ("f", "驱动程序".encode("gbk"), "other", None),
+        ("g", bytes(range(256)), "binary", None), ("h", b"MZ" + bytes(300), "binary", None), ("i", b"", "utf-8", ""),
+        ("j", b"\xed\xa0\x80 a surrogate", "other", None),
+    ):
+        host = os.path.join(tmp, "preview")
+        with open(host, "wb") as f:
+            f.write(data)
+        run([wintool, "fs", "put", disk, part, host, "/sub/" + name])
+        out = json.loads(run([wintool, "fs", "preview", disk, part, "/sub/" + name]).stdout)
+        assert (out["encoding"], out.get("text"), out["bytes"], out["truncated"]) == (encoding, shown, len(data), False), (part, name, out)
+        if name in "abcd":  # cut anywhere: what is there is the start of it
+            for n in range(4, len(data)):
+                out = json.loads(run([wintool, "fs", "preview", disk, part, "/sub/" + name, "--bytes", str(n)]).stdout)
+                assert out["encoding"] == encoding and text.startswith(out["text"]) and out["truncated"] and out["bytes"] == n, (part, name, n, out)
+        run([wintool, "fs", "rm", disk, part, "/sub/" + name])
+    r = run([wintool, "fs", "preview", disk, part, "/sub"], check=False)
+    assert r.returncode != 0, (part, r.stdout)
+
+
 def main():
     if len(sys.argv) != 2:
         print(f"usage: {sys.argv[0]} /path/to/wintool", file=sys.stderr)
@@ -103,6 +133,29 @@ def main():
         verify_partition(wintool, disk, "esp", tmp, "fat32")
         verify_partition(wintool, disk, "windows", tmp, "ntfs")
         verify_partition(wintool, disk, "part:3", tmp, "ext4")
+        for part in ("esp", "windows", "part:3"):
+            verify_preview(wintool, disk, part, tmp)
+        # What mkntfs and FAT say of a file; its folder is an entry like any other.
+        for part in ("esp", "windows"):
+            [entry] = listed(wintool, disk, part, "/")
+            assert entry["name"] == "sub" and entry["is_dir"] and entry["attributes"] == [], entry
+        run(["mcopy", "-i", f"{disk}@@{2048 * 512}", os.path.join(tmp, "fat32_hello.txt"), "::/sub/secret.txt"])
+        run(["mattrib", "-i", f"{disk}@@{2048 * 512}", "+h", "+s", "+r", "::/sub/secret.txt"])
+        [entry] = [e for e in listed(wintool, disk, "esp", "/sub") if e["name"] == "secret.txt"]
+        assert entry["attributes"] == ["readonly", "hidden", "system"] and entry["size"] == 19 and entry["mtime"] > 0, entry
+        write_link = os.path.join(tmp, "link.cmd")
+        with open(write_link, "w") as f:
+            f.write("symlink /sub/link hello.txt\n")
+        part3 = os.path.join(tmp, "linked.ext4")
+        with open(disk, "rb") as src, open(part3, "wb") as dst:
+            src.seek(264192 * 512)
+            dst.write(src.read(131072 * 512))
+        run(["debugfs", "-w", "-f", write_link, part3])
+        with open(part3, "rb") as src, open(disk, "r+b") as dst:
+            dst.seek(264192 * 512)
+            dst.write(src.read())
+        [entry] = [e for e in listed(wintool, disk, "part:3", "/sub") if e["name"] == "link"]
+        assert entry["attributes"] == ["reparse_point"], entry
 
         # G1: ext4 setxattr / getxattr / setxattr-batch + e2fsck -fn
         import json as _json

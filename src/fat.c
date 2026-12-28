@@ -317,7 +317,7 @@ int wt_fat_fs_ls(const char *path, wt_fs_entry_cb cb, void *ctx) {
         int is_dir = (fi.fattrib & AM_DIR) ? 1 : 0;
         uint64_t sz = is_dir ? 0 : (uint64_t)fi.fsize;
         uint64_t mt = fat_mtime_epoch(fi.fdate, fi.ftime);
-        if (cb && cb(fi.fname, is_dir, sz, mt, ctx)) {
+        if (cb && cb(fi.fname, is_dir, sz, mt, fi.fattrib, ctx)) {
             err = errno ? errno : EINTR;
             rc = -1;
             break;

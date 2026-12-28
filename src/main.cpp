@@ -4893,7 +4893,7 @@ static void check_room(Wim &w, const Options &o, Layout &layout, const UupServic
         };
         for (size_t i = 0; i < dirs.size() && i < 4096; ++i) {
             Seen seen{&dirs, dirs[i], &old};
-            auto add_entry = [](const char *name, int dir, uint64_t size, uint64_t, void *ctx) {
+            auto add_entry = [](const char *name, int dir, uint64_t size, uint64_t, uint32_t, void *ctx) {
                 auto &s = *static_cast<Seen *>(ctx);
                 *s.bytes += size;
                 if (dir)
@@ -5492,7 +5492,7 @@ std::vector<BootDiagNtfsEntry> boot_diag_list_ntfs_dir(const std::string &disk, 
     auto l = read_layout(*d);
     TargetScope scope(l, true);
     std::vector<BootDiagNtfsEntry> out;
-    auto cb = +[](const char *name, int is_dir, uint64_t size, uint64_t mtime, void *ctx) -> int {
+    auto cb = +[](const char *name, int is_dir, uint64_t size, uint64_t mtime, uint32_t, void *ctx) -> int {
         static_cast<std::vector<BootDiagNtfsEntry> *>(ctx)->push_back({name, is_dir != 0, size, mtime});
         return 0;
     };
@@ -5974,6 +5974,7 @@ static int usage(bool requested = false) {
            "Disk filesystem (windows NTFS or efi FAT32 partition):\n"
            "  fs ls DISK PART [PATH]                list directory entries\n"
            "  fs get DISK PART SRC DEST             extract file to host path (or - for stdout)\n"
+           "  fs preview DISK PART PATH [--bytes N] the start of a file as text (64 KiB), and its encoding\n"
            "  fs put DISK PART SRC DEST [--overwrite]\n"
            "                                        write host file into partition\n"
            "  fs mkdir DISK PART PATH [--parents]   create directory\n"
@@ -6090,6 +6091,79 @@ static bool fs_path_is_prefix_ci(const std::string &prefix, const std::string &p
     return b.size() > a.size() && b.compare(0, a.size(), a) == 0 && b[a.size()] == '/';
 }
 
+// What the start of a file is: "utf-8", "utf-16le" or "utf-16be" with its text; "other" for text in a code page, which
+// nothing in the file names; "binary". A character that was cut at the end is left out.
+static std::string preview_text(const std::vector<uint8_t> &bytes, bool truncated, std::string &text) {
+    const auto add = [&](uint32_t c) {
+        if (c < 0x80)
+            text += char(c);
+        else if (c < 0x800)
+            text += {char(0xc0 | c >> 6), char(0x80 | (c & 63))};
+        else if (c < 0x10000)
+            text += {char(0xe0 | c >> 12), char(0x80 | (c >> 6 & 63)), char(0x80 | (c & 63))};
+        else
+            text += {char(0xf0 | c >> 18), char(0x80 | (c >> 12 & 63)), char(0x80 | (c >> 6 & 63)), char(0x80 | (c & 63))};
+    };
+    // Control characters that no text has.
+    const auto odd = [](uint32_t c) { return c < 32 && c != '\t' && c != '\n' && c != '\r' && c != '\f' && c != 0x1a && c != 0x1b; };
+    const auto wide = [&](size_t from, bool big) {
+        const auto unit = [&](size_t i) { return uint32_t(big ? bytes[i] << 8 | bytes[i + 1] : bytes[i] | bytes[i + 1] << 8); };
+        for (size_t i = from; i + 1 < bytes.size(); i += 2) {
+            uint32_t c = unit(i);
+            if (c >= 0xd800 && c < 0xdc00) {
+                if (i + 3 >= bytes.size())
+                    return truncated;
+                const uint32_t low = unit(i + 2);
+                if (low < 0xdc00 || low >= 0xe000)
+                    return false;
+                c = 0x10000 + ((c - 0xd800) << 10) + (low - 0xdc00), i += 2;
+            } else if ((c >= 0xdc00 && c < 0xe000) || odd(c))
+                return false;
+            add(c);
+        }
+        return truncated || (bytes.size() - from) % 2 == 0;
+    };
+    if (bytes.size() >= 2 && ((bytes[0] == 0xff && bytes[1] == 0xfe) || (bytes[0] == 0xfe && bytes[1] == 0xff))) {
+        const bool big = bytes[0] == 0xfe;
+        return wide(2, big) ? big ? "utf-16be" : "utf-16le" : (text.clear(), "binary");
+    }
+    size_t zeros = 0, control = 0;
+    for (const uint8_t b : bytes)
+        zeros += !b, control += b && odd(b);
+    if (zeros) { // UTF-16 without a mark, if most of it is Latin
+        if (zeros * 4 >= bytes.size() && wide(0, false))
+            return "utf-16le";
+        text.clear();
+        return "binary";
+    }
+    if (control * 50 > bytes.size())
+        return "binary";
+    size_t i = bytes.size() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf ? 3 : 0;
+    while (i < bytes.size()) {
+        const uint8_t b = bytes[i];
+        const unsigned more = b < 0x80 ? 0 : b >= 0xc2 && b < 0xe0 ? 1 : (b & 0xf0) == 0xe0 ? 2 : b >= 0xf0 && b < 0xf5 ? 3 : 9;
+        uint32_t c = more ? b & (0x3f >> more) : b;
+        bool good = more < 4;
+        for (unsigned k = 1; good && k <= more; ++k) {
+            if (i + k >= bytes.size()) {
+                if (truncated)
+                    return "utf-8";
+                good = false;
+            } else if ((bytes[i + k] & 0xc0) != 0x80)
+                good = false;
+            else
+                c = c << 6 | (bytes[i + k] & 63);
+        }
+        if (!good || (more == 2 && (c < 0x800 || (c >= 0xd800 && c < 0xe000))) || (more == 3 && (c < 0x10000 || c > 0x10ffff))) {
+            text.clear();
+            return "other";
+        }
+        add(c);
+        i += more + 1;
+    }
+    return "utf-8";
+}
+
 static int run_fs_command(const std::vector<std::string> &raw_args) {
     if (raw_args.empty() || raw_args[0] == "--help" || raw_args[0] == "-h")
         return usage(raw_args.size() == 1 && (raw_args[0] == "--help" || raw_args[0] == "-h"));
@@ -6166,10 +6240,11 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
             bool is_dir;
             uint64_t size;
             uint64_t mtime;
+            uint32_t attributes;
         };
         std::vector<Entry> list;
-        auto cb = +[](const char *name, int is_dir, uint64_t size, uint64_t mtime, void *ctx) -> int {
-            static_cast<std::vector<Entry> *>(ctx)->push_back({name, is_dir != 0, size, mtime});
+        auto cb = +[](const char *name, int is_dir, uint64_t size, uint64_t mtime, uint32_t attributes, void *ctx) -> int {
+            static_cast<std::vector<Entry> *>(ctx)->push_back({name, is_dir != 0, size, mtime, attributes});
             return 0;
         };
         int rc = (backend == FsBackend::ntfs) ? wt_ntfs_fs_ls(path.c_str(), cb, &list)
@@ -6193,6 +6268,12 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
             item["is_dir"] = e.is_dir;
             item["size"] = Json::UInt64(e.size);
             item["mtime"] = Json::UInt64(e.mtime);
+            auto &attributes = item["attributes"] = Json::Value(Json::arrayValue);
+            for (const auto &[bit, word] : {std::pair{0x1u, "readonly"}, std::pair{0x2u, "hidden"}, std::pair{0x4u, "system"},
+                                            std::pair{0x400u, "reparse_point"}, std::pair{0x800u, "compressed"},
+                                            std::pair{0x4000u, "encrypted"}})
+                if (e.attributes & bit)
+                    attributes.append(word);
             entries.append(std::move(item));
         }
         out["entries"] = std::move(entries);
@@ -6241,6 +6322,42 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
             out["bytes"] = Json::UInt64(bytes);
             std::cout << json(out) << '\n';
         }
+        return 0;
+    }
+    if (op == "preview") {
+        // The start of a file as text, for a page that shows it.
+        if (args.size() != 4 && !(args.size() == 6 && args[4] == "--bytes"))
+            throw std::runtime_error("usage: wintool fs preview DISK PART PATH [--bytes N]");
+        const std::string src = normalize_fs_path(args[3], backend);
+        const uint64_t most = args.size() == 6 ? argument_number("--bytes", args[5], 1, 16 << 20) : 64 << 10;
+        FdGuard memory{memfd_create("wintool-preview", MFD_CLOEXEC)};
+        if (memory.fd < 0)
+            throw std::system_error(errno, std::generic_category(), "memfd_create");
+        uint64_t got = 0; // one more tells whether there is more
+        const int rc = (backend == FsBackend::ntfs) ? wt_ntfs_fs_pread(src.c_str(), 0, most + 1, memory.fd, &got)
+                     : (backend == FsBackend::fat)  ? wt_fat_fs_pread(src.c_str(), 0, most + 1, memory.fd, &got)
+                                                    : ext2_vol->pread(src.c_str(), 0, most + 1, memory.fd, &got);
+        if (rc)
+            throw std::system_error(errno, std::generic_category(), "fs preview " + src);
+        std::vector<uint8_t> bytes(size_t(std::min(got, most)));
+        for (size_t at = 0; at < bytes.size();) {
+            const ssize_t n = pread(memory.fd, bytes.data() + at, bytes.size() - at, off_t(at));
+            if (n <= 0)
+                throw std::system_error(n ? errno : EIO, std::generic_category(), "read the preview");
+            at += size_t(n);
+        }
+        const bool truncated = got > most;
+        std::string text;
+        const std::string encoding = preview_text(bytes, truncated, text);
+        Json::Value out(Json::objectValue);
+        out["partition"] = part_name;
+        out["path"] = src;
+        out["bytes"] = Json::UInt64(bytes.size());
+        out["truncated"] = truncated;
+        out["encoding"] = encoding;
+        if (encoding.starts_with("utf-"))
+            out["text"] = text;
+        std::cout << json(out) << '\n';
         return 0;
     }
     if (op == "pread") {

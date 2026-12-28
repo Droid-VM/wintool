@@ -147,7 +147,8 @@ extern "C" {
 #endif
 int wt_readonly(void);
 int wt_fat_get(const char *name, void **data, size_t *size, size_t limit);
-typedef int (*wt_fs_entry_cb)(const char *name, int is_dir, uint64_t size, uint64_t mtime, void *ctx);
+/* attributes: as Windows has them (FILE_ATTRIBUTE_*); of ext a link is a reparse point */
+typedef int (*wt_fs_entry_cb)(const char *name, int is_dir, uint64_t size, uint64_t mtime, uint32_t attributes, void *ctx);
 int wt_fat_fs_ls(const char *path, wt_fs_entry_cb cb, void *ctx);
 int wt_fat_fs_get(const char *path, int out_fd, uint64_t *bytes_out);
 int wt_fat_fs_pread(const char *path, uint64_t offset, uint64_t length, int out_fd, uint64_t *bytes_out);

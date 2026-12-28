@@ -3780,8 +3780,10 @@ static int ntfs_fs_ls_visit(void *opaque, const ntfschar *name, const int len, c
     }
     int is_dir = (type == NTFS_DT_DIR) ? 1 : 0;
     uint64_t sz = 0, mt = 0;
+    uint32_t attributes = 0;
     ntfs_inode *ni = ntfs_inode_open(c->v, ref);
     if (ni) {
+        attributes = le32_to_cpu(ni->flags);
         is_dir = (ni->mrec->flags & MFT_RECORD_IS_DIRECTORY) ? 1 : 0;
         if (!is_dir && ni->data_size > 0)
             sz = (uint64_t)ni->data_size;
@@ -3790,7 +3792,7 @@ static int ntfs_fs_ls_visit(void *opaque, const ntfschar *name, const int len, c
             mt = (uint64_t)ts.tv_sec;
         ntfs_inode_close(ni);
     }
-    int rc = c->cb ? c->cb(mbs, is_dir, sz, mt, c->ctx) : 0;
+    int rc = c->cb ? c->cb(mbs, is_dir, sz, mt, attributes, c->ctx) : 0;
     free(mbs);
     if (rc) {
         c->err = errno ? errno : EINTR;

@@ -690,7 +690,7 @@ int Ext2Volume::ls(const char *path, wt_fs_entry_cb cb, void *ctx) {
         int is_dir = LINUX_S_ISDIR(child.i_mode) ? 1 : 0;
         uint64_t size = is_dir ? 0 : uint64_t(EXT2_I_SIZE(&child));
         uint64_t mtime = uint64_t(child.i_mtime);
-        int r = st->cb(name.c_str(), is_dir, size, mtime, st->ctx);
+        int r = st->cb(name.c_str(), is_dir, size, mtime, LINUX_S_ISLNK(child.i_mode) ? 0x400 : 0, st->ctx);
         if (r != 0) {
             st->cb_rc = r;
             return DIRENT_ABORT;
