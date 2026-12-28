@@ -16,6 +16,10 @@ struct DriverStoreVolume {
     virtual void directory(const std::string &dir, std::span<const uint8_t> security) = 0;
     virtual void store_file(const std::string &dir, const std::string &file, std::span<const uint8_t> data,
                             std::span<const uint8_t> security) = 0;
+    virtual std::vector<uint8_t> read_file(const std::string &dir, const std::string &file) const = 0;
+    // The same as store_file, but a file of that name gets the new content.
+    virtual void replace_file(const std::string &dir, const std::string &file, std::span<const uint8_t> data,
+                              std::span<const uint8_t> security) = 0;
 };
 
 Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, HiveEdit &software, HiveEdit *drivers,
@@ -39,8 +43,9 @@ Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, 
 //   image's ROOT store (unverified: as /ForceUnsigned), CatalogAttributes
 //   from its Declarative/Universal/SigningType/KernelMode attributes.
 // Devices that this Windows has already and that the package suits better than their driver are marked
-// to be installed anew at the next start ("reinstall_marked"). Those that Windows starts from are not:
-// "update_in_windows" lists them.
+// to be installed anew at the next start ("reinstall_marked"). Those that Windows starts from get the new
+// driver here ("bound"), as nothing could install it before they are needed; when one cannot, that is the
+// error driver_boot_device and nothing is to be written. "update_in_windows" stays empty.
 // `drivers` is the DRIVERS hive, or null when the image has none.
 Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit &software, HiveEdit *drivers,
                                const std::string &inf_path);
@@ -53,6 +58,14 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
 // DRIVERS) must offer the ID; INF staging (DISM /Add-Driver) never creates
 // such a node.
 Json::Value add_root_device(HiveEdit &system, const HiveEdit *drivers, const std::string &hardware_id);
+
+// What the devices of this Windows need before a driver package goes: the error driver_in_use when Windows starts from
+// one that it drives, as that one would have no driver at the next start. The others are marked to be installed anew,
+// and their names returned.
+std::vector<std::string> release_devices(HiveEdit &system, const std::string &control_set, const std::string &published_name);
+// Takes a service that goes out of the filters of all devices and classes: one that is named and not there keeps the
+// device from starting.
+void drop_filter(HiveEdit &system, const std::string &control_set, const std::string &service);
 
 // Offline DISM /Remove-Driver of one published package (oemN.inf), as the
 // reference removal does it: the DriverStore folder, Windows\INF\oemN.inf and

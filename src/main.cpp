@@ -3033,6 +3033,28 @@ void ServicingDisk::store_file(const std::string &dir, const std::string &file, 
     if (!impl->fast_build && wt_verify_ntfs_file_mem((dir + "/" + file).c_str(), data.data(), data.size()))
         throw std::runtime_error("stored file readback mismatch: " + dir + "/" + file);
 }
+void ServicingDisk::replace_file(const std::string &dir, const std::string &file, std::span<const uint8_t> data,
+                                 std::span<const uint8_t> security) {
+    std::string path;
+    for (const auto &name : list_files(dir))
+        if (strcasecmp(name.c_str(), file.c_str()) == 0)
+            path = dir + "/" + name;
+    if (path.empty())
+        return store_file(dir, file, data, security);
+    Bytes live;
+    {
+        TargetScope scope(impl->layout, true);
+        live = file_from_windows(path.c_str());
+    }
+    if (std::ranges::equal(live, data))
+        return;
+    TargetScope scope(impl->layout, false);
+    if (wt_replace_working_copy(path.c_str(), live.data(), live.size(), data.data(), data.size()))
+        throw std::system_error(errno, std::generic_category(), "replace " + path);
+    readonly = true;
+    if (!impl->fast_build && wt_verify_ntfs_file_mem(path.c_str(), data.data(), data.size()))
+        throw std::runtime_error("replaced file readback mismatch: " + path);
+}
 void ServicingDisk::store_file_blob(const std::string &dir, const std::string &file,
                                     const wt_spill::SpillBlob &blob, std::span<const uint8_t> security) {
     if (!template_leaf(file) || security.empty() || blob.size() > (1ULL << 30) || !dir.starts_with("/") ||

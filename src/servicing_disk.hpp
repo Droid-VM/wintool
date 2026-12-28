@@ -236,6 +236,10 @@ class ServicingDisk {
     // explicit descriptor, read back. Up to 1 GiB.
     void store_file(const std::string &dir, const std::string &file, std::span<const uint8_t> data,
                     std::span<const uint8_t> security);
+    // The same, but a file of that name gets the new content and keeps its descriptor (a newer driver in
+    // System32\drivers).
+    void replace_file(const std::string &dir, const std::string &file, std::span<const uint8_t> data,
+                      std::span<const uint8_t> security);
     void store_file_blob(const std::string &dir, const std::string &file, const wt_spill::SpillBlob &blob,
                          std::span<const uint8_t> security);
     void working_copy(const std::string &dir, const std::string &file, std::span<const uint8_t> data,

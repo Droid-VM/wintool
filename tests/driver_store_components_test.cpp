@@ -113,6 +113,10 @@ struct FakeDriverStoreVolume final : DriverStoreVolume {
     void store_file(const S &dir, const S &file, std::span<const uint8_t> data, std::span<const uint8_t>) override {
         files[dir + "/" + file] = Bytes(data.begin(), data.end());
     }
+    void replace_file(const S &dir, const S &file, std::span<const uint8_t> data, std::span<const uint8_t> sd) override {
+        store_file(dir, file, data, sd);
+    }
+    Bytes read_file(const S &dir, const S &file) const override { return files.at(dir + "/" + file); }
 };
 
 std::vector<S> decode_multi_sz(const std::optional<HiveValue> &v) {
@@ -918,7 +922,7 @@ ServiceBinary = %13%\plain.sys
             const char *version;
             uint32_t start;    // of its service
             uint8_t feature;   // of its driver
-            char expected;     // m: marked, l: left to Windows, -: neither
+            char expected;     // m: marked, b: bound here as Windows starts from it, -: neither
         };
         const std::vector<Case> cases = {
             {"none", nullptr, 0, "", 3, 0xff, 'm'},
@@ -930,7 +934,7 @@ ServiceBinary = %13%\plain.sys
             {"worse_id", generic.c_str(), 2027, "9.0.0.0", 3, 0xff, 'm'},
             {"better_id", exact.c_str(), 2020, "0.1.0.0", 3, 0xff, '-'},
             {"better_feature", plain.c_str(), 2020, "0.1.0.0", 3, 0x10, '-'},
-            {"starts_windows", plain.c_str(), 2025, "0.9.0.0", 0, 0xff, 'l'},
+            {"starts_windows", plain.c_str(), 2025, "0.9.0.0", 0, 0xff, 'b'},
             {"starts_windows_same", plain.c_str(), 2026, "1.0.0.0", 0, 0xff, '-'},
             {"unsigned", exact.c_str(), 2027, "9.0.0.0", 3, 0xff, 'm'},
         };
@@ -968,14 +972,15 @@ ServiceBinary = %13%\plain.sys
 
         FakeDriverStoreVolume vol;
         const auto res = add_driver_package_into(vol, system, software, &drivers, (plain_dir / "plain.inf").string());
-        std::set<S> marked, later;
+        std::set<S> marked, bound;
         for (const auto &id : res["reinstall_marked"])
             marked.insert(id.asString());
-        for (const auto &id : res["update_in_windows"])
-            later.insert(id.asString());
+        for (const auto &id : res["bound"])
+            bound.insert(id.asString());
+        CHECK(res["update_in_windows"].isArray() && res["update_in_windows"].empty());
         for (const auto &c : cases) {
             const S id = "PCI\\VEN_1AF4&DEV_1053&SUBSYS_00011AF4\\" + S(c.name);
-            const char got = marked.contains(id) ? 'm' : later.contains(id) ? 'l' : '-';
+            const char got = marked.contains(id) ? 'm' : bound.contains(id) ? 'b' : '-';
             if (got != c.expected)
                 std::cerr << c.name << ": " << got << "\n";
             CHECK(got == c.expected);
@@ -988,6 +993,373 @@ ServiceBinary = %13%\plain.sys
 }
 
 } // namespace
+
+// A device that Windows starts from gets the new driver at once. What Windows itself writes there was compared with a
+// real update (qctree 5485.930.0.1 -> .2 on a 26200); this has the cases that one had not.
+void test_boot_device_bound(const fs::path &root) {
+    const fs::path dir = root / "boot_pkg";
+    fs::create_directories(dir);
+    write_file(dir / "boot.cat", "test-cat");
+    write_file(dir / "boot.sys", "MZ new");
+    const auto inf = [&](const S &class_guid, const S &associate) {
+        return R"([Version]
+Signature   = "$WINDOWS NT$"
+Class       = Test
+ClassGuid   = )" + class_guid + R"(
+Provider    = %Maker%
+CatalogFile = boot.cat
+DriverVer   = 02/03/2026,2.0.0.5
+
+[Manufacturer]
+%Maker% = Models,NTarm64
+
+[Models.NTarm64]
+%Boot.On% = On, ACPI\BOOT0001&ON
+%Boot.Any% = Any, ACPI\BOOT0001
+
+[DestinationDirs]
+Files_Windows = 12
+
+[SourceDisksNames]
+1 = "Disk",,,
+
+[SourceDisksFiles]
+boot.sys = 1
+
+[On.NT]
+CopyFiles = Files_Windows
+AddReg = On_Class
+DelReg = On_Class_Old
+
+[On.NT.HW]
+AddReg = On_Device
+
+[On.NT.Services]
+AddService = BootSvc, )" + associate + R"(, Service_On
+
+[Any.NT]
+CopyFiles = Files_Windows
+
+[Any.NT.Services]
+AddService = BootSvc, 2, Service_Any
+
+[Files_Windows]
+boot.sys
+
+[On_Class]
+HKR,,NewOption,0x10001,7
+HKR,,Kept,0x10003,1
+
+[On_Class_Old]
+HKR,,OldOption
+
+[On_Device]
+HKR,,LowerFilters,0x10000,filter1
+HKR,Settings,File,,%13%\data.bin
+
+[Service_On]
+ServiceType   = 1
+StartType     = 0
+ErrorControl  = 1
+ServiceBinary = %12%\boot.sys
+LoadOrderGroup = Base
+AddReg = Params, Params_On
+
+[Service_Any]
+ServiceType   = 1
+StartType     = 0
+ErrorControl  = 1
+ServiceBinary = %12%\boot.sys
+LoadOrderGroup = Base
+AddReg = Params, Params_Any
+
+[Params]
+HKR,Parameters,List,0x10008,two,three
+HKR,Parameters,UserChoice,0x10003,1
+
+[Params_On]
+HKR,Parameters,Mode,0x10001,1
+
+[Params_Any]
+HKR,Parameters,Mode,0x10001,0
+
+[Strings]
+Maker = "Test Maker"
+Boot.On = "Boot Device On"
+Boot.Any = "Boot Device"
+)";
+    };
+    const S guid = "{4d36e97d-e325-11ce-bfc1-08002be10318}", other = "{12345678-0000-0000-0000-000000000001}";
+    const Bytes empty = make_empty_hive();
+    const S dev = "ControlSet001\\Enum\\ACPI\\BOOT0001\\0", svc = "ControlSet001\\Services\\BootSvc";
+    // How it is before: driven by version 1 of the package, with something the user chose.
+    const auto prepare = [&](Bytes &saved, HiveEdit &software, HiveEdit &drivers, const S &class_guid) {
+        HiveEdit system(empty);
+        init_system_hive(system, "ARM64", true);
+        init_drivers_hive(drivers);
+        const S now = "Microsoft\\Windows NT\\CurrentVersion", cls = "ControlSet001\\Control\\Class\\" + class_guid + "\\0004";
+        software.ensure(now);
+        software.set(now, "SystemRoot", reg_string("C:\\WINDOWS"));
+        system.ensure(dev);
+        system.set(dev, "HardwareID", make_multi_sz({"ACPI\\BOOT0001&ON", "ACPI\\BOOT0001"}));
+        system.set(dev, "ConfigFlags", reg_dword(0x20));
+        system.set(dev, "ClassGUID", reg_string(class_guid));
+        system.set(dev, "Driver", reg_string(class_guid + "\\0004"));
+        system.set(dev, "Service", reg_string("BootSvc"));
+        system.ensure(cls);
+        system.set(cls, "InfPath", reg_string("oem90.inf"));
+        system.set(cls, "MatchingDeviceId", reg_string("ACPI\\BOOT0001&ON"));
+        system.set(cls, "DriverVersion", reg_string("1.0.0.0"));
+        const auto packed = driver_package_version({class_guid, 1, 1, 2025, {}}, 0);
+        system.set(cls, "DriverDateData", {3, Bytes(packed.begin() + 24, packed.begin() + 32)});
+        system.set(cls, "OldOption", reg_dword(1));
+        system.set(cls, "Kept", reg_dword(9));
+        system.set(cls, "Extension", reg_string("from another INF"));
+        system.ensure(svc + "\\Parameters");
+        system.set(svc, "Start", reg_dword(0));
+        system.set(svc, "Group", reg_string("Base"));
+        system.set(svc, "Tag", reg_dword(5));
+        system.set(svc, "Owners", make_multi_sz({"oem90.inf"}));
+        system.set(svc + "\\Parameters", "List", make_multi_sz({"one", "TWO"}));
+        system.set(svc + "\\Parameters", "UserChoice", reg_dword(3));
+        const S files = "DriverDatabase\\DriverInfFiles\\oem90.inf", old = "DriverDatabase\\DriverPackages\\boot.inf_arm64_1";
+        system.ensure(files);
+        system.set(files, "Active", reg_string("boot.inf_arm64_1"));
+        system.ensure(old);
+        system.set(old, "SignerScore", reg_dword(0x0d000004));
+        saved = system.finish();
+        return cls;
+    };
+    const auto text = [](const HiveEdit &h, const S &key, const S &name) { return reg_text(h.read(key, name).value()); };
+
+    // A class whose drivers go to the DRIVERS hive otherwise: PnP looks for this one in SYSTEM.
+    for (const S &class_guid : {guid, other}) {
+        write_file(dir / "boot.inf", inf(class_guid, "2"));
+        Bytes before;
+        HiveEdit software(empty), drivers(empty);
+        const S cls = prepare(before, software, drivers, class_guid);
+        HiveEdit system(before);
+        FakeDriverStoreVolume vol;
+        vol.files["/Windows/System32/drivers/boot.sys"] = {'o', 'l', 'd'};
+        const auto res = add_driver_package_into(vol, system, software, &drivers, (dir / "boot.inf").string());
+        CHECK(res["bound"].size() == 1 && res["bound"][0].asString() == "ACPI\\BOOT0001\\0");
+        CHECK(res["reinstall_marked"].empty() && res["update_in_windows"].empty() && res["database"].asString() == "SYSTEM");
+        const S published = res["published_name"].asString(), package = res["driver_store_name"].asString();
+        CHECK(vol.files["/Windows/System32/drivers/boot.sys"] == Bytes({'M', 'Z', ' ', 'n', 'e', 'w'}));
+
+        CHECK(text(system, cls, "InfPath") == published && text(system, cls, "InfSection") == "On.NT");
+        CHECK(text(system, cls, "DriverVersion") == "2.0.0.5" && text(system, cls, "DriverDate") == "2-3-2026");
+        CHECK(text(system, cls, "DriverDesc") == "Boot Device On" && text(system, cls, "ProviderName") == "Test Maker");
+        CHECK(decode_dword(system.read(cls, "NewOption")) == 7 && !system.read(cls, "OldOption"));
+        CHECK(decode_dword(system.read(cls, "Kept")) == 9);              // NOCLOBBER
+        CHECK(text(system, cls, "Extension") == "from another INF"); // not this INF's to take away
+
+        CHECK(text(system, dev, "DeviceDesc") == "@" + published + ",%boot.on%;Boot Device On");
+        CHECK(text(system, dev, "Mfg") == "@" + published + ",%maker%;Test Maker");
+        CHECK(decode_dword(system.read(dev, "ConfigFlags")) == 0); // it would be installed again
+        CHECK(decode_multi_sz(system.read(dev, "LowerFilters")) == std::vector<S>{"filter1"});
+        CHECK(text(system, dev + "\\Device Parameters\\Settings", "File") ==
+              "C:\\WINDOWS\\System32\\DriverStore\\FileRepository\\" + package + "\\data.bin");
+
+        CHECK(decode_dword(system.read(svc + "\\Parameters", "Mode")) == 1); // the device's section, not the last one
+        CHECK(decode_multi_sz(system.read(svc + "\\Parameters", "List")) == (std::vector<S>{"one", "TWO", "three"}));
+        CHECK(decode_dword(system.read(svc + "\\Parameters", "UserChoice")) == 3);
+        CHECK(decode_dword(system.read(svc, "Tag")) == 5);
+        CHECK(decode_multi_sz(system.read(svc, "Owners")) == (std::vector<S>{published, "oem90.inf"}));
+        CHECK(decode_dword(system.read("DriverDatabase\\DriverPackages\\boot.inf_arm64_1", "NeedsReconfig")) == 1);
+
+        // The package keeps how a value is to be written.
+        const S kept = "DriverDatabase\\DriverPackages\\" + package + "\\Configurations\\On.NT\\Services\\BootSvc\\Parameters";
+        CHECK(system.read(kept, "UserChoice")->type == 0x20004 && system.read(kept, "List")->type == 0x40007);
+        CHECK(system.read(kept, "Mode")->type == 4);
+        CHECK(!system.finish().empty());
+    }
+
+    // What cannot be done is an error, not something left out.
+    const auto refused = [&](const S &class_guid, const S &associate) {
+        write_file(dir / "boot.inf", inf(class_guid, associate));
+        Bytes before;
+        HiveEdit software(empty), drivers(empty);
+        prepare(before, software, drivers, guid);
+        HiveEdit system(before);
+        FakeDriverStoreVolume vol;
+        try {
+            (void)add_driver_package_into(vol, system, software, &drivers, (dir / "boot.inf").string());
+        } catch (const UserError &e) {
+            return e.code;
+        }
+        return S("nothing");
+    };
+    CHECK(refused(other, "2") == "driver_boot_device"); // another class than the device's
+    CHECK(refused(guid, "0") == "driver_boot_device");  // the device would lose its service
+    std::cout << "PASS: test_boot_device_bound\n";
+}
+
+// A driver that takes its service from one of Windows' own INFs (Include, Needs) and adds a filter (AddFilter), for a
+// disk that Windows starts from: as wvdhide.inf of winvdisks does.
+void test_boot_device_with_needs_and_filter(const fs::path &root) {
+    const fs::path dir = root / "filter_pkg";
+    fs::create_directories(dir);
+    write_file(dir / "hide.cat", "test-cat");
+    write_file(dir / "hide.sys", "MZ");
+    const S guid = "{4d36e967-e325-11ce-bfc1-08002be10318}";
+    const auto inf = [&](const S &needs, const S &position) {
+        return R"([Version]
+Signature   = "$WINDOWS NT$"
+Class       = DiskDrive
+ClassGuid   = )" + guid + R"(
+Provider    = "Test"
+CatalogFile = hide.cat
+DriverVer   = 12/28/2026,1.0.0.0
+[DestinationDirs]
+Files = 13
+[SourceDisksNames]
+1 = "Disk"
+[SourceDisksFiles]
+hide.sys = 1
+[Manufacturer]
+"Test" = Models,NTarm64
+[Models.NTarm64]
+"Hidden Disk" = Install, SCSI\DiskTest____userdata
+[Install.NT]
+Include   = disk.inf
+Needs     = disk_install.NT
+CopyFiles = Files
+[Files]
+hide.sys
+[Install.NT.Services]
+Include    = disk.inf
+Needs      = )" + needs + R"(
+AddService = hide, , Service
+[Install.NT.Filters]
+AddFilter = hide, , Filter
+[Filter]
+)" + position + R"(
+[Service]
+ServiceType    = 1
+StartType      = 0
+ErrorControl   = 1
+LoadOrderGroup = PnP Filter
+ServiceBinary  = %13%\hide.sys
+)";
+    };
+    const S disk_inf = R"([Version]
+Signature = "$WINDOWS NT$"
+Class     = DiskDrive
+ClassGuid = )" + guid + R"(
+Provider  = "Microsoft"
+DriverVer = 06/21/2006,10.0.0.1
+[disk_install.NT]
+AddReg = disk_reg
+[disk_reg]
+HKR,,FromDisk,,%Text%
+[disk_install.NT.Services]
+AddService = disk, 0x00000002, disk_service
+[disk_service]
+DisplayName   = %Text%
+ServiceType   = 1
+StartType     = 0
+ErrorControl  = 1
+ServiceBinary = %12%\disk.sys
+[Strings]
+Text = "text of disk.inf"
+)";
+    const S dev = "ControlSet001\\Enum\\SCSI\\Disk&Ven_Test&Prod_userdata\\1", cls = "ControlSet001\\Control\\Class\\" + guid + "\\0002";
+    const auto run = [&](const S &text, bool with_disk_inf, const std::function<void(HiveEdit &, const Json::Value &)> &look) {
+        write_file(dir / "hide.inf", text);
+        const Bytes empty = make_empty_hive();
+        HiveEdit system(empty), software(empty), drivers(empty);
+        init_system_hive(system, "ARM64", true);
+        init_drivers_hive(drivers);
+        system.ensure(dev);
+        system.set(dev, "HardwareID", make_multi_sz({"SCSI\\DiskTest____userdata________1", "SCSI\\DiskTest____userdata", "GenDisk"}));
+        system.set(dev, "ConfigFlags", reg_dword(0));
+        system.set(dev, "ClassGUID", reg_string(guid));
+        system.set(dev, "Driver", reg_string(guid + "\\0002"));
+        system.set(dev, "Service", reg_string("disk"));
+        system.set(dev, "UpperFilters", make_multi_sz({"other"}));
+        system.ensure(cls);
+        system.set(cls, "InfPath", reg_string("disk.inf"));
+        system.set(cls, "MatchingDeviceId", reg_string("GenDisk"));
+        system.ensure("ControlSet001\\Services\\disk");
+        system.set("ControlSet001\\Services\\disk", "Start", reg_dword(0));
+        system.set("ControlSet001\\Services\\disk", "ImagePath", reg_string("System32\\drivers\\disk.sys"));
+        system.set("ControlSet001\\Services\\disk", "DisplayName", reg_string("as it was"));
+        FakeDriverStoreVolume vol;
+        if (with_disk_inf)
+            vol.files["/Windows/INF/disk.inf"] = Bytes(disk_inf.begin(), disk_inf.end());
+        try {
+            const auto res = add_driver_package_into(vol, system, software, &drivers, (dir / "hide.inf").string());
+            look(system, res);
+        } catch (const UserError &e) {
+            return e.code;
+        }
+        return S("done");
+    };
+    const S needs = "disk_install.NT.Services", upper = "FilterPosition = Upper";
+    CHECK(run(inf(needs, upper), true, [&](HiveEdit &system, const Json::Value &res) {
+              CHECK(res["bound"].size() == 1);
+              CHECK(reg_text(*system.read(dev, "Service")) == "disk");
+              CHECK(decode_multi_sz(system.read(dev, "UpperFilters")) == (std::vector<S>{"other", "hide"}));
+              // Windows' service is not written again, and the filter's is there to be loaded.
+              CHECK(reg_text(*system.read("ControlSet001\\Services\\disk", "DisplayName")) == "as it was");
+              CHECK(decode_dword(system.read("ControlSet001\\Services\\hide", "Start")) == 0);
+              CHECK(reg_text(*system.read("ControlSet001\\Services\\hide", "ImagePath")).find(res["driver_store_name"].asString()) != S::npos);
+              CHECK(reg_text(*system.read(cls, "FromDisk")) == "text of disk.inf"); // with the strings of that INF
+              CHECK(reg_text(*system.read(cls, "InfPath")) == res["published_name"].asString());
+          }) == "done");
+    const auto none = [](HiveEdit &, const Json::Value &) {};
+    CHECK(run(inf(needs, upper), false, none) == "driver_boot_device");        // no disk.inf
+    CHECK(run(inf("no_such_section", upper), true, none) == "driver_boot_device");
+    CHECK(run(inf(needs, "FilterLevel = x"), true, none) == "driver_boot_device"); // where it goes is not known
+    std::cout << "PASS: test_boot_device_with_needs_and_filter\n";
+}
+
+// Before a package goes: a device that Windows starts from keeps its driver, and no filter list names what is gone.
+void test_release_devices() {
+    const Bytes empty = make_empty_hive();
+    HiveEdit first(empty);
+    init_system_hive(first, "ARM64", true);
+    const S cs = "ControlSet001", guid = "{4d36e97d-e325-11ce-bfc1-08002be10318}", cls = cs + "\\Control\\Class\\" + guid;
+    const auto device = [&](const S &name, const S &number, const S &inf, const S &service, uint32_t start) {
+        const S key = cs + "\\Enum\\ACPI\\" + name + "\\0", driver = cls + "\\" + number, svc = cs + "\\Services\\" + service;
+        first.ensure(key);
+        first.set(key, "Driver", reg_string(guid + "\\" + number));
+        first.set(key, "Service", reg_string(service));
+        first.set(key, "ConfigFlags", reg_dword(0x40));
+        first.ensure(driver);
+        first.set(driver, "InfPath", reg_string(inf));
+        first.ensure(svc);
+        first.set(svc, "Start", reg_dword(start));
+        return key;
+    };
+    const S boot = device("BOOT", "0001", "OEM5.inf", "bootsvc", 0), later = device("LATER", "0002", "oem6.inf", "latersvc", 3);
+    const S other = device("OTHER", "0003", "oem7.inf", "othersvc", 3);
+    first.set(boot, "UpperFilters", make_multi_sz({"a", "Gone", "b"}));
+    first.set(boot, "LowerFilters", make_multi_sz({"gone"}));
+    first.set(cls, "UpperFilters", make_multi_sz({"gone", "partmgr"}));
+    first.set(cls + "\\0003", "LowerFilters", make_multi_sz({"gone2"}));
+    HiveEdit system(first.finish());
+
+    try {
+        (void)release_devices(system, cs, "oem5.inf");
+        CHECK(!"refused");
+    } catch (const UserError &e) {
+        CHECK(e.code == "driver_in_use");
+    }
+    CHECK(decode_dword(system.read(boot, "ConfigFlags")) == 0x40);
+    CHECK(release_devices(system, cs, "oem6.inf") == std::vector<S>{"ACPI\\LATER\\0"});
+    CHECK(decode_dword(system.read(later, "ConfigFlags")) == 0x60 && decode_dword(system.read(other, "ConfigFlags")) == 0x40);
+    CHECK(release_devices(system, cs, "oem99.inf").empty());
+
+    drop_filter(system, cs, "gone");
+    CHECK(decode_multi_sz(system.read(boot, "UpperFilters")) == (std::vector<S>{"a", "b"}));
+    CHECK(!system.read(boot, "LowerFilters")); // an empty list goes
+    CHECK(decode_multi_sz(system.read(cls, "UpperFilters")) == std::vector<S>{"partmgr"});
+    CHECK(decode_multi_sz(system.read(cls + "\\0003", "LowerFilters")) == std::vector<S>{"gone2"});
+    CHECK(!system.finish().empty());
+    std::cout << "PASS: test_release_devices\n";
+}
 
 // AddReg can delete a value (flag 4): gone from a key in use, and kept in the package as DelReg is.
 void test_addreg_delete(const fs::path &root) {
@@ -1119,6 +1491,9 @@ void test_extension_id(const fs::path &root) {
     FakeDriverStoreVolume vol;
     write_file(d / "ext.inf", body("{8158c321-8a68-49ed-ad72-038c6a16327c}"));
     const auto first = add_driver_package_into(vol, system, software, &drivers, inf);
+    // PnP adds an extension to a device only when it installs the device.
+    CHECK(first["reinstall_marked"].size() == 1 && decode_dword(system.read(dev, "ConfigFlags")) == 0x20);
+    system.replace(dev, "ConfigFlags", reg_dword(0));
     const S key = "DriverDatabase\\DriverPackages\\" + first["driver_store_name"].asString();
     const auto files = vol.files;
     drivers.begin_transaction();
@@ -1218,6 +1593,9 @@ int main() {
     test_software_component_inf_split_and_nonsplit(tmp);
     test_negative_and_edge_cases(tmp);
     test_component_reinstall_marking_on_existing_enum(tmp);
+    test_boot_device_bound(tmp);
+    test_boot_device_with_needs_and_filter(tmp);
+    test_release_devices();
     test_extension_id(tmp);
     test_device_properties(tmp);
     fs::remove_all(tmp);
