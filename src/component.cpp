@@ -8675,9 +8675,12 @@ std::optional<std::vector<std::pair<std::string, std::string>>> http_reservation
     }
     return rows;
 }
-void preload_execution_metadata(const PackageMetadata &meta, std::span<const uint8_t> dictionary,
-                                const std::vector<std::string> &packages,
-                                const std::vector<std::string> &extra_packages) {
+void preload_execution_metadata(
+    const PackageMetadata &meta, std::span<const uint8_t> dictionary,
+    const std::vector<std::string> &packages,
+    const std::vector<std::string> &extra_packages,
+    const std::map<std::string, std::set<std::string>> *selected_updates,
+    const std::function<void(const std::string &component, const std::string &file_name)> &on_file) {
     // Wave 0: all selected packages' .mum + .cat (plus wrappers' .mum + .cat).
     std::vector<S> wave0;
     wave0.reserve((packages.size() + extra_packages.size()) * 2 + 1);
@@ -8696,10 +8699,17 @@ void preload_execution_metadata(const PackageMetadata &meta, std::span<const uin
 
     // Wave 1: deployment root manifests declared in the selected packages' .mum files.
     std::set<S> seen;
+    std::set<S> selected_comps;
     std::vector<S> wave;
     for (const auto &p : packages) {
         if (!meta.contains(p + ".mum"))
             continue;
+        const std::set<S> *want_updates = nullptr;
+        if (selected_updates) {
+            auto it = selected_updates->find(p);
+            if (it != selected_updates->end())
+                want_updates = &it->second;
+        }
         try {
             auto mum = meta.read(p + ".mum", 32U << 20);
             auto doc = document(mum);
@@ -8710,6 +8720,7 @@ void preload_execution_metadata(const PackageMetadata &meta, std::span<const uin
             for (auto u = pkg->children; u; u = u->next) {
                 if (u->type != XML_ELEMENT_NODE || !is(u, asm3, "update"))
                     continue;
+                const bool sel_u = !want_updates || want_updates->contains(attr(u, "name"));
                 for (auto c = xmlFirstElementChild(u); c; c = xmlNextElementSibling(c)) {
                     if (!is(c, asm3, "component") && !is(c, asm3, "driver"))
                         continue;
@@ -8717,6 +8728,8 @@ void preload_execution_metadata(const PackageMetadata &meta, std::span<const uin
                     if (!ref)
                         continue;
                     auto name = store_reference(ref);
+                    if (sel_u)
+                        selected_comps.insert(name);
                     if (seen.insert(name).second && meta.contains(name + ".manifest"))
                         wave.push_back(name);
                 }
@@ -8742,11 +8755,13 @@ void preload_execution_metadata(const PackageMetadata &meta, std::span<const uin
             }
         }
         std::vector<std::vector<S>> discovered(wave.size());
+        std::vector<std::vector<S>> files_in_manifest(wave.size());
         std::atomic<size_t> next{0};
         auto worker = [&] {
             for (size_t i; (i = next.fetch_add(1)) < wave.size();) {
                 if (raw[i].empty())
                     continue;
+                const bool collect_files = bool(on_file) && (!selected_updates || selected_comps.contains(wave[i]));
                 try {
                     auto bytes = std::move(raw[i]);
                     if (bytes.size() >= 4 && !memcmp(bytes.data(), "DCM\1", 4))
@@ -8756,7 +8771,23 @@ void preload_execution_metadata(const PackageMetadata &meta, std::span<const uin
                     if (!root)
                         continue;
                     for (auto n = root->children; n; n = n->next) {
-                        if (n->type != XML_ELEMENT_NODE || !is(n, asm3, "dependency"))
+                        if (n->type != XML_ELEMENT_NODE)
+                            continue;
+                        if (collect_files && is(n, asm3, "file")) {
+                            auto fn = attr(n, "name");
+                            if (!fn.empty()) {
+                                auto imp = attr(n, "importPath");
+                                if (imp.empty()) {
+                                    auto src = attr(n, "sourceName");
+                                    if (!src.empty())
+                                        fn = std::move(src);
+                                }
+                                std::replace(fn.begin(), fn.end(), '\\', '/');
+                                files_in_manifest[i].push_back(lower(fn));
+                            }
+                            continue;
+                        }
+                        if (!is(n, asm3, "dependency"))
                             continue;
                         for (auto d = n->children; d; d = d->next) {
                             if (d->type != XML_ELEMENT_NODE || !is(d, asm3, "dependentAssembly"))
@@ -8778,9 +8809,18 @@ void preload_execution_metadata(const PackageMetadata &meta, std::span<const uin
         for (auto &t : pool)
             t.join();
 
+        if (on_file) {
+            for (size_t i = 0; i < wave.size(); ++i) {
+                for (const auto &fn : files_in_manifest[i])
+                    on_file(wave[i], fn);
+            }
+        }
         std::vector<S> next_wave;
-        for (auto &list : discovered) {
-            for (auto &name : list) {
+        for (size_t i = 0; i < discovered.size(); ++i) {
+            const bool parent_sel = !selected_updates || selected_comps.contains(wave[i]);
+            for (auto &name : discovered[i]) {
+                if (parent_sel)
+                    selected_comps.insert(name);
                 if (seen.insert(name).second && meta.contains(name + ".manifest"))
                     next_wave.push_back(std::move(name));
             }

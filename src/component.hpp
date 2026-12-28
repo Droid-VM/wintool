@@ -499,9 +499,15 @@ CbsPayload resolve_payload(const PackageMetadata &meta, std::span<const uint8_t>
                            const std::map<std::string, uint32_t> *selection = nullptr);
 // Preload only the .mum, .cat, and transitive .manifest blobs referenced by
 // `packages` into the metadata spill store in sequential WIM order.
-void preload_execution_metadata(const PackageMetadata &meta, std::span<const uint8_t> dictionary,
-                                const std::vector<std::string> &packages,
-                                const std::vector<std::string> &extra_packages = {});
+// When `on_file` is provided, calls it for each `<file name=...>` in components
+// reachable from `selected_updates` (or all updates when null) so callers can
+// precompute lower-bound payload byte totals with zero extra XML parsing.
+void preload_execution_metadata(
+    const PackageMetadata &meta, std::span<const uint8_t> dictionary,
+    const std::vector<std::string> &packages,
+    const std::vector<std::string> &extra_packages = {},
+    const std::map<std::string, std::set<std::string>> *selected_updates = nullptr,
+    const std::function<void(const std::string &component, const std::string &file_name)> &on_file = {});
 bool mum_names_deployment(std::span<const uint8_t> mum, const std::string &package,
                           const std::string &update, const std::string &deployment);
 std::string component_destination(const std::string &path, const std::string &arch);

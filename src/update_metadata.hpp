@@ -4,6 +4,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -98,6 +99,7 @@ class PackageMetadata {
     }
     virtual std::vector<std::string> names(const std::string &suffix) const = 0;
     virtual bool contains(const std::string &name) const = 0;
+    virtual std::optional<uint64_t> member_size(const std::string &) const { return std::nullopt; }
     virtual std::vector<uint8_t> read(const std::string &name, size_t limit) const = 0;
 };
 // Bounded view of the LCU's metadata WIM.
@@ -151,6 +153,7 @@ class PackageCabinet final : public PackageMetadata {
     explicit PackageCabinet(std::map<std::string, std::vector<uint8_t>> members);
     std::string exact_manifest(const std::string &prefix) const override;
     bool contains(const std::string &name) const override;
+    std::optional<uint64_t> member_size(const std::string &name) const override;
     std::vector<uint8_t> read(const std::string &name, size_t limit) const override;
     std::vector<std::string> names(const std::string &suffix) const override;
     // The package update.mum declares, by its <identity>.mum twin in the cabinet.

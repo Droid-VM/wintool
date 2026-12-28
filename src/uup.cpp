@@ -33,6 +33,7 @@
 #include "zip.hpp"
 #include "appx_package.hpp"
 #include "uup_apps.hpp"
+#include "uup_progress.hpp"
 #include "appx_provision.hpp"
 #include "update_catalog.hpp"
 #include <malloc.h>
@@ -2265,9 +2266,23 @@ std::vector<uint8_t> kept_catalog(const ServicingDisk &disk, const S &id, std::s
     (void)verify_cbs_package_metadata(id, stored[0], stored[1]);
     return std::move(stored[1]);
 }
+uint64_t estimate_file_lower_bound(const LcuSource &source, const PatchIndex &ranges, const S &component,
+                                   const S &name) {
+    if (source.cabinet)
+        return source.cabinet->member_size(component + "/" + name).value_or(0);
+    if (auto r = ranges.lookup(component + "/" + name); r.has_value())
+        return r->expanded;
+    if (auto r = ranges.lookup(component + "/n/" + name); r.has_value())
+        return r->expanded > 512 ? r->expanded - 512 : 0;
+    if (auto r = ranges.lookup(component + "/f/" + name); r.has_value())
+        return r->expanded > 1024 ? r->expanded / 4 : 0;
+    return 0;
+}
 J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S, S> &prior,
              UupProgress progress, CbsIntent intent, const S &native,
-             const CbsPackageAction *action = nullptr, bool feature = false) {
+             const CbsPackageAction *action = nullptr, bool feature = false,
+             PayloadProgressTracker *byte_progress = nullptr,
+             std::unordered_map<S, uint64_t> *pre_comp_est = nullptr) {
     auto now_tp = [] { return std::chrono::steady_clock::now(); };
     auto ms_diff = [](auto a, auto b) {
         return std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
@@ -2630,7 +2645,22 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
         std::map<S, uint32_t> file_flags;
         std::vector<uint8_t> staged_inf;
         uint64_t staged_bytes = 0;
+        if (byte_progress) {
+            uint64_t comp_est = 0;
+            for (const auto &[name, _] : c.files)
+                comp_est += estimate_file_lower_bound(source, ranges, c.identity, name);
+            uint64_t pre_counted = 0;
+            if (pre_comp_est) {
+                if (auto it = pre_comp_est->find(lowercase(c.identity)); it != pre_comp_est->end()) {
+                    pre_counted = it->second;
+                    pre_comp_est->erase(it);
+                }
+            }
+            byte_progress->begin_component(c.identity, comp_est, pre_counted);
+        }
         for (auto &[name, file] : c.files) {
+            const uint64_t file_est =
+                byte_progress ? estimate_file_lower_bound(source, ranges, c.identity, name) : 0;
             const bool new_attributed =
                 file.dos_attributes &&
                 !trial.file_attributes(c.identity, file.name, file.dos_attributes, false);
@@ -2654,6 +2684,8 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
             const auto &sidecar_blob = restored.sidecar_blob;
             const size_t data_sz = restored.data_size();
             const size_t sidecar_sz = restored.sidecar_size();
+            if (byte_progress)
+                byte_progress->note_file_size(data_sz, file_est);
             auto materialize_data = [&]() -> const std::vector<uint8_t> & {
                 if (data_blob && data.empty())
                     data = data_blob->read_all();
@@ -2966,6 +2998,8 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
             }
             file_flags.emplace(name, flags);
             bytes += data_sz;
+            if (byte_progress)
+                byte_progress->advance_file(data_sz, file_est, true);
             if (data_sz > (32U << 20)) {
                 data.clear();
                 data.shrink_to_fit();
@@ -2976,6 +3010,8 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
             if (progress)
                 progress("verify_ntfs_projection", ++files, total);
         }
+        if (byte_progress)
+            byte_progress->finish_component();
         if (c.inf_staged_driver && active.contains(c.identity)) {
             require(!staged_inf.empty(), "INF-staged driver has no INF payload: " + c.identity);
             registry.stage_inf_driver(c, staged_inf, staged_bytes);
@@ -3068,6 +3104,11 @@ J apply_package(LcuSource &source, const S &owner, ServicingDisk &trial, std::ma
         auto cat = trial.read("/Windows/servicing/Packages/" + name + ".cat", 64U << 20);
         (void)verify_cbs_package_metadata(name, mum, cat);
     }
+    const S phase_name = install ? "install_package_content" : "stage_package_content";
+    PayloadProgressTracker byte_progress(
+        phase_name, plan["packages"].size(), 0,
+        [&](const J &ev) { emit_progress_json(ev, progress); });
+    byte_progress.emit_start();
     J results(Json::arrayValue);
     for (const auto &step : plan["packages"]) {
         auto name = step["package"].asString();
@@ -3077,7 +3118,7 @@ J apply_package(LcuSource &source, const S &owner, ServicingDisk &trial, std::ma
         if (step["kind"] == "payload") {
             auto leaf = apply_leaf(source, name, trial, prior,
                                    plan["packages"].size() > 1 ? nullptr : progress,
-                                   intent, native, nullptr, feature);
+                                   intent, native, nullptr, feature, &byte_progress);
             auto state = leaf["registry"]["package_state"].asUInt();
             require(!install || state == 112 || state == 128,
                     "CBS required payload did not reach Installed: " + name);
@@ -3130,8 +3171,7 @@ J apply_package(LcuSource &source, const S &owner, ServicingDisk &trial, std::ma
             result["servicing_applied"] = false;
             results.append(std::move(result));
         }
-        progress(install ? "install_package_content" : "stage_package_content", results.size(),
-                 plan["packages"].size());
+        byte_progress.finish_item(results.size(), name);
     }
     if (results.size() == 1)
         return results[0];
@@ -3146,7 +3186,9 @@ J apply_package(LcuSource &source, const S &owner, ServicingDisk &trial, std::ma
     return result;
 }
 J execute_selected(LcuSource &source, const S &name, const CbsPackageAction &action, ServicingDisk &disk,
-                   std::map<S, S> &prior, UupProgress progress, const S &arch) {
+                   std::map<S, S> &prior, UupProgress progress, const S &arch,
+                   PayloadProgressTracker *byte_progress = nullptr,
+                   std::unordered_map<S, uint64_t> *pre_comp_est = nullptr) {
     source.metadata.prefetch_members({name + ".mum", name + ".cat"});
     auto mum = source.metadata.read(name + ".mum", 32U << 20);
     Sha hash;
@@ -3171,7 +3213,8 @@ J execute_selected(LcuSource &source, const S &name, const CbsPackageAction &act
         return reg.commit();
     } else {
         return apply_leaf(source, name, disk, prior, progress,
-                          action.state == 112 ? CbsIntent::install : CbsIntent::stage, arch, &action);
+                          action.state == 112 ? CbsIntent::install : CbsIntent::stage, arch, &action, false,
+                          byte_progress, pre_comp_est);
     }
 }
 } // namespace
@@ -4136,15 +4179,48 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
             std::rethrow_exception(first_err);
     }
     check_required_states(installed, unchanged);
-    progress("install_rollup_payloads", 0, execution.order.size());
+    {
+        J ev(Json::objectValue);
+        ev["phase"] = "install_rollup_payloads";
+        ev["done"] = Json::UInt64(0);
+        ev["total"] = Json::UInt64(execution.order.size());
+        ev["bytes_done"] = Json::UInt64(0);
+        ev["bytes_total"] = Json::UInt64(0);
+        emit_progress_json(ev, progress);
+    }
+    std::unordered_map<S, uint64_t> pre_comp_est;
+    uint64_t initial_bytes_total = 0;
     {
         std::vector<S> extra_pkgs;
         for (const auto &wrap : selection["applicable_wrappers"]) {
             extra_pkgs.push_back(wrap["package"].asString());
             extra_pkgs.push_back(wrap["payload"].asString());
         }
-        preload_execution_metadata(source.metadata, source.dictionary, execution.order, extra_pkgs);
+        std::map<S, std::set<S>> selected_updates;
+        for (const auto &p : execution.order) {
+            auto &sel = selected_updates[p];
+            if (auto it = execution.packages.find(p); it != execution.packages.end()) {
+                for (const auto &[u, _] : it->second.component_updates)
+                    sel.insert(u);
+            }
+        }
+        const PatchIndex empty_ranges;
+        const PatchIndex &ranges = source.index ? *source.index : empty_ranges;
+        preload_execution_metadata(
+            source.metadata, source.dictionary, execution.order, extra_pkgs, &selected_updates,
+            [&](const S &comp, const S &fname) {
+                const uint64_t est = estimate_file_lower_bound(source, ranges, comp, fname);
+                if (est) {
+                    pre_comp_est[lowercase(comp)] += est;
+                    initial_bytes_total += est;
+                }
+            });
     }
+    PayloadProgressTracker byte_progress(
+        "install_rollup_payloads", execution.order.size(), initial_bytes_total,
+        [&](const J &ev) { emit_progress_json(ev, progress); });
+    if (initial_bytes_total > 0)
+        byte_progress.emit_start();
     g_leaf_prof.reset();
     auto tp_loop0 = prof_now();
     if (prof)
@@ -4174,7 +4250,8 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
         prof_prefetch_ms += prof_ms(p0, p1);
         const auto &name = execution.order[pi];
         try {
-            (void)execute_selected(source, name, execution.packages.at(name), disk, prior, nullptr, arch);
+            (void)execute_selected(source, name, execution.packages.at(name), disk, prior, nullptr, arch,
+                                   &byte_progress, &pre_comp_est);
         } catch (const std::exception &e) {
             throw std::runtime_error(name + ": " + e.what());
         }
@@ -4206,7 +4283,7 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
         }
         auto p3 = prof_now();
         prof_flush_ms += prof_ms(p2, p3);
-        progress("install_rollup_payloads", done.size(), execution.order.size());
+        byte_progress.finish_item(done.size(), name);
     }
     if (prof)
         fprintf(stderr, "[prof] loop_total=%lldms prefetch=%lldms exec=%lldms flush_trim=%lldms | resolve=%lldms reg_apply=%lldms meta_cat=%lldms restore=%lldms ntfs_put=%lldms reg_commit=%lldms\n",
@@ -4750,7 +4827,15 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
         S installed_ekb_root;
         auto apply_enablement = [&](ServicingDisk &disk, const J &ekb) -> J {
             require(enablement_bundle != nullptr, "missing downloaded enablement package");
-            progress("install_package_content", 0, 1);
+            {
+                J ev(Json::objectValue);
+                ev["phase"] = "install_package_content";
+                ev["done"] = Json::UInt64(0);
+                ev["total"] = Json::UInt64(1);
+                ev["bytes_done"] = Json::UInt64(0);
+                ev["bytes_total"] = Json::UInt64(0);
+                emit_progress_json(ev, progress);
+            }
             std::unique_ptr<PackageCabinet> contents = open_package_file(enablement_bundle->n);
             installed_ekb_root = contents->root_package();
             LcuSource source(std::move(contents), installed_manifest_dictionary(disk));
@@ -4763,7 +4848,6 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
             if (!disk.fast_build())
                 disk.flush_catalogs();
             disk.clear_checkpoint_caches();
-            progress("install_package_content", 1, 1);
             return r;
         };
         servicing.apply = [&](ServicingDisk &disk) {

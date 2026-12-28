@@ -119,6 +119,12 @@ PackageCabinet::PackageCabinet(std::map<std::string, std::vector<uint8_t>> membe
 bool PackageCabinet::contains(const std::string &name) const {
     return files.contains(key_name(name));
 }
+std::optional<uint64_t> PackageCabinet::member_size(const std::string &name) const {
+    auto it = files.find(key_name(name));
+    if (it == files.end())
+        return std::nullopt;
+    return uint64_t(it->second.size());
+}
 std::vector<uint8_t> PackageCabinet::read(const std::string &name, size_t limit) const {
     auto it = files.find(key_name(name));
     need(it != files.end() && it->second.size() <= limit, "missing or oversized package cabinet member: " + name);
