@@ -275,6 +275,9 @@ J revision(const J &j) {
               j["revision"].asUInt() > 0,
           "invalid UUP revision");
     out["revision"] = j["revision"];
+    // What the release calls itself, e.g. "Windows 11 26H1", when the catalog knows.
+    if (j.isMember("displayVersion"))
+        out["displayVersion"] = field(j, "displayVersion", 64);
     return out;
 }
 J package(const J &j) {
@@ -362,6 +365,14 @@ J browse(const std::vector<S> &a) {
     if (a[0] == "updates") {
         Options o(a, 1, {"architecture", "q", "cursor", "limit"});
         return readPage(api, "/updates", o, true);
+    }
+    if (a[0] == "options") {
+        // The families, versions, channels and their names and order are the catalog's own.
+        check(a.size() == 1, "uup options takes no arguments");
+        auto data = api.request("/options");
+        for (auto k : {"families", "channels", "architectures"})
+            check(data[k].isArray() && data[k].size() <= 512, "invalid UUP options");
+        return data;
     }
     check(a.size() >= 3, "expected update UUID and revision");
     auto path = revision_path(a[1], a[2]);

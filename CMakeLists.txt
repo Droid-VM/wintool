@@ -237,6 +237,10 @@ if(Python3_FOUND)
   add_test(NAME uup_links
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/uup_links_test.py" "$<TARGET_FILE:wintool>")
   set_tests_properties(uup_links PROPERTIES SKIP_RETURN_CODE 77)
+  # Skipped without openssl, wimlib-imagex and hivexsh.
+  add_test(NAME uup_release
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/uup_release_test.py" "$<TARGET_FILE:wintool>")
+  set_tests_properties(uup_release PROPERTIES SKIP_RETURN_CODE 77)
   add_test(NAME errors
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/error_test.py" "$<TARGET_FILE:wintool>")
   add_test(NAME add_package_progress

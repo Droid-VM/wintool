@@ -15,11 +15,23 @@ import threading
 import time
 
 
+# Neither sorted nor known to wintool: it hands on what the catalog says.
+OPTIONS = {"families": [{"id": "windows11", "name": "Windows 11", "versions": [
+    {"id": "26h1-canary", "name": "26H1 (28020)", "query": "28020", "count": 2, "architectures": ["arm64"],
+     "latestBuild": "28020.2207", "latestBuilds": {"arm64": "28020.2207"}, "new": True},
+    {"id": "25h2", "name": "25H2 (26200)", "query": "26200", "count": 1, "architectures": [],
+     "latestBuild": "26200.1", "latestBuilds": {}}]}],
+    "channels": [{"id": "canary"}, {"id": "retail"}], "architectures": ["arm64", "amd64"]}
+UPDATE = {"id": "11111111-2222-3333-4444-555555555555", "revision": 1, "build": "28020.2207", "architecture": "arm64",
+          "title": "Windows 11 Insider Preview Feature Update (28020.2207)"}
+
+
 class Service(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, script):
+    def __init__(self, script, items=()):
         super().__init__(("127.0.0.1", 0), Handler)
+        self.items = list(items)
         self.script = list(script)  # (status, Retry-After) per request; the last one repeats
         self.asked = 0
         self.first = threading.Event()
@@ -35,7 +47,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         s = self.server
         status, wait = s.script[min(s.asked, len(s.script) - 1)]
         s.asked += 1
-        body = {"items": [], "total": 0, "nextCursor": None}
+        body = {"items": s.items, "total": len(s.items), "nextCursor": None}
+        if self.path == "/v1/options":
+            body = OPTIONS
         if status != 200:
             body = {"error": {"code": "user_rate_limited", "message": "busy"}}
         data = json.dumps(body).encode()
@@ -52,10 +66,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def updates(wintool, script):
-    s = Service(script)
+def updates(wintool, script, command="updates", items=()):
+    s = Service(script, items)
     start = time.monotonic()
-    r = subprocess.run([wintool, "uup", "updates"],
+    r = subprocess.run([wintool, "uup", command],
                        env={**os.environ, "WINTOOL_UUP_API": s.url, "WINTOOL_JSON_ERRORS": "1"},
                        text=True, capture_output=True, timeout=60)
     s.shutdown()
@@ -85,6 +99,14 @@ def main(wintool):
     assert r.returncode == 1 and asked == 1 and took < 5, (r.returncode, asked, took)
     assert "user_rate_limited" in r.stderr and "3600" in r.stderr, r.stderr
     error(r, "service_busy", retry_after=3600, service_code="user_rate_limited")
+    # The catalog's own names and order.
+    r, _, _ = updates(wintool, [(200, None)], "options")
+    assert r.returncode == 0 and json.loads(r.stdout) == OPTIONS, (r.stdout, r.stderr)
+    r, _, _ = updates(wintool, [(500, None)], "options")
+    error(r, "service_failed", status=500)
+    named = {**UPDATE, "displayVersion": "Windows 11 26H1"}
+    r, _, _ = updates(wintool, [(200, None)], items=[UPDATE, named])
+    assert r.returncode == 0 and json.loads(r.stdout)["items"] == [UPDATE, named], (r.stdout, r.stderr)
     # Other errors are not retried.
     r, asked, _ = updates(wintool, [(500, None)])
     assert r.returncode == 1 and asked == 1, (r.returncode, asked)

@@ -1220,6 +1220,331 @@ bool download(const J &u, std::span<const S> pending, int dir, Locations &loc, U
                                      "; what arrived is kept");
     return false; // not reached
 }
+// A delivered file of which only some ranges are wanted: they go to their places in a
+// sparse temporary file. The SHA-256 of the whole cannot be checked.
+class RemoteRanges {
+    S name = (fs::temp_directory_path() / "wintool-image-XXXXXX").string();
+    S url;
+    uint64_t begin, size; // of what is wanted, within the delivered file
+    bool allow_http;
+    struct Body {
+        int fd;
+        uint64_t at, left;
+    };
+    static size_t body(char *data, size_t one, size_t n, void *to) noexcept {
+        auto &b = *static_cast<Body *>(to);
+        const size_t bytes = one * n;
+        if (bytes > b.left || pwrite(b.fd, data, bytes, off_t(b.at)) != ssize_t(bytes))
+            return 0;
+        b.at += bytes, b.left -= bytes;
+        return bytes;
+    }
+
+  public:
+    Fd file;
+    RemoteRanges(S from, uint64_t start, uint64_t bytes, bool http)
+        : url(cdn_url(std::move(from), http)), begin(start), size(bytes), allow_http(http),
+          file(mkostemp(name.data(), O_CLOEXEC)) {
+        if (ftruncate(file.n, off_t(size)) != 0) {
+            forget_name();
+            throw std::runtime_error("cannot prepare a temporary file");
+        }
+    }
+    ~RemoteRanges() {
+        forget_name();
+    }
+    // wimlib opens the file by its name; nothing needs it after that.
+    void forget_name() {
+        if (!name.empty())
+            unlink(name.c_str());
+        name.clear();
+    }
+    std::vector<uint8_t> read(uint64_t offset, size_t n) const {
+        std::vector<uint8_t> out(n);
+        require(pread(file.n, out.data(), n, off_t(offset)) == ssize_t(n), "cannot read a temporary file");
+        return out;
+    }
+    void fetch(uint64_t offset, uint64_t length) {
+        require(length && offset <= size && length <= size - offset, "a part of the image lies outside its file");
+        const S range = std::to_string(begin + offset) + "-" + std::to_string(begin + offset + length - 1);
+        for (int tries = 0, redirects = 0;;) {
+            Easy c;
+            Body b{file.n, offset, length};
+            const bool http = url.starts_with("http://");
+            if (http)
+                c.set(CURLOPT_PROTOCOLS_STR, "http");
+            c.set(CURLOPT_URL, url.c_str());
+            c.set(CURLOPT_RANGE, range.c_str());
+            c.set(CURLOPT_ACCEPT_ENCODING, "identity");
+            c.set(CURLOPT_HTTP_CONTENT_DECODING, 0L);
+            c.set(CURLOPT_WRITEFUNCTION, body);
+            c.set(CURLOPT_WRITEDATA, &b);
+            const auto err = curl_easy_perform(c.h.get());
+            const auto status = c.status();
+            if (err == CURLE_OK && status == 206 && !b.left)
+                return;
+            if (err == CURLE_OK && status >= 300 && status < 400) {
+                char *to = nullptr;
+                curl_easy_getinfo(c.h.get(), CURLINFO_REDIRECT_URL, &to);
+                require(to && ++redirects <= 4, "invalid delivery redirect");
+                require(http || !std::string_view(to).starts_with("http://"),
+                        "HTTPS-to-HTTP delivery redirect rejected");
+                url = cdn_url(to, http && allow_http);
+                continue;
+            }
+            // Another status, or a server that sent the whole file instead of the range.
+            if (++tries == 3) {
+                if (err != CURLE_OK && status != 200)
+                    uup_http::network_unreachable(url, err);
+                uup_http::service_failed(url, status);
+            }
+            std::this_thread::sleep_for(std::chrono::seconds(tries));
+        }
+    }
+};
+S lowercase(S s);
+// A WIM of which only the tables and the wanted members are fetched. wimlib checks
+// each member against the SHA-1 in the tables.
+class RemoteImage {
+    RemoteRanges remote;
+    S name;
+    std::function<void(uint64_t)> report;
+    std::unique_ptr<UupImage> image;
+    struct Where {
+        unsigned wanted = 0, seen = 0;
+        uint64_t offset = 0, length = 0;
+        void take(const wimlib_resource_entry &r) {
+            offset = r.packed ? r.raw_resource_offset_in_wim : r.offset;
+            length = r.packed ? r.raw_resource_compressed_size : r.compressed_size;
+        }
+    };
+    static uint64_t le(const std::vector<uint8_t> &b, size_t at, size_t bytes) {
+        uint64_t v = 0;
+        while (bytes--)
+            v = v << 8 | b[at + bytes];
+        return v;
+    }
+    Where locate(unsigned index, const S &path) const {
+        Where w;
+        require(!wimlib_iterate_dir_tree(
+                    image->handle(), int(index), path.c_str(), WIMLIB_ITERATE_DIR_TREE_FLAG_RESOURCES_NEEDED,
+                    +[](const wimlib_dir_entry *e, void *to) {
+                        if (!e->streams[0].resource.is_missing)
+                            static_cast<Where *>(to)->take(e->streams[0].resource);
+                        return 0;
+                    },
+                    &w) &&
+                    w.length,
+                "cannot find " + path + " in " + name);
+        return w;
+    }
+
+  public:
+    RemoteImage(const S &url, uint64_t start, uint64_t size, bool http, S label, std::function<void(uint64_t)> progress)
+        : remote(url, start, size, http), name(std::move(label)), report(std::move(progress)) {
+        // The header, and the two tables it names.
+        constexpr size_t header = 208;
+        require(size > header, "not a Windows image: " + name);
+        fetch(0, header);
+        const auto h = remote.read(0, header);
+        require(!memcmp(h.data(), "MSWIM\0\0\0", 8) && le(h, 8, 4) == header, "not a Windows image: " + name);
+        for (size_t table : {48, 72}) {
+            const auto length = le(h, table, 7), offset = le(h, table + 8, 8);
+            require(length <= (64U << 20), "oversized table in " + name);
+            fetch(offset, length);
+        }
+        // Each solid resource begins with its own chunk size, which belongs to the tables.
+        const auto blobs = remote.read(le(h, 56, 8), le(h, 48, 7));
+        constexpr size_t entry = 50;
+        unsigned solid = 0;
+        require(!(h[55] & 4), "compressed file table in " + name);
+        for (size_t at = 0; at + entry <= blobs.size(); at += entry)
+            if (blobs[at + 7] & 0x10 && le(blobs, at + 16, 8) == 1ULL << 32) {
+                require(++solid <= 64, "too many parts in " + name);
+                fetch(le(blobs, at + 8, 8), 16);
+            }
+        image = std::make_unique<UupImage>(std::span<const int>(&remote.file.n, 1));
+        remote.forget_name();
+    }
+    void fetch(uint64_t offset, uint64_t length) {
+        remote.fetch(offset, length);
+        report(length);
+    }
+    int file() const {
+        return remote.file.n;
+    }
+    unsigned images() const {
+        wimlib_wim_info info{};
+        require(!wimlib_get_wim_info(image->handle(), &info), "cannot inspect " + name);
+        return info.image_count;
+    }
+    S property(unsigned index, const char *k) const {
+        auto *v = wimlib_get_image_property(image->handle(), int(index), k);
+        return v ? v : "";
+    }
+    // The list of an image's files, before anything is asked about them.
+    void open(unsigned index) {
+        Where w{index};
+        require(!wimlib_iterate_lookup_table(
+                    image->handle(), 0,
+                    +[](const wimlib_resource_entry *r, void *to) {
+                        auto &x = *static_cast<Where *>(to);
+                        if (r->is_metadata && ++x.seen == x.wanted)
+                            x.take(*r);
+                        return 0;
+                    },
+                    &w) &&
+                    w.length && w.length <= (256U << 20),
+                "cannot find the file table of " + name);
+        fetch(w.offset, w.length);
+    }
+    std::vector<S> names(unsigned index) const {
+        std::vector<S> out;
+        require(!wimlib_iterate_dir_tree(
+                    image->handle(), int(index), "/", WIMLIB_ITERATE_DIR_TREE_FLAG_RECURSIVE,
+                    +[](const wimlib_dir_entry *e, void *to) {
+                        if (!(e->attributes & WIMLIB_FILE_ATTRIBUTE_DIRECTORY))
+                            static_cast<std::vector<S> *>(to)->emplace_back(e->full_path);
+                        return 0;
+                    },
+                    &out),
+                "cannot list the files of " + name);
+        return out;
+    }
+    // Where a member that is stored whole lies.
+    UpdateRange range(unsigned index, const S &path) const {
+        const auto w = locate(index, path);
+        return {w.offset, w.length};
+    }
+    std::vector<uint8_t> read(unsigned index, const S &path) {
+        const auto w = locate(index, path);
+        require(w.length <= (1U << 30), "oversized part of " + name);
+        fetch(w.offset, w.length);
+        return image->read(index, path, 256U << 20);
+    }
+};
+// The name a cumulative update gives to one build number: it holds a component
+// Microsoft-Product-Data-DisplayVersion of version 10.BUILD.* for each build that an
+// enablement package can turn the image into. Empty when it leaves the image's name.
+S updated_name(const S &url, uint64_t size, bool allow_http, const S &file, const S &arch, const S &build,
+               const std::function<void(uint64_t)> &report) {
+    RemoteImage msu(url, 0, size, allow_http, file, report);
+    msu.open(1);
+    S package, deployment;
+    for (const auto &path : msu.names(1)) {
+        const S n = lowercase(path.substr(path.rfind('/') + 1));
+        if (n.starts_with("windows") && n.ends_with(".wim"))
+            package = path;
+        else if (n == "desktopdeployment.cab")
+            deployment = path;
+    }
+    require(!package.empty() && !deployment.empty(), "unexpected layout of " + file);
+    const auto inner = msu.range(1, package);
+    RemoteImage components(url, inner.offset, inner.length, allow_http, file, report);
+    components.open(1);
+    const S prefix = arch + "_microsoft-product-data-displayversion_", version = "_10." + build + ".";
+    for (const auto &path : components.names(1)) {
+        const S n = lowercase(path.substr(path.rfind('/') + 1));
+        if (!n.starts_with(prefix) || !n.ends_with(".manifest") || n.find(version) == S::npos)
+            continue;
+        auto manifest = components.read(1, path);
+        if (manifest.size() > 4 && !memcmp(manifest.data(), "DCM\1", 4)) {
+            const auto cab = msu.range(1, deployment);
+            msu.fetch(cab.offset, cab.length);
+            manifest = decode_manifest(manifest_dictionary(msu.file(), cab), manifest);
+        }
+        const auto doc = parse(S(manifest.begin(), manifest.end()));
+        S found;
+        visit(xmlDocGetRootElement(doc.get()), "registryValue", [&](xmlNode *v) {
+            if (attr(v, "name") == "DisplayVersion")
+                found = attr(v, "value");
+        });
+        require(!found.empty(), "no name in " + n);
+        return found;
+    }
+    return {};
+}
+// What a release calls itself ("Windows 11 26H1"), from the registry of one of its images.
+// About a tenth of the image is fetched: its tables and the part that holds the registry.
+J release_name(const std::vector<S> &a, UupProgress progress) {
+    bool allow_http = false;
+    for (size_t i = 3; i < a.size(); ++i)
+        if (a[i] == "--allow-http" && !allow_http)
+            allow_http = true;
+        else
+            argument_unknown(a[i]);
+    if (a.size() < 3)
+        argument_missing("UPDATE REVISION");
+    const auto u = uup_api::plan({"plan", a[1], a[2], ""}, progress);
+    S key, name;
+    uint64_t size = 0;
+    for (const auto &id : u["files"].getMemberNames()) {
+        // EDITION_LANGUAGE.esd
+        const auto &f = u["files"][id];
+        const S n = lowercase(f["name"].asString()), stem = n.substr(0, n.rfind('.'));
+        const auto mark = stem.find('_');
+        if (!n.ends_with(".esd") || mark == S::npos || stem.find('-', mark) == S::npos ||
+            stem.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-_") != S::npos ||
+            stem.find('-') < mark || stem.find('_', mark + 1) != S::npos)
+            continue;
+        const auto bytes = f["size"].asUInt64();
+        if (key.empty() || std::tie(bytes, n) < std::tie(size, name))
+            key = id, name = n, size = bytes;
+    }
+    if (key.empty())
+        throw UserError("image_not_found", "update " + a[1] + " holds no Windows image", {{"name", a[1]}});
+    auto link = [&](const S &id) {
+        progress("resolve", 0, 0);
+        return uup_api::resolve(u, std::span<const S>(&id, 1), [&](unsigned, unsigned) {
+                   progress("resolve", 0, 0);
+                   return true;
+               }).at(id).url;
+    };
+    uint64_t fetched = 0;
+    const std::function<void(uint64_t)> report = [&](uint64_t more) { progress("transfer", fetched += more, 0); };
+    RemoteImage image(link(key), 0, size, allow_http, name, report);
+    unsigned index = 0;
+    for (unsigned i = 1; i <= image.images() && !index; ++i)
+        if (const S type = image.property(i, "WINDOWS/INSTALLATIONTYPE"); type == "Client" || type.starts_with("Server"))
+            index = i;
+    require(index, "no installed Windows in " + name);
+    image.open(index);
+    HiveEdit software(image.read(index, "/Windows/System32/config/SOFTWARE"));
+    auto text = [&](const char *value) {
+        auto v = software.read("Microsoft\\Windows NT\\CurrentVersion", value);
+        return v && v->type == 1 ? reg_text(*v) : S();
+    };
+    J out;
+    out["image"] = name;
+    out["build"] = u["build"];
+    out["imageBuild"] = text("CurrentBuildNumber");
+    out["displayVersion"] = text("DisplayVersion");
+    out["product"] = image.property(index, "NAME");
+    // An enablement package gives the image another build number. Whether that has a name
+    // of its own is in the cumulative update, the largest .msu.
+    if (const S whole = u["build"].asString(), build = whole.substr(0, whole.find('.')); build != out["imageBuild"].asString()) {
+        S update, file;
+        uint64_t bytes = 0;
+        for (const auto &id : u["files"].getMemberNames()) {
+            const auto &f = u["files"][id];
+            const S n = lowercase(f["name"].asString());
+            if (n.starts_with("windows") && n.find("-kb") != S::npos && n.ends_with(".msu") && f["size"].asUInt64() > bytes)
+                update = id, file = n, bytes = f["size"].asUInt64();
+        }
+        // Without it nobody can tell, and the name of the image may be wrong.
+        const S named = update.empty() ? S()
+                                       : updated_name(link(update), bytes, allow_http, file,
+                                                      u["arch_requested"].asString(), build, report);
+        if (update.empty())
+            out.removeMember("displayVersion");
+        else if (!named.empty())
+            out["displayVersion"] = named;
+        if (!file.empty())
+            out["update"] = file;
+    }
+    out["fetchedBytes"] = Json::UInt64(fetched);
+    return out;
+}
 J publish_catalog(const J &cat, const fs::path &path) {
     Fd dir(open((path.has_parent_path() ? path.parent_path() : fs::path(".")).c_str(),
                 O_RDONLY | O_DIRECTORY | O_CLOEXEC));
@@ -9559,7 +9884,8 @@ J install_psfx_msu(int fd, ServicingDisk &disk, UupProgress progress) {
     emit_verify(true);
 
     // The image: identity, edition, default UI language.
-    auto identity = read_cbs_identity([&](const S &p) { return disk.read(p, 256U << 20); }, "");
+    CbsPackages installed;
+    auto identity = read_cbs_identity([&](const S &p) { return disk.read(p, 256U << 20); }, "", &installed);
     const S arch = identity["architecture"].asString(), version = identity["version"].asString();
     require(lowercase(attr(lroot, "BuildArch")) == arch || (arch == "amd64" && lowercase(attr(lroot, "BuildArch")) == "x64"),
             "update architecture " + attr(lroot, "BuildArch") + " does not match the image (" + arch + ")");
@@ -9576,11 +9902,13 @@ J install_psfx_msu(int fd, ServicingDisk &disk, UupProgress progress) {
         return out;
     };
     const auto vf = split(from), vt = split(to), vi = split(version);
-    // Versions 24H2, 25H2 and 26H2 get the same .msu (KB5143579: one SHA-256 for all).
-    const bool same_build = vi[2] == vt[2] || (vt[2] == 26100 && (vi[2] == 26200 || vi[2] == 26300)) ||
-                            (vt[2] == 28000 && vi[2] == 28020) ||
-                            (vt[2] == 22621 && vi[2] == 22631) ||
-                            (vt[2] == 19041 && vi[2] == 19045);
+    // An enablement package changes the build number that Windows shows, but not the build
+    // it was made from. Its Foundation package still names that one, and so does the .msu.
+    std::set<uint64_t> bases;
+    for (const auto &[package, state] : installed)
+        if (lowercase(package).starts_with("microsoft-windows-foundation-package~"))
+            bases.insert(split(package.substr(package.rfind('~') + 1))[2]);
+    const bool same_build = bases.empty() ? vi[2] == vt[2] : bases.contains(vt[2]);
     require(same_build && vf[2] == vt[2] && vi[3] >= vf[3] && vi[3] < vt[3],
             "image " + version + " is not on the update's edge " + from + " -> " + to);
     S language;
@@ -12837,8 +13165,10 @@ Json::Value run_uup(const std::vector<std::string> &args, UupProgress progress) 
         return apply_component(a, progress);
     if (a[0] == "build" || a[0] == "servicing-plan" || a[0] == "apps" || (a[0] == "variants" && a.size() > 3))
         return build_uup(a, progress);
-    if (a[0] == "updates" || a[0] == "variants" || a[0] == "packages")
+    if (a[0] == "options" || a[0] == "updates" || a[0] == "variants" || a[0] == "packages")
         return uup_api::browse(a);
+    if (a[0] == "release")
+        return release_name(a, progress);
     if (a[0] == "plan") {
         auto u = uup_api::plan(a, progress);
         J cat;
