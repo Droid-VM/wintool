@@ -162,7 +162,6 @@ ParsedProductPolicy parse_product_policy(std::span<const uint8_t> blob) {
             "unsupported ProductPolicy layout");
     const size_t end = 20 + get_u32(blob, 4);
     ParsedProductPolicy parsed;
-    S previous;
     for (size_t p = 20; p < end;) {
         require(p + 16 <= end, "truncated ProductPolicy entry");
         const size_t size = get_u16(blob, p);
@@ -177,8 +176,6 @@ ParsedProductPolicy parse_product_policy(std::span<const uint8_t> blob) {
                     "non-ASCII ProductPolicy name");
             name += char(blob[p + 16 + i]);
         }
-        require(name > previous, "ProductPolicy names are not sorted");
-        previous = name;
         PolicyEntry e;
         e.name = std::move(name);
         e.type = type;
@@ -246,9 +243,8 @@ S read_product_policy_text(std::span<const uint8_t> blob, std::string_view key) 
 Bytes set_product_policy_u32(std::span<const uint8_t> blob, std::string_view key, uint32_t val) {
     auto parsed = parse_product_policy(blob);
     Bytes le4 = {uint8_t(val), uint8_t(val >> 8), uint8_t(val >> 16), uint8_t(val >> 24)};
-    auto it = std::lower_bound(parsed.entries.begin(), parsed.entries.end(), key,
-                               [](const PolicyEntry &e, std::string_view k) { return e.name < k; });
-    if (it != parsed.entries.end() && it->name == key) {
+    auto it = std::find_if(parsed.entries.begin(), parsed.entries.end(), [&](const PolicyEntry &e) { return e.name == key; });
+    if (it != parsed.entries.end()) {
         it->type = kProductPolicyDwordType;
         it->data = std::move(le4);
     } else {
@@ -258,6 +254,10 @@ Bytes set_product_policy_u32(std::span<const uint8_t> blob, std::string_view key
         ne.flags = 0;
         ne.reserved = 0;
         ne.data = std::move(le4);
+        // Windows does not keep them in order everywhere: in its place where there is one, else last.
+        const auto less = [](const PolicyEntry &a, const PolicyEntry &b) { return a.name < b.name; };
+        if (std::is_sorted(parsed.entries.begin(), parsed.entries.end(), less))
+            it = std::lower_bound(parsed.entries.begin(), parsed.entries.end(), ne, less);
         parsed.entries.insert(it, std::move(ne));
     }
     return serialize_product_policy(parsed);
@@ -538,19 +538,8 @@ J image_deploy_sipolicy(const std::vector<S> &args) {
     if (fs::is_regular_file(ssde_root / "ssde_query.exe"))
         ssde_query = read_host_file((ssde_root / "ssde_query.exe").string());
 
-    // 1. Write SiPolicy.p7b to ESP and Windows CodeIntegrity
-    write_esp_file(disk, kEspSiPolicyPath, policy_bytes);
-    write_ntfs_file(disk, kWinSiPolicyPath, policy_bytes);
-
-    // 2. Copy ssde.sys (+ optional helper tools) to Windows partition
-    write_ntfs_file(disk, kSsdeDriverPath, ssde_sys);
-    if (ssde_enable)
-        write_ntfs_file(disk, kSsdeEnablePath, *ssde_enable);
-    if (ssde_query)
-        write_ntfs_file(disk, kSsdeQueryPath, *ssde_query);
-
-    // 3. Register Services\ssde (Boot Start) + patch ProductPolicy in SYSTEM hive
-    {
+    // Register Services\ssde (Boot Start) + patch ProductPolicy in SYSTEM hive
+    const auto edit_system = [&](bool write) {
         FdGuard fg(disk, O_RDWR);
         auto raw = open_writable_disk(fg.fd);
         const auto layout = read_layout(*raw);
@@ -579,11 +568,15 @@ J image_deploy_sipolicy(const std::vector<S> &args) {
         }
 
         const Bytes sys_after = sys.finish();
-        img.replace_hive("SYSTEM", sys_before, sys_after);
-        raw->sync();
-    }
+        if (write) {
+            img.replace_hive("SYSTEM", sys_before, sys_after);
+            raw->sync();
+        }
+    };
 
-    // 4. Clear BCD testsigning & nointegritychecks unless --keep-testsigning
+    // What cannot be edited has to show before the first write.
+    edit_system(false);
+    std::optional<Bytes> bcd_after;
     if (!keep_testsigning) {
         if (auto bcd_bytes = read_esp_file_opt(disk, kBcdPath)) {
             HiveEdit bcd(*bcd_bytes);
@@ -592,10 +585,23 @@ J image_deploy_sipolicy(const std::vector<S> &args) {
                 set_bcd_bool(bcd, loader, "16000049", std::nullopt);
                 set_bcd_bool(bcd, loader, "16000048", std::nullopt);
                 if (bcd.changed())
-                    write_esp_file(disk, kBcdPath, bcd.finish());
+                    bcd_after = bcd.finish();
             }
         }
     }
+
+    // Without Secure Boot Windows still starts with the driver there, but not once the policy is:
+    // the policy and testsigning come last.
+    write_ntfs_file(disk, kSsdeDriverPath, ssde_sys);
+    if (ssde_enable)
+        write_ntfs_file(disk, kSsdeEnablePath, *ssde_enable);
+    if (ssde_query)
+        write_ntfs_file(disk, kSsdeQueryPath, *ssde_query);
+    edit_system(true);
+    write_ntfs_file(disk, kWinSiPolicyPath, policy_bytes);
+    write_esp_file(disk, kEspSiPolicyPath, policy_bytes);
+    if (bcd_after)
+        write_esp_file(disk, kBcdPath, *bcd_after);
 
     return image_sipolicy_status({"sipolicy-status", disk});
 }
@@ -610,7 +616,25 @@ J image_remove_sipolicy(const std::vector<S> &args) {
         restore_testsigning = false;
     }
 
-    // 1. Disable/remove Services\ssde and reset CustomKernelSigners BEFORE deleting ssde.sys (#19 order)
+    // Every step can be repeated, so a removal that was cut off is finished by running it again.
+    // 1. Remove both SiPolicy.p7b copies: Windows does not start with one of them without Secure Boot
+    (void)remove_esp_file(disk, kEspSiPolicyPath);
+    (void)remove_ntfs_file(disk, kWinSiPolicyPath);
+
+    // 2. Re-enable BCD testsigning so self-signed VirtIO drivers keep booting
+    if (restore_testsigning) {
+        if (auto bcd_bytes = read_esp_file_opt(disk, kBcdPath)) {
+            HiveEdit bcd(*bcd_bytes);
+            const S loader = find_default_bcd_loader(bcd);
+            if (!loader.empty()) {
+                set_bcd_bool(bcd, loader, "16000049", true);
+                if (bcd.changed())
+                    write_esp_file(disk, kBcdPath, bcd.finish());
+            }
+        }
+    }
+
+    // 3. Remove Services\ssde and reset CustomKernelSigners BEFORE deleting ssde.sys (#19 order)
     {
         FdGuard fg(disk, O_RDWR);
         auto raw = open_writable_disk(fg.fd);
@@ -645,23 +669,9 @@ J image_remove_sipolicy(const std::vector<S> &args) {
         }
     }
 
-    // 2. Remove both SiPolicy.p7b copies and ssde.sys
-    (void)remove_esp_file(disk, kEspSiPolicyPath);
-    (void)remove_ntfs_file(disk, kWinSiPolicyPath);
-    (void)remove_ntfs_file(disk, kSsdeDriverPath);
-
-    // 3. Re-enable BCD testsigning so self-signed VirtIO drivers keep booting
-    if (restore_testsigning) {
-        if (auto bcd_bytes = read_esp_file_opt(disk, kBcdPath)) {
-            HiveEdit bcd(*bcd_bytes);
-            const S loader = find_default_bcd_loader(bcd);
-            if (!loader.empty()) {
-                set_bcd_bool(bcd, loader, "16000049", true);
-                if (bcd.changed())
-                    write_esp_file(disk, kBcdPath, bcd.finish());
-            }
-        }
-    }
+    // 4. Remove the files of the driver
+    for (const char *path : {kSsdeDriverPath, kSsdeEnablePath, kSsdeQueryPath})
+        (void)remove_ntfs_file(disk, path);
 
     return image_sipolicy_status({"sipolicy-status", disk});
 }

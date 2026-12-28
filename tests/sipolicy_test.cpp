@@ -188,7 +188,17 @@ void test_product_policy_roundtrip() {
             {"Alpha-Policy", 2u, 0u, 0u},
         },
         {});
-    check_throws([&] { (void)sipolicy_read_product_policy_u32(unsorted, "Alpha-Policy"); }, "unsorted names");
+    // A real Windows has names that are not in order: read, change and add to them.
+    CHECK(sipolicy_read_product_policy_u32(unsorted, "Alpha-Policy") == 2u);
+    const auto changed = sipolicy_set_product_policy_u32(unsorted, "Alpha-Policy", 5u);
+    CHECK(changed.size() == unsorted.size());
+    CHECK(sipolicy_read_product_policy_u32(changed, "Alpha-Policy") == 5u);
+    const auto added = sipolicy_set_product_policy_u32(changed, kCks, 1u);
+    CHECK(sipolicy_read_product_policy_u32(added, "Zeta-Policy") == 1u);
+    CHECK(sipolicy_read_product_policy_u32(added, "Alpha-Policy") == 5u);
+    CHECK(sipolicy_read_product_policy_u32(added, kCks) == 1u);
+    CHECK(std::vector<uint8_t>(added.begin() + 20, added.begin() + changed.size()) ==
+          std::vector<uint8_t>(changed.begin() + 20, changed.end()));
 }
 
 } // namespace

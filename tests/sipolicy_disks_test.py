@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Integration test for `wintool image sipolicy-status` across 6 disk layouts + real error cases."""
 
+import hashlib
 import json
 import os
 import shutil
@@ -272,6 +273,64 @@ def check_every_hive(wintool, disk, tmp):
             assert sorted(image("reg-list", other)["subkeys"]) == left, (root, other)
 
 
+def product_policy(entries):
+    rows = b""
+    for name, value in entries:
+        text = name.encode("utf-16-le")
+        row = struct.pack("<HHHHII", (16 + len(text) + 8) & ~3, len(text), 4, 4, 0, 0) + text + struct.pack("<I", value)
+        rows += row.ljust((16 + len(text) + 8) & ~3, b"\0")
+    return struct.pack("<IIIII", 20 + len(rows) + 4, len(rows), 4, 0, 1) + rows + b"\x45\0\0\0"
+
+
+def check_deploy(wintool, disk, tmp):
+    """Deploy and remove a policy: all or nothing, and a removal that was cut off is finished by the next."""
+    def path(name):
+        return os.path.join(tmp, name)
+
+    def image(*args, check=True):
+        res = run([wintool, "image", args[0], disk, *args[1:]], check=False)
+        assert not check or res.returncode == 0, (args, res.stderr)
+        return json.loads(res.stdout) if res.returncode == 0 else None
+
+    def content():
+        with open(disk, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+
+    os.mkdir(path("ssde"))
+    for name in ("ssde.sys", "ssde_enable.exe", "ssde_query.exe", "policy"):
+        with open(path("ssde/" + name), "wb") as f:
+            f.write(name.encode() * 100)
+    # A key of this run only. A signature without attributes over plain data is SignedData version 1.
+    run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", path("key"), "-out", path("cert"),
+         "-subj", "/CN=Test", "-days", "2"])
+    run(["openssl", "smime", "-sign", "-binary", "-nodetach", "-noattr", "-outform", "DER", "-in", path("ssde/policy"),
+         "-signer", path("cert"), "-inkey", path("key"), "-out", path("p7b")])
+    deploy = ("deploy-sipolicy", "--policy", path("p7b"), "--ssde-dir", path("ssde"))
+    options = "HKLM\\SYSTEM\\ControlSet001\\Control\\ProductOptions"
+
+    # Nothing is written when one part cannot be.
+    image("set-registry", options, "ProductPolicy", "REG_BINARY", "00112233")
+    before = content()
+    assert image(*deploy, check=False) is None
+    assert content() == before
+
+    # Not in order, as in a real Windows
+    policy = product_policy([("Zeta", 1), ("{6296CE48}", 2), ("UMDF", 3)])
+    image("set-registry", options, "ProductPolicy", "REG_BINARY", policy.hex())
+    status = image(*deploy)
+    assert status["ready"] and status["custom_kernel_signers"]["value"] == 1, status
+
+    # Cut off after its first step
+    run([wintool, "fs", "rm", disk, "esp", "/EFI/Microsoft/Boot/SiPolicy.p7b"])
+    for _ in range(2):
+        status = image("remove-sipolicy")
+        assert not status["ready"] and not status["custom_kernel_signers"]["enabled"], status
+        for name in ("esp_sipolicy", "windows_sipolicy", "ssde_driver", "ssde_service"):
+            assert not status[name]["present"], status
+    left = [e["name"] for e in json.loads(run([wintool, "fs", "ls", disk, "windows", "/Windows/System32"]).stdout)["entries"]]
+    assert not [n for n in left if n.startswith("ssde")], left
+
+
 def main():
     if len(sys.argv) != 2:
         print(f"usage: {sys.argv[0]} /path/to/wintool", file=sys.stderr)
@@ -346,6 +405,9 @@ def main():
         hives_disk = os.path.join(tmp, "6b-hives.img")
         shutil.copyfile(win_disk, hives_disk)
         check_every_hive(wintool, hives_disk, tmp)
+        deploy_disk = os.path.join(tmp, "6c-deploy.img")
+        shutil.copyfile(win_disk, deploy_disk)
+        check_deploy(wintool, deploy_disk, tmp)
 
         # 7. Real error cases MUST fail non-zero (missing file & corrupt QCOW2)
         missing_res = run([wintool, "image", "sipolicy-status", os.path.join(tmp, "missing.img")], check=False)
