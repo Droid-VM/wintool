@@ -192,6 +192,10 @@ if(Python3_FOUND)
   set_tests_properties(root_attributes PROPERTIES SKIP_RETURN_CODE 77)
   add_test(NAME uup_api
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/uup_api_test.py" "$<TARGET_FILE:wintool>")
+  # Skipped without the tools that make its disks.
+  add_test(NAME new_ids
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/new_ids_test.py" "$<TARGET_FILE:wintool>")
+  set_tests_properties(new_ids PROPERTIES SKIP_RETURN_CODE 77)
   # Skipped without the openssl command.
   add_test(NAME uup_links
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/uup_links_test.py" "$<TARGET_FILE:wintool>")

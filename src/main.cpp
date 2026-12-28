@@ -1,4 +1,5 @@
 #include "vhdx_chain.hpp"
+#include "crc32.hpp"
 #include "disk.hpp"
 #include "media.hpp"
 #include "bcd.hpp"
@@ -5612,7 +5613,14 @@ static int usage(bool requested = false) {
            "  disk merge DISK SNAPSHOT              put DISK into its parent SNAPSHOT, which takes its\n"
            "                                        name: the snapshot is gone, the content is not.\n"
            "                                        DISK may be a snapshot. After an interruption, again\n"
-           "  disk derive PARENT NEW_DISK           a disk that differs from PARENT; never write PARENT then\n"
+           "  disk derive PARENT NEW_DISK [--new-ids]\n"
+           "                                        a disk that differs from PARENT; never write PARENT then.\n"
+           "                                        --new-ids: as below; if that fails there is no NEW_DISK\n"
+           "\n"
+           "  disk new-ids DISK                     for a copy that is used beside the original: new GUIDs for\n"
+           "                                        the disk and its partitions, in the GPT and wherever the\n"
+           "                                        Windows on it names them (boot store, mounted devices,\n"
+           "                                        recovery). Changes the disk in place\n"
            "\n"
            "A disk as a block device of this computer, to hand it on by USB (needs ublk and root):\n"
            "  disk serve DISK [--read-only]         any image, a VHDX with its snapshots too\n"
@@ -6290,22 +6298,371 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
     throw std::runtime_error("unknown fs subcommand: " + op);
 }
 
+// disk new-ids: the GUIDs of a disk that is a copy of another one. Two disks with the same GUIDs in one
+// computer are one disk to whoever looks for a partition by them, as the Windows boot manager does.
+namespace {
+using DiskGuid = std::array<uint8_t, 16>;
+struct NewIds {
+    struct Copy { // one of the two partition tables
+        uint64_t header_at, entries_at;
+        uint32_t header_size;
+        Bytes header, entries;
+    };
+    Copy primary, backup;
+    DiskGuid old_disk{}, disk{};
+    std::vector<std::tuple<unsigned, DiskGuid, DiskGuid>> partitions; // number, old, new
+    bool esp = false, basic_data = false;
+
+    static DiskGuid random() {
+        DiskGuid g;
+        if (getrandom(g.data(), g.size(), 0) != ssize_t(g.size()))
+            throw std::system_error(errno, std::generic_category(), "random GUID");
+        g[7] = uint8_t((g[7] & 0x0f) | 0x40); // version 4, in the third, little-endian field
+        g[8] = uint8_t((g[8] & 0x3f) | 0x80);
+        return g;
+    }
+    static std::string text(const DiskGuid &g) {
+        char out[37];
+        snprintf(out, sizeof out, "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x", g[3], g[2], g[1], g[0],
+                 g[5], g[4], g[7], g[6], g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]);
+        return out;
+    }
+    static uint32_t u32(const Bytes &b, size_t at) {
+        return b[at] | b[at + 1] << 8 | b[at + 2] << 16 | uint32_t(b[at + 3]) << 24;
+    }
+    static uint64_t u64(const Bytes &b, size_t at) { return u32(b, at) | uint64_t(u32(b, at + 4)) << 32; }
+    static void put32(Bytes &b, size_t at, uint32_t v) {
+        for (int i = 0; i < 4; ++i)
+            b[at + i] = uint8_t(v >> (8 * i));
+    }
+    static Copy read(Disk &d, uint32_t sector, uint64_t lba) {
+        auto damaged = [&](const char *why) {
+            throw std::runtime_error(std::string("the ") + (lba == 1 ? "primary" : "backup") + " GPT " + why + "; nothing was changed");
+        };
+        Copy c{lba * sector, 0, 0, Bytes(sector), {}};
+        d.read(c.header_at, c.header.data(), sector);
+        c.header_size = u32(c.header, 12);
+        if (memcmp(c.header.data(), "EFI PART", 8) || c.header_size < 92 || c.header_size > sector || u64(c.header, 24) != lba)
+            damaged("is missing or unknown");
+        Bytes h(c.header.begin(), c.header.begin() + c.header_size);
+        put32(h, 16, 0);
+        if (ieee_crc32(h.data(), h.size()) != u32(c.header, 16))
+            damaged("has a wrong checksum");
+        const uint32_t count = u32(c.header, 80);
+        c.entries_at = u64(c.header, 72) * sector;
+        if (u32(c.header, 84) != 128 || !count || count > 4096 || c.entries_at / sector != u64(c.header, 72) ||
+            c.entries_at > d.size || d.size - c.entries_at < count * 128ull)
+            damaged("has entries of an unknown form");
+        c.entries.resize(count * 128);
+        d.read(c.entries_at, c.entries.data(), c.entries.size());
+        if (ieee_crc32(c.entries.data(), c.entries.size()) != u32(c.header, 88))
+            damaged("has partition entries with a wrong checksum");
+        return c;
+    }
+    explicit NewIds(Disk &d) {
+        uint32_t sector = d.logical_sector;
+        for (uint32_t s : {512u, 4096u}) {
+            char sig[8];
+            if (!sector && d.size >= 68ull * s && (d.read(s, sig, 8), !memcmp(sig, "EFI PART", 8)))
+                sector = s;
+        }
+        if (!sector)
+            throw std::runtime_error("the disk has no GPT, only such disks have GUIDs");
+        primary = read(d, sector, 1);
+        backup = read(d, sector, d.size / sector - 1);
+        if (primary.entries != backup.entries || memcmp(&primary.header[56], &backup.header[56], 16))
+            throw std::runtime_error("the primary and the backup GPT differ; nothing was changed");
+        memcpy(old_disk.data(), &primary.header[56], 16);
+        disk = random();
+        constexpr DiskGuid none{}, efi{0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b},
+            data{0xa2, 0xa0, 0xd0, 0xeb, 0xe5, 0xb9, 0x33, 0x44, 0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7};
+        for (size_t at = 0; at < primary.entries.size(); at += 128) {
+            DiskGuid type, old;
+            memcpy(type.data(), &primary.entries[at], 16);
+            memcpy(old.data(), &primary.entries[at + 16], 16);
+            if (type == none)
+                continue;
+            esp |= type == efi;
+            basic_data |= type == data;
+            // Only one GUID can stand for another, and 16 zero bytes are in every file.
+            if (old == none || old == old_disk ||
+                std::any_of(partitions.begin(), partitions.end(), [&](const auto &p) { return std::get<1>(p) == old; }))
+                throw std::runtime_error("partition " + std::to_string(at / 128 + 1) +
+                                         " has no GUID of its own, so what refers to it cannot be told; nothing was changed");
+            partitions.emplace_back(at / 128 + 1, old, random());
+        }
+        if (old_disk == none)
+            throw std::runtime_error("the disk has no GUID, so what refers to it cannot be told; nothing was changed");
+    }
+    // Every old GUID in the bytes, as the disk has it, becomes the new one.
+    size_t replace(std::span<uint8_t> bytes) const {
+        size_t n = 0;
+        auto one = [&](const DiskGuid &from, const DiskGuid &to) {
+            for (auto at = bytes.begin(); (at = std::search(at, bytes.end(), from.begin(), from.end())) != bytes.end(); at += 16, ++n)
+                std::copy(to.begin(), to.end(), at);
+        };
+        one(old_disk, disk);
+        for (const auto &[number, from, to] : partitions)
+            one(from, to);
+        return n;
+    }
+    // The same for GUIDs written out, whichever case they are in, in UTF-8 or UTF-16LE.
+    size_t replace_text(std::string &s) const {
+        size_t n = 0;
+        auto one = [&](const DiskGuid &from, const DiskGuid &to) {
+            auto same = [](char x, char y) { return std::tolower((unsigned char)x) == y; };
+            for (const bool wide : {false, true}) {
+                auto form = [&](const DiskGuid &g) {
+                    std::string out;
+                    for (char c : text(g)) {
+                        out += c;
+                        if (wide)
+                            out += '\0';
+                    }
+                    return out;
+                };
+                const auto a = form(from), b = form(to);
+                for (auto at = s.begin(); (at = std::search(at, s.end(), a.begin(), a.end(), same)) != s.end(); at += a.size(), ++n)
+                    std::copy(b.begin(), b.end(), at);
+            }
+        };
+        one(old_disk, disk);
+        for (const auto &[number, from, to] : partitions)
+            one(from, to);
+        return n;
+    }
+    size_t replace(HiveEdit &hive, const std::string &path) const {
+        size_t n = 0;
+        for (const auto &name : hive.values(path)) {
+            auto v = hive.read(path, name);
+            if (!v)
+                continue;
+            size_t in_data = replace(v->bytes);
+            std::string renamed = name;
+            if (replace_text(renamed)) { // \??\Volume{GUID of the partition}
+                hive.retire_value(path, name, true);
+                hive.set(path, renamed, *v);
+                ++n;
+            } else if (in_data) {
+                hive.replace(path, name, *v);
+                ++n;
+            }
+        }
+        return n;
+    }
+    size_t replace_tree(HiveEdit &hive, const std::string &path) const {
+        size_t n = replace(hive, path);
+        for (const auto &child : hive.children(path))
+            n += replace_tree(hive, path == HiveEdit::root ? child : path + "\\" + child);
+        return n;
+    }
+    // The backup first: while it differs, the primary, which all use, is still whole.
+    void write(Disk &d) {
+        for (Copy *c : {&backup, &primary}) {
+            for (const auto &[number, from, to] : partitions)
+                memcpy(&c->entries[(number - 1) * 128ull + 16], to.data(), 16);
+            memcpy(&c->header[56], disk.data(), 16);
+            put32(c->header, 88, ieee_crc32(c->entries.data(), c->entries.size()));
+            put32(c->header, 16, 0);
+            put32(c->header, 16, ieee_crc32(c->header.data(), c->header_size));
+            d.write(c->entries_at, c->entries.data(), c->entries.size());
+            d.write(c->header_at, c->header.data(), c->header.size());
+            d.sync();
+        }
+    }
+};
+} // namespace
+
+static constexpr const char *reagent_xml = "/Windows/System32/Recovery/ReAgent.xml";
+static std::string read_reagent() {
+    void *raw = nullptr;
+    size_t size = 0;
+    const int rc = wt_get_ntfs_file(reagent_xml, &raw, &size, 1u << 20);
+    std::unique_ptr<void, decltype(&free)> hold(raw, free);
+    if (rc || (size && !raw))
+        throw std::runtime_error("cannot read ReAgent.xml, which says where Windows RE is, or it has more than 1 MiB" +
+                                 (failure.empty() ? "" : ": " + failure));
+    return size ? std::string(static_cast<const char *>(raw), size) : std::string();
+}
+static Json::Value disk_new_ids(const std::string &path) {
+    int f = open(path.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK);
+    if (f < 0)
+        throw std::system_error(errno, std::generic_category(), "open " + path);
+    struct Close {
+        int fd;
+        ~Close() { close(fd); }
+    } closefd{f};
+    auto disk = open_writable_disk(f);
+    NewIds ids(*disk);
+    Json::Value out;
+    std::vector<std::pair<std::string, Bytes>> stores;
+    if (ids.esp && ids.basic_data) {
+        auto layout = read_layout(*disk);
+        // The boot stores, made ready before anything is written.
+        Json::Value elements(Json::objectValue);
+        {
+            TargetScope scope(layout, true);
+            fatok(wt_fat_open());
+            std::vector<std::pair<std::string, Bytes>> found;
+            for (const char *name : {"EFI/Microsoft/Boot/BCD", "EFI/Microsoft/Recovery/BCD"}) {
+                void *raw = nullptr;
+                size_t size = 0;
+                const int rc = wt_fat_get(name, &raw, &size, 64U << 20);
+                std::unique_ptr<void, decltype(&free)> hold(raw, free);
+                if (rc == 4 || rc == 5) // FatFs FR_NO_FILE / FR_NO_PATH; anything else is no reason to go on without it
+                    continue;
+                if (rc) {
+                    wt_fat_close();
+                    throw std::runtime_error(std::string("cannot read ") + name + " (FatFs error " + std::to_string(rc) +
+                                             "); nothing was changed");
+                }
+                found.emplace_back(name, Bytes(static_cast<uint8_t *>(raw), static_cast<uint8_t *>(raw) + size));
+            }
+            wt_fat_close();
+            if (found.empty() || found[0].first != "EFI/Microsoft/Boot/BCD")
+                throw std::runtime_error("the EFI system partition has no Windows boot store (EFI/Microsoft/Boot/BCD); nothing was changed");
+            for (auto &[name, bytes] : found) {
+                HiveEdit store{std::span<const uint8_t>(bytes)};
+                const auto n = ids.replace_tree(store, HiveEdit::root);
+                elements[name] = Json::UInt64(n);
+                if (n)
+                    stores.emplace_back(name, store.finish());
+            }
+        }
+        out["boot_store_elements"] = elements;
+        // Where Windows RE is. The file may be missing; one that cannot be read is no missing one.
+        std::string xml;
+        size_t in_xml = 0;
+        {
+            TargetScope scope(layout, true);
+            const int there = wt_regular_file_state("/Windows/System32/Recovery", "ReAgent.xml");
+            if (there)
+                xml = read_reagent();
+            in_xml = ids.replace_text(xml);
+        }
+        // Windows' own volume before the others: one that must not be written refuses here.
+        {
+            ServicingDisk image(layout);
+            const auto before = image.hive("SYSTEM");
+            HiveEdit system{std::span<const uint8_t>(before)};
+            const size_t n = system.has_key("MountedDevices") ? ids.replace(system, "MountedDevices") : 0;
+            if (n)
+                image.replace_hive("SYSTEM", before, system.finish());
+            out["mounted_devices"] = Json::UInt64(n);
+        }
+        {
+            TargetScope scope(layout, false);
+            if (in_xml) {
+                const int tmp = memfd_create("reagent", MFD_CLOEXEC);
+                if (tmp < 0 || ::write(tmp, xml.data(), xml.size()) != ssize_t(xml.size()) || lseek(tmp, 0, SEEK_SET)) {
+                    if (tmp >= 0)
+                        close(tmp);
+                    throw std::system_error(errno, std::generic_category(), "prepare ReAgent.xml");
+                }
+                int overwritten = 0;
+                uint64_t written = 0;
+                const int put = wt_ntfs_fs_put(reagent_xml, tmp, 1, &overwritten, &written);
+                close(tmp);
+                if (put)
+                    throw std::runtime_error("cannot write ReAgent.xml" + (failure.empty() ? "" : ": " + failure));
+            }
+            out["recovery_config"] = in_xml != 0;
+        }
+        for (const auto &[name, bytes] : stores) {
+            TargetScope scope(layout, false);
+            fatok(wt_fat_open());
+            const int rc = wt_fat_sync(name.c_str(), bytes.data(), bytes.size());
+            const int closed = wt_fat_close();
+            fatok(rc);
+            fatok(closed);
+        }
+        disk->sync();
+    }
+    ids.write(*disk);
+    // What counts is what is on the disk now.
+    disk.reset();
+    disk = open_disk(f);
+    const NewIds now(*disk);
+    bool good = now.old_disk == ids.disk && now.partitions.size() == ids.partitions.size();
+    for (size_t i = 0; good && i < ids.partitions.size(); ++i)
+        good = std::get<1>(now.partitions[i]) == std::get<2>(ids.partitions[i]);
+    if (!good)
+        throw std::runtime_error("the partition table read back is not the one written");
+    if (ids.esp && ids.basic_data) {
+        auto layout = read_layout(*disk);
+        auto left = [&](HiveEdit &hive, const std::string &path, const std::string &what) {
+            if (ids.replace_tree(hive, path))
+                throw std::runtime_error(what + " still names the old disk after the change");
+        };
+        for (const auto &[name, bytes] : stores) {
+            TargetScope scope(layout, true);
+            fatok(wt_fat_open());
+            void *raw = nullptr;
+            size_t size = 0;
+            const int rc = wt_fat_get(name.c_str(), &raw, &size, 64U << 20);
+            std::unique_ptr<void, decltype(&free)> hold(raw, free);
+            wt_fat_close();
+            fatok(rc);
+            if (size != bytes.size() || memcmp(raw, bytes.data(), size))
+                throw std::runtime_error(name + " read back is not the one written");
+            HiveEdit store{std::span<const uint8_t>(bytes)};
+            left(store, HiveEdit::root, name);
+        }
+        if (out["recovery_config"].asBool()) {
+            TargetScope scope(layout, true);
+            std::string xml = read_reagent();
+            if (ids.replace_text(xml))
+                throw std::runtime_error("ReAgent.xml still names the old disk after the change");
+        }
+        ServicingDisk image(layout);
+        const auto bytes = image.hive("SYSTEM");
+        HiveEdit system{std::span<const uint8_t>(bytes)};
+        if (system.has_key("MountedDevices"))
+            left(system, "MountedDevices", "SYSTEM\\MountedDevices");
+    }
+    out["disk_id"] = NewIds::text(ids.disk);
+    out["old_disk_id"] = NewIds::text(ids.old_disk);
+    auto &parts = out["partitions"] = Json::Value(Json::arrayValue);
+    for (const auto &[number, from, to] : ids.partitions) {
+        Json::Value e;
+        e["number"] = number;
+        e["id"] = NewIds::text(to);
+        e["old_id"] = NewIds::text(from);
+        parts.append(std::move(e));
+    }
+    return out;
+}
+
 // disk layers|snapshot|revert|merge|derive: the files of a VHDX and its snapshots.
-static std::optional<int> layers_command(const std::vector<std::string> &a) {
-    const auto &op = a[0];
+static std::optional<int> layers_command(std::vector<std::string> a) {
+    const std::string op = a[0];
+    if (op == "new-ids") {
+        if (a.size() != 2)
+            throw std::invalid_argument("disk new-ids DISK");
+        std::cout << json(disk_new_ids(a[1])) << '\n';
+        return 0;
+    }
+    const auto flag = std::find(a.begin(), a.end(), "--new-ids");
+    const bool new_ids = op == "derive" && flag != a.end();
+    if (new_ids)
+        a.erase(flag);
     const bool one = op == "layers" || (op == "revert" && a.size() == 2);
     if (!one && op != "snapshot" && op != "revert" && op != "merge" && op != "derive")
         return {};
     if (a.size() != (one ? 2u : 3u))
-        throw std::invalid_argument("disk " + op + (one ? " DISK" : op == "derive" ? " PARENT NEW_DISK" : " DISK SNAPSHOT"));
+        throw std::invalid_argument("disk " + op + (one ? " DISK" : op == "derive" ? " PARENT NEW_DISK [--new-ids]" : " DISK SNAPSHOT"));
     std::string disk = a[1];
+    Json::Value out;
     if (op == "revert")
         wt_vhdx::revert(disk, one ? std::nullopt : std::optional(a[2]));
     else if (op == "snapshot")
         wt_vhdx::snapshot(disk, a[2]);
-    else if (op == "derive")
-        wt_vhdx::derive(disk, a[2]), disk = a[2];
-    else if (op == "merge")
+    else if (op == "derive") {
+        std::function<void(const std::string &)> prepare;
+        if (new_ids)
+            prepare = [&](const std::string &draft) { out["ids"] = disk_new_ids(draft); };
+        wt_vhdx::derive(disk, a[2], prepare), disk = a[2];
+    } else if (op == "merge")
         wt_vhdx::merge(disk, a[2], [](uint64_t done, uint64_t total) {
             Json::Value e;
             e["phase"] = "merge";
@@ -6313,7 +6670,6 @@ static std::optional<int> layers_command(const std::vector<std::string> &a) {
             e["total"] = Json::UInt64(total);
             std::cout << json(e) << std::endl;
         });
-    Json::Value out;
     auto &layers = out["layers"] = Json::Value(Json::arrayValue); // the disk first, then what it stands on
     for (const auto &l : wt_vhdx::chain(disk)) {
         Json::Value e;
