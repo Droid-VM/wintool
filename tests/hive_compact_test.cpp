@@ -198,6 +198,18 @@ int main() {
     out = after.finish();
     CHECK(HiveEdit(std::span<const uint8_t>(out)).has_key("Sub\\Svchost"));
     CHECK(HiveEdit(std::span<const uint8_t>(out)).values("Sub\\Svchost").empty());
+    // Streaming compaction to SpillBlob must be byte-for-byte identical to flat compact_hive().
+    {
+        const auto flat = compact_hive(old);
+        const auto blob = compact_hive_to_blob(old);
+        CHECK(blob->size() == flat.size());
+        CHECK(blob->equals(flat));
+        CHECK(blob->read_all() == flat);
+        const auto from_blob = compact_hive_blob(*blob);
+        CHECK(from_blob->equals(flat));
+        const HiveEdit reopened{*blob};
+        CHECK(reopened.read(HiveEdit::root, "V")->bytes == pattern(21840));
+    }
     std::cout << "hive_compact: OK\n";
     return 0;
 }

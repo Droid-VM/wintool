@@ -132,6 +132,7 @@ size_t add_payload_marks(HiveEdit &components);
 // The same hive with only the cells reachable from its root (hivex never reuses
 // freed cells).
 std::vector<uint8_t> compact_hive(std::span<const uint8_t> image);
+std::shared_ptr<const wt_spill::SpillBlob> compact_hive_to_blob(std::span<const uint8_t> image);
 std::shared_ptr<const wt_spill::SpillBlob> compact_hive_blob(const wt_spill::SpillBlob &blob);
 std::vector<uint8_t> reg_utf16(const std::string &s);
 HiveValue reg_dword(uint32_t n);

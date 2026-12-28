@@ -5173,8 +5173,9 @@ namespace {
 void index_declared_keys(ServicingDisk &disk, std::span<const uint8_t> dictionary, DeclaredKeysIndex &index) {
     const auto t0 = std::chrono::steady_clock::now();
     const S dir = "/Windows/WinSxS/Manifests";
-    const unsigned threads = std::clamp(std::thread::hardware_concurrency(), 1U, 4U);
-    constexpr size_t kBatch = 256;
+    const unsigned threads = std::clamp(std::thread::hardware_concurrency(), 1U, 3U);
+    constexpr size_t kBatch = 64;
+    size_t batches_done = 0;
     struct RawItem {
         S name;
         Bytes raw;
@@ -5272,6 +5273,8 @@ void index_declared_keys(ServicingDisk &disk, std::span<const uint8_t> dictionar
                 index.store_manifest_keys(e.stem, e.hklm);
         }
         batch.clear();
+        if ((++batches_done & 15U) == 0)
+            wt_spill::trim_heap();
     };
 
     disk.read_dir_files(dir, ".manifest", 32U << 20, [&](std::string_view name, std::span<const uint8_t> data) {
@@ -8107,13 +8110,16 @@ RegistryTransaction::missing_deployment_owners(std::span<const uint8_t> dictiona
     std::map<S, std::vector<S>> members; // of the components that install others
     {
         std::vector<std::pair<S, Bytes>> batch;
+        size_t batches_done = 0;
         auto parse = [&] {
+            if (batch.empty())
+                return;
             std::vector<std::vector<S>> found(batch.size());
             std::vector<std::exception_ptr> failed(batch.size());
-            wt_spill::parallel_for(batch.size(), std::clamp(std::thread::hardware_concurrency(), 1U, 4U),
+            wt_spill::parallel_for(batch.size(), std::clamp(std::thread::hardware_concurrency(), 1U, 3U),
                                    [&](size_t i) {
                                        try {
-                                           auto &raw = batch[i].second;
+                                           Bytes raw = std::move(batch[i].second);
                                            if (raw.size() > 4 && !memcmp(raw.data(), "DCM\1", 4))
                                                raw = decode_manifest(dictionary, raw);
                                            found[i] = install_dependencies(raw);
@@ -8128,16 +8134,19 @@ RegistryTransaction::missing_deployment_owners(std::span<const uint8_t> dictiona
                     members.emplace(std::move(batch[i].first), std::move(found[i]));
             }
             batch.clear();
+            if ((++batches_done & 15U) == 0)
+                wt_spill::trim_heap();
         };
         impl->disk.read_dir_files("/Windows/WinSxS/Manifests", ".manifest", 32U << 20,
                                   [&](std::string_view name, std::span<const uint8_t> data) {
                                       batch.emplace_back(folded(S(name.substr(0, name.size() - 9))),
                                                          Bytes(data.begin(), data.end()));
-                                      if (batch.size() >= 256)
+                                      if (batch.size() >= 64)
                                           parse();
                                   });
         parse();
     }
+    wt_spill::trim_heap_deep();
     std::map<S, S> stored;             // folded component -> its key
     std::map<S, std::set<S>> holdings; // folded deployment -> folded components
     for (const auto &[name, owners] : edit.child_values(components, "c!")) {
@@ -8145,6 +8154,7 @@ RegistryTransaction::missing_deployment_owners(std::span<const uint8_t> dictiona
         for (const auto &owner : owners)
             holdings[folded(owner.substr(2))].insert(folded(name));
     }
+    wt_spill::trim_heap();
     std::vector<SupersededContent::Owner> missing;
     for (const auto &deployment : edit.children(deployments)) {
         auto appid = edit.read(deployments + "\\" + deployment, "appid");
@@ -9606,6 +9616,7 @@ SupersededContent RegistryTransaction::superseded_content(
     SupersededContent out;
     // Without these a component an installed deployment needs could look unused.
     out.owners = missing_deployment_owners(dictionary);
+    wt_spill::trim_heap_deep();
     std::map<S, std::vector<S>> unmarked; // component -> the c! marks it lacks
     for (const auto &o : out.owners)
         unmarked[o.component].push_back(o.binding);
@@ -9657,6 +9668,8 @@ SupersededContent RegistryTransaction::superseded_content(
             affected.insert(store_family(name));
         stored.push_back(std::move(s));
     }
+    unmarked.clear();
+    wt_spill::trim_heap();
     std::map<S, std::vector<Stored *>> families;
     for (auto &s : stored) {
         if (!affected.contains(store_family(s.name)))
@@ -9804,8 +9817,11 @@ void RegistryTransaction::spare_live_declarations(const std::vector<CbsComponent
         return;
     std::vector<Bytes> batch;
     std::mutex found;
+    size_t batches_done = 0;
     auto search = [&] {
-        wt_spill::parallel_for(batch.size(), std::clamp(std::thread::hardware_concurrency(), 1U, 4U), [&](size_t i) {
+        if (batch.empty())
+            return;
+        wt_spill::parallel_for(batch.size(), std::clamp(std::thread::hardware_concurrency(), 1U, 3U), [&](size_t i) {
             const auto manifest = decoded(std::move(batch[i]));
             const auto text = folded(S(manifest.begin(), manifest.end()));
             const bool services = text.find("servicedata") != S::npos;
@@ -9816,16 +9832,19 @@ void RegistryTransaction::spare_live_declarations(const std::vector<CbsComponent
                 }
         });
         batch.clear();
+        if ((++batches_done & 15U) == 0)
+            wt_spill::trim_heap();
     };
     impl->disk.read_dir_files(dir, ".manifest", 32U << 20,
                               [&](std::string_view name, std::span<const uint8_t> data) {
                                   if (!content.live.contains(folded(S(name.substr(0, name.size() - 9)))))
                                       return;
                                   batch.emplace_back(data.begin(), data.end());
-                                  if (batch.size() >= 256)
+                                  if (batch.size() >= 64)
                                       search();
                               });
     search();
+    wt_spill::trim_heap_deep();
 }
 Json::Value RegistryTransaction::commit() {
     need(impl->previous_transports.empty(), "unverified EFI transport projection");

@@ -1752,6 +1752,14 @@ struct LcuSource {
             wt_spill::trim_heap();
         }
     }
+    // Release payload/metadata indexes and spill stores once the package loop
+    // and wrapper registration finish; keeps dictionary and migration_manifests.
+    void release_after_payloads() {
+        index.reset();
+        express.index_spill.reset();
+        metadata.release_all();
+        wt_spill::trim_heap_deep();
+    }
     explicit LcuSource(int f)
         : fd(f), parts(locate_msu(f)), dictionary(manifest_dictionary(f, parts.deployment)),
           express(open_express_payload(f)),
@@ -4317,6 +4325,19 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
     store_container(root, "update", wrappers, 3, true, false,
                     std::any_of(wrapper_state.begin(), wrapper_state.end(),
                                 [](const auto &w) { return w.second == 64; }));
+    // Release payload-loop caches, metadata/patch indexes, and cold live hives
+    // before superseded-content cleanup scans store manifests and updates
+    // COMPONENTS/SOFTWARE.
+    source.release_after_payloads();
+    psfx::clear_dcs_cache();
+    clear_catalog_cache();
+    if (!disk.fast_build())
+        disk.flush_catalogs();
+    hive_cache.backup_flagged.reset();
+    hive_cache.install_members.clear();
+    disk.trim_live_hives(0);
+    disk.release_live_hives();
+    wt_spill::trim_heap_deep();
     {
         RegistryTransaction superseded(disk);
         superseded.verify_deferred_inbox_apps();
@@ -4329,7 +4350,13 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
         (void)superseded.commit();
         (void)disk.remove_migration_manifests(migration);
     }
+    hive_cache.declared_index.reset();
+    hive_cache.backup_flagged.reset();
+    hive_cache.install_members.clear();
     source.metadata.finish_preload();
+    psfx::clear_dcs_cache();
+    clear_catalog_cache();
+    wt_spill::trim_heap_deep();
     disk.flush_hives_and_clear(true);
     disk.flush_retained_mofs();
     if (!disk.fast_build())
@@ -8920,7 +8947,11 @@ static J retire_superseded_content(ServicingDisk &disk, RegistryTransaction &reg
         skipped["warning"] = S("superseded components stay installed: ") + e.what();
         return skipped;
     }
-    return carry_out(std::move(*plan), disk, registry, dictionary, migration);
+    wt_spill::trim_heap_deep();
+    auto out = carry_out(std::move(*plan), disk, registry, dictionary, migration);
+    plan.reset();
+    wt_spill::trim_heap_deep();
+    return out;
 }
 // The same for an image an older wintool serviced, before it first boots. Such an image
 // kept the components of superseded packages installed, and packages without an owner.
@@ -9219,6 +9250,9 @@ static J install_language_pack(std::unique_ptr<PackageCabinet> contents, const S
         out["registry"] = reg.commit();
     }
     source.metadata.finish_preload();
+    psfx::clear_dcs_cache();
+    clear_catalog_cache();
+    wt_spill::trim_heap_deep();
     disk.flush_hives_and_clear(true);
     disk.flush_retained_mofs();
     if (!disk.fast_build())
@@ -9299,6 +9333,16 @@ static J install_dotnet_rollup(std::unique_ptr<PackageCabinet> contents, const S
         reg.register_package_indexes(name, indexes);
         out["registry"] = reg.commit();
     }
+    source.release_after_payloads();
+    psfx::clear_dcs_cache();
+    clear_catalog_cache();
+    if (!disk.fast_build())
+        disk.flush_catalogs();
+    hive_cache.backup_flagged.reset();
+    hive_cache.install_members.clear();
+    disk.trim_live_hives(0);
+    disk.release_live_hives();
+    wt_spill::trim_heap_deep();
     {
         RegistryTransaction reg(disk);
         out["superseded_packages"] = reg.supersede_installed_packages();
@@ -9309,7 +9353,13 @@ static J install_dotnet_rollup(std::unique_ptr<PackageCabinet> contents, const S
         (void)reg.commit();
         (void)disk.remove_migration_manifests(migration);
     }
+    hive_cache.declared_index.reset();
+    hive_cache.backup_flagged.reset();
+    hive_cache.install_members.clear();
     source.metadata.finish_preload();
+    psfx::clear_dcs_cache();
+    clear_catalog_cache();
+    wt_spill::trim_heap_deep();
     disk.flush_hives_and_clear(true);
     disk.flush_retained_mofs();
     if (!disk.fast_build())

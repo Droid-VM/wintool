@@ -846,6 +846,28 @@ void UpdateMetadata::finish_preload() const {
                 wt_spill::current_rss_mib());
     }
 }
+void UpdateMetadata::release_all() const {
+    {
+        std::lock_guard<std::mutex> lock(impl->wim_mu);
+        impl->cached.clear();
+        impl->cached_bytes = 0;
+        if (impl->wim) {
+            wt_wim_set_chunk_cache_budget(impl->wim->w, 0);
+            impl->wim.reset();
+        }
+        impl->source.reset();
+        impl->mumx.reset();
+        impl->spill_cache.reset();
+        impl->spill_index.clear();
+        impl->spill_index.shrink_to_fit();
+        impl->members.clear();
+        impl->members.shrink_to_fit();
+        impl->name_arena.clear();
+        impl->name_arena.shrink_to_fit();
+    }
+    PackageMetadata::release_all();
+    wt_spill::trim_heap_deep();
+}
 void UpdateMetadata::prefetch_members(const std::vector<std::string> &members) const {
     if (members.size() < 2)
         return;
@@ -3676,25 +3698,21 @@ void ServicingDisk::trim_live_hives(size_t max_bytes) {
         if (const char *e = std::getenv("WINTOOL_MEM_LOG"); e && *e && *e != '0')
             fprintf(stderr, "[mem] trim_bloat:%s raw=%zuMiB floor=%zuMiB changes=%zu\n",
                     k.c_str(), raw.size() >> 20, floor >> 20, cur_changes);
-        std::vector<uint8_t> compact = compact_hive(raw);
+        auto compact_blob = compact_hive_to_blob(raw);
         edit.reset();
         impl->hives->current.erase(k);
-        wt_spill::trim_heap();
-        floor = compact.size();
+        wt_spill::trim_heap_deep();
+        floor = compact_blob->size();
         const bool keep_live = (k == "COMPONENTS" || k == "SOFTWARE") &&
                                wt_spill::current_rss_mib() + (floor >> 20) <= 385;
         if (keep_live) {
-            void *buf = malloc(floor);
-            if (!buf)
-                throw std::bad_alloc();
-            memcpy(buf, compact.data(), floor);
-            compact.clear();
-            compact.shrink_to_fit();
+            void *buf = compact_blob->read_all_malloc();
+            compact_blob.reset();
             impl->hives->live[k] = std::make_shared<HiveEdit>(buf, floor);
             impl->hives->live_tick[k] = ++impl->hives->live_clock;
             impl->hives->dirty.insert(k);
         } else {
-            impl->hives->current[k] = std::make_shared<const wt_spill::SpillBlob>(compact, "wt-hive-cur");
+            impl->hives->current[k] = std::move(compact_blob);
             impl->hives->dirty.erase(k);
         }
         wt_spill::trim_heap();
@@ -3723,17 +3741,25 @@ void ServicingDisk::release_live_hives() {
         }
     }
     wt_spill::trim_heap();
-    for (const auto &name : std::set<std::string>(impl->hives->dirty)) {
+    std::vector<std::string> dirty_order(impl->hives->dirty.begin(), impl->hives->dirty.end());
+    std::sort(dirty_order.begin(), dirty_order.end(), [&](const std::string &a, const std::string &b) {
+        size_t sa = impl->hives->live.contains(a) && impl->hives->live.at(a) ? impl->hives->live.at(a)->raw_size() : 0;
+        size_t sb = impl->hives->live.contains(b) && impl->hives->live.at(b) ? impl->hives->live.at(b)->raw_size() : 0;
+        return sa < sb;
+    });
+    for (const auto &name : dirty_order) {
         impl->hives->dirty.erase(name);
-        auto blob = impl->hives->live.at(name)->finish_to_blob(!impl->fast_build);
+        auto edit = std::move(impl->hives->live.at(name));
         impl->hives->live.erase(name);
         impl->hives->live_tick.erase(name);
+        auto blob = edit->finish_to_blob(!impl->fast_build);
+        edit.reset();
         impl->hives->current[name] = std::move(blob);
-        wt_spill::trim_heap();
+        wt_spill::trim_heap_deep();
     }
     impl->hives->live.clear();
     impl->hives->live_tick.clear();
-    wt_spill::trim_heap();
+    wt_spill::trim_heap_deep();
 }
 void ServicingDisk::flush_hives(bool force_compact) {
     if (!impl->hives)
@@ -3792,90 +3818,8 @@ void ServicingDisk::flush_hives(bool force_compact) {
         }
         stored = cur_digest;
     };
-    // Drop clean live hives first to maximize compaction headroom.
-    for (auto it = impl->hives->live.begin(); it != impl->hives->live.end();) {
-        if (!impl->hives->dirty.contains(it->first)) {
-            impl->hives->live_tick.erase(it->first);
-            it = impl->hives->live.erase(it);
-        } else {
-            ++it;
-        }
-    }
-    wt_spill::trim_heap();
-    // Flush dirty live hives LARGEST-FIRST (e.g. SOFTWARE first) directly from flat
-    // hivex memory so compacting smaller hives never overlaps with 100 MiB SOFTWARE.
-    std::vector<std::string> dirty_order(impl->hives->dirty.begin(), impl->hives->dirty.end());
-    std::sort(dirty_order.begin(), dirty_order.end(), [&](const std::string &a, const std::string &b) {
-        size_t sa = impl->hives->live.contains(a) && impl->hives->live.at(a) ? impl->hives->live.at(a)->raw_size() : 0;
-        size_t sb = impl->hives->live.contains(b) && impl->hives->live.at(b) ? impl->hives->live.at(b)->raw_size() : 0;
-        return sa > sb;
-    });
-    std::set<std::string> flushed_live;
-    for (const auto &name : dirty_order) {
-        impl->hives->dirty.erase(name);
-        auto edit = std::move(impl->hives->live.at(name));
-        impl->hives->live.erase(name);
-        impl->hives->live_tick.erase(name);
-        impl->hives->current.erase(name);
-        auto raw = edit->commit_raw_span();
-        auto &stored = impl->hives->on_disk_digest.at(name);
-        auto cur_digest = digest_span(raw);
-        if (stored.size != cur_digest.size || stored.sha256 != cur_digest.sha256) {
-            size_t &floor = impl->hives->compacted[name];
-            if (!floor)
-                floor = size_t(stored.size);
-            const bool need_compact =
-                force_compact ? (raw.size() != floor)
-                              : (floor > 0 && raw.size() > floor + (12U << 20));
-            if (need_compact) {
-                auto compact = compact_hive(raw);
-                edit.reset();
-                wt_spill::trim_heap();
-                floor = compact.size();
-                cur_digest = digest_span(compact);
-                wt_spill::log_rss(("flush_hives:compact:" + name).c_str());
-                write_hive_span(name, compact, stored, cur_digest);
-            } else {
-                write_hive_span(name, raw, stored, cur_digest);
-                edit.reset();
-            }
-        } else {
-            edit.reset();
-        }
-        flushed_live.insert(name);
-        wt_spill::trim_heap();
-    }
-    impl->hives->live.clear();
-    impl->hives->live_tick.clear();
-    wt_spill::log_rss("flush_hives:live_cleared");
-    for (auto &[name, current] : impl->hives->current) {
-        if (flushed_live.contains(name) || !current)
-            continue;
-        auto &stored = impl->hives->on_disk_digest.at(name);
-        auto cur_digest = digest_blob(*current);
-        if (stored.size == cur_digest.size && stored.sha256 == cur_digest.sha256)
-            continue;
-        size_t &floor = impl->hives->compacted[name];
-        if (!floor)
-            floor = size_t(stored.size);
-        const bool need_compact =
-            force_compact ? (current->size() != floor)
-                          : (floor > 0 && current->size() > floor + (12U << 20));
-        if (need_compact) {
-            auto raw = current->read_all();
-            current.reset();
-            auto compact = compact_hive(raw);
-            raw.clear();
-            raw.shrink_to_fit();
-            floor = compact.size();
-            cur_digest = digest_span(compact);
-            wt_spill::trim_heap();
-            wt_spill::log_rss(("flush_hives:compact:" + name).c_str());
-            write_hive_span(name, compact, stored, cur_digest);
-            current = std::make_shared<const wt_spill::SpillBlob>(compact, "wt-hive-cur");
-            wt_spill::trim_heap();
-            continue;
-        }
+    auto write_hive_blob = [&](const std::string &name, const wt_spill::SpillBlob &blob, HiveDigest &stored,
+                               const HiveDigest &cur_digest) {
         {
             TargetScope scope(impl->layout, false);
             failure.clear();
@@ -3905,18 +3849,101 @@ void ServicingDisk::flush_hives(bool force_compact) {
             };
             if (wt_replace_hive_checked_cb(name.c_str(), size_t(stored.size), vfeed, &vctx, vdone,
                                            wt_spill::SpillBlob::read_cb,
-                                           const_cast<wt_spill::SpillBlob *>(current.get()), current->size()))
+                                           const_cast<wt_spill::SpillBlob *>(&blob), blob.size()))
                 replace_failed("replace offline " + name + " hive");
         }
         impl->replayed.erase(ascii_lower(offline_hive_file(name)));
         if (!impl->fast_build) {
             TargetScope scope(impl->layout, true);
-            if (wt_verify_ntfs_file_cb(offline_hive_file(name).c_str(),
-                                       wt_spill::SpillBlob::read_cb,
-                                       const_cast<wt_spill::SpillBlob *>(current.get()), current->size()))
+            if (wt_verify_ntfs_file_cb(offline_hive_file(name).c_str(), wt_spill::SpillBlob::read_cb,
+                                       const_cast<wt_spill::SpillBlob *>(&blob), blob.size()))
                 throw std::runtime_error("NTFS hive readback mismatch: " + name);
         }
         stored = cur_digest;
+    };
+    // Drop clean live hives first to maximize compaction headroom.
+    for (auto it = impl->hives->live.begin(); it != impl->hives->live.end();) {
+        if (!impl->hives->dirty.contains(it->first)) {
+            impl->hives->live_tick.erase(it->first);
+            it = impl->hives->live.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    wt_spill::trim_heap();
+    // Flush dirty live hives SMALLEST-FIRST so smaller hives (SCHEMA, DRIVERS,
+    // SYSTEM, COMPONENTS) are written and freed before compacting 100+ MiB SOFTWARE,
+    // and stream compacted output into an LZ4 SpillBlob instead of a second flat buffer.
+    std::vector<std::string> dirty_order(impl->hives->dirty.begin(), impl->hives->dirty.end());
+    std::sort(dirty_order.begin(), dirty_order.end(), [&](const std::string &a, const std::string &b) {
+        size_t sa = impl->hives->live.contains(a) && impl->hives->live.at(a) ? impl->hives->live.at(a)->raw_size() : 0;
+        size_t sb = impl->hives->live.contains(b) && impl->hives->live.at(b) ? impl->hives->live.at(b)->raw_size() : 0;
+        return sa < sb;
+    });
+    std::set<std::string> flushed_live;
+    for (const auto &name : dirty_order) {
+        impl->hives->dirty.erase(name);
+        auto edit = std::move(impl->hives->live.at(name));
+        impl->hives->live.erase(name);
+        impl->hives->live_tick.erase(name);
+        impl->hives->current.erase(name);
+        auto raw = edit->commit_raw_span();
+        auto &stored = impl->hives->on_disk_digest.at(name);
+        auto cur_digest = digest_span(raw);
+        if (stored.size != cur_digest.size || stored.sha256 != cur_digest.sha256) {
+            size_t &floor = impl->hives->compacted[name];
+            if (!floor)
+                floor = size_t(stored.size);
+            const bool need_compact =
+                force_compact ? (raw.size() != floor)
+                              : (floor > 0 && raw.size() > floor + (12U << 20));
+            if (need_compact) {
+                auto compact_blob = compact_hive_to_blob(raw);
+                edit.reset();
+                wt_spill::trim_heap_deep();
+                floor = compact_blob->size();
+                cur_digest = digest_blob(*compact_blob);
+                wt_spill::log_rss(("flush_hives:compact:" + name).c_str());
+                write_hive_blob(name, *compact_blob, stored, cur_digest);
+            } else {
+                write_hive_span(name, raw, stored, cur_digest);
+                edit.reset();
+            }
+        } else {
+            edit.reset();
+        }
+        flushed_live.insert(name);
+        wt_spill::trim_heap_deep();
+    }
+    impl->hives->live.clear();
+    impl->hives->live_tick.clear();
+    wt_spill::log_rss("flush_hives:live_cleared");
+    for (auto &[name, current] : impl->hives->current) {
+        if (flushed_live.contains(name) || !current)
+            continue;
+        auto &stored = impl->hives->on_disk_digest.at(name);
+        auto cur_digest = digest_blob(*current);
+        if (stored.size == cur_digest.size && stored.sha256 == cur_digest.sha256)
+            continue;
+        size_t &floor = impl->hives->compacted[name];
+        if (!floor)
+            floor = size_t(stored.size);
+        const bool need_compact =
+            force_compact ? (current->size() != floor)
+                          : (floor > 0 && current->size() > floor + (12U << 20));
+        if (need_compact) {
+            auto compact_blob = compact_hive_blob(*current);
+            current.reset();
+            wt_spill::trim_heap_deep();
+            floor = compact_blob->size();
+            cur_digest = digest_blob(*compact_blob);
+            wt_spill::log_rss(("flush_hives:compact:" + name).c_str());
+            write_hive_blob(name, *compact_blob, stored, cur_digest);
+            current = std::move(compact_blob);
+            wt_spill::trim_heap();
+            continue;
+        }
+        write_hive_blob(name, *current, stored, cur_digest);
         wt_spill::trim_heap();
     }
     if (!impl->fast_build)

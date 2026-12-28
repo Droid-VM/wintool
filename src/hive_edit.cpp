@@ -400,15 +400,17 @@ struct HiveEdit::Impl {
         size_t raw_size = 0;
         const void *raw_ptr = hivex_commit_mem(h.get(), &raw_size);
         sys(raw_ptr != nullptr && raw_size >= 4096, "serialize hive for inline compaction");
-        auto compact_bytes = compact_hive(std::span<const uint8_t>(static_cast<const uint8_t *>(raw_ptr), raw_size));
+        // Stream compacted output to compressed SpillBlob so h (flat) and compacted
+        // output never coexist as two full-size flat buffers, then release h before
+        // allocating the flat owned buffer for hivex_open_mem_owned.
+        auto compact_blob =
+            compact_hive_to_blob(std::span<const uint8_t>(static_cast<const uint8_t *>(raw_ptr), raw_size));
         h.reset();
         wt_spill::trim_heap();
-        void *owned = malloc(compact_bytes.size());
-        sys(owned != nullptr, "allocate compacted hive");
-        memcpy(owned, compact_bytes.data(), compact_bytes.size());
-        const size_t csize = compact_bytes.size();
-        compact_bytes.clear();
-        compact_bytes.shrink_to_fit();
+        const size_t csize = compact_blob->size();
+        void *owned = compact_blob->read_all_malloc();
+        compact_blob.reset();
+        wt_spill::trim_heap();
         h.reset(hivex_open_mem_owned(owned, csize, HIVEX_OPEN_WRITE));
         sys(bool(h), "reopen compacted hive");
         for (auto &[key, id] : moved) {
@@ -1289,6 +1291,18 @@ class FlatOffsetMap {
 
   public:
     FlatOffsetMap() { table_.resize(1024); }
+    void reserve(size_t expected) {
+        size_t need_cap = 1024;
+        const size_t min_slots = (expected / 7) * 10 + 16;
+        while (need_cap < min_slots && need_cap < (1U << 25))
+            need_cap <<= 1;
+        if (need_cap <= table_.size())
+            return;
+        if (count_ == 0)
+            table_.assign(need_cap, Slot{});
+        else
+            grow(need_cap);
+    }
     uint32_t find(uint32_t key) const noexcept {
         if (key == kEmpty || table_.empty())
             return kEmpty;
@@ -1753,6 +1767,9 @@ class HiveCompactor {
         need(in_size >= 8192, "invalid registry hive");
         read_in(0, magic, 4);
         need(!memcmp(magic, "regf", 4), "invalid registry hive");
+        const size_t est_cells = std::clamp<size_t>(in_size / 128, 1024, 2U << 20);
+        cells.reserve(est_cells);
+        seen.reserve(est_cells);
         big_data = rd32(0x18) > 3; // minor version
         key(rd32(0x24));
     }
@@ -1807,6 +1824,9 @@ size_t add_payload_marks(HiveEdit &components) {
 }
 std::vector<uint8_t> compact_hive(std::span<const uint8_t> image) {
     return HiveCompactor(image).run();
+}
+std::shared_ptr<const wt_spill::SpillBlob> compact_hive_to_blob(std::span<const uint8_t> image) {
+    return HiveCompactor(image).run_to_blob();
 }
 std::shared_ptr<const wt_spill::SpillBlob> compact_hive_blob(const wt_spill::SpillBlob &blob) {
     // Materializing the input hive once into flat RAM avoids tens of thousands

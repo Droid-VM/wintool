@@ -84,6 +84,16 @@ class PackageMetadata {
     virtual void preload_members(const std::vector<std::string> &) const {}
     virtual void finish_preload() const {}
     virtual void clear_cache() const {}
+    // Release all metadata indexes, caches, and spill buffers once the payload
+    // loop and wrapper registration have finished and this object will not be
+    // queried again.
+    virtual void release_all() const {
+        clear_cache();
+        manifest_stem_buf_.clear();
+        manifest_stem_buf_.shrink_to_fit();
+        manifest_stem_spans_.clear();
+        manifest_stem_spans_.shrink_to_fit();
+    }
     virtual void set_chunk_cache_budget(size_t) const {}
     struct ScopedChunkCacheBudget {
         const PackageMetadata &meta;
@@ -136,6 +146,7 @@ class UpdateMetadata final : public PackageMetadata {
     void preload_members(const std::vector<std::string> &members) const override;
     void finish_preload() const override;
     void clear_cache() const override;
+    void release_all() const override;
     void set_chunk_cache_budget(size_t bytes) const override;
     std::string exact_manifest(const std::string &prefix) const override;
     bool contains(const std::string &name) const override;
