@@ -1645,6 +1645,17 @@ ServicingDisk::~ServicingDisk() {
     if (impl && ntfs_cached_layout == &impl->layout)
         (void)flush_ntfs_cache_safe();
 }
+ServicingDisk::NtfsCacheScope::NtfsCacheScope() {
+    wt_ntfs_cache_begin();
+}
+ServicingDisk::NtfsCacheScope::~NtfsCacheScope() {
+    (void)flush_ntfs_cache_safe();
+    wt_ntfs_cache_end();
+}
+void ServicingDisk::NtfsCacheScope::flush() {
+    if (flush_ntfs_cache_safe())
+        throw std::runtime_error("failed to flush NTFS volume after servicing");
+}
 std::string ServicingDisk::destination(const std::string &raw, const std::string &arch) const {
     if (!impl->paths) {
         // A live SOFTWARE hive (install_checkpoint) is read in place, not
@@ -1662,6 +1673,8 @@ std::string ServicingDisk::destination(const std::string &raw, const std::string
 size_t ServicingDisk::changed_bytes() const {
     if (!impl->overlay)
         throw std::logic_error("changed sector count requires a verification overlay");
+    if (ntfs_cached_layout == &impl->layout && flush_ntfs_cache_safe())
+        throw std::runtime_error("failed to flush NTFS volume before measuring changed sectors");
     return impl->overlay->dirty.size() * 4096;
 }
 Bytes ServicingDisk::basis(const std::string &label, std::span<const uint8_t> hash) const {

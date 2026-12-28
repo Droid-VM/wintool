@@ -3207,6 +3207,7 @@ J verify_package_projection(const std::vector<S> &a, UupProgress progress) {
             "expected [--stage-only] MSU CBS_PACKAGE [MSU CBS_PACKAGE ...] --from-disk DISK");
     Fd disk(a.back(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     ServicingDisk trial(disk.n);
+    ServicingDisk::NtfsCacheScope ntfs_cache;
     std::map<S, S> prior;
     J steps(Json::arrayValue);
     S cached_path;
@@ -3243,6 +3244,7 @@ J verify_stack_projection(const std::vector<S> &a, UupProgress progress) {
             "expected MSU STACK_SHA256 STACK_VERSION [MSU SHA256 VERSION ...] --from-disk DISK");
     Fd fd(a.back(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     ServicingDisk disk(fd.n);
+    ServicingDisk::NtfsCacheScope ntfs_cache;
     J steps(Json::arrayValue);
     for (size_t i = 1; i < a.size() - 2; i += 3) {
         require(digest_id(a[i + 1]), "expected SSU SHA-256");
@@ -9402,6 +9404,7 @@ J image_add_package(const std::vector<S> &a) {
         auto raw = open_writable_disk(disk.n);
         const auto layout = read_layout(*raw);
         ServicingDisk image(layout);
+        ServicingDisk::NtfsCacheScope ntfs_cache;
         struct stat package{};
         require(!fstat(cab.n, &package), "cannot read " + a[2]);
         require_update_space(image, uint64_t(package.st_size), ignore_reserve);
@@ -9411,6 +9414,7 @@ J image_add_package(const std::vector<S> &a) {
         TaskBaseline tasks(image.hive_blob("SOFTWARE"));
         image.use_task_baseline(tasks);
         auto out = install_psfx_msu(cab.n, image);
+        ntfs_cache.flush();
         raw->sync();
         out["missing_service_files"] = newly_missing_service_files(image, before);
         return out;
@@ -9442,21 +9446,25 @@ J image_add_package(const std::vector<S> &a) {
     {
         Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         ServicingDisk trial(disk.n);
+        ServicingDisk::NtfsCacheScope ntfs_cache;
         TaskBaseline tasks(trial.hive_blob("SOFTWARE")); // as above (.NET's NGEN tasks)
         trial.use_task_baseline(tasks);
         (void)install(trial);
+        ntfs_cache.flush();
         trial_bytes = trial.changed_bytes();
     }
     Fd disk(a[1], O_RDWR | O_CLOEXEC | O_NONBLOCK);
     auto raw = open_writable_disk(disk.n);
     const auto layout = read_layout(*raw);
     ServicingDisk image(layout);
+    ServicingDisk::NtfsCacheScope ntfs_cache;
     TaskBaseline tasks(image.hive_blob("SOFTWARE"));
     image.use_task_baseline(tasks);
     J out;
     const auto before = missing_service_files(image);
     out["package"] = root;
     out["result"] = install(image);
+    ntfs_cache.flush();
     raw->sync();
     out["missing_service_files"] = newly_missing_service_files(image, before);
     out["trial_changed_bytes"] = Json::UInt64(trial_bytes);

@@ -83,6 +83,14 @@ class ServicingDisk {
     // block cache and the enclosing job controls publication or rollback.
     explicit ServicingDisk(const Layout &unpublished, bool provision_new_esp = false);
     ~ServicingDisk();
+    class NtfsCacheScope {
+      public:
+        NtfsCacheScope();
+        ~NtfsCacheScope();
+        NtfsCacheScope(const NtfsCacheScope &) = delete;
+        NtfsCacheScope &operator=(const NtfsCacheScope &) = delete;
+        void flush();
+    };
     std::string destination(const std::string &path, const std::string &arch) const;
     void put(const std::string &component, const std::string &name, const std::string &destination,
              std::span<const uint8_t> bytes, std::span<const uint8_t> security = {},
