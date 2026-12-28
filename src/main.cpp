@@ -26,6 +26,7 @@
 #include "hive_edit.hpp"
 #include "hive_log.hpp"
 #include "update_metadata.hpp"
+#include "mem_budget.hpp"
 #include "cabinet.hpp"
 #include "mumx.hpp"
 #include "update_catalog.hpp"
@@ -459,6 +460,37 @@ struct UpdateMetadata::Impl {
     std::exception_ptr error;
     std::shared_ptr<const MumxCollection> mumx; // MumX v2: the .mum/.cat the WIM lacks
     mutable std::mutex wim_mu;
+    size_t chunk_cache_budget = 64U << 20;
+    mutable uint64_t pressure_checks = 0;
+    mutable std::chrono::steady_clock::time_point last_pressure_check{};
+
+    void maybe_shrink_chunk_cache_locked() const {
+        constexpr size_t kBase = 64U << 20;
+        if (chunk_cache_budget <= kBase || !wim)
+            return;
+        const auto now = std::chrono::steady_clock::now();
+        if ((++pressure_checks & 31U) != 0 &&
+            last_pressure_check != std::chrono::steady_clock::time_point{} &&
+            now - last_pressure_check < std::chrono::milliseconds(200))
+            return;
+        last_pressure_check = now;
+        const size_t avail = wt_mem::mem_available_mib();
+        const size_t rss = wt_spill::current_rss_mib();
+        const size_t target_budget = wt_mem::clamp_active_chunk_cache_budget(chunk_cache_budget, avail, rss);
+        if (target_budget < chunk_cache_budget) {
+            const size_t prev = chunk_cache_budget;
+            const_cast<Impl *>(this)->chunk_cache_budget = target_budget;
+            if (target_budget <= kBase || rss >= 400)
+                wt_wim_clear_chunk_cache(wim->w);
+            wt_wim_set_chunk_cache_budget(wim->w, target_budget);
+            wt_spill::trim_heap();
+            if (const char *p = std::getenv("WINTOOL_PROFILE"); p && *p && *p != '0') {
+                fprintf(stderr,
+                        "[prof] wim_chunk_cache_shrink budget=%zuMiB->%zuMiB avail=%zuMiB rss=%zuMiB\n",
+                        prev >> 20, target_budget >> 20, avail, wt_spill::current_rss_mib());
+            }
+        }
+    }
 
     const SpillEntry *find_spill(const std::array<uint8_t, 20> &h) const noexcept {
         if (spill_index.empty())
@@ -533,7 +565,7 @@ struct UpdateMetadata::Impl {
         wim.reset();
         wt_spill::trim_heap();
         wim.emplace(*source);
-        wt_wim_set_chunk_cache_budget(wim->w, 64U << 20);
+        wt_wim_set_chunk_cache_budget(wim->w, chunk_cache_budget);
         wt_spill::log_rss("after_meta_wim_reopen");
         if (container.length)
             mumx = mumx_collection(fd, container);
@@ -675,6 +707,29 @@ extern "C" int wt_wim_read_blobs(WIMStruct *, const uint8_t (*)[20], const size_
 extern "C" void wt_wim_set_chunk_cache_budget(WIMStruct *, size_t);
 extern "C" void wt_wim_clear_chunk_cache(WIMStruct *);
 extern "C" void wt_wim_chunk_cache_stats(WIMStruct *, uint64_t *, uint64_t *, size_t *);
+void UpdateMetadata::set_chunk_cache_budget(size_t bytes) const {
+    std::lock_guard<std::mutex> wlk(impl->wim_mu);
+    const size_t prev = impl->chunk_cache_budget;
+    impl->chunk_cache_budget = bytes;
+    if (impl->wim) {
+        if (bytes < prev) {
+            if (const char *p = std::getenv("WINTOOL_PROFILE"); p && *p && *p != '0') {
+                uint64_t hits = 0, misses = 0;
+                size_t used = 0;
+                wt_wim_chunk_cache_stats(impl->wim->w, &hits, &misses, &used);
+                fprintf(stderr,
+                        "[prof] wim_chunk_cache_scope budget=%zuMiB->%zuMiB hits=%llu misses=%llu used=%zuMiB rss=%zuMiB\n",
+                        prev >> 20, bytes >> 20, (unsigned long long)hits, (unsigned long long)misses,
+                        used >> 20, wt_spill::current_rss_mib());
+            }
+            wt_wim_clear_chunk_cache(impl->wim->w);
+            wt_wim_set_chunk_cache_budget(impl->wim->w, bytes);
+            wt_spill::trim_heap();
+        } else {
+            wt_wim_set_chunk_cache_budget(impl->wim->w, bytes);
+        }
+    }
+}
 void UpdateMetadata::clear_cache() const {
     if (!impl->cached.empty()) {
         impl->cached.clear();
@@ -688,8 +743,13 @@ void UpdateMetadata::clear_cache() const {
             fprintf(stderr, "[prof] wim_chunk_cache hits=%llu misses=%llu used=%zuMiB\n",
                     (unsigned long long)hits, (unsigned long long)misses, used >> 20);
         }
-        if (wt_spill::current_rss_mib() >= 340)
+        if (impl->chunk_cache_budget > (64U << 20)) {
+            impl->chunk_cache_budget = 64U << 20;
             wt_wim_clear_chunk_cache(impl->wim->w);
+            wt_wim_set_chunk_cache_budget(impl->wim->w, impl->chunk_cache_budget);
+        } else if (wt_spill::current_rss_mib() >= 340) {
+            wt_wim_clear_chunk_cache(impl->wim->w);
+        }
     }
     wt_spill::trim_heap();
 }
@@ -713,7 +773,7 @@ void UpdateMetadata::preload_members(const std::vector<std::string> &members) co
         return;
     if (!impl->wim) {
         impl->wim.emplace(*impl->source);
-        wt_wim_set_chunk_cache_budget(impl->wim->w, 64U << 20);
+        wt_wim_set_chunk_cache_budget(impl->wim->w, impl->chunk_cache_budget);
     }
     std::sort(wants.begin(), wants.end(), [](const Want &a, const Want &b) { return a.hash < b.hash; });
     wants.erase(std::unique(wants.begin(), wants.end(),
@@ -825,7 +885,11 @@ void UpdateMetadata::prefetch_members(const std::vector<std::string> &members) c
         return;
     if (!impl->wim) {
         impl->wim.emplace(*impl->source);
-        wt_wim_set_chunk_cache_budget(impl->wim->w, 64U << 20);
+        wt_wim_set_chunk_cache_budget(impl->wim->w, impl->chunk_cache_budget);
+    }
+    {
+        std::lock_guard<std::mutex> wlk(impl->wim_mu);
+        impl->maybe_shrink_chunk_cache_locked();
     }
     using Digest = uint8_t[20];
     auto hashes = std::make_unique<Digest[]>(batch.size());
@@ -880,8 +944,9 @@ std::vector<uint8_t> UpdateMetadata::read(const std::string &name, size_t limit)
         return cached->second;
     if (!impl->wim) {
         impl->wim.emplace(*impl->source);
-        wt_wim_set_chunk_cache_budget(impl->wim->w, 64U << 20);
+        wt_wim_set_chunk_cache_budget(impl->wim->w, impl->chunk_cache_budget);
     }
+    impl->maybe_shrink_chunk_cache_locked();
     std::vector<uint8_t> bytes(b->length);
     wc(wt_wim_read_blob(impl->wim->w, b->hash.data(), bytes.data(), bytes.size()), "read CBS metadata");
     std::array<uint8_t, 20> digest;

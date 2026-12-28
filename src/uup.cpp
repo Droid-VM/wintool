@@ -34,6 +34,7 @@
 #include "appx_package.hpp"
 #include "uup_apps.hpp"
 #include "uup_progress.hpp"
+#include "mem_budget.hpp"
 #include "appx_provision.hpp"
 #include "update_catalog.hpp"
 #include <malloc.h>
@@ -4057,9 +4058,15 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
         fprintf(stderr, "[prof] LcuSource=%lldms\n", (long long)prof_ms(tp0, tp1));
     wt_spill::log_rss("after_LcuSource");
     CbsExecution execution;
-    auto selection = select_cbs_roots(
-        source.metadata, installed, kb, target, arch, features, owners,
-        [&](const S &p) { return disk.read(p, 256U << 20); }, edition, &required, &execution);
+    J selection;
+    {
+        const size_t cbs_budget = wt_mem::select_cbs_chunk_cache_budget(wt_mem::mem_available_mib(),
+                                                                        wt_spill::current_rss_mib());
+        PackageMetadata::ScopedChunkCacheBudget cbs_cache_scope(source.metadata, cbs_budget);
+        selection = select_cbs_roots(
+            source.metadata, installed, kb, target, arch, features, owners,
+            [&](const S &p) { return disk.read(p, 256U << 20); }, edition, &required, &execution);
+    }
     source.metadata.clear_cache();
     auto tp2 = prof_now();
     if (prof)
@@ -4578,10 +4585,16 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
                         progress("resolve_cbs_parents", 0, 0);
                         auto parts = locate_msu(package->n);
                         UpdateMetadata metadata(package->n, parts.metadata, parts.mumx);
-                        first["parent_selection"] = select_cbs_roots(
-                            metadata, package_states, first["kb"].asString(), first["to"].asString(),
-                            arch, features, owners,
-                            [&](const S &p) { return read_disk_basis(disk->n, p); }, o.edition);
+                        {
+                            const size_t cbs_budget = wt_mem::select_cbs_chunk_cache_budget(
+                                wt_mem::mem_available_mib(), wt_spill::current_rss_mib());
+                            PackageMetadata::ScopedChunkCacheBudget cbs_cache_scope(metadata, cbs_budget);
+                            first["parent_selection"] = select_cbs_roots(
+                                metadata, package_states, first["kb"].asString(), first["to"].asString(),
+                                arch, features, owners,
+                                [&](const S &p) { return read_disk_basis(disk->n, p); }, o.edition);
+                        }
+                        metadata.clear_cache();
                     }
                 }
             }

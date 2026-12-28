@@ -84,6 +84,25 @@ class PackageMetadata {
     virtual void preload_members(const std::vector<std::string> &) const {}
     virtual void finish_preload() const {}
     virtual void clear_cache() const {}
+    virtual void set_chunk_cache_budget(size_t) const {}
+    struct ScopedChunkCacheBudget {
+        const PackageMetadata &meta;
+        size_t restore_bytes;
+        bool active = false;
+        ScopedChunkCacheBudget(const PackageMetadata &m, size_t budget_bytes, size_t restore = 64U << 20)
+            : meta(m), restore_bytes(restore) {
+            if (budget_bytes != restore_bytes) {
+                meta.set_chunk_cache_budget(budget_bytes);
+                active = true;
+            }
+        }
+        ScopedChunkCacheBudget(const ScopedChunkCacheBudget &) = delete;
+        ScopedChunkCacheBudget &operator=(const ScopedChunkCacheBudget &) = delete;
+        ~ScopedChunkCacheBudget() {
+            if (active)
+                meta.set_chunk_cache_budget(restore_bytes);
+        }
+    };
     void prefetch_mums(const std::vector<std::string> &packages) const {
         std::vector<std::string> members;
         members.reserve(packages.size());
@@ -117,6 +136,7 @@ class UpdateMetadata final : public PackageMetadata {
     void preload_members(const std::vector<std::string> &members) const override;
     void finish_preload() const override;
     void clear_cache() const override;
+    void set_chunk_cache_budget(size_t bytes) const override;
     std::string exact_manifest(const std::string &prefix) const override;
     bool contains(const std::string &name) const override;
     std::vector<uint8_t> read(const std::string &name, size_t limit) const override;
