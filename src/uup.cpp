@@ -37,6 +37,7 @@
 #include "mem_budget.hpp"
 #include "appx_provision.hpp"
 #include "update_catalog.hpp"
+#include "windows_guid.hpp"
 #include <malloc.h>
 #include <sys/mman.h>
 #include <dirent.h>
@@ -7955,6 +7956,40 @@ J image_add_root_device(const std::vector<S> &a) {
     raw->sync();
     return out;
 }
+// Windows starts from a disk image on a partition of the machine, by winvdisks (see driver_store.hpp).
+J image_set_boot_disk(const std::vector<S> &a) {
+    const S usage = "usage: wintool image set-boot-disk DISK --partition GUID --path PATH [--format vhdx] [--read-only]";
+    require(a.size() >= 2, usage);
+    BootDisk disk{"", "", "vhdx", true};
+    for (size_t i = 2; i < a.size(); ++i) {
+        if (a[i] == "--read-only") {
+            disk.writable = false;
+            continue;
+        }
+        S &value = a[i] == "--partition" ? disk.partition : a[i] == "--path" ? disk.path : a[i] == "--format" ? disk.format
+                   : throw std::runtime_error("unknown option: " + a[i]);
+        require(i + 1 < a.size(), usage);
+        value = a[++i];
+    }
+    require(!disk.partition.empty() && !disk.path.empty(), usage);
+    std::array<uint8_t, 16> guid;
+    require(parse_windows_guid(disk.partition.front() == '{' ? disk.partition : "{" + disk.partition + "}", guid),
+            "not the GUID of a partition: " + disk.partition);
+    require(disk.path.front() == '/' && disk.path.back() != '/', "not the path of a file from the root of its partition: " + disk.path);
+    require(!disk.format.empty() && disk.format.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789") == S::npos,
+            "invalid disk format: " + disk.format);
+    Fd fd(a[1], O_RDWR | O_CLOEXEC | O_NONBLOCK);
+    auto raw = open_writable_disk(fd.n);
+    const auto layout = read_layout(*raw);
+    ServicingDisk image(layout);
+    DriverHives hives(image);
+    J out = set_boot_disk(image, hives.system, hives.software, hives.drivers_edit(), disk);
+    if (out["changed"].asBool()) {
+        hives.write(image);
+        raw->sync();
+    }
+    return out;
+}
 // DISM /Export-Driver: copy each third-party package's DriverStore folder to
 // DEST\<driver store name>\ (all oemN.inf packages, or the ones named).
 J image_export_driver(const std::vector<S> &a) {
@@ -12478,6 +12513,7 @@ Json::Value run_image(const std::vector<std::string> &args, UupProgress progress
         {"add-catalog-driver", image_add_catalog_driver},
         {"remove-driver", image_remove_driver},
         {"add-root-device", image_add_root_device},
+        {"set-boot-disk", image_set_boot_disk},
         {"export-driver", image_export_driver},
         {"set-unattend", image_set_unattend},
         {"component-manifest", image_component_manifest},

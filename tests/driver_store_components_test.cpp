@@ -1802,6 +1802,109 @@ NamelessDesc = "Nameless Peripheral"
     std::cout << "PASS: test_device_display_names\n";
 }
 
+void test_set_boot_disk(const fs::path &root) {
+    const fs::path d = root / "boot_disk";
+    fs::create_directories(d);
+    write_file(d / "winvdisks.cat", "cat");
+    write_file(d / "winvdisks.sys", "MZ");
+    write_file(d / "winvdisks.inf", R"([Version]
+Signature = "$WINDOWS NT$"
+Class = System
+ClassGuid = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider = "Test"
+CatalogFile = winvdisks.cat
+DriverVer = 12/28/2026,1.0.16.0
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = "Disk",,,""
+
+[SourceDisksFiles]
+winvdisks.sys = 1,,
+
+[Manufacturer]
+"Test" = Models,NTARM64
+
+[Models.NTARM64]
+"Virtual Disk Bus" = Inst, ROOT\winvdisks
+
+[Inst.NT]
+CopyFiles = CopySys
+
+[CopySys]
+winvdisks.sys
+
+[Inst.NT.Services]
+AddService = winvdisks, 0x00000002, Svc
+
+[Svc]
+ServiceType = 1
+StartType = 0
+ErrorControl = 1
+LoadOrderGroup = "Boot Bus Extender"
+ServiceBinary = %13%\winvdisks.sys
+)");
+    const Bytes empty = make_empty_hive();
+    const S cs = "ControlSet001\\", dev = cs + "Enum\\ROOT\\winvdisks\\0000", svc = cs + "Services\\winvdisks",
+            boot = svc + "\\Parameters\\Boot", storufs = cs + "Services\\storufs";
+    const BootDisk disk{"12345678-9abc-def0-1234-56789abcdef0", "/auxos/disks/a.vhdx", "vhdx", true};
+    // by_hand: a device and a service as an installer without a driver package writes them.
+    for (const bool by_hand : {false, true}) {
+        HiveEdit system(empty), software(empty);
+        init_system_hive(system, "ARM64", true);
+        system.ensure(cs + "Enum\\ROOT");
+        system.set(storufs, "Start", reg_dword(0));
+        if (by_hand) {
+            system.set(dev, "Service", reg_string("winvdisks"));
+            system.set(dev, "ConfigFlags", reg_dword(0));
+            system.set(svc, "ImagePath", reg_string("System32\\drivers\\winvdisks.sys"));
+            system.set(svc, "Group", reg_string("Extended Base"));
+            system.set(svc, "Start", reg_dword(0));
+        }
+        FakeDriverStoreVolume vol;
+        S code = "none";
+        try {
+            (void)set_boot_disk(vol, system, software, nullptr, disk);
+        } catch (const UserError &e) {
+            code = e.code;
+        }
+        CHECK(code == "driver_not_found" && !system.has_key(boot));
+        const auto added = add_driver_package_into(vol, system, software, nullptr, (d / "winvdisks.inf").string());
+
+        const auto out = set_boot_disk(vol, system, software, nullptr, disk);
+        CHECK(out["device"] == "ROOT\\winvdisks\\0000" && out["driver"] == added["published_name"]);
+        CHECK(out["version"] == "1.0.16.0" && out["changed"].asBool());
+        HiveEdit again(system.finish()), software2(software.finish());
+        CHECK(reg_text(*again.read(dev, "Service")) == "winvdisks" && decode_dword(again.read(dev, "ConfigFlags")) == 0);
+        CHECK(decode_multi_sz(again.read(dev, "HardwareID")) == std::vector<S>{"ROOT\\winvdisks"});
+        CHECK(decode_dword(again.read(dev, "Capabilities")) == 0 && again.read(dev, "Driver"));
+        CHECK(reg_text(*again.read(svc, "Group")) == "Boot Bus Extender" && decode_dword(again.read(svc, "Start")) == 0);
+        CHECK(reg_text(*again.read(svc, "ImagePath")).find(added["driver_store_name"].asString()) != S::npos);
+        CHECK(reg_text(*again.read(boot, "Partition")) == disk.partition && reg_text(*again.read(boot, "Path")) == disk.path);
+        CHECK(reg_text(*again.read(boot, "Format")) == "vhdx" && decode_dword(again.read(boot, "Writable")) == 1);
+        CHECK(decode_dword(again.read(storufs, "Start")) == 0); // no wvdufs: Windows needs its own driver
+
+        const auto same = set_boot_disk(vol, again, software2, nullptr, disk);
+        CHECK(!same["changed"].asBool() && same["driver"] == out["driver"]);
+
+        // Another file, over what wvdctl wrote in Windows, and with wvdufs in the store.
+        again.set(boot, "Disk", reg_string("other"));
+        again.set(boot, "FileSystem", reg_string("f2fs"));
+        again.ensure("DriverDatabase\\DriverPackages\\wvdufs.inf_arm64_1");
+        HiveEdit third(again.finish()), software3(software2.finish());
+        const auto moved = set_boot_disk(vol, third, software3, nullptr, {disk.partition, "/auxos/disks/b.vhdx", "vhdx", false});
+        CHECK(moved["changed"].asBool() && !moved["writable"].asBool());
+        const Bytes bytes = third.finish();
+        const HiveEdit last(bytes);
+        CHECK(reg_text(*last.read(boot, "Path")) == "/auxos/disks/b.vhdx" && decode_dword(last.read(boot, "Writable")) == 0);
+        CHECK(!last.read(boot, "Disk") && !last.read(boot, "FileSystem"));
+        CHECK(decode_dword(last.read(storufs, "Start")) == 4 && last.read(dev, "Driver") == again.read(dev, "Driver"));
+    }
+    std::cout << "PASS: test_set_boot_disk\n";
+}
+
 int main() {
     const fs::path tmp = fs::temp_directory_path() / ("wintool-comp-test-" + std::to_string(::getpid()));
     fs::remove_all(tmp);
@@ -1820,6 +1923,7 @@ int main() {
     test_extension_id(tmp);
     test_device_properties(tmp);
     test_device_display_names(tmp);
+    test_set_boot_disk(tmp);
     fs::remove_all(tmp);
     std::cout << "ALL DRIVER STORE COMPONENTS TESTS PASSED\n";
     return 0;

@@ -1595,10 +1595,13 @@ void give_stored_drivers(const DriverStoreVolume &image, HiveEdit &system, HiveE
         if (!driver || !system.has_key(config) || !service_starts_windows(*inf, driver->config, windows_inf))
             continue; // PnP installs it at the next start
         Install in{*inf, system, software, stored->package, stored->inf, control_set, config};
-        const S class_key = control_set + "\\Control\\Class\\" + reg_text(*system.read(instance, "Driver"));
-        in.tags = take_tags(system, class_key);
+        const auto had = system.read(instance, "Driver"); // a new device has none
+        const S class_key = had ? control_set + "\\Control\\Class\\" + reg_text(*had) : S();
+        if (had && system.has_key(class_key))
+            in.tags = take_tags(system, class_key);
         bind_boot_device(in, {name, instance, stored->id, stored->fit.rank, true}, *driver, drivers, windows_inf);
-        restore_settings(system, control_set, class_key);
+        if (had && system.has_key(class_key))
+            restore_settings(system, control_set, class_key);
         marked.resize(marked.size() - 1);
         bound.append(name);
     }
@@ -2197,6 +2200,10 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
         throw;
     }
 }
+Json::Value set_boot_disk(ServicingDisk &image, HiveEdit &system, HiveEdit &software, HiveEdit *drivers,
+                          const BootDisk &disk) {
+    return set_boot_disk(ServicingDiskVolume(image), system, software, drivers, disk);
+}
 
 #endif // !WINTOOL_DRIVER_STORE_CORE_ONLY
 
@@ -2584,6 +2591,79 @@ Json::Value add_root_device(HiveEdit &system, const HiveEdit *drivers, const std
     out["offered_by"] = Json::Value(Json::arrayValue);
     for (const auto &p : offered)
         out["offered_by"].append(p);
+    return out;
+}
+
+Json::Value set_boot_disk(const DriverStoreVolume &image, HiveEdit &system, HiveEdit &software, HiveEdit *drivers,
+                          const BootDisk &disk) {
+    const S id = "ROOT\\winvdisks", ids = "DriverDatabase\\DeviceIds\\" + id;
+    if (!system.has_key(ids) || system.values(ids).empty())
+        throw UserError("driver_not_found", "this Windows has no driver for " + id + "; add winvdisks first",
+                        {{"name", "winvdisks"}});
+    const S cs = current_control_set(system), root = cs + "\\Enum\\ROOT", services = cs + "\\Services\\";
+    S name;
+    if (system.has_key(root))
+        for (const auto &dev : system.children(root))
+            for (const auto &inst : system.children(root + "\\" + dev))
+                for (const auto &has : multi_sz_items(system.read(root + "\\" + dev + "\\" + inst, "HardwareID")))
+                    if (name.empty() && fold_equal(has, id))
+                        name = "ROOT\\" + dev + "\\" + inst;
+    if (name.empty()) {
+        name = id + "\\0000";
+        if (const S at = cs + "\\Enum\\" + name; system.has_key(at))
+            system.set(at, "HardwareID", multi_sz({id})); // written by hand, without one
+        else
+            add_root_device(system, drivers, id);
+    }
+    const S instance = cs + "\\Enum\\" + name;
+    if (!system.read(instance, "Capabilities"))
+        system.set(instance, "Capabilities", reg_dword(0));
+    const auto class_key = [&]() -> S {
+        const auto driver = system.read(instance, "Driver");
+        const S at = driver ? cs + "\\Control\\Class\\" + reg_text(*driver) : S();
+        return !at.empty() && system.has_key(at) && system.read(at, "InfPath") ? at : S();
+    };
+    if (const auto service = system.read(instance, "Service");
+        class_key().empty() || !service || !system.has_key(services + reg_text(*service))) {
+        Json::Value row;
+        row["reinstall_marked"].append(name);
+        give_stored_drivers(image, system, software, drivers, row);
+        if (row["bound"].empty())
+            cannot_bind(name, "no driver in the store that Windows can start from");
+    }
+    const S service = reg_text(*system.read(instance, "Service")), boot = services + service + "\\Parameters\\Boot";
+    const auto put = [&](const S &value, const HiveValue &data) {
+        if (const auto old = system.has_key(boot) ? system.read(boot, value) : std::nullopt; !old || *old != data)
+            system.replace(boot, value, data);
+    };
+    put("Partition", reg_string(disk.partition));
+    put("Path", reg_string(disk.path));
+    put("Format", reg_string(disk.format));
+    put("Writable", reg_dword(disk.writable));
+    // Either would send the driver to another disk than these say.
+    for (const S gone : {"FileSystem", "Disk"})
+        if (system.read(boot, gone))
+            (void)system.retire_value(boot, gone, true);
+    // Windows' own UFS driver would wait forever for a controller that wvdufs has taken over.
+    bool wvdufs = false;
+    for (const HiveEdit *h : {static_cast<const HiveEdit *>(&system), static_cast<const HiveEdit *>(drivers)})
+        if (const S packages = "DriverDatabase\\DriverPackages"; h && h->has_key(packages))
+            for (const auto &package : h->children(packages))
+                wvdufs |= inf_fold(package).starts_with("wvdufs.inf_");
+    if (const S storufs = services + "storufs"; wvdufs && system.has_key(storufs) && dword_or(system.read(storufs, "Start"), 4) != 4)
+        system.replace(storufs, "Start", reg_dword(4));
+
+    const S cls = class_key();
+    Json::Value out;
+    out["device"] = name;
+    out["driver"] = reg_text(*system.read(cls, "InfPath"));
+    const auto version = system.read(cls, "DriverVersion");
+    out["version"] = version ? reg_text(*version) : S();
+    out["partition"] = disk.partition;
+    out["path"] = disk.path;
+    out["format"] = disk.format;
+    out["writable"] = disk.writable;
+    out["changed"] = system.changed() || software.changed() || (drivers && drivers->changed());
     return out;
 }
 

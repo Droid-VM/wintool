@@ -63,6 +63,19 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
 // such a node.
 Json::Value add_root_device(HiveEdit &system, const HiveEdit *drivers, const std::string &hardware_id);
 
+// Windows starts from a disk image on a partition of the machine, which winvdisks makes a disk of. Its package must be in
+// the store. The device ROOT\winvdisks is added if there is none and gets the best driver of the store, as PnP would do so
+// only after that disk is needed; one that has a driver keeps it. The service's Parameters\Boot says where the image is.
+// The same call again changes nothing ("changed").
+struct BootDisk {
+    std::string partition, path, format; // the GUID of the partition, and the file from the root of its file system
+    bool writable = true;
+};
+Json::Value set_boot_disk(const DriverStoreVolume &image, HiveEdit &system, HiveEdit &software, HiveEdit *drivers,
+                          const BootDisk &disk);
+Json::Value set_boot_disk(ServicingDisk &image, HiveEdit &system, HiveEdit &software, HiveEdit *drivers,
+                          const BootDisk &disk);
+
 // The registry's part of remove_driver_package(). `has_file` says whether a package in the store has a file.
 struct RemovedDriver {
     std::string published, package;
