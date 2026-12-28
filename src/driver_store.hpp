@@ -67,6 +67,9 @@ Json::Value add_root_device(HiveEdit &system, const HiveEdit *drivers, const std
 std::string find_root_device(const HiveEdit &system, const std::string &hardware_id);
 // The newest version in the store of every INF, by the name that its maker gave it ("wvdufs.inf" -> "1.0.16.0").
 std::map<std::string, std::string> stored_driver_versions(const HiveEdit &system, const HiveEdit *drivers);
+// The packages (oemN.inf) made from an INF of that name by the provider of the package `by`, which takes their place.
+std::vector<std::string> replaced_drivers(const HiveEdit &system, const HiveEdit *drivers, const std::string &inf,
+                                          const std::string &by);
 // add_driver_package() without `force` when the image has that very package.
 struct DriverPresent : UserError {
     std::string package;

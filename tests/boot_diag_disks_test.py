@@ -13,14 +13,15 @@ import tempfile
 
 
 def run(cmd, *, input_text=None, check=True):
-    return subprocess.run(
+    done = subprocess.run(
         cmd,
         input=input_text,
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        check=check,
     )
+    assert not check or done.returncode == 0, (cmd, done.returncode, done.stderr[-900:])
+    return done
 
 
 def write_slice_fs(disk_path, offset_bytes, size_bytes, mkfs_cmd):

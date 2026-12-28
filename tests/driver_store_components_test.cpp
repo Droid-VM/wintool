@@ -1353,13 +1353,22 @@ Text = "text of disk.inf"
               CHECK(decode_multi_sz(with.read(dev, "UpperFilters")) == std::vector<S>{"other"});
               CHECK(reg_text(*with.read("ControlSet001\\Services\\disk", "DisplayName")) == "as it was");
               CHECK(!with.read("ControlSet001\\Services\\disk", "Owners"));
-              HiveEdit back(with.finish());
+              const Bytes without = with.finish();
+              HiveEdit back(without);
               const auto again = add_driver_package_into(vol, back, software, &drivers, (dir / "hide.inf").string());
               CHECK(again["bound"].size() == 1 && again["published_name"] == res["published_name"]);
               CHECK(reg_text(*back.read(dev, "Service")) == "disk" && decode_dword(back.read(dev, "ConfigFlags")) == 0);
               CHECK(decode_multi_sz(back.read(dev, "UpperFilters")) == (std::vector<S>{"other", "hide"}));
               CHECK(tag && back.read(hide, "ImagePath") == path);
               CHECK(!back.finish().empty());
+              // Where Windows 11 has the filter already, it is not listed a second time.
+              FakeDriverStoreVolume fresh;
+              fresh.files["/Windows/INF/disk.inf"] = Bytes(disk_inf.begin(), disk_inf.end());
+              HiveEdit has(without);
+              has.ensure(dev + "\\Filters\\*Upper");
+              has.set(dev + "\\Filters\\*Upper", "HIDE", {0, {}});
+              CHECK(add_driver_package_into(fresh, has, software, &drivers, (dir / "hide.inf").string())["bound"].size() == 1);
+              CHECK(decode_multi_sz(has.read(dev, "UpperFilters")) == std::vector<S>{"other"});
           }) == "done");
     // A Windows that has not seen such a disk yet: the kernel installs it from what the package keeps, before there is any
     // PnP that reads an INF. Without the service of disk.inf there the disk would have none, and Windows no disk.
@@ -1420,6 +1429,12 @@ void test_release_devices() {
     first.set(boot, "LowerFilters", make_multi_sz({"gone"}));
     first.set(cls, "UpperFilters", make_multi_sz({"gone", "partmgr"}));
     first.set(cls + "\\0003", "LowerFilters", make_multi_sz({"gone2"}));
+    // As Windows 11 has them (HA2AR058, 26300).
+    for (const S &key : {later, other}) {
+        first.ensure(key + "\\Filters\\*Upper");
+        first.set(key + "\\Filters\\*Upper", "Gone", {0, {}});
+    }
+    first.set(other + "\\Filters\\*Upper", "stays", {0, {}});
     HiveEdit system(first.finish());
 
     // Also one that Windows starts from: it is the user who takes its driver away, and gives it one again.
@@ -1448,6 +1463,8 @@ void test_release_devices() {
     CHECK(!system.read(boot, "LowerFilters")); // an empty list goes
     CHECK(decode_multi_sz(system.read(cls, "UpperFilters")) == std::vector<S>{"partmgr"});
     CHECK(decode_multi_sz(system.read(cls + "\\0003", "LowerFilters")) == std::vector<S>{"gone2"});
+    CHECK(system.has_key(later) && !system.has_key(later + "\\Filters"));
+    CHECK(system.values(other + "\\Filters\\*Upper") == std::vector<S>{"stays"});
     CHECK(!system.finish().empty());
 
     // A service that two packages have, and the removal of the one whose file it runs: with the file of the other, or

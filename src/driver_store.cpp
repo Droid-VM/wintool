@@ -1352,6 +1352,12 @@ void bind_boot_device(Install in, const BootDevice &device, const BoundDriver &d
                 cannot_bind(device.name, "its filter " + l.fields[0] + " has no FilterPosition");
             if (!system.has_key(in.control_set + "\\Services\\" + l.fields[0]))
                 cannot_bind(device.name, "its filter " + l.fields[0] + " has no service");
+            // Windows 11 has put it there when it installed the device: not a second time.
+            if (const S at = instance + "\\Filters\\" + (where == "upper" ? "*Upper" : "*Lower"); system.has_key(at)) {
+                const auto names = system.values(at);
+                if (std::any_of(names.begin(), names.end(), [&](const S &n) { return fold_equal(n, l.fields[0]); }))
+                    continue;
+            }
             RegLine filter;
             filter.name = where == "upper" ? "UpperFilters" : "LowerFilters";
             filter.append = true;
@@ -2418,7 +2424,21 @@ void drop_filter(HiveEdit &system, const S &control_set, const S &service) {
                 system.replace(key, list, multi_sz(items));
         }
     };
-    each_device(system, control_set, [&](const S &, const S &key) { clean(key); });
+    each_device(system, control_set, [&](const S &, const S &key) {
+        clean(key);
+        // Where Windows 11 puts those of an INF when it installs the device: Filters\*Upper, a value for each.
+        const S levels = key + "\\Filters";
+        if (!system.has_key(levels))
+            return;
+        for (const auto &level : system.children(levels)) {
+            const S at = levels + "\\" + level;
+            for (const auto &filter : system.values(at))
+                if (fold_equal(filter, service))
+                    (void)system.retire_value(at, filter, true);
+            (void)system.delete_empty_key(at);
+        }
+        (void)system.delete_empty_key(levels);
+    });
     const S classes = control_set + "\\Control\\Class";
     if (system.has_key(classes))
         for (const auto &cls : system.children(classes)) {
@@ -2457,6 +2477,21 @@ RemovedDriver remove_driver_registration(HiveEdit &system, HiveEdit &software, H
     out["reinstall_marked"] = Json::arrayValue;
     for (const auto &device : release_devices(system, cs, published))
         out["reinstall_marked"].append(device);
+    // An extension INF: the devices that have it name it (DEVPKEY_Device_ExtendedConfigurationIds), and the next driver
+    // may get its number.
+    each_device(system, cs, [&](const S &, const S &key) {
+        const S at = key + "\\" + property_key("{540b947e-8b40-45bc-a8a2-6a0b894cbda2}", 15);
+        const auto old = system.has_key(at) ? system.read(at, "") : std::nullopt;
+        if (!old)
+            return;
+        auto ids = multi_sz_items(HiveValue{7, old->bytes});
+        if (!std::erase_if(ids, [&](const S &id) { return inf_fold(id).starts_with(published + ":"); }))
+            return;
+        if (ids.empty())
+            system.delete_tree(at);
+        else
+            system.replace(at, "", {old->type, multi_sz(ids).bytes});
+    });
 
     // Services this package alone owns go, with their event log sources;
     // shared ones only lose the owner. GroupOrderList keeps the tag (DISM).
@@ -2706,6 +2741,32 @@ std::map<std::string, std::string> stored_driver_versions(const HiveEdit &system
     std::map<S, S> out;
     for (auto &[inf, v] : newest)
         out.emplace(inf, v.second);
+    return out;
+}
+std::vector<std::string> replaced_drivers(const HiveEdit &system, const HiveEdit *drivers, const std::string &inf,
+                                          const std::string &by) {
+    const S files = "DriverDatabase\\DriverInfFiles", packages = "DriverDatabase\\DriverPackages\\";
+    const auto provider = [&](const S &package) -> S {
+        for (const HiveEdit *h : {&system, drivers})
+            if (h && h->has_key(packages + package))
+                if (const auto v = h->read(packages + package, "Provider"))
+                    return reg_text(*v);
+        return {};
+    };
+    const S from = provider(by);
+    std::vector<S> out;
+    for (const HiveEdit *h : {&system, drivers}) {
+        if (!h || !h->has_key(files))
+            continue;
+        for (const auto &published : h->children(files)) {
+            if (!inf_fold(published).starts_with("oem"))
+                continue;
+            for (const auto &package : multi_sz_items(h->read(files + "\\" + published, "")))
+                if (inf_fold(package).starts_with(inf_fold(inf) + "_") && !fold_equal(package, by) && !from.empty() &&
+                    fold_equal(provider(package), from) && std::find(out.begin(), out.end(), published) == out.end())
+                    out.push_back(published);
+        }
+    }
     return out;
 }
 Json::Value set_boot_disk(const DriverStoreVolume &image, HiveEdit &system, HiveEdit &software, HiveEdit *drivers,

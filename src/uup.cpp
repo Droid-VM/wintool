@@ -11755,15 +11755,17 @@ J image_add_certificate(const std::vector<S> &a) {
     return out;
 }
 // A folder of driver packages with a manifest.json, as the DroidVM and AuxiliaryOS Apps bring one:
-//   "drivers": [{"id", "path" (drivers/<id>), "rootDevice", "cert", "set"}], "cert": FILE,
+//   "drivers": [{"id", "path" (drivers/<id>), "rootDevice", "cert", "set", "replaces": [INF]}], "cert": FILE,
 //   "certs": [FILE | {"path", "stores"}]
-// Drivers of one "set" only work together in the same version.
+// Drivers of one "set" only work together in the same version. "replaces": INFs of the same provider that the driver
+// takes the place of, such as an extension that is part of it now: they go out of the image with it.
 struct DriverPacks {
     using Certs = std::vector<std::pair<S, std::vector<S>>>; // and the stores that each belongs in
     struct Driver {
         S id, root_device, set, dir;
         std::vector<S> infs;
         Certs certs; // what it may be signed with
+        std::vector<S> replaces;
     };
     std::vector<Driver> drivers;
     std::map<S, Certs> certs;         // of each folder
@@ -11817,8 +11819,14 @@ void read_driver_pack(DriverPacks &packs, const S &dir) {
         (void)cert(manifest["cert"].asString(), J());
     std::vector<std::pair<DriverPacks::Driver, S>> drivers; // and the certificate that it names
     for (const auto &d : manifest["drivers"]) {
-        DriverPacks::Driver driver{d["id"].asString(), d["rootDevice"].asString(), d["set"].asString(), dir, {}, {}};
+        DriverPacks::Driver driver{d["id"].asString(), d["rootDevice"].asString(), d["set"].asString(), dir, {}, {}, {}};
         require(!driver.id.empty(), "invalid driver pack: a driver without an ID");
+        for (const auto &r : d["replaces"]) {
+            const S name = r.isString() ? lowercase(r.asString()) : S();
+            require(name.size() > 4 && name.ends_with(".inf") && name.find_first_of("/\\") == S::npos,
+                    "invalid driver pack: " + driver.id + " replaces something that is not the name of an INF");
+            driver.replaces.push_back(name);
+        }
         const S folder = inside(d["path"].isString() && !d["path"].asString().empty() ? d["path"].asString() : "drivers/" + driver.id);
         driver.infs = driver_infs(folder, true);
         if (driver.infs.empty())
@@ -11875,6 +11883,15 @@ J image_add_driver_pack(const std::vector<S> &a, UupProgress progress = nullptr)
             throw UserError("driver_not_found", "the driver pack has no driver " + id, {{"name", id}});
     if (!only.empty())
         std::erase_if(pack.drivers, [&](const auto &d) { return !only.contains(d.id); });
+    // One from a folder before that a driver of a later one replaces is not added first.
+    std::set<S> replaced;
+    for (const auto &d : pack.drivers)
+        for (const auto &inf : d.replaces)
+            if (std::none_of(d.infs.begin(), d.infs.end(), [&](const S &own) { return inf_name(own) == inf; }))
+                replaced.insert(inf);
+    std::erase_if(pack.drivers, [&](const auto &d) {
+        return std::all_of(d.infs.begin(), d.infs.end(), [&](const S &inf) { return replaced.contains(inf_name(inf)); });
+    });
     require(!pack.drivers.empty(), "invalid driver pack: it lists no drivers");
     // One certificate can be there under several names.
     std::vector<std::pair<Certificate, std::vector<S>>> certs;
@@ -11941,6 +11958,25 @@ J image_add_driver_pack(const std::vector<S> &a, UupProgress progress = nullptr)
                 out["drivers"].append(row);
             }
         tell(infs, "");
+        // After the new ones: a service that both have stays, and is theirs then.
+        std::set<S> given;
+        for (const auto &row : out["drivers"])
+            given.insert(lowercase(row["driver_store_name"].asString()));
+        out["removed"] = J(Json::arrayValue);
+        for (const auto &d : pack.drivers)
+            for (const auto &inf : d.replaces) {
+                const auto by = std::find_if(out["drivers"].begin(), out["drivers"].end(), [&](const J &row) { return row["id"] == d.id; });
+                for (const auto &old : replaced_drivers(hives.system, hives.drivers_edit(), inf, (*by)["driver_store_name"].asString())) {
+                    // The names of a trial and of the real run are the same.
+                    J row = remove_driver_package(image, hives.system, hives.software, hives.drivers_edit(), old);
+                    require(!given.contains(lowercase(row["driver_store_name"].asString())),
+                            "invalid driver pack: " + d.id + " replaces " + inf + ", which the pack has as well");
+                    row["original_file_name"] = inf;
+                    row["replaced_by"] = d.id;
+                    out["removed"].append(row);
+                    changed = true;
+                }
+            }
         // The versions that a set has now: what this gives, and what the image has of the others.
         const auto stored = stored_driver_versions(hives.system, hives.drivers_edit());
         for (const auto &[set, members] : pack.members) {
@@ -11976,7 +12012,10 @@ J image_add_driver_pack(const std::vector<S> &a, UupProgress progress = nullptr)
             }
             out["root_devices"].append(row);
         }
-        out["device_names"] = driver_device_names(read_device_display_names(hives.system), out["drivers"]);
+        J rows = out["drivers"];
+        for (const auto &row : out["removed"])
+            rows.append(row);
+        out["device_names"] = driver_device_names(read_device_display_names(hives.system), rows);
         out["changed"] = changed || added;
         return out;
     };

@@ -178,6 +178,69 @@ def main():
         assert out["drivers"][0]["bound"] == ["ROOT\\winvdisks\\0000"], out
         boot = ok("image", "set-boot-disk", disk, *here)
         assert boot["version"] == "1.0.0.2" and not boot["changed"], boot
+
+        # An extension INF whose filter is in the driver itself now: it goes, its service and the filter stay.
+        filters = "AddService = pilfilter, , FilterSvc\n[FilterSvc]\nServiceType = 1\nStartType = 3\nErrorControl = 1\n" \
+                  "ServiceBinary = %13%\\{name}.sys\n[Inst.NT.Filters]\nAddFilter = pilfilter, , Filter\n[Filter]\nFilterPosition = Upper\n"
+
+        def with_filter(folder, name, extension=False):
+            at = os.path.join(folder, "drivers", name, name + ".inf")
+            with open(at) as f:
+                text = f.read()
+            text = text.replace("[Svc]\n", filters.format(name=name) + "[Svc]\n")
+            if extension:
+                text = text.replace("Class = System", "Class = Extension").replace("4d36e97d-e325-11ce-bfc1-08002be10318", "e2f84ce7-8efa-411c-aa69-97454ca4cb57")
+                text = text.replace("DriverVer", "ExtensionId = {11111111-2222-3333-4444-555555555555}\nDriverVer")
+                text = text.replace("ROOT\\" + name, "ROOT\\pil").replace(f"AddService = {name}, 2, Svc\n", "")
+            with open(at, "w") as f:
+                f.write(text)
+
+        def stored():
+            entries = ok("fs", "ls", disk, "windows", "/Windows/System32/DriverStore/FileRepository")["entries"]
+            return sorted(n["name"].split("_")[0] for n in entries if n["name"].startswith(("pil", "foreign")))
+
+        old = pack(path("old"), {"pil": ("1.0.0.0", {"rootDevice": "ROOT\\pil"}), "pilext": ("1.0.0.0", {})})
+        with_filter(old, "pilext", extension=True)
+        new = pack(path("new"), {"pil": ("2.0.0.0", {"rootDevice": "ROOT\\pil", "replaces": ["PilExt.inf", "none.inf"]})})
+        with_filter(new, "pil")
+        out = ok("image", "add-driver-pack", disk, old, "--no-certificates")
+        assert out["removed"] == [] and stored() == ["pil.inf", "pilext.inf"], out
+        ext = next(d["published_name"] for d in out["drivers"] if d["id"] == "pilext")
+        device = control + "\\Enum\\ROOT\\pil\\0000"
+        listed = device + "\\Properties\\{540b947e-8b40-45bc-a8a2-6a0b894cbda2}\\000F"
+        multi = lambda *items: ("\0".join(items) + "\0\0").encode("utf-16-le").hex()
+        ok("image", "set-registry", disk, device, "UpperFilters", "REG_MULTI_SZ", "pilfilter")
+        ok("image", "set-registry", disk, listed, "", "REG_BINARY", multi(ext + ":x", "oem99.inf:y"))
+
+        # A driver of somebody else that has the same name is not touched, and nothing changes when the pack is wrong.
+        foreign = pack(path("foreign"), {"pil": ("2.0.0.0", {"replaces": ["pilext.inf"]})})
+        at = os.path.join(foreign, "drivers/pil/pil.inf")
+        with open(at) as f:
+            text = f.read()
+        with open(at, "w") as f:
+            f.write(text.replace('Provider = "Test"', 'Provider = "Other"'))
+        copy = path("b.raw")
+        shutil.copyfile(disk, copy)
+        assert ok("image", "add-driver-pack", copy, foreign, "--no-certificates")["removed"] == []
+        os.unlink(copy)
+        for bad in ("pilext", "../pilext.inf", 3):
+            shutil.rmtree(path("wrong"), ignore_errors=True)
+            wrong = pack(path("wrong"), {"pil": ("3.0.0.0", {"replaces": [bad]})})
+            before = digest(disk)
+            assert run("image", "add-driver-pack", disk, wrong, "--no-certificates").returncode == 1 and digest(disk) == before, bad
+
+        out = ok("image", "add-driver-pack", disk, old, new, "--no-certificates")
+        assert [(d["id"], d["status"]) for d in out["drivers"]] == [("pil", "added")] and out["changed"], out
+        [gone] = out["removed"]
+        assert (gone["published_name"], gone["original_file_name"], gone["replaced_by"], gone["services_removed"]) == (ext, "pilext.inf", "pil", []), gone
+        assert stored() == ["pil.inf", "pil.inf"], stored()
+        values = lambda key: {v["name"]: v for v in ok("image", "reg-list", disk, key)["values"]}
+        assert values(control + "\\Services\\pilfilter")["ImagePath"]["data"].lower().endswith("pil.sys"), values(control + "\\Services\\pilfilter")
+        assert values(device)["UpperFilters"]["data"] == ["pilfilter"], values(device)
+        assert values(listed)[""]["hex"] == multi("oem99.inf:y"), values(listed)
+        before = digest(disk)
+        again = ok("image", "add-driver-pack", disk, new, "--no-certificates")
+        assert again["removed"] == [] and not again["changed"] and digest(disk) == before, again
     print("driver pack: ok")
     return 0
 
