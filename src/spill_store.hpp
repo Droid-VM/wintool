@@ -20,11 +20,47 @@
 #include <unistd.h>
 #include <vector>
 #include <zlib.h>
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <sys/statvfs.h>
+#endif
 #if defined(__GLIBC__) || defined(__ANDROID__)
 #include <malloc.h>
 #endif
 
 namespace wt_spill {
+
+// Release physical pages strictly inside [base + off, base + off + len) of an owned
+// multi-MiB buffer that is about to be freed. Skips the first full page and any
+// trailing partial page so allocator headers/footers are never touched.
+inline void dontneed_interior_pages(const void *base, size_t total_len, size_t off, size_t len) noexcept {
+#if defined(__linux__)
+    static const size_t kPage = [] {
+        long ps = ::sysconf(_SC_PAGESIZE);
+        return (ps > 0) ? size_t(ps) : size_t(4096);
+    }();
+    if (!base || total_len < kPage * 3 || len < kPage || off >= total_len)
+        return;
+    const uintptr_t buf_lo = (reinterpret_cast<uintptr_t>(base) + kPage - 1) & ~(kPage - 1);
+    const uintptr_t buf_hi = (reinterpret_cast<uintptr_t>(base) + total_len) & ~(kPage - 1);
+    if (buf_hi <= buf_lo + kPage)
+        return;
+    const uintptr_t safe_lo = buf_lo + kPage;
+    uintptr_t lo = (reinterpret_cast<uintptr_t>(base) + off + kPage - 1) & ~(kPage - 1);
+    uintptr_t hi = (reinterpret_cast<uintptr_t>(base) + std::min(total_len, off + len)) & ~(kPage - 1);
+    if (lo < safe_lo)
+        lo = safe_lo;
+    if (hi > buf_hi)
+        hi = buf_hi;
+    if (hi > lo)
+        (void)::madvise(reinterpret_cast<void *>(lo), size_t(hi - lo), MADV_DONTNEED);
+#else
+    (void)base;
+    (void)total_len;
+    (void)off;
+    (void)len;
+#endif
+}
 
 // Pure in-memory chunked zlib-1 buffer store: zero temporary files, zero
 // /proc/self/fd dependencies, and ~4-5x lower RAM usage for inactive hives,
@@ -802,6 +838,102 @@ class SpillBlob {
         }
         blob->hash_ = h;
         return blob;
+    }
+
+    // Compress an owned span into an in-memory LZ4 SpillBlob in 4 MiB stripes,
+    // releasing already-compressed interior pages of `data` as we go so RSS drops
+    // monotonically instead of overlapping the full flat input with the output blob.
+    static std::shared_ptr<const SpillBlob> from_span_releasing(std::span<const uint8_t> data,
+                                                                bool release_source_pages = true) {
+        SpillFile sf;
+        uint64_t h = 14695981039346656037ULL;
+        constexpr size_t kStripe = 4U << 20;
+        for (size_t off = 0; off < data.size(); off += kStripe) {
+            const size_t take = std::min(kStripe, data.size() - off);
+            auto piece = data.subspan(off, take);
+            h = fnv1a_update(h, piece.data(), piece.size());
+            (void)sf.append(piece);
+            if (release_source_pages)
+                dontneed_interior_pages(data.data(), data.size(), off, take);
+        }
+        sf.finalize_chunks();
+        auto blob = std::shared_ptr<SpillBlob>(new SpillBlob());
+        blob->size_ = sf.size();
+        blob->file_ = std::move(sf);
+        blob->hash_ = h;
+        return blob;
+    }
+
+    // Spill an owned giant buffer (>48 MiB, potentially incompressible like .vdm)
+    // to an unlinked temporary file (0 process RSS via pread) when a temp dir has
+    // ample free space; falls back to in-memory LZ4 SpillBlob otherwise.
+    static std::shared_ptr<const SpillBlob> from_temp_or_mem(std::span<const uint8_t> data,
+                                                             bool release_source_pages = true) {
+#if defined(__linux__)
+        if (!data.empty()) {
+            std::vector<std::string> dirs;
+            if (const char *e = std::getenv("WINTOOL_TMPDIR"); e && *e)
+                dirs.emplace_back(e);
+            if (const char *e = std::getenv("TMPDIR"); e && *e)
+                dirs.emplace_back(e);
+            dirs.emplace_back("/tmp");
+            dirs.emplace_back("/data/local/tmp");
+            const uint64_t need_avail = uint64_t(data.size()) + (128ULL << 20);
+            for (const auto &dir : dirs) {
+                struct statvfs vfs{};
+                if (::statvfs(dir.c_str(), &vfs) != 0)
+                    continue;
+                const uint64_t avail = uint64_t(vfs.f_bavail) * uint64_t(vfs.f_frsize);
+                if (avail < need_avail)
+                    continue;
+                std::string tmpl = dir + "/.wt_delta_XXXXXX";
+                std::vector<char> path(tmpl.begin(), tmpl.end());
+                path.push_back('\0');
+                int fd = ::mkstemp(path.data());
+                if (fd < 0)
+                    continue;
+                ::unlink(path.data());
+                bool ok = true;
+                uint64_t h = 14695981039346656037ULL;
+                constexpr size_t kStripe = 4U << 20;
+                uint64_t pos = 0;
+                for (size_t off = 0; off < data.size() && ok; off += kStripe) {
+                    const size_t take = std::min(kStripe, data.size() - off);
+                    h = fnv1a_update(h, data.data() + off, take);
+                    size_t done = 0;
+                    while (done < take) {
+                        ssize_t w = ::pwrite(fd, data.data() + off + done, take - done, off_t(pos + done));
+                        if (w < 0 && errno == EINTR)
+                            continue;
+                        if (w <= 0) {
+                            ok = false;
+                            break;
+                        }
+                        done += size_t(w);
+                    }
+                    pos += take;
+                }
+                if (ok) {
+                    auto blob = std::shared_ptr<SpillBlob>(new SpillBlob());
+                    int dfd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+                    ::close(fd);
+                    if (dfd >= 0) {
+                        // Not before all of it is stored: another way below would need it again.
+                        if (release_source_pages)
+                            dontneed_interior_pages(data.data(), data.size(), 0, data.size());
+                        blob->slice_fd_ = dfd;
+                        blob->slice_off_ = 0;
+                        blob->size_ = data.size();
+                        blob->hash_ = h;
+                        return blob;
+                    }
+                    continue;
+                }
+                ::close(fd);
+            }
+        }
+#endif
+        return from_span_releasing(data, release_source_pages);
     }
 
     // Zero-RAM read-only view over an already-open input file (e.g. .msu/.psf).

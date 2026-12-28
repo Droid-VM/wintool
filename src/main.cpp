@@ -3698,10 +3698,22 @@ void ServicingDisk::trim_live_hives(size_t max_bytes) {
         if (const char *e = std::getenv("WINTOOL_MEM_LOG"); e && *e && *e != '0')
             fprintf(stderr, "[mem] trim_bloat:%s raw=%zuMiB floor=%zuMiB changes=%zu\n",
                     k.c_str(), raw.size() >> 20, floor >> 20, cur_changes);
-        auto compact_blob = compact_hive_to_blob(raw);
-        edit.reset();
-        impl->hives->current.erase(k);
-        wt_spill::trim_heap_deep();
+        std::shared_ptr<const wt_spill::SpillBlob> compact_blob;
+        if (raw.size() >= (32U << 20) ||
+            wt_spill::current_rss_mib() + wt_mem::hive_compact_extra_mib(raw.size(), true, false) >= 445) {
+            auto raw_blob = edit->commit_and_detach_to_blob();
+            edit.reset();
+            impl->hives->current.erase(k);
+            wt_spill::trim_heap_deep();
+            compact_blob = compact_hive_blob_streaming(*raw_blob);
+            raw_blob.reset();
+            wt_spill::trim_heap_deep();
+        } else {
+            compact_blob = compact_hive_to_blob(raw);
+            edit.reset();
+            impl->hives->current.erase(k);
+            wt_spill::trim_heap_deep();
+        }
         floor = compact_blob->size();
         const bool keep_live = (k == "COMPONENTS" || k == "SOFTWARE") &&
                                wt_spill::current_rss_mib() + (floor >> 20) <= 385;
@@ -3898,9 +3910,20 @@ void ServicingDisk::flush_hives(bool force_compact) {
                 force_compact ? (raw.size() != floor)
                               : (floor > 0 && raw.size() > floor + (12U << 20));
             if (need_compact) {
-                auto compact_blob = compact_hive_to_blob(raw);
-                edit.reset();
-                wt_spill::trim_heap_deep();
+                std::shared_ptr<const wt_spill::SpillBlob> compact_blob;
+                if (raw.size() >= (32U << 20) ||
+                    wt_spill::current_rss_mib() + wt_mem::hive_compact_extra_mib(raw.size(), true, false) >= 445) {
+                    auto raw_blob = edit->commit_and_detach_to_blob();
+                    edit.reset();
+                    wt_spill::trim_heap_deep();
+                    compact_blob = compact_hive_blob_streaming(*raw_blob);
+                    raw_blob.reset();
+                    wt_spill::trim_heap_deep();
+                } else {
+                    compact_blob = compact_hive_to_blob(raw);
+                    edit.reset();
+                    wt_spill::trim_heap_deep();
+                }
                 floor = compact_blob->size();
                 cur_digest = digest_blob(*compact_blob);
                 wt_spill::log_rss(("flush_hives:compact:" + name).c_str());
@@ -3948,6 +3971,60 @@ void ServicingDisk::flush_hives(bool force_compact) {
     }
     if (!impl->fast_build)
         (void)flush_ntfs_cache_safe();
+}
+size_t ServicingDisk::estimated_flush_extra_mib() const {
+    if (!impl->hives || impl->hives->poisoned)
+        return 0;
+    const bool force_compact = !impl->fast_build;
+    // Account for clean live hives that flush_hives() drops before compacting,
+    // plus smaller dirty live hives flushed and freed smallest-first.
+    size_t freed_before_mib = 0;
+    for (const auto &[name, ptr] : impl->hives->live) {
+        if (ptr && !impl->hives->dirty.contains(name))
+            freed_before_mib += (ptr->raw_size() >> 20);
+    }
+    struct DirtyItem {
+        std::string name;
+        size_t raw_size;
+    };
+    std::vector<DirtyItem> dirty_live;
+    for (const auto &name : impl->hives->dirty) {
+        auto it = impl->hives->live.find(name);
+        if (it != impl->hives->live.end() && it->second)
+            dirty_live.push_back({name, it->second->raw_size()});
+    }
+    std::sort(dirty_live.begin(), dirty_live.end(),
+              [](const DirtyItem &a, const DirtyItem &b) { return a.raw_size < b.raw_size; });
+    size_t max_net_extra = 0;
+    for (const auto &item : dirty_live) {
+        size_t floor = impl->hives->compacted.contains(item.name) ? impl->hives->compacted.at(item.name) : 0;
+        if (!floor && impl->hives->on_disk_digest.contains(item.name))
+            floor = size_t(impl->hives->on_disk_digest.at(item.name).size);
+        const bool need_compact =
+            force_compact ? (item.raw_size != floor) : (floor > 0 && item.raw_size > floor + (12U << 20));
+        if (need_compact) {
+            const bool detach = item.raw_size >= (32U << 20);
+            const size_t extra = wt_mem::hive_compact_extra_mib(item.raw_size, true, detach);
+            const size_t net = extra > freed_before_mib ? (extra - freed_before_mib) : 0;
+            max_net_extra = std::max(max_net_extra, net);
+        }
+        freed_before_mib += (item.raw_size >> 20);
+    }
+    for (const auto &[name, current] : impl->hives->current) {
+        if (!current || impl->hives->dirty.contains(name))
+            continue;
+        size_t floor = impl->hives->compacted.contains(name) ? impl->hives->compacted.at(name) : 0;
+        if (!floor && impl->hives->on_disk_digest.contains(name))
+            floor = size_t(impl->hives->on_disk_digest.at(name).size);
+        const bool need_compact =
+            force_compact ? (current->size() != floor) : (floor > 0 && current->size() > floor + (12U << 20));
+        if (need_compact) {
+            const size_t extra = wt_mem::hive_compact_extra_mib(current->size(), false, true);
+            const size_t net = extra > freed_before_mib ? (extra - freed_before_mib) : 0;
+            max_net_extra = std::max(max_net_extra, net);
+        }
+    }
+    return max_net_extra;
 }
 void ServicingDisk::flush_hives_and_clear(bool force_compact) {
     flush_hives(force_compact || !impl->fast_build);

@@ -264,6 +264,8 @@ class ServicingDisk {
     void flush_hives(bool force_compact = true);
     // Flush dirty hives to NTFS AND clear cached hive blobs/live handles to free RAM.
     void flush_hives_and_clear(bool force_compact = false);
+    // Conservative extra RSS (MiB) needed if flush_hives_and_clear(false) runs now.
+    size_t estimated_flush_extra_mib() const;
     // Whether this ServicingDisk writes to an unpublished private build image
     // that will be verified end-to-end after reopening (skips per-file readbacks).
     bool fast_build() const noexcept;

@@ -2,6 +2,8 @@
 // Regression test for compacted hives. Windows "recovers" a hive, losing data, when
 // a value of more than 16344 bytes is not split into segments behind a "db" cell.
 #include "hive_edit.hpp"
+#include "mem_budget.hpp"
+#include "spill_store.hpp"
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -207,8 +209,24 @@ int main() {
         CHECK(blob->read_all() == flat);
         const auto from_blob = compact_hive_blob(*blob);
         CHECK(from_blob->equals(flat));
+        const auto streamed = compact_hive_blob_streaming(*blob);
+        CHECK(streamed->equals(flat));
+        HiveEdit det{std::span<const uint8_t>(old)};
+        const auto detached = det.commit_and_detach_to_blob();
+        const auto twin_committed = HiveEdit(std::span<const uint8_t>(old)).finish();
+        CHECK(detached->equals(twin_committed));
+        const auto detached_compact = compact_hive_blob_streaming(*detached);
+        CHECK(detached_compact->equals(compact_hive(twin_committed)));
         const HiveEdit reopened{*blob};
         CHECK(reopened.read(HiveEdit::root, "V")->bytes == pattern(21840));
+        // SpillBlob::from_temp_or_mem round-trips incompressible/binary payloads cleanly.
+        const auto payload = pattern(512 * 1024);
+        const auto temp_blob = wt_spill::SpillBlob::from_temp_or_mem(payload, false);
+        CHECK(temp_blob->size() == payload.size());
+        CHECK(temp_blob->read_all() == payload);
+        // Streaming detach extra estimate is strictly smaller than flat extra for 100+ MiB hives.
+        CHECK(wt_mem::hive_compact_extra_mib(128U << 20, true, true) <
+              wt_mem::hive_compact_extra_mib(128U << 20, true, false));
     }
     std::cout << "hive_compact: OK\n";
     return 0;

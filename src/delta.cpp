@@ -333,7 +333,7 @@ Bytes decode(View source, View delta, bool baseless, bool envelope,
         }
     }
     const bool reread_basis_for_reversal =
-        !raw && large_file && reversal && resolver && !source_hash_copy.empty() && size > (48U << 20);
+        large_file && reversal && resolver && !source_hash_copy.empty() && size > (48U << 20);
     std::shared_ptr<const wt_spill::SpillBlob> basis_spill;
     // Only pre-spill basis before PE preprocessing (which mutates `resolved`
     // in place). For giant files (>48 MiB, e.g. Defender mpasbase.vdm 127 MiB)
@@ -378,32 +378,33 @@ Bytes decode(View source, View delta, bool baseless, bool envelope,
         wt_spill::reclaim_caches();
         if (wt_spill::current_rss_mib() + (size >> 20) + 48 >= 475)
             wt_spill::reclaim_hives();
-        // Never spill `raw` deltas, <=48 MiB files (caller flushes hives before large files
-        // so flat pseudo_lzx fits comfortably in RAM), or >48 MiB files where basis is re-read.
-        spill_src = !raw && !reread_basis_for_reversal && size > (48U << 20) &&
+        // Spill transformed/raw source to an unlinked temp file (0 process RSS, or LZ4 SpillBlob
+        // fallback) whenever keeping source + delta + target in RAM would approach 512 MiB —
+        // including >48 MiB files using reread_basis_for_reversal (e.g. Defender mpasbase.vdm).
+        spill_src = size > (48U << 20) && (!raw || reread_basis_for_reversal || !reversal) &&
                     (wt_spill::current_rss_mib() + (size >> 20) + 32 >= 475);
     }
     if (spill_src) {
         if (const char *p = getenv("WINTOOL_PROFILE"); p && *p)
             fprintf(stderr, "[prof] delta_spill_src src=%zuMiB dst=%zuMiB rss=%zuMiB\n",
                     source.size() >> 20, size >> 20, wt_spill::current_rss_mib());
-        // Spill transformed source to compressed store and free it before allocating
-        // `result` so basis and target are never resident in RAM simultaneously.
+        // Spill source to an unlinked temp fd (0 RAM even for incompressible .vdm files)
+        // while releasing consumed interior pages, then free flat buffers before allocating `result`.
         const size_t src_size = source.size();
-        wt_spill::SpillFile src_spill("wt-dsrc");
-        (void)src_spill.append(source);
+        const bool owned_source = pe.has_value() || (!resolved.empty() && source.data() == resolved.data());
+        auto src_blob = wt_spill::SpillBlob::from_temp_or_mem(source, owned_source);
         if (pe) {
             pe->bytes.clear();
             pe->bytes.shrink_to_fit();
         }
         resolved.clear();
         resolved.shrink_to_fit();
-        wt_spill::trim_heap();
+        wt_spill::trim_heap_deep();
         auto pread_src = [&](size_t base, uint8_t *dst, size_t want) {
-            src_spill.pread_exact(base, dst, want);
+            src_blob->pread_exact(base, dst, want);
         };
         if (!(flags & bsdiff_flag)) {
-            result = pseudo_lzx_paged(src_spill, src_size, patch, size, pe ? &pe->target_to_source : nullptr);
+            result = pseudo_lzx_paged(*src_blob, src_size, patch, size, pe ? &pe->target_to_source : nullptr);
         } else {
             constexpr size_t kPageShift = 16; // 64 KiB pages (16 slots = 1 MiB)
             constexpr size_t kPageSize = size_t(1) << kPageShift;
@@ -441,12 +442,12 @@ Bytes decode(View source, View delta, bool baseless, bool envelope,
             result = bspatch_stream(src_byte, src_size, patch, size);
         }
         pe.reset();
-        src_spill.reset();
+        src_blob.reset();
         if (owned_delta) {
             owned_delta->clear();
             owned_delta->shrink_to_fit();
         }
-        wt_spill::trim_heap();
+        wt_spill::trim_heap_deep();
     } else {
         if (!(flags & bsdiff_flag))
             result = pseudo_lzx(source, patch, size, pe ? &pe->target_to_source : nullptr);
@@ -528,7 +529,15 @@ Bytes decode(View source, View delta, bool baseless, bool envelope,
         if (reread_basis_for_reversal) {
             Bytes fresh_basis = (*resolver)(source_hash_copy);
             need(fresh_basis.size() <= max_file, "basis exceeds resource limit");
-            *reversal = make_reverse(result, fresh_basis, types, type, flags, known_inst, known_base);
+            if (wt_spill::current_rss_mib() + 64 >= 475) {
+                auto fresh_blob = wt_spill::SpillBlob::from_temp_or_mem(fresh_basis, true);
+                fresh_basis.clear();
+                fresh_basis.shrink_to_fit();
+                wt_spill::trim_heap_deep();
+                *reversal = make_reverse_blob(result, *fresh_blob, types, type, flags, known_inst, known_base);
+            } else {
+                *reversal = make_reverse(result, fresh_basis, types, type, flags, known_inst, known_base);
+            }
         } else if (basis_spill)
             *reversal = make_reverse_blob(result, *basis_spill, types, type, flags, known_inst, known_base);
         else

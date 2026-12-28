@@ -106,6 +106,8 @@ class HiveEdit {
     size_t raw_size() const;
     // Direct read-only view into hivex's committed raw image (zero copy, valid until next mutation or destroy).
     std::span<const uint8_t> commit_raw_span() const;
+    // Commit, compress into an LZ4 SpillBlob while releasing consumed interior pages, and close hivex.
+    std::shared_ptr<const wt_spill::SpillBlob> commit_and_detach_to_blob();
     // Reopen the serialized hive and check every requested key and typed value.
     std::vector<uint8_t> finish() const;
     std::shared_ptr<const wt_spill::SpillBlob> finish_to_blob(bool verify = true) const;
@@ -134,6 +136,7 @@ size_t add_payload_marks(HiveEdit &components);
 std::vector<uint8_t> compact_hive(std::span<const uint8_t> image);
 std::shared_ptr<const wt_spill::SpillBlob> compact_hive_to_blob(std::span<const uint8_t> image);
 std::shared_ptr<const wt_spill::SpillBlob> compact_hive_blob(const wt_spill::SpillBlob &blob);
+std::shared_ptr<const wt_spill::SpillBlob> compact_hive_blob_streaming(const wt_spill::SpillBlob &blob);
 std::vector<uint8_t> reg_utf16(const std::string &s);
 HiveValue reg_dword(uint32_t n);
 std::string reg_text(const HiveValue &value);

@@ -102,6 +102,14 @@ int main() {
         CHECK(m.budget_calls.size() == 2 && m.budget_calls[0] == k256 && m.budget_calls[1] == k64);
     }
 
+    // 4. Hive compaction extra-RSS estimates across hive sizes
+    CHECK(wt_mem::hive_compact_extra_mib(0, true, true) == 0);
+    CHECK(wt_mem::hive_compact_extra_mib(16U << 20, true, true) == 11);
+    CHECK(wt_mem::hive_compact_extra_mib(128U << 20, true, true) == 28);
+    CHECK(wt_mem::hive_compact_extra_mib(128U << 20, true, false) == 104);
+    CHECK(wt_mem::hive_compact_extra_mib(160U << 20, true, true) <
+          wt_mem::hive_compact_extra_mib(160U << 20, true, false));
+
     puts("mem_budget_test: OK");
     return 0;
 }

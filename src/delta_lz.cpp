@@ -171,7 +171,7 @@ Bytes pseudo_lzx(View src, View patch, size_t size, const OffsetMap *mapping) {
     b.finish();
     return out;
 }
-Bytes pseudo_lzx_paged(const wt_spill::SpillFile &src_file, size_t src_size, View patch, size_t size,
+Bytes pseudo_lzx_paged(const wt_spill::SpillBlob &src_blob, size_t src_size, View patch, size_t size,
                        const OffsetMap *mapping) {
     if (!size && patch.empty())
         return {};
@@ -208,7 +208,7 @@ Bytes pseudo_lzx_paged(const wt_spill::SpillFile &src_file, size_t src_size, Vie
             pages[slot].resize(kPageSize);
         const size_t base = size_t(pid << kPageShift);
         const size_t want = std::min(kPageSize, src_size - base);
-        src_file.pread_exact(base, pages[slot].data(), want);
+        src_blob.pread_exact(base, pages[slot].data(), want);
         page_ids[slot] = pid;
         set_lru[set] = uint8_t(slot & 1);
         return pages[slot].data();

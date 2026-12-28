@@ -1,4 +1,5 @@
 #include "hive_edit.hpp"
+#include "mem_budget.hpp"
 #include "spill_store.hpp"
 #include "windows_guid.hpp"
 #include "file_security.hpp"
@@ -389,8 +390,11 @@ struct HiveEdit::Impl {
             since_check = 0;
             return;
         }
-        // Never overlap compact_bytes + raw hive if RSS would approach 512 MiB.
-        if (wt_spill::current_rss_mib() + (cur_size >> 20) > 425) {
+        // Never overlap compact working set + raw hive if RSS would approach 512 MiB.
+        const bool use_detach = cur_size >= (32U << 20) ||
+                                wt_spill::current_rss_mib() + wt_mem::hive_compact_extra_mib(cur_size, true, false) >= 445;
+        const size_t need_extra = wt_mem::hive_compact_extra_mib(cur_size, true, use_detach);
+        if (wt_spill::current_rss_mib() + need_extra > 455) {
             since_check = 0;
             return;
         }
@@ -400,13 +404,23 @@ struct HiveEdit::Impl {
         size_t raw_size = 0;
         const void *raw_ptr = hivex_commit_mem(h.get(), &raw_size);
         sys(raw_ptr != nullptr && raw_size >= 4096, "serialize hive for inline compaction");
-        // Stream compacted output to compressed SpillBlob so h (flat) and compacted
-        // output never coexist as two full-size flat buffers, then release h before
-        // allocating the flat owned buffer for hivex_open_mem_owned.
-        auto compact_blob =
-            compact_hive_to_blob(std::span<const uint8_t>(static_cast<const uint8_t *>(raw_ptr), raw_size));
-        h.reset();
-        wt_spill::trim_heap();
+        // For large hives or tight RSS, compress & release h->addr (with MADV_DONTNEED)
+        // before running streaming HiveCompactor so raw + compactor + output never overlap.
+        std::shared_ptr<const wt_spill::SpillBlob> compact_blob;
+        if (use_detach) {
+            auto raw_blob = wt_spill::SpillBlob::from_span_releasing(
+                std::span<const uint8_t>(static_cast<const uint8_t *>(raw_ptr), raw_size), true);
+            h.reset();
+            wt_spill::trim_heap_deep();
+            compact_blob = compact_hive_blob_streaming(*raw_blob);
+            raw_blob.reset();
+            wt_spill::trim_heap_deep();
+        } else {
+            compact_blob =
+                compact_hive_to_blob(std::span<const uint8_t>(static_cast<const uint8_t *>(raw_ptr), raw_size));
+            h.reset();
+            wt_spill::trim_heap();
+        }
         const size_t csize = compact_blob->size();
         void *owned = compact_blob->read_all_malloc();
         compact_blob.reset();
@@ -1060,6 +1074,13 @@ std::span<const uint8_t> HiveEdit::commit_raw_span() const {
         throw std::runtime_error("invalid serialized registry size: " + std::to_string(sz));
     return {static_cast<const uint8_t *>(ptr), sz};
 }
+std::shared_ptr<const wt_spill::SpillBlob> HiveEdit::commit_and_detach_to_blob() {
+    auto span = commit_raw_span();
+    auto blob = wt_spill::SpillBlob::from_span_releasing(span, true);
+    impl->h.reset();
+    wt_spill::trim_heap_deep();
+    return blob;
+}
 // Read-only path lookup for a hive that no longer changes (the readback in
 // finish()). hivex_node_get_child scans and recodes every child name per
 // lookup; on keys with tens of thousands of children (COMPONENTS, CLSID) the
@@ -1293,7 +1314,7 @@ class FlatOffsetMap {
     FlatOffsetMap() { table_.resize(1024); }
     void reserve(size_t expected) {
         size_t need_cap = 1024;
-        const size_t min_slots = (expected / 7) * 10 + 16;
+        const size_t min_slots = (expected * 100) / 78 + 16;
         while (need_cap < min_slots && need_cap < (1U << 25))
             need_cap <<= 1;
         if (need_cap <= table_.size())
@@ -1319,7 +1340,7 @@ class FlatOffsetMap {
     }
     bool contains(uint32_t key) const noexcept { return find(key) != kEmpty; }
     void emplace(uint32_t key, uint32_t val) {
-        if ((count_ + 1) * 10 >= table_.size() * 7)
+        if ((count_ + 1) * 100 >= table_.size() * 78)
             grow(table_.size() * 2);
         const size_t mask = table_.size() - 1;
         size_t pos = mix(key) & mask;
@@ -1328,6 +1349,86 @@ class FlatOffsetMap {
         if (table_[pos].key == kEmpty)
             ++count_;
         table_[pos] = {key, val};
+    }
+};
+
+// Segmented array (64K elements/chunk) avoiding std::vector's 2x reallocation peak
+// when compacting large hives with >1M cells.
+template <typename T>
+class PagedVec {
+    static constexpr size_t kShift = 16;
+    static constexpr size_t kChunk = size_t(1) << kShift;
+    static constexpr size_t kMask = kChunk - 1;
+    std::vector<std::unique_ptr<T[]>> chunks_;
+    size_t size_ = 0;
+
+  public:
+    size_t size() const noexcept { return size_; }
+    void push_back(const T &v) {
+        const size_t ci = size_ >> kShift;
+        if (ci == chunks_.size())
+            chunks_.push_back(std::make_unique<T[]>(kChunk));
+        chunks_[ci][size_ & kMask] = v;
+        ++size_;
+    }
+    T &operator[](size_t i) noexcept { return chunks_[i >> kShift][i & kMask]; }
+    const T &operator[](size_t i) const noexcept { return chunks_[i >> kShift][i & kMask]; }
+};
+
+// O(1) best-fit bin hole tracker replacing std::multimap<uint32_t, size_t>
+// (4 bytes/bin vs 64 bytes/node, zero red-black tree allocations).
+class HoleTracker {
+    static constexpr size_t kSmallBuckets = 512; // covers 8..4088 bytes (all 4 KiB hbin tails)
+    std::array<uint64_t, kSmallBuckets / 64> mask_{};
+    std::array<std::vector<uint32_t>, kSmallBuckets> small_{};
+    std::vector<std::pair<uint32_t, uint32_t>> large_;
+
+  public:
+    void emplace(uint32_t left, uint32_t bin) {
+        if (left < kSmallBuckets * 8 && (left & 7U) == 0) {
+            const size_t b = left >> 3;
+            small_[b].push_back(bin);
+            mask_[b >> 6] |= (1ULL << (b & 63));
+        } else {
+            large_.push_back({left, bin});
+        }
+    }
+    bool take_best_fit(uint32_t size, uint32_t &bin_out) {
+        const size_t start = (size + 7U) >> 3;
+        if (start < kSmallBuckets) {
+            size_t w = start >> 6;
+            uint64_t m = mask_[w] & (~0ULL << (start & 63));
+            while (!m && ++w < mask_.size())
+                m = mask_[w];
+            if (m) {
+                const size_t b = (w << 6) + size_t(__builtin_ctzll(m));
+                bin_out = small_[b].back();
+                small_[b].pop_back();
+                if (small_[b].empty())
+                    mask_[b >> 6] &= ~(1ULL << (b & 63));
+                return true;
+            }
+        }
+        size_t best = large_.size();
+        for (size_t i = 0; i < large_.size(); ++i) {
+            if (large_[i].first >= size && (best == large_.size() || large_[i].first < large_[best].first))
+                best = i;
+        }
+        if (best == large_.size())
+            return false;
+        bin_out = large_[best].second;
+        large_[best] = large_.back();
+        large_.pop_back();
+        return true;
+    }
+    void clear() {
+        mask_.fill(0);
+        for (auto &v : small_) {
+            v.clear();
+            v.shrink_to_fit();
+        }
+        large_.clear();
+        large_.shrink_to_fit();
     }
 };
 
@@ -1404,9 +1505,13 @@ class HiveCompactor {
     enum Role : uint8_t { NK, SK, VALUE_LIST, VK, DATA, DB, DB_LIST, LEAF_LIST, INDEX_ROOT, CLASS,
                           NEW_DB, NEW_DB_LIST, NEW_SEGMENT };
     struct Cell {
-        uint32_t old_off, new_off, size;
-        Role role;
+        uint32_t old_off;
+        uint32_t new_off;
+        uint32_t size_and_role; // low 28 bits = cell size (<= 256 MiB), high 4 bits = Role (0..12)
+        uint32_t size() const noexcept { return size_and_role & 0x0fffffffU; }
+        Role role() const noexcept { return Role(size_and_role >> 28); }
     };
+    static_assert(sizeof(Cell) == 12);
     // A value split here: its cells follow each other as "db", list, segments.
     struct SplitValue {
         uint32_t source, length, first_segment, key, value; // the last two: old nk and vk offsets
@@ -1414,14 +1519,14 @@ class HiveCompactor {
     static constexpr uint32_t segment_size = 16344;
     std::vector<SplitValue> split_values;
     bool big_data = false; // the hive's version has "db" cells
-    std::vector<Cell> cells;
+    PagedVec<Cell> cells;
     FlatOffsetMap seen;                        // old offset -> cells index
     std::vector<uint32_t> sk_order;            // old sk offsets, first-use order
     std::unordered_map<uint32_t, uint32_t> sk_refs;
     uint32_t total_end = 0;
     std::vector<std::pair<uint32_t, uint32_t>> bins; // offset, size
     std::vector<uint32_t> cursors;                   // per bin: end of its last cell
-    std::multimap<uint32_t, size_t> holes;           // room left -> bin
+    HoleTracker holes;                               // room left -> bin
     static constexpr uint32_t none = 0xffffffffU;
 
     void read_in(size_t p, void *dst, size_t n) const {
@@ -1466,17 +1571,15 @@ class HiveCompactor {
     // the newest bin left the tail of every earlier one free (COMPONENTS after
     // the ja-JP language pack: 794 KB free in bins against DISM's 101 KB).
     uint32_t place(uint32_t off, uint32_t size, Role role) {
-        size_t bin;
-        if (auto hole = holes.lower_bound(size); hole != holes.end()) {
-            bin = hole->second;
-            holes.erase(hole);
-        } else {
+        need(size <= 0x0fffffffU, "registry cell too large");
+        uint32_t bin = 0;
+        if (!holes.take_best_fit(size, bin)) {
             uint32_t span = std::max<uint32_t>(4096, (size + 32 + 4095) & ~4095U);
             need(total_end <= UINT32_MAX - span, "registry hive too large");
             bins.push_back({total_end, span});
             cursors.push_back(total_end + 32);
             total_end += span;
-            bin = bins.size() - 1;
+            bin = uint32_t(bins.size() - 1);
         }
         const uint32_t at = cursors[bin];
         cursors[bin] += size;
@@ -1484,12 +1587,12 @@ class HiveCompactor {
         if (uint32_t left = bins[bin].first + bins[bin].second - cursors[bin])
             holes.emplace(left, bin);
         need(cells.size() < none, "too many registry cells");
-        cells.push_back({off, at, size, role});
+        cells.push_back({off, at, size | (uint32_t(role) << 28)});
         return uint32_t(cells.size() - 1);
     }
     void take(uint32_t off, Role role) {
         if (uint32_t idx = seen.find(off); idx != none) {
-            need(cells[idx].role == role, "registry cell reused in another role");
+            need(cells[idx].role() == role, "registry cell reused in another role");
             return;
         }
         seen.emplace(off, place(off, cell_size(off), role));
@@ -1634,15 +1737,17 @@ class HiveCompactor {
             while (pos < order.size() && cells[order[pos]].new_off < bin_end) {
                 const uint32_t index = order[pos++];
                 const Cell &c = cells[index];
+                const uint32_t csize = c.size();
+                const Role crole = c.role();
                 const size_t dst = size_t(c.new_off - start);
-                if (c.role < NEW_DB)
-                    read_in(4096 + size_t(c.old_off), hbin.data() + dst, c.size);
+                if (crole < NEW_DB)
+                    read_in(4096 + size_t(c.old_off), hbin.data() + dst, csize);
                 else {
-                    std::fill_n(hbin.begin() + ptrdiff_t(dst), c.size, uint8_t(0));
-                    wr32(hbin, dst, 0U - c.size);
+                    std::fill_n(hbin.begin() + ptrdiff_t(dst), csize, uint8_t(0));
+                    wr32(hbin, dst, 0U - csize);
                 }
                 const size_t d = dst + 4;
-                switch (c.role) {
+                switch (crole) {
                 case NEW_DB: {
                     const auto &v = split_values[c.old_off];
                     const uint32_t count = (v.length - 1) / segment_size + 1;
@@ -1684,7 +1789,7 @@ class HiveCompactor {
                 }
                 case VALUE_LIST:
                 case DB_LIST:
-                    for (size_t i = 4; i + 4 <= c.size; i += 4) {
+                    for (size_t i = 4; i + 4 <= csize; i += 4) {
                         auto v = buf_rd32(hbin, dst + i);
                         if (uint32_t vidx = seen.find(v); vidx != none)
                             wr32(hbin, dst + i, cells[vidx].new_off);
@@ -1710,7 +1815,7 @@ class HiveCompactor {
                 default:
                     break;
                 }
-                max_end = std::max(max_end, c.new_off + c.size);
+                max_end = std::max(max_end, c.new_off + csize);
             }
             if (max_end < bin_end)
                 wr32(hbin, size_t(max_end - start), bin_end - max_end);
@@ -1768,7 +1873,6 @@ class HiveCompactor {
         read_in(0, magic, 4);
         need(!memcmp(magic, "regf", 4), "invalid registry hive");
         const size_t est_cells = std::clamp<size_t>(in_size / 128, 1024, 2U << 20);
-        cells.reserve(est_cells);
         seen.reserve(est_cells);
         big_data = rd32(0x18) > 3; // minor version
         key(rd32(0x24));
@@ -1828,11 +1932,16 @@ std::vector<uint8_t> compact_hive(std::span<const uint8_t> image) {
 std::shared_ptr<const wt_spill::SpillBlob> compact_hive_to_blob(std::span<const uint8_t> image) {
     return HiveCompactor(image).run_to_blob();
 }
+std::shared_ptr<const wt_spill::SpillBlob> compact_hive_blob_streaming(const wt_spill::SpillBlob &blob) {
+    return HiveCompactor(blob).run_to_blob();
+}
 std::shared_ptr<const wt_spill::SpillBlob> compact_hive_blob(const wt_spill::SpillBlob &blob) {
-    // Materializing the input hive once into flat RAM avoids tens of thousands
-    // of random SpillBlob zlib chunk decompressions during DFS compaction.
-    if (blob.size() <= (96U << 20) &&
-        wt_spill::current_rss_mib() + (blob.size() >> 20) + 16 < 460) {
+    // Materialize into flat RAM only for small hives when ample RSS headroom exists;
+    // otherwise stream directly through HiveBlobReader (4 MiB cache) so peak stays bounded.
+    const size_t blob_mib = (blob.size() + (1U << 20) - 1) >> 20;
+    const size_t flat_extra = wt_mem::hive_compact_extra_mib(blob.size(), true, false);
+    if (blob.size() <= (48U << 20) &&
+        wt_spill::current_rss_mib() + blob_mib + flat_extra < 445) {
         auto raw = blob.read_all();
         return HiveCompactor(raw).run_to_blob();
     }

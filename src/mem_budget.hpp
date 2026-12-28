@@ -85,4 +85,30 @@ inline unsigned delta_worker_threads(size_t item_count, size_t per_worker_mib, s
     return w;
 }
 
+// Conservative extra-RSS estimate (MiB above pre-call RSS) for compacting a registry hive
+// of `raw_bytes`:
+// - Flat path (`from_raw_span`, HiveEdit stays resident):
+//     PagedCellVec(12 B/cell) + FlatOffsetMap(8 B/slot @ 0.78) + order(4 B/cell)
+//     + compressed SpillBlob output (~0.35x) ~= 0.65 * raw + 8 MiB.
+// - Streaming detach path (HiveEdit compressed & released with MADV_DONTNEED before
+//   HiveCompactor(SpillBlob) runs):
+//     Step 1 peaks ~4 MiB above pre-call RSS (one 4 MiB stripe).
+//     Step 2 holds input SpillBlob(~0.35x) + 4 MiB page cache + compactor(~0.25x)
+//     + output SpillBlob(~0.35x) ~= 0.95 * raw + 4 MiB, which is <= pre-call RSS
+//     (where flat HiveEdit already occupied 1.0 * raw), leaving <= ~0.15 * raw + 8 MiB
+//     worst-case extra even for poorly compressible hives.
+// - Already-compressed blob input (`from_blob`, flat input not resident):
+//     4 MiB page cache + compactor(~0.30x) + output SpillBlob(~0.40x) ~= 0.70 * raw + 8 MiB.
+inline size_t hive_compact_extra_mib(size_t raw_bytes, bool from_raw_span, bool streaming_detach) noexcept {
+    const size_t mib = (raw_bytes + (1U << 20) - 1) >> 20;
+    if (mib == 0)
+        return 0;
+    if (from_raw_span) {
+        if (streaming_detach)
+            return std::max<size_t>(8, (mib * 15 + 99) / 100 + 8);
+        return (mib * 75 + 99) / 100 + 8;
+    }
+    return (mib * 70 + 99) / 100 + 8;
+}
+
 } // namespace wt_mem

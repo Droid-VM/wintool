@@ -4294,7 +4294,8 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
             wt_spill::trim_heap_deep();
             rss = wt_spill::current_rss_mib();
         }
-        if (rss >= 420) {
+        const size_t flush_extra = disk.estimated_flush_extra_mib();
+        if (rss >= 420 || (flush_extra > 0 && rss + flush_extra >= 445)) {
             disk.flush_hives_and_clear(false);
             wt_spill::trim_heap_deep();
         }
