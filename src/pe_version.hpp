@@ -39,6 +39,10 @@ void verify_native_arm64_dll(std::span<const uint8_t> file);
 void verify_native_arm64_executable(std::span<const uint8_t> file);
 void verify_setup_exports(std::span<const uint8_t> file, const std::set<std::string> &names,
                           bool wow_x86 = false);
+// The English name of the product that \Windows\Branding\Basebrd\basebrd.dll gives to a
+// PRODUCT_* number ("Windows 11 Pro" to 48), in whatever language that Windows is. Empty
+// when the file does not name it.
+std::string pe_brand_name(std::span<const uint8_t> file, uint32_t product);
 // The RT_STRING entries of one language, by string id (empty when the file has none).
 std::map<uint32_t, std::string> pe_string_table(std::span<const uint8_t> file, uint32_t lcid);
 void verify_perf_strings(std::span<const uint8_t> file, uint32_t lcid,

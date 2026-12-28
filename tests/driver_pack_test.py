@@ -165,7 +165,10 @@ def main():
 
         boot = ok("image", "set-boot-disk", disk, *here)
         assert boot["device"] == "ROOT\\winvdisks\\0000" and boot["version"] == "1.0.0.1" and boot["changed"], boot
+        # The driver does not know a GUID without its braces.
+        assert boot["partition"] == "{12345678-9abc-def0-1234-56789abcdef0}", boot
         before = digest(disk)
+        assert not ok("image", "set-boot-disk", disk, "--partition", boot["partition"], *here[2:])["changed"], boot
         assert not ok("image", "set-boot-disk", disk, *here)["changed"] and digest(disk) == before
 
         # The folder given last has the say, and the device that Windows starts from gets its driver at once.

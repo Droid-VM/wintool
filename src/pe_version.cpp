@@ -356,8 +356,7 @@ void verify_perf_strings(View file, uint32_t lcid, const std::map<uint32_t, S> &
         });
     need(found.size() == texts.size());
 }
-static bool event_resource_name(View tree, uint32_t id) {
-    constexpr std::string_view wanted = "WEVT_TEMPLATE";
+static bool resource_named(View tree, uint32_t id, std::string_view wanted) {
     if (!(id >> 31))
         return false;
     size_t pos = id & 0x7fffffff;
@@ -369,6 +368,50 @@ static bool event_resource_name(View tree, uint32_t id) {
         if (word(chars, 2 * i) != wanted[i])
             return false;
     return true;
+}
+static bool event_resource_name(View tree, uint32_t id) {
+    return resource_named(tree, id, "WEVT_TEMPLATE");
+}
+S pe_brand_name(View file, uint32_t product) {
+    // Rows of 18 bytes: the product, then the numbers of its strings and pictures. The fourth
+    // string is the name that does not depend on the language.
+    constexpr size_t row = 18, name_at = 10;
+    uint32_t wanted = 0;
+    visit_resources(
+        file, [](View tree, uint32_t type) { return resource_named(tree, type, "BRANDING_REQUIRED_RESOURCEID_MAP"); },
+        [&](uint32_t, uint32_t, View map) {
+            if (map.size() % row)
+                return;
+            for (size_t at = 0; at < map.size(); at += row)
+                if (dword(map, at) == product)
+                    wanted = word(map, at + name_at);
+        },
+        false);
+    S name;
+    if (!wanted)
+        return name;
+    // Those names: a number and a string ended by a zero, one after the other.
+    visit_resources(
+        file, [](View, uint32_t type) { return type == 10; },
+        [&](uint32_t id, uint32_t, View list) {
+            if (id != 1)
+                return;
+            for (size_t at = 0; at + 4 <= list.size() && word(list, at);) {
+                const auto number = word(list, at);
+                S text;
+                for (at += 2; at + 2 <= list.size(); at += 2) {
+                    const auto c = word(list, at);
+                    if (!c)
+                        break;
+                    text += c < 127 && c >= 32 ? char(c) : '?';
+                }
+                at += 2;
+                if (number == wanted && text.find('?') == S::npos)
+                    name = text;
+            }
+        },
+        false);
+    return name;
 }
 bool has_string_table(View file) {
     bool found = false;

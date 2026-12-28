@@ -234,6 +234,15 @@ std::optional<uint32_t> read_product_policy_u32(std::span<const uint8_t> blob, s
     return std::nullopt;
 }
 
+S read_product_policy_text(std::span<const uint8_t> blob, std::string_view key) {
+    S out;
+    for (const auto &e : parse_product_policy(blob).entries)
+        if (e.name == key && e.type == 1)
+            for (size_t i = 0; i + 1 < e.data.size() && get_u16(e.data, i); i += 2)
+                out += get_u16(e.data, i) < 127 ? char(e.data[i]) : '?';
+    return out;
+}
+
 Bytes set_product_policy_u32(std::span<const uint8_t> blob, std::string_view key, uint32_t val) {
     auto parsed = parse_product_policy(blob);
     Bytes le4 = {uint8_t(val), uint8_t(val >> 8), uint8_t(val >> 16), uint8_t(val >> 24)};
@@ -345,6 +354,10 @@ int sipolicy_pkcs7_version(std::span<const uint8_t> der) {
 
 std::optional<uint32_t> sipolicy_read_product_policy_u32(std::span<const uint8_t> blob, std::string_view key) {
     return read_product_policy_u32(blob, key);
+}
+
+std::string sipolicy_read_product_policy_text(std::span<const uint8_t> blob, std::string_view key) {
+    return read_product_policy_text(blob, key);
 }
 
 std::vector<uint8_t> sipolicy_set_product_policy_u32(std::span<const uint8_t> blob, std::string_view key, uint32_t val) {

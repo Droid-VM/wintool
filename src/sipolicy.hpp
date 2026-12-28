@@ -11,6 +11,7 @@
 // Pure DER PKCS#7 / Windows ProductPolicy binary helpers (unit-tested directly).
 int sipolicy_pkcs7_version(std::span<const uint8_t> der);
 std::optional<uint32_t> sipolicy_read_product_policy_u32(std::span<const uint8_t> blob, std::string_view key);
+std::string sipolicy_read_product_policy_text(std::span<const uint8_t> blob, std::string_view key);
 std::vector<uint8_t> sipolicy_set_product_policy_u32(std::span<const uint8_t> blob, std::string_view key, uint32_t val);
 
 #ifndef WINTOOL_SIPOLICY_CORE_ONLY

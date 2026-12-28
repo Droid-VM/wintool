@@ -20,6 +20,37 @@ ESP, WIN, ROOT = (2048, 131072, "U", "EFI"), (133120, 180000, BASIC, "Basic data
 SIZE = 180 << 20
 
 
+def make_branding(names):
+    """A basebrd.dll with nothing but its resources: which strings a product has, and the strings."""
+    rows = b"".join(struct.pack("<I7H", product, 200, 207, number - 3000, number, 1, 122, 123) for product, (number, _) in names.items())
+    texts = b"".join(struct.pack("<H", number) + (text + "\0").encode("utf-16-le") for number, text in names.values()) + b"\0\0"
+    label = "BRANDING_REQUIRED_RESOURCEID_MAP"
+    # Two types (named ones first), each with one resource in one language.
+    base, tree = 0x1000, bytearray(16 + 2 * 8 + 2 * (24 + 24 + 16))
+    blobs = [struct.pack("<H", len(label)) + label.encode("utf-16-le"), rows, texts]
+    at, where = len(tree), []
+    for blob in blobs:
+        where.append(at)
+        at += (len(blob) + 7) & ~7
+    struct.pack_into("<HH", tree, 12, 1, 1)
+    for n, (kind, blob) in enumerate(((0x80000000 | where[0], 1), (10, 2))):
+        ids = 32 + n * 64
+        struct.pack_into("<II", tree, 16 + 8 * n, kind, 0x80000000 | ids)
+        struct.pack_into("<HHII", tree, ids + 12, 0, 1, 1, 0x80000000 | (ids + 24))
+        struct.pack_into("<HHII", tree, ids + 36, 0, 1, 0, ids + 48)
+        struct.pack_into("<II", tree, ids + 48, base + where[blob], len(blobs[blob]))
+    data = bytes(tree) + b"".join(blob + bytes(-len(blob) % 8) for blob in blobs)
+    head = bytearray(512)
+    head[:2] = b"MZ"
+    struct.pack_into("<I", head, 0x3C, 64)
+    struct.pack_into("<4sHHIIIHH", head, 64, b"PE\0\0", 0xAA64, 1, 0, 0, 0, 240, 0)
+    struct.pack_into("<H", head, 88, 0x20B)
+    struct.pack_into("<I", head, 88 + 108, 16)
+    struct.pack_into("<II", head, 88 + 128, base, len(data))
+    struct.pack_into("<8sIIII", head, 88 + 240, b".rsrc", len(data), base, len(data), 512)
+    return bytes(head) + data
+
+
 def main(wintool):
     if not all(shutil.which(t) for t in ("sfdisk", "mkfs.vfat", "mkfs.ntfs", "mke2fs", "qemu-img")):
         print("skipped: a program that makes disks is missing")
@@ -75,6 +106,24 @@ def main(wintool):
         assert out["guest_os"] == "dual" and out["writable"] and out["issues"] == [], out
         w = out["windows"]
         assert (w["partition"], w["version"], w["arch"], w["EditionID"]) == (2, "10.0.26200.9550", "arm64", "Professional"), w
+        # What it is called: not by its registry or build number, but by its own branding.
+        assert "product_name" not in w, w
+        with open(path("basebrd.dll"), "wb") as f:
+            f.write(make_branding({4: (3314, "Windows 11 Enterprise"), 48: (3332, "Windows 11 Pro"), 101: (3402, "Windows 11 Home")}))
+        run([wintool, "fs", "put", disk, "windows", path("SOFTWARE"), made + "/SYSTEM"])
+        run([wintool, "fs", "mkdir", disk, "windows", "/Windows/Branding/Basebrd", "--parents"])
+        run([wintool, "fs", "put", disk, "windows", path("basebrd.dll"), "/Windows/Branding/Basebrd/basebrd.dll"])
+        assert "product_name" not in inspect(disk)["windows"]
+        for pfn, name in (("Microsoft.Windows.48.X19-98841_8wekyb3d8bbwe", "Windows 11 Pro"),
+                          ("Microsoft.Windows.101.X19-98868_8wekyb3d8bbwe", "Windows 11 Home"),
+                          ("Microsoft.Windows.7.X19-1_8wekyb3d8bbwe", None), ("Microsoft.Windows.48", None)):
+            run([wintool, "image", "set-registry", disk, "HKLM\\SYSTEM\\ControlSet001\\Control\\ProductOptions", "OSProductPfn", "REG_SZ", pfn])
+            assert inspect(disk)["windows"].get("product_name") == name, (pfn, inspect(disk)["windows"])
+        for file in (made + "/SYSTEM", "/Windows/Branding/Basebrd/basebrd.dll"):
+            run([wintool, "fs", "rm", disk, "windows", file])
+        out = inspect(disk)
+        w = out["windows"]
+
         parts = out["partitions"]
         assert [(p["index"], p["name"], p["start"], p["size"], p["fs"], p["role"]) for p in parts] == [
             (1, "EFI", ESP[0] * 512, ESP[1] * 512, "fat32", "esp"),

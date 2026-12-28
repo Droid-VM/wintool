@@ -5527,6 +5527,32 @@ J image_feature_info(const std::vector<S> &a) {
     require(it != features.end(), "feature not found: " + a[2]);
     return feature_json(it->second, true);
 }
+namespace {
+S control_set(const HiveEdit &system);
+}
+// The PRODUCT_* number of an offline Windows; 0 when nothing says it. ProductPolicy is that
+// of the edition an image was composed from until its first start, and names that edition.
+uint32_t offline_product(const HiveEdit &system, const S &edition) {
+    const S options = control_set(system) + "\\Control\\ProductOptions";
+    if (auto v = system.read(options, "ProductPolicy"); v && v->type == 3) {
+        const std::span<const uint8_t> policy(v->bytes);
+        if (!edition.empty() && !strcasecmp(sipolicy_read_product_policy_text(policy, "Kernel-EditionName").c_str(), edition.c_str()))
+            for (auto k : {"Kernel-BrandingInfo", "Kernel-ProductInfo"})
+                if (auto n = sipolicy_read_product_policy_u32(policy, k); n && *n)
+                    return *n;
+    }
+    // "Microsoft.Windows.48.X19-98841_8wekyb3d8bbwe"
+    const std::string_view prefix = "Microsoft.Windows.";
+    uint32_t product = 0;
+    if (auto v = system.read(options, "OSProductPfn"); v && v->type == 1)
+        if (const S pfn = reg_text(*v); pfn.starts_with(prefix)) {
+            const char *end = pfn.data() + pfn.size();
+            const auto [stop, error] = std::from_chars(pfn.data() + prefix.size(), end, product);
+            if (error != std::errc{} || stop == end || *stop != '.')
+                product = 0;
+        }
+    return product;
+}
 // DISM /Get-CurrentEdition and the version summary of /Get-ImageInfo for an
 // offline image (read-only).
 J image_info(const std::vector<S> &a) {
@@ -5551,6 +5577,15 @@ J image_info(const std::vector<S> &a) {
     for (const auto &[mark, arch] : {std::pair{".arm64fre.", "arm64"}, std::pair{".amd64fre.", "amd64"}, std::pair{".x86fre.", "x86"}})
         if (lab.find(mark) != S::npos)
             out["arch"] = arch;
+    // ProductName says Windows 10 in every Windows 11. The name that Windows shows is in its branding.
+    try {
+        HiveEdit system(image.hive("SYSTEM"));
+        if (const auto product = offline_product(system, out["EditionID"].asString()))
+            if (const S name = pe_brand_name(image.read("/Windows/Branding/Basebrd/basebrd.dll", 16U << 20), product); !name.empty())
+                out["product_name"] = name;
+    } catch (const std::exception &) {
+        // Without it the rest is as good.
+    }
     return out;
 }
 // DISM /Get-PackageInfo for an offline image: the package's .mum attributes
@@ -8303,8 +8338,10 @@ J image_set_boot_disk(const std::vector<S> &a) {
     }
     require(!disk.partition.empty() && !disk.path.empty(), usage);
     std::array<uint8_t, 16> guid;
-    require(parse_windows_guid(disk.partition.front() == '{' ? disk.partition : "{" + disk.partition + "}", guid),
-            "not the GUID of a partition: " + disk.partition);
+    // The driver takes it with braces only.
+    if (disk.partition.front() != '{')
+        disk.partition = "{" + disk.partition + "}";
+    require(parse_windows_guid(disk.partition, guid), "not the GUID of a partition: " + disk.partition);
     require(disk.path.front() == '/' && disk.path.back() != '/', "not the path of a file from the root of its partition: " + disk.path);
     require(!disk.format.empty() && disk.format.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789") == S::npos,
             "invalid disk format: " + disk.format);
