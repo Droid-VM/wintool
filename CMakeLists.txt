@@ -226,7 +226,9 @@ if(Python3_FOUND)
   # Skipped without wimlib-imagex or openssl.
   add_test(NAME driver_pack
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/driver_pack_test.py" "$<TARGET_FILE:wintool>")
-  set_tests_properties(driver_pack PROPERTIES SKIP_RETURN_CODE 77)
+  add_test(NAME driver_pack_optional_manifest
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/driver_pack_optional_manifest_test.py" "$<TARGET_FILE:wintool>")
+  set_tests_properties(driver_pack driver_pack_optional_manifest PROPERTIES SKIP_RETURN_CODE 77)
   add_test(NAME uup_api
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/uup_api_test.py" "$<TARGET_FILE:wintool>")
   # Skipped without root.

@@ -8183,18 +8183,173 @@ struct DriverHives {
             image.replace_hive("DRIVERS", drivers_before, drivers->finish());
     }
 };
+// Error helper for unreadable or malformed driver pack folders/files.
+[[noreturn]] void driver_pack_invalid(const S &path, const S &reason) {
+    throw UserError("driver_pack_invalid", "invalid driver pack " + path + ": " + reason,
+                    {{"path", path}, {"reason", reason}});
+}
+S read_pack_text(const S &path) {
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0)
+        driver_pack_invalid(path, std::strerror(errno));
+    Fd f(fd);
+    struct stat st{};
+    if (fstat(f.n, &st) != 0)
+        driver_pack_invalid(path, std::strerror(errno));
+    if (!S_ISREG(st.st_mode))
+        driver_pack_invalid(path, "not a regular file");
+    if (uint64_t(st.st_size) > max_xml)
+        driver_pack_invalid(path, "file is too large");
+    S b(size_t(st.st_size), '\0');
+    size_t done = 0;
+    while (done < b.size()) {
+        const auto n = read(f.n, b.data() + done, b.size() - done);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0)
+            driver_pack_invalid(path, std::strerror(errno));
+        if (n == 0)
+            driver_pack_invalid(path, "unexpected end of file");
+        done += size_t(n);
+    }
+    return b;
+}
+bool valid_replaced_inf_name(const S &name) {
+    return name.size() > 4 && name.ends_with(".inf") && name.find_first_of("/\\") == S::npos;
+}
+// Parses a windows-drivers-replaces.txt table: `<folder> <old.inf> [<old2.inf> ...]`.
+std::vector<std::pair<S, S>> read_driver_replaces(const S &replaces_file) {
+    const S text = read_pack_text(replaces_file);
+    std::vector<std::pair<S, S>> rules;
+    std::istringstream in(text);
+    S line;
+    size_t line_no = 0;
+    while (std::getline(in, line)) {
+        ++line_no;
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        const auto first = line.find_first_not_of(" \t");
+        if (first == S::npos || line[first] == '#')
+            continue;
+        std::vector<S> cols;
+        size_t pos = first;
+        while (pos < line.size()) {
+            const auto end = line.find_first_of(" \t", pos);
+            cols.push_back(end == S::npos ? line.substr(pos) : line.substr(pos, end - pos));
+            if (end == S::npos)
+                break;
+            pos = line.find_first_not_of(" \t", end);
+            if (pos == S::npos)
+                break;
+        }
+        if (cols.size() < 2)
+            driver_pack_invalid(replaces_file, "line " + std::to_string(line_no) + " must name a folder and an INF");
+        S folder = cols[0];
+        while (!folder.empty() && (folder.back() == '/' || folder.back() == '\\'))
+            folder.pop_back();
+        const fs::path fp(folder);
+        if (folder.empty() || fp.is_absolute() ||
+            std::any_of(fp.begin(), fp.end(), [](const fs::path &q) { return q == ".."; }))
+            driver_pack_invalid(replaces_file,
+                                "line " + std::to_string(line_no) + ": invalid folder name \"" + cols[0] + "\"");
+        for (size_t i = 1; i < cols.size(); ++i) {
+            const S inf = lowercase(cols[i]);
+            if (!valid_replaced_inf_name(inf))
+                driver_pack_invalid(replaces_file,
+                                    "line " + std::to_string(line_no) + ": invalid INF name \"" + cols[i] + "\"");
+            rules.emplace_back(folder, inf);
+        }
+    }
+    return rules;
+}
+struct DriverReplaceRule {
+    size_t inf_index = 0;
+    S folder_id;
+    S replaces_inf;
+};
+bool path_is_inside_or_equal(const fs::path &candidate, const fs::path &dir) {
+    auto ci = candidate.begin(), di = dir.begin();
+    for (; di != dir.end(); ++di, ++ci) {
+        if (ci == candidate.end() || *ci != *di)
+            return false;
+    }
+    return true;
+}
+std::vector<DriverReplaceRule> collect_dir_replaces(const S &root, bool recurse, const std::vector<S> &infs) {
+    std::vector<fs::path> files;
+    auto visit = [&](const fs::path &p) {
+        std::error_code ec;
+        if (fs::is_regular_file(p, ec) && lowercase(p.filename().string()) == "windows-drivers-replaces.txt")
+            files.push_back(p);
+    };
+    std::error_code ec;
+    if (recurse) {
+        for (const auto &e : fs::recursive_directory_iterator(root, ec))
+            visit(e.path());
+    } else {
+        for (const auto &e : fs::directory_iterator(root, ec))
+            visit(e.path());
+    }
+    if (ec)
+        driver_pack_invalid(root, ec.message());
+    std::sort(files.begin(), files.end());
+    std::vector<DriverReplaceRule> out;
+    std::set<std::pair<size_t, S>> seen;
+    for (const auto &file : files) {
+        const fs::path base = file.parent_path();
+        for (const auto &[folder, replaced_inf] : read_driver_replaces(file.string())) {
+            const fs::path target_dir = (base / folder).lexically_normal();
+            const S folder_id = fs::path(folder).filename().string();
+            for (size_t idx = 0; idx < infs.size(); ++idx) {
+                const fs::path inf_parent = fs::path(infs[idx]).parent_path().lexically_normal();
+                if (path_is_inside_or_equal(inf_parent, target_dir) && seen.insert({idx, replaced_inf}).second)
+                    out.push_back({idx, folder_id.empty() ? folder : folder_id, replaced_inf});
+            }
+        }
+    }
+    return out;
+}
 // Import every INF into the image: a trial over private changed sectors of
 // the read-only disk first, so a package that fails (an unsupported INF
 // directive) leaves the image as it was, rather than its files staged without
 // their registry; then the package files are written and SYSTEM, SOFTWARE and
 // DRIVERS replaced.
-J add_driver_infs(const S &disk_path, const std::vector<S> &infs, bool force = false) {
+J add_driver_infs(const S &disk_path, const std::vector<S> &infs, bool force = false,
+                  const std::vector<DriverReplaceRule> &replaces = {}) {
+    const auto apply = [&](ServicingDisk &image, DriverHives &hives) {
+        J out;
+        out["drivers"] = J(Json::arrayValue);
+        for (const auto &inf : infs)
+            out["drivers"].append(add_driver_package(image, hives.system, hives.software, hives.drivers_edit(), inf, force));
+        if (!replaces.empty()) {
+            std::set<S> given;
+            for (const auto &row : out["drivers"])
+                given.insert(lowercase(row["driver_store_name"].asString()));
+            out["removed"] = J(Json::arrayValue);
+            for (const auto &rule : replaces) {
+                const S by = out["drivers"][Json::ArrayIndex(rule.inf_index)]["driver_store_name"].asString();
+                for (const auto &old : replaced_drivers(hives.system, hives.drivers_edit(), rule.replaces_inf, by)) {
+                    J row = remove_driver_package(image, hives.system, hives.software, hives.drivers_edit(), old);
+                    if (given.contains(lowercase(row["driver_store_name"].asString())))
+                        driver_pack_invalid(rule.folder_id, "replaces " + rule.replaces_inf + ", which is being added as well");
+                    row["original_file_name"] = rule.replaces_inf;
+                    row["replaced_by"] = rule.folder_id;
+                    out["removed"].append(row);
+                }
+            }
+        }
+        J rows = out["drivers"];
+        if (out.isMember("removed"))
+            for (const auto &row : out["removed"])
+                rows.append(row);
+        out["device_names"] = driver_device_names(read_device_display_names(hives.system), rows);
+        return out;
+    };
     {
         Fd ro(disk_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         ServicingDisk trial(ro.n);
         DriverHives hives(trial);
-        for (const auto &inf : infs)
-            (void)add_driver_package(trial, hives.system, hives.software, hives.drivers_edit(), inf, force);
+        (void)apply(trial, hives);
         hives.check();
     }
     Fd disk(disk_path, O_RDWR | O_CLOEXEC | O_NONBLOCK);
@@ -8202,11 +8357,7 @@ J add_driver_infs(const S &disk_path, const std::vector<S> &infs, bool force = f
     const auto layout = read_layout(*raw);
     ServicingDisk image(layout);
     DriverHives hives(image);
-    J out;
-    out["drivers"] = J(Json::arrayValue);
-    for (const auto &inf : infs)
-        out["drivers"].append(add_driver_package(image, hives.system, hives.software, hives.drivers_edit(), inf, force));
-    out["device_names"] = driver_device_names(read_device_display_names(hives.system), out["drivers"]);
+    J out = apply(image, hives);
     hives.write(image);
     raw->sync();
     return out;
@@ -8224,16 +8375,22 @@ J image_add_driver(const std::vector<S> &a) {
     const auto ext = lowercase(fs::path(a[2]).extension().string());
     std::optional<DriverScratch> scratch;
     std::vector<S> infs;
+    S replaces_root;
+    bool replaces_recurse = false;
     J unpacked;
-    if (fs::is_directory(a[2]))
+    if (fs::is_directory(a[2])) {
         infs = driver_infs(a[2], recurse);
-    else if (ext == ".cab" || ext == ".zip") {
+        replaces_root = a[2];
+        replaces_recurse = recurse;
+    } else if (ext == ".cab" || ext == ".zip") {
         { Fd archive(a[2], O_RDONLY | O_CLOEXEC | O_NONBLOCK); }
         require(fs::is_regular_file(a[2]), "not a regular file: " + a[2]);
         scratch.emplace();
         unpacked["archive"] = a[2];
         unpacked["members"] = Json::UInt64(unpack_driver_archive(a[2], scratch->path.string()));
         infs = driver_infs(scratch->path.string(), true);
+        replaces_root = scratch->path.string();
+        replaces_recurse = true;
     } else
         infs.push_back(a[2]);
     if (infs.empty())
@@ -8241,7 +8398,10 @@ J image_add_driver(const std::vector<S> &a) {
                         "no driver (.inf file) in " + a[2] +
                             (fs::is_directory(a[2]) && !recurse ? "; its subfolders were not searched (--recurse)" : ""),
                         {{"name", a[2]}});
-    J out = add_driver_infs(a[1], infs, force);
+    std::vector<DriverReplaceRule> replaces;
+    if (!replaces_root.empty())
+        replaces = collect_dir_replaces(replaces_root, replaces_recurse, infs);
+    J out = add_driver_infs(a[1], infs, force, replaces);
     if (scratch)
         out["unpacked"] = unpacked;
     return out;
@@ -11783,22 +11943,125 @@ S inf_version(const S &path) {
     return std::to_string(v[0]) + "." + std::to_string(v[1]) + "." + std::to_string(v[2]) + "." + std::to_string(v[3]);
 }
 // A driver takes the place of the one with its ID from a folder before.
+// manifest.json is optional: when present it governs the pack; when absent, every folder with INF files
+// becomes a driver (id = folder name), certificates/ is loaded if present, and windows-drivers-replaces.txt
+// is applied if present.
 void read_driver_pack(DriverPacks &packs, const S &dir) {
     namespace fs = std::filesystem;
+    const int dir_fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir_fd < 0)
+        driver_pack_invalid(dir, std::strerror(errno));
+    close(dir_fd);
+
+    const fs::path manifest_path = fs::path(dir) / "manifest.json";
+    std::error_code ec;
+    const bool has_manifest = fs::exists(manifest_path, ec);
+    if (ec)
+        driver_pack_invalid(manifest_path.string(), ec.message());
+
+    if (!has_manifest) {
+        std::vector<S> all_infs;
+        try {
+            all_infs = driver_infs(dir, true);
+        } catch (const fs::filesystem_error &e) {
+            driver_pack_invalid(e.path1().empty() ? dir : e.path1().string(), e.code().message());
+        }
+        if (all_infs.empty())
+            throw UserError("driver_not_found", "no driver (.inf file) in " + dir, {{"name", dir}});
+
+        const fs::path root_norm = fs::path(dir).lexically_normal();
+        auto folder_basename = [](const fs::path &p) -> S {
+            fs::path n = p.lexically_normal();
+            if (!n.has_filename() && n.has_parent_path())
+                n = n.parent_path();
+            S name = n.filename().string();
+            if (name.empty() || name == "." || name == "..") {
+                std::error_code cec;
+                const fs::path c = fs::weakly_canonical(p, cec);
+                if (!cec && !c.filename().empty())
+                    name = c.filename().string();
+            }
+            return name.empty() ? p.string() : name;
+        };
+
+        std::map<fs::path, std::vector<S>> by_dir;
+        for (const auto &inf : all_infs)
+            by_dir[fs::path(inf).parent_path().lexically_normal()].push_back(inf);
+        std::map<S, size_t> name_counts;
+        for (const auto &[folder, _] : by_dir)
+            ++name_counts[folder_basename(folder)];
+
+        DriverPacks::Certs certs;
+        const fs::path certs_dir = fs::path(dir) / "certificates";
+        if (fs::is_directory(certs_dir, ec)) {
+            std::vector<fs::path> cert_files;
+            for (const auto &entry : fs::directory_iterator(certs_dir, ec)) {
+                if (ec)
+                    driver_pack_invalid(certs_dir.string(), ec.message());
+                std::error_code fe;
+                if (!entry.is_regular_file(fe))
+                    continue;
+                const S ext = lowercase(entry.path().extension().string());
+                if (ext == ".cer" || ext == ".crt" || ext == ".pem" || ext == ".der")
+                    cert_files.push_back(entry.path());
+            }
+            if (ec)
+                driver_pack_invalid(certs_dir.string(), ec.message());
+            std::sort(cert_files.begin(), cert_files.end());
+            for (const auto &cf : cert_files)
+                certs.push_back({cf.string(), {"ROOT", "TrustedPublisher"}});
+        }
+
+        std::map<fs::path, std::vector<S>> replaces_by_dir;
+        const fs::path replaces_path = fs::path(dir) / "windows-drivers-replaces.txt";
+        if (fs::exists(replaces_path, ec)) {
+            for (const auto &[folder, inf] : read_driver_replaces(replaces_path.string())) {
+                auto &list = replaces_by_dir[(root_norm / folder).lexically_normal()];
+                if (std::find(list.begin(), list.end(), inf) == list.end())
+                    list.push_back(inf);
+            }
+        } else if (ec) {
+            driver_pack_invalid(replaces_path.string(), ec.message());
+        }
+
+        for (auto &[folder, infs] : by_dir) {
+            const S base_name = folder_basename(folder);
+            S id = base_name;
+            if (name_counts[base_name] > 1) {
+                std::error_code rec;
+                const fs::path rel = fs::relative(folder, root_norm, rec);
+                if (!rec && !rel.empty() && rel != ".")
+                    id = rel.generic_string();
+            }
+            DriverPacks::Driver driver{id, "", "", dir, std::move(infs), certs, {}};
+            if (const auto it = replaces_by_dir.find(folder); it != replaces_by_dir.end())
+                driver.replaces = it->second;
+            const auto at = std::find_if(packs.drivers.begin(), packs.drivers.end(),
+                                         [&](const auto &d) { return d.id == driver.id; });
+            if (at == packs.drivers.end())
+                packs.drivers.push_back(std::move(driver));
+            else
+                *at = std::move(driver);
+        }
+        packs.certs[dir] = std::move(certs);
+        return;
+    }
+
     J manifest;
     {
-        const auto text = read_small((fs::path(dir) / "manifest.json").string());
+        const auto text = read_pack_text(manifest_path.string());
         Json::CharReaderBuilder b;
         std::unique_ptr<Json::CharReader> r(b.newCharReader());
         S error;
-        require(r->parse(text.data(), text.data() + text.size(), &manifest, &error) && manifest.isObject() &&
-                    manifest["drivers"].isArray(),
-                "invalid driver pack: " + dir + "/manifest.json: " + (error.empty() ? "it lists no drivers" : error));
+        if (!r->parse(text.data(), text.data() + text.size(), &manifest, &error) || !manifest.isObject() ||
+            !manifest["drivers"].isArray())
+            driver_pack_invalid(manifest_path.string(), error.empty() ? "it lists no drivers" : error);
     }
     const auto inside = [&](const S &name) {
         const fs::path p(name);
-        require(!name.empty() && p.is_relative() && std::none_of(p.begin(), p.end(), [](const fs::path &q) { return q == ".."; }),
-                "invalid driver pack: not a path in it: " + name);
+        if (name.empty() || !p.is_relative() ||
+            std::any_of(p.begin(), p.end(), [](const fs::path &q) { return q == ".."; }))
+            driver_pack_invalid(manifest_path.string(), "not a path in it: " + name);
         const S path = (fs::path(dir) / p).string();
         if (!fs::exists(path))
             throw UserError("driver_not_found", "the driver pack lacks " + name, {{"name", name}});
@@ -11821,11 +12084,13 @@ void read_driver_pack(DriverPacks &packs, const S &dir) {
     std::vector<std::pair<DriverPacks::Driver, S>> drivers; // and the certificate that it names
     for (const auto &d : manifest["drivers"]) {
         DriverPacks::Driver driver{d["id"].asString(), d["rootDevice"].asString(), d["set"].asString(), dir, {}, {}, {}};
-        require(!driver.id.empty(), "invalid driver pack: a driver without an ID");
+        if (driver.id.empty())
+            driver_pack_invalid(manifest_path.string(), "a driver without an ID");
         for (const auto &r : d["replaces"]) {
             const S name = r.isString() ? lowercase(r.asString()) : S();
-            require(name.size() > 4 && name.ends_with(".inf") && name.find_first_of("/\\") == S::npos,
-                    "invalid driver pack: " + driver.id + " replaces something that is not the name of an INF");
+            if (!valid_replaced_inf_name(name))
+                driver_pack_invalid(manifest_path.string(),
+                                    driver.id + " replaces something that is not the name of an INF");
             driver.replaces.push_back(name);
         }
         const S folder = inside(d["path"].isString() && !d["path"].asString().empty() ? d["path"].asString() : "drivers/" + driver.id);
