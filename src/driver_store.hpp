@@ -38,6 +38,9 @@ Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, 
 // - SignerName/SignerScore from the catalog signature, verified against the
 //   image's ROOT store (unverified: as /ForceUnsigned), CatalogAttributes
 //   from its Declarative/Universal/SigningType/KernelMode attributes.
+// Devices that this Windows has already and that the package suits better than their driver are marked
+// to be installed anew at the next start ("reinstall_marked"). Those that Windows starts from are not:
+// "update_in_windows" lists them.
 // `drivers` is the DRIVERS hive, or null when the image has none.
 Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit &software, HiveEdit *drivers,
                                const std::string &inf_path);

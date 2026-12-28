@@ -875,57 +875,140 @@ Bytes extension_id(const Inf &inf, const DriverInfVersion &version) {
         id.push_back(uint8_t(std::stoul(text.substr(at, 2), nullptr, 16)));
     return id;
 }
-// Mark existing ControlSet<Current>\Enum\* device instances matching any device ID
-// offered by a component-bearing INF with CONFIGFLAG_REINSTALL (0x20) so Windows PnP
-// re-binds already-installed devices on next boot and spawns their SWC\* children.
-void mark_matching_enum_reinstall(HiveEdit &system, const S &control_set,
-                                  const std::vector<std::pair<S, uint8_t>> &device_ids,
-                                  Json::Value &reinstall_marked) {
+uint32_t dword_or(const std::optional<HiveValue> &v, uint32_t otherwise) {
+    if (!v || v->type != 4 || v->bytes.size() != 4)
+        return otherwise;
+    return uint32_t(v->bytes[0]) | uint32_t(v->bytes[1]) << 8 | uint32_t(v->bytes[2]) << 16 | uint32_t(v->bytes[3]) << 24;
+}
+uint64_t qword_at(const Bytes &b, size_t at) {
+    uint64_t v = 0;
+    for (size_t i = 0; i < 8; ++i)
+        v |= uint64_t(b.at(at + i)) << (8 * i);
+    return v;
+}
+// How well a driver suits a device, in the order in which PnP chooses: the rank (whether its signature is
+// trusted, the feature score, which ID of the device matches which of the INF; less is better), and among
+// equal ones the later date, then the higher version.
+struct DriverFit {
+    uint32_t rank = ~0u;
+    uint64_t date = 0, version = 0;
+    bool better_than(const DriverFit &o) const {
+        if (rank != o.rank)
+            return rank < o.rank;
+        return date != o.date ? date > o.date : version > o.version;
+    }
+};
+// `offered`: folded device ID -> 1 (a hardware ID of the INF) or 2 (a compatible one), and the feature score.
+using OfferedIds = std::map<S, std::pair<uint8_t, uint8_t>>;
+uint32_t driver_rank(const std::vector<S> &hardware_ids, const std::vector<S> &compatible_ids, const OfferedIds &offered,
+                     bool trusted) {
+    uint32_t best = ~0u;
+    auto look = [&](const std::vector<S> &ids, uint32_t base) {
+        for (size_t i = 0; i < ids.size() && i < 0x1000; ++i)
+            if (auto it = offered.find(inf_fold(ids[i])); it != offered.end())
+                best = std::min(best, uint32_t(it->second.second) << 16 | (base + (it->second.first == 1 ? 0 : 0x1000) + uint32_t(i)));
+    };
+    look(hardware_ids, 0);
+    look(compatible_ids, 0x2000);
+    return best == ~0u || trusted ? best : best | 0x80000000u;
+}
+// What drives the device now, by its key below Control\Class; none when nothing does.
+std::optional<DriverFit> installed_driver(HiveEdit &system, HiveEdit *drivers, const S &control_set, const S &instance,
+                                          const std::vector<S> &hardware_ids, const std::vector<S> &compatible_ids) {
+    const auto name = system.read(instance, "Driver");
+    if (!name)
+        return {};
+    const S key = control_set + "\\Control\\Class\\" + reg_text(*name);
+    if (!system.has_key(key))
+        return {};
+    auto text = [&](const char *value) {
+        const auto v = system.read(key, value);
+        return v ? reg_text(*v) : S();
+    };
+    const S inf = text("InfPath"), id = text("MatchingDeviceId");
+    if (inf.empty() || id.empty())
+        return {};
+    std::pair<uint8_t, uint8_t> how{1, 0xff};
+    bool trusted = true;
+    for (HiveEdit *h : {&system, drivers}) {
+        const S ids = "DriverDatabase\\DeviceIds\\" + id, files = "DriverDatabase\\DriverInfFiles\\" + inf;
+        if (!h)
+            continue;
+        if (h->has_key(ids))
+            if (auto v = h->read(ids, inf); v && v->bytes.size() >= 2)
+                how = {v->bytes[0], v->bytes[1]};
+        if (h->has_key(files))
+            if (auto package = h->read(files, "Active")) {
+                const S at = "DriverDatabase\\DriverPackages\\" + reg_text(*package);
+                if (h->has_key(at))
+                    trusted = dword_or(h->read(at, "SignerScore"), 0) < 0x80000000u;
+            }
+    }
+    DriverFit fit;
+    fit.rank = driver_rank(hardware_ids, compatible_ids, {{inf_fold(id), how}}, trusted);
+    if (auto date = system.read(key, "DriverDateData"); date && date->bytes.size() == 8)
+        fit.date = qword_at(date->bytes, 0);
+    unsigned part[4] = {};
+    if (sscanf(text("DriverVersion").c_str(), "%u.%u.%u.%u", &part[0], &part[1], &part[2], &part[3]) >= 1)
+        for (unsigned p : part)
+            fit.version = fit.version << 16 | (p & 0xffff);
+    return fit;
+}
+struct OfferedDriver {
+    OfferedIds ids;
+    uint64_t date = 0, version = 0;
+    bool always = false; // software components come only with a new installation, whatever drives the device now
+};
+// Existing devices (ControlSet<Current>\Enum\*) that the new driver suits better than what drives them now, or that
+// have no driver: CONFIGFLAG_REINSTALL (0x20) makes PnP install them anew at the next start, before the old driver
+// loads. Without it the new package stays in the store and the device keeps the old one.
+// Not those that Windows starts from, whose service starts with the kernel: they are only listed in `later`, to be
+// updated in Windows.
+void mark_matching_enum_reinstall(HiveEdit &system, HiveEdit *drivers, const S &control_set, const OfferedDriver &offer,
+                                  Json::Value &reinstall_marked, Json::Value &later) {
     const S enum_root = control_set + "\\Enum";
-    if (!system.has_key(enum_root) || device_ids.empty())
-        return;
-    std::set<S> offered;
-    for (const auto &[id, rank] : device_ids)
-        if (!id.empty())
-            offered.insert(inf_fold(id));
-    if (offered.empty())
+    if (!system.has_key(enum_root) || offer.ids.empty())
         return;
 
-    std::vector<S> marked;
+    std::vector<S> marked, left;
     for (const auto &bus : system.children(enum_root)) {
         const S bus_path = enum_root + "\\" + bus;
         for (const auto &dev : system.children(bus_path)) {
             const S dev_path = bus_path + "\\" + dev;
             for (const auto &inst : system.children(dev_path)) {
                 const S inst_path = dev_path + "\\" + inst;
-                bool matched = false;
-                for (const char *prop : {"HardwareID", "CompatibleIDs"}) {
-                    for (const auto &val : multi_sz_items(system.read(inst_path, prop))) {
-                        if (offered.contains(inf_fold(val))) {
-                            matched = true;
-                            break;
-                        }
-                    }
-                    if (matched)
-                        break;
-                }
-                if (!matched)
+                const auto hardware_ids = multi_sz_items(system.read(inst_path, "HardwareID")),
+                           compatible_ids = multi_sz_items(system.read(inst_path, "CompatibleIDs"));
+                // Taken for trusted: when its signature could not be verified here, it is up to Windows, which takes
+                // the old driver again if it does not trust the new one.
+                const DriverFit fit{driver_rank(hardware_ids, compatible_ids, offer.ids, true), offer.date, offer.version};
+                if (fit.rank == ~0u)
                     continue;
-                uint32_t flags = 0;
-                if (auto cf = system.read(inst_path, "ConfigFlags"); cf && cf->type == 4 && cf->bytes.size() == 4) {
-                    flags = uint32_t(cf->bytes[0]) | (uint32_t(cf->bytes[1]) << 8) |
-                            (uint32_t(cf->bytes[2]) << 16) | (uint32_t(cf->bytes[3]) << 24);
-                }
+                const uint32_t flags = dword_or(system.read(inst_path, "ConfigFlags"), 0);
                 if ((flags & 0x20u) != 0)
                     continue;
+                if (!offer.always)
+                    if (const auto now = installed_driver(system, drivers, control_set, inst_path, hardware_ids, compatible_ids);
+                        now && !fit.better_than(*now))
+                        continue;
+                const S id = bus + "\\" + dev + "\\" + inst;
+                if (const auto service = system.read(inst_path, "Service")) {
+                    const S at = control_set + "\\Services\\" + reg_text(*service);
+                    if (system.has_key(at) && dword_or(system.read(at, "Start"), 3) == 0) {
+                        left.push_back(id);
+                        continue;
+                    }
+                }
                 system.replace(inst_path, "ConfigFlags", reg_dword(flags | 0x20u));
-                marked.push_back(bus + "\\" + dev + "\\" + inst);
+                marked.push_back(id);
             }
         }
     }
-    std::sort(marked.begin(), marked.end());
-    for (const auto &id : marked)
-        reinstall_marked.append(id);
+    for (auto [ids, out] : {std::pair{&marked, &reinstall_marked}, std::pair{&left, &later}}) {
+        std::sort(ids->begin(), ids->end());
+        for (const auto &id : *ids)
+            out->append(id);
+    }
 }
 void expand_components_section(Install &in, const S &section, std::set<S> &visited) {
     if (!visited.insert(inf_fold(section)).second)
@@ -1170,6 +1253,22 @@ Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, 
     HiveEdit &store = staged ? *drivers : system;
     const bool extension_class = inf_fold(version.class_guid) == kExtensionClass;
     const Bytes extension = parsed([&] { return extension_id(inf, version); });
+    const bool has_components = configurations_have_components(inf, configurations);
+    auto mark_devices = [&](Json::Value &out, bool always) {
+        Json::Value &marked = out["reinstall_marked"] = Json::arrayValue;
+        Json::Value &later = out["update_in_windows"] = Json::arrayValue;
+        // An extension comes on top of the device's driver and competes with none.
+        if (extension_class && !always)
+            return;
+        OfferedDriver offer;
+        for (const auto &[id, how] : device_ids)
+            if (!id.empty())
+                offer.ids.emplace(inf_fold(id), std::pair{how, feature_scores.at(id)});
+        const auto packed = driver_package_version(version, 0);
+        offer.date = qword_at(packed, 24), offer.version = qword_at(packed, 32);
+        offer.always = always;
+        mark_matching_enum_reinstall(system, drivers, cs, offer, marked, later);
+    };
     for (HiveEdit *h : {&system, drivers}) {
         const S there = db + "\\DriverPackages\\" + package;
         if (!h || !h->has_key(there))
@@ -1184,8 +1283,7 @@ Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, 
         out["original_file_name"] = inf_name;
         out["database"] = h == drivers ? "DRIVERS" : "SYSTEM";
         out["repaired"].append("ExtensionId");
-        out["reinstall_marked"] = Json::arrayValue;
-        mark_matching_enum_reinstall(system, cs, device_ids, out["reinstall_marked"]);
+        mark_devices(out, true);
         return out;
     }
     const S repository = "/Windows/System32/DriverStore/FileRepository";
@@ -1482,13 +1580,11 @@ Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, 
         out["signature_unverified"] = failure;
     out["configurations"] = Json::arrayValue;
     out["system_drivers"] = Json::arrayValue;
-    out["reinstall_marked"] = Json::arrayValue;
-    const bool has_components = configurations_have_components(inf, configurations);
-    if (staged) {
-        if (has_components)
-            mark_matching_enum_reinstall(system, cs, device_ids, out["reinstall_marked"]);
+    // Before the services of a critical package are written: whether Windows starts from a device is
+    // what the service that it has now says.
+    mark_devices(out, has_components);
+    if (staged)
         return out; // configured at first boot, by PnP
-    }
     for (const auto &c : configurations)
         out["configurations"].append(c);
     for (const auto &[folded, name] : system_drivers)
@@ -1501,8 +1597,6 @@ Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, 
         in.config_key = key + "\\Configurations\\" + config;
         expand_configuration(in, config);
     }
-    if (has_components)
-        mark_matching_enum_reinstall(system, cs, device_ids, out["reinstall_marked"]);
     std::map<S, S> strings;
     auto note = [&](const S &raw) {
         if (raw.size() > 2 && raw.front() == '%' && raw.back() == '%') {

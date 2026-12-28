@@ -2,6 +2,7 @@
 // Ground-truth unit tests for INF [DDInstall.Components] / AddComponent offline
 // DriverDatabase expansion (verified against live Windows 11 26200.9550 Intel
 // ipf_cpu.inf, dtt_ext.inf, heci.inf) and DroidVM viosock.inf + droidvm_agent.inf (#99).
+#include "driver_inf.hpp"
 #include "driver_store.hpp"
 #include "hive_edit.hpp"
 #include "user_error.hpp"
@@ -731,6 +732,10 @@ ComponentIDs = ID1
     std::cout << "PASS: test_negative_and_edge_cases\n";
 }
 
+S inf_lower(S s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+    return s;
+}
 HiveValue make_multi_sz(const std::vector<S> &items) {
     Bytes b;
     for (const auto &s : items) {
@@ -900,21 +905,82 @@ ServiceBinary = %13%\plain.sys
         CHECK(!system.finish().empty());
     }
 
-    // 3. Driver WITHOUT .Components does NOT force CONFIGFLAG_REINSTALL on existing devices
+    // 3. A driver without .Components (12/26/2026, 1.0.0.0, for PCI\VEN_1AF4&DEV_1053): only the devices that it suits
+    //    better than what drives them now
     {
         HiveEdit system(empty), software(empty), drivers(empty);
         init_system_hive(system, "ARM64", true);
         init_drivers_hive(drivers);
-
-        const S viosock_inst = "ControlSet001\\Enum\\PCI\\VEN_1AF4&DEV_1053&SUBSYS_10531AF4&REV_01\\3&11583659&0&58";
-        system.ensure(viosock_inst);
-        system.set(viosock_inst, "HardwareID", make_multi_sz({"PCI\\VEN_1AF4&DEV_1053"}));
-        system.set(viosock_inst, "ConfigFlags", reg_dword(0));
+        const S exact = "PCI\\VEN_1AF4&DEV_1053&SUBSYS_00011AF4", plain = "PCI\\VEN_1AF4&DEV_1053", generic = "PCI\\CC_0780";
+        struct Case {
+            const char *name, *installed_for; // the ID its driver matched; none without a driver
+            uint16_t year;
+            const char *version;
+            uint32_t start;    // of its service
+            uint8_t feature;   // of its driver
+            char expected;     // m: marked, l: left to Windows, -: neither
+        };
+        const std::vector<Case> cases = {
+            {"none", nullptr, 0, "", 3, 0xff, 'm'},
+            {"same", plain.c_str(), 2026, "1.0.0.0", 3, 0xff, '-'},
+            {"older_version", plain.c_str(), 2026, "0.9.65535.1", 3, 0xff, 'm'},
+            {"newer_version", plain.c_str(), 2026, "1.0.0.1", 3, 0xff, '-'},
+            {"older_date", plain.c_str(), 2025, "9.0.0.0", 3, 0xff, 'm'},
+            {"newer_date", plain.c_str(), 2027, "0.1.0.0", 3, 0xff, '-'},
+            {"worse_id", generic.c_str(), 2027, "9.0.0.0", 3, 0xff, 'm'},
+            {"better_id", exact.c_str(), 2020, "0.1.0.0", 3, 0xff, '-'},
+            {"better_feature", plain.c_str(), 2020, "0.1.0.0", 3, 0x10, '-'},
+            {"starts_windows", plain.c_str(), 2025, "0.9.0.0", 0, 0xff, 'l'},
+            {"starts_windows_same", plain.c_str(), 2026, "1.0.0.0", 0, 0xff, '-'},
+            {"unsigned", exact.c_str(), 2027, "9.0.0.0", 3, 0xff, 'm'},
+        };
+        const S bus = "ControlSet001\\Enum\\PCI\\VEN_1AF4&DEV_1053&SUBSYS_00011AF4\\";
+        unsigned n = 0;
+        for (const auto &c : cases) {
+            const S number = (n < 10 ? "000" : "00") + std::to_string(n), inst = bus + c.name, inf = "oem1" + number + ".inf";
+            ++n;
+            system.ensure(inst);
+            system.set(inst, "HardwareID", make_multi_sz({exact, plain}));
+            system.set(inst, "CompatibleIDs", make_multi_sz({generic}));
+            system.set(inst, "ConfigFlags", reg_dword(0));
+            if (!c.installed_for)
+                continue;
+            const S cls = "{4d36e97d-e325-11ce-bfc1-08002be10318}\\" + number, key = "ControlSet001\\Control\\Class\\" + cls;
+            const auto packed = driver_package_version({"{4d36e97d-e325-11ce-bfc1-08002be10318}", 12, 26, c.year, {}}, 0);
+            system.ensure(key);
+            system.set(inst, "Driver", reg_string(cls));
+            system.set(inst, "Service", reg_string(S("svc") + c.name));
+            system.set(key, "InfPath", reg_string(inf));
+            system.set(key, "MatchingDeviceId", reg_string(inf_lower(c.installed_for)));
+            system.set(key, "DriverVersion", reg_string(c.version));
+            system.set(key, "DriverDateData", {3, Bytes(packed.begin() + 24, packed.begin() + 32)});
+            system.ensure(S("ControlSet001\\Services\\svc") + c.name);
+            system.set(S("ControlSet001\\Services\\svc") + c.name, "Start", reg_dword(c.start));
+            const S ids = S("DriverDatabase\\DeviceIds\\") + c.installed_for;
+            drivers.ensure(ids);
+            drivers.set(ids, inf, {3, Bytes{1, c.feature, 0, 0}});
+            const S package = "DriverDatabase\\DriverPackages\\" + inf + "_arm64_1", file = "DriverDatabase\\DriverInfFiles\\" + inf;
+            drivers.ensure(package);
+            drivers.set(package, "SignerScore", reg_dword(S(c.name) == "unsigned" ? 0x80000000u : 0x0d000004u));
+            drivers.ensure(file);
+            drivers.set(file, "Active", reg_string(inf + "_arm64_1"));
+        }
 
         FakeDriverStoreVolume vol;
         const auto res = add_driver_package_into(vol, system, software, &drivers, (plain_dir / "plain.inf").string());
-        CHECK(res.isMember("reinstall_marked") && res["reinstall_marked"].isArray() && res["reinstall_marked"].empty());
-        CHECK(decode_dword(system.read(viosock_inst, "ConfigFlags")) == 0u);
+        std::set<S> marked, later;
+        for (const auto &id : res["reinstall_marked"])
+            marked.insert(id.asString());
+        for (const auto &id : res["update_in_windows"])
+            later.insert(id.asString());
+        for (const auto &c : cases) {
+            const S id = "PCI\\VEN_1AF4&DEV_1053&SUBSYS_00011AF4\\" + S(c.name);
+            const char got = marked.contains(id) ? 'm' : later.contains(id) ? 'l' : '-';
+            if (got != c.expected)
+                std::cerr << c.name << ": " << got << "\n";
+            CHECK(got == c.expected);
+            CHECK(decode_dword(system.read(bus + c.name, "ConfigFlags")) == (c.expected == 'm' ? 0x20u : 0u));
+        }
         CHECK(!system.finish().empty());
     }
 
