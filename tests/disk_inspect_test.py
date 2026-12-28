@@ -110,10 +110,28 @@ def main(wintool):
         out = inspect(patch("b.img", sb + 58, struct.pack("<H", 2)))
         assert out["partitions"][2]["needs_check"] and codes(out) == [("filesystem_needs_check", 3)], out
 
-        # An NTFS that cannot be read is said so; the rest is there.
+        # An NTFS that cannot be read is said so; the rest is there. It is taken for a Windows, which can want a repair.
         out = inspect(patch("b.img", WIN[0] * 512 + 48, b"\xff" * 8))
         assert codes(out) == [("filesystem_damaged", 2)] and out["partitions"][1]["error_code"] and not out["writable"], out
-        assert out["guest_os"] == "linux" and out["partitions"][0]["role"] == "esp", out
+        assert out["guest_os"] == "dual" and out["windows"]["error_code"] and out["partitions"][0]["role"] == "esp", out
+        out = inspect(patch("b.img", WIN[0] * 512 + 3, b"-FVE-FS-"))
+        assert codes(out) == [("bitlocker", 2)] and out["guest_os"] == "dual" and not out["writable"], out
+
+        # Without its SOFTWARE hive: the kernel says that there is a Windows, or else its boot files.
+        run([wintool, "fs", "rm", disk, "windows", made + "/SOFTWARE"])
+        assert inspect(disk)["guest_os"] == "linux"
+        for part, file in (("windows", "/Windows/System32/ntoskrnl.exe"), ("esp", "/EFI/Microsoft/Boot/BCD")):
+            if part == "esp":
+                run([wintool, "fs", "mkdir", disk, part, "/EFI/Microsoft/Boot", "--parents"])
+            run([wintool, "fs", "put", disk, part, path("SOFTWARE"), file])
+            out = inspect(disk)
+            assert out["guest_os"] == "dual" and out["windows"]["error_code"], (part, out)
+            assert out["partitions"][1]["role"] == ("windows" if part == "windows" else "data"), (part, out)
+            run([wintool, "fs", "rm", disk, part, file])
+
+        # A Linux whose file system is not known here.
+        out = inspect(patch("b.img", ROOT[0] * 512, bytes(128 << 10)))
+        assert out["partitions"][2]["fs"] == "unknown" and out["partitions"][2]["role"] == "linux" and out["guest_os"] == "linux", out
 
         # Nothing on it at all.
         with open(path("b.img"), "wb") as f:

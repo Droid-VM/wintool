@@ -1309,6 +1309,17 @@ NtfsResizeProbe probe_slice_ntfs(Disk &disk, uint64_t start_bytes, uint64_t size
     out.error = err;
     return out;
 }
+bool slice_has(Disk &disk, uint64_t start_bytes, uint64_t size_bytes, uint32_t sector_size, bool fat, const char *path) {
+    const Slice none{disk, 0, 0}, here{disk, start_bytes, size_bytes};
+    Layout layout{fat ? here : none, fat ? none : here, {}, {}, {}, sector_size};
+    TargetScope scope(layout, true);
+    uint64_t bytes = 0;
+    if (!(fat ? wt_fat_fs_pread(path, 0, 0, -1, &bytes) : wt_ntfs_fs_pread(path, 0, 0, -1, &bytes)) || errno == EISDIR)
+        return true;
+    if (errno == ENOENT || errno == ENOTDIR)
+        return false;
+    throw std::system_error(errno, std::generic_category(), opened_disk_path() + ": cannot read " + path);
+}
 NtfsDescription describe_slice_ntfs(Disk &disk, uint64_t start_bytes, uint64_t size_bytes, uint32_t sector_size) {
     Layout layout{{disk, start_bytes, size_bytes}, {disk, start_bytes, size_bytes}, {}, {}, {}, sector_size};
     TargetScope scope(layout, true);

@@ -2530,7 +2530,8 @@ Json::Value op_inspect(Disk &d, int fd, const std::string &path) {
         windows["error"] = e.what();
     }
 
-    bool has_linux = false, closed = true;
+    // A Windows that cannot be read is one all the same: what repairs it is offered for a disk with Windows.
+    bool has_linux = false, has_windows = windows_at != 0, closed = true;
     Json::Value parts(Json::arrayValue);
     for (const auto &p : table["partitions"]) {
         Json::Value q(Json::objectValue);
@@ -2547,6 +2548,21 @@ Json::Value op_inspect(Disk &d, int fd, const std::string &path) {
         std::string fs = p["fsType"].asString();
         const std::string type = p["typeGuid"].asString();
         const bool ext = fs == "ext2" || fs == "ext3" || fs == "ext4";
+        bool system = windows_at && start == windows_at; // a Windows is on this one
+        const auto has = [&](bool fat, const char *file) {
+            try {
+                return slice_has(d, start, size, probe_fs(d, start, size, false).sector_size, fat, file);
+            } catch (const std::exception &) {
+                return !fat;
+            }
+        };
+        if (fs == "ntfs" && !system) {
+            system = has(false, "/Windows/System32/ntoskrnl.exe");
+            has_windows = has_windows || system;
+        } else if (fs == "fat32" || fs == "fat")
+            has_windows = has_windows || has(true, "/EFI/Microsoft/Boot/BCD");
+        else if (fs == "bitlocker")
+            has_windows = true;
         if (fs == "ntfs") {
             try {
                 const auto v = describe_slice_ntfs(d, start, size, probe_fs(d, start, size, false).sector_size);
@@ -2576,20 +2592,23 @@ Json::Value op_inspect(Disk &d, int fd, const std::string &path) {
             if (rd16(sb + 58) & 2u) issue("filesystem_needs_check", index);
         }
         if (fs == "bitlocker") issue("bitlocker", index), closed = false;
-        has_linux = has_linux || ext || fs == "btrfs" || fs == "f2fs";
+        // Linux on a file system that is not known here: the partition says it.
+        const bool of_linux = ext || fs == "btrfs" || fs == "f2fs" || fs == "swap" ||
+                              (fs == "unknown" && (type == "0fc63daf-8483-4772-8e79-3d69d8477de4" || p["mbrType"].asInt() == 0x83));
+        has_linux = has_linux || of_linux;
         q["fs"] = std::move(fs);
-        q["role"] = windows_at && start == windows_at                                               ? "windows"
+        q["role"] = system && !p["isRecovery"].asBool()                                              ? "windows"
                     : type == "c12a7328-f81f-11d2-ba4b-00a0c93ec93b" || p["mbrType"].asInt() == 0xef ? "esp"
                     : type == "e3c9e316-0b5c-4db8-817d-f92df00215ae"                                 ? "msr"
                     : p["isRecovery"].asBool()                                                       ? "recovery"
                     : q["fs"] == "ntfs" || q["fs"] == "exfat"                                        ? "data"
-                    : ext || q["fs"] == "btrfs" || q["fs"] == "f2fs" || q["fs"] == "swap"            ? "linux"
+                    : of_linux                                                                       ? "linux"
                                                                                                      : "other";
         if (windows_at && start == windows_at) windows["partition"] = index;
         parts.append(std::move(q));
     }
     out["partitions"] = std::move(parts);
-    out["guest_os"] = windows_at ? (has_linux ? "dual" : "windows") : has_linux ? "linux" : "unknown";
+    out["guest_os"] = has_windows ? (has_linux ? "dual" : "windows") : has_linux ? "linux" : "unknown";
     out["windows"] = std::move(windows);
     out["writable"] = closed; // offline: nothing that Windows still has open or keeps encrypted
     out["issues"] = std::move(issues);

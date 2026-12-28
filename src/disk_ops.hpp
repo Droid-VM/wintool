@@ -30,6 +30,8 @@ struct NtfsDescription {
     uint32_t sector_size = 0, cluster_size = 0;
     uint64_t used_bytes = 0;
 };
+// Whether an NTFS or FAT volume has a file or a folder. Throws when the volume cannot be read.
+bool slice_has(Disk &disk, uint64_t start_bytes, uint64_t size_bytes, uint32_t sector_size, bool fat, const char *path);
 NtfsDescription describe_slice_ntfs(Disk &disk, uint64_t start_bytes, uint64_t size_bytes, uint32_t sector_size);
 void label_slice_ntfs(Disk &disk, uint64_t start_bytes, uint64_t size_bytes, uint32_t sector_size, const std::string &label);
 // `label` must have passed check_volume_label(); empty for none.
