@@ -1011,11 +1011,13 @@ void op_part_delete(Disk &d, int part_num) {
     if (st.is_gpt) {
         if (part_num < 1 || part_num > static_cast<int>(st.gpt_count))
             no_partition(st, part_num);
+        if (rd64(st.gpt_entries.data() + u64(part_num - 1) * 128 + 32) == 0) no_partition(st, part_num);
         std::memset(st.gpt_entries.data() + u64(part_num - 1) * 128, 0, 128);
         write_gpt_headers(d, st.ss, st.disk_id, st.gpt_entries, st.gpt_count);
     } else if (st.is_mbr) {
         if (part_num < 1 || part_num > 4)
             no_partition(st, part_num);
+        if (st.mbr[446 + size_t(part_num - 1) * 16 + 4] == 0) no_partition(st, part_num);
         std::memset(st.mbr.data() + 446 + (part_num - 1) * 16, 0, 16);
         d.write(0, st.mbr.data(), 512);
         d.sync();

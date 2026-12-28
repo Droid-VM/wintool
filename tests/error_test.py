@@ -144,8 +144,11 @@ def partitions(tmp):
     fails("argument_invalid", "disk", "part-create", gpt, "--start-lba", "x", name="--start-lba", value="x")
     fails("argument_invalid", "disk", "part-create", gpt, "--start-lba", 80000, "--size-lba", 1000000,
           name="start", value=80000, min=34, max=sectors - 34)
-    for op in (["part-edit", "--label", "x"], ["part-format", "--fs", "ext4"], ["part-resize", "--size-lba", 2048]):
+    for op in (["part-edit", "--label", "x"], ["part-format", "--fs", "ext4"], ["part-resize", "--size-lba", 2048], ["part-delete"]):
         fails("partition_not_found", "disk", op[0], gpt, "--partition", 7, *op[1:], partition=7, count=2, path=gpt)
+    mbr = shutil.copyfile(blank, os.path.join(tmp, "mbr.img"))
+    assert run(["disk", "init-table", mbr, "mbr"]).returncode == 0
+    fails("partition_not_found", "disk", "part-delete", mbr, "--partition", 2, partition=2, count=0, path=mbr)
     fails("argument_invalid", "disk", "part-delete", gpt, "--partition", 129, name="--partition", min=0, max=128)
     fails("resize_out_of_range", "disk", "part-resize", gpt, "--partition", 1, "--size-lba", 40000,
           requested=40000 * 512, min=512, max=32768 * 512, current=32768 * 512, says=[40000 * 512, 32768 * 512])
