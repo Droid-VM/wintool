@@ -84,12 +84,38 @@ static int wt_nr_umount(ntfs_volume *v, const BOOL force) {
     return ntfs_umount(v, force);
 }
 
+void (*wt_ntfs_resize_progress)(const char *phase, unsigned done) = NULL;
+static const char *wt_nr_phase = "check_file_system";
+
+/* What ntfsresize prints tells how far it is. Returns 1 for text that says nothing else. */
+static int wt_nr_tell(const char *text) {
+    static const struct { const char *text, *phase; } steps[] = {
+        {"Checking filesystem consistency", "check_file_system"},
+        {"Relocating needed data", "move_files"},
+        {"Updating $Bitmap", "write_file_system"},
+    };
+    float percent = 0;
+    if (sscanf(text, "%f percent completed", &percent) == 1) {
+        if (wt_ntfs_resize_progress)
+            wt_ntfs_resize_progress(wt_nr_phase, percent < 0 ? 0 : percent > 100 ? 10000 : (unsigned)(percent * 100));
+        return 1;
+    }
+    for (size_t i = 0; i < sizeof(steps) / sizeof(*steps); i++)
+        if (strstr(text, steps[i].text)) {
+            wt_nr_phase = steps[i].phase;
+            if (wt_ntfs_resize_progress)
+                wt_ntfs_resize_progress(wt_nr_phase, 0);
+        }
+    return 0;
+}
+
 static int wt_nr_printf(const char *fmt, ...) {
     char buf[1024];
     va_list ap;
     va_start(ap, fmt);
     int n = vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
+    if (wt_nr_tell(buf)) return n;
 
     long long bytes = 0;
     if (sscanf(buf, "You might resize at %lld bytes", &bytes) == 1 && bytes > 0) {
@@ -268,8 +294,8 @@ int wt_ntfs_resize(uint64_t new_bytes, char *err, size_t err_cap) {
 
     char size_arg[64];
     snprintf(size_arg, sizeof(size_arg), "%llu", (unsigned long long)new_bytes);
-    char *args[] = {"ntfsresize", "-f", "-P", "-s", size_arg, "wintool:windows", NULL};
-    int rc = wt_nr_invoke(6, args);
+    char *args[] = {"ntfsresize", "-f", "-s", size_arg, "wintool:windows", "-P", NULL};
+    int rc = wt_nr_invoke(wt_ntfs_resize_progress ? 5 : 6, args); /* -P: does not count the percent */
     wt_ntfs_bcache_invalidate();
     if (rc != 0 && err && err_cap > 0) {
         snprintf(err, err_cap, "%s", wt_nr_err[0] ? wt_nr_err : "ntfsresize failed");

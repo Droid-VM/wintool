@@ -38,6 +38,8 @@ int wt_ntfs_resize_info(int64_t *used_bytes, int64_t *min_bytes,
                         int *is_dirty, int *is_hibernated,
                         char *err, size_t err_cap);
 int wt_ntfs_resize(uint64_t new_bytes, char *err, size_t err_cap);
+/* When set, wt_ntfs_resize() tells what it does, and how much of that is done, of 10000. */
+extern void (*wt_ntfs_resize_progress)(const char *phase, unsigned done);
 int wt_format_esp(void);
 int wt_format_fat(void);
 int wt_fat_open(void);

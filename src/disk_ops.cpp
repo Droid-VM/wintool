@@ -5,6 +5,11 @@
 #include "error_json.hpp"
 #include "partition_nodes.hpp"
 #include "uup.hpp"
+#include "vhdx.hpp"
+#include "vhdx_chain.hpp"
+#include "volumes.h"
+#include <chrono>
+#include <exception>
 #include <optional>
 #include <algorithm>
 #include <array>
@@ -2251,6 +2256,185 @@ Json::Value op_restore_winre_backup(Disk &d, const std::string &backup_path) {
     return out;
 }
 
+// --progress: a line of JSON for every step, on the standard output as it was at the start: while ntfsresize runs, that
+// goes to the errors.
+int progress_fd = -1;
+void tell_progress(const std::string &phase, u64 done, u64 total) {
+    if (progress_fd < 0) return;
+    static std::string last;
+    static std::chrono::steady_clock::time_point told;
+    const auto now = std::chrono::steady_clock::now();
+    if (phase == last && done != total && now - told < std::chrono::milliseconds(200)) return;
+    last = phase, told = now;
+    Json::Value e(Json::objectValue);
+    e["phase"] = phase;
+    e["done"] = Json::UInt64(done);
+    e["total"] = Json::UInt64(total);
+    const std::string line = json_compact(e) + "\n";
+    (void)!write(progress_fd, line.data(), line.size());
+}
+void print_result(const Json::Value &out) {
+    if (progress_fd < 0) {
+        std::cout << json_compact(out) << '\n';
+        return;
+    }
+    Json::Value last(Json::objectValue);
+    last["phase"] = "complete";
+    last["result"] = out;
+    std::cout << json_compact(last) << '\n';
+}
+
+// What `disk resize-plan` says: which partition grows and shrinks with the disk, and how small it can get.
+Json::Value resize_plan(Disk &d) {
+    Json::Value out = inspect_partitions(d);
+    bool any_bitlocker = false;
+    bool trailing_recovery = false;
+    bool is_dirty = false;
+    bool is_hibernated = false;
+    int target_part = 0;
+    std::string target_fs;
+    u64 target_start = 0;
+    u64 target_min_shrink = 0;
+    u64 trailing_rec_bytes = 0;
+    int non_rec_after_target = 0;
+    const auto &parts = out["partitions"];
+    if (parts.isArray() && !parts.empty()) {
+        for (const auto &p : parts) {
+            if (p["isBitLocker"].asBool()) any_bitlocker = true;
+        }
+        const auto &last_p = parts[parts.size() - 1];
+        trailing_recovery = last_p["isRecovery"].asBool();
+        if (trailing_recovery) trailing_rec_bytes = last_p["sizeBytes"].asUInt64();
+        // Pick the last non-recovery partition as the resize target.
+        int best_i = -1;
+        u64 best_end = 0;
+        for (Json::ArrayIndex i = 0; i < parts.size(); ++i) {
+            if (parts[i]["isRecovery"].asBool()) continue;
+            const u64 en = parts[i]["endLba"].asUInt64();
+            if (best_i < 0 || en >= best_end) { best_end = en; best_i = static_cast<int>(i); }
+        }
+        if (best_i >= 0) {
+            const auto &tp = parts[static_cast<Json::ArrayIndex>(best_i)];
+            target_part = tp["index"].asInt();
+            target_fs = tp["fsType"].asString();
+            target_start = tp["startBytes"].asUInt64();
+            target_min_shrink = tp["minShrinkBytes"].asUInt64();
+            is_dirty = tp["isDirty"].asBool();
+            is_hibernated = tp["isHibernated"].asBool();
+            for (Json::ArrayIndex i = 0; i < parts.size(); ++i) {
+                if (static_cast<int>(i) == best_i) continue;
+                if (parts[i]["startLba"].asUInt64() > best_end && !parts[i]["isRecovery"].asBool())
+                    ++non_rec_after_target;
+            }
+        }
+    }
+    const bool shrinkable_fs = (target_fs == "ntfs" || target_fs == "ext4" || target_fs == "ext3"
+                                || target_fs == "ext2" || target_fs == "swap");
+    const bool can_safe_shrink = !any_bitlocker && !is_dirty && !is_hibernated
+                                 && target_part > 0 && shrinkable_fs && non_rec_after_target == 0;
+    u64 min_disk_bytes = 0;
+    if (target_part > 0 && target_min_shrink > 0) {
+        const u64 raw_min = target_start + target_min_shrink + trailing_rec_bytes + (16ULL << 20);
+        min_disk_bytes = ((raw_min + (1ULL << 20) - 1) / (1ULL << 20)) * (1ULL << 20);
+        const u64 vs = out["virtualSize"].asUInt64();
+        if (vs > 0 && min_disk_bytes > vs) min_disk_bytes = vs;
+    }
+    out["canExpand"] = !any_bitlocker;
+    out["canShrink"] = !any_bitlocker;
+    out["canSafeShrink"] = can_safe_shrink;
+    out["hasTrailingRecovery"] = trailing_recovery;
+    out["targetPartition"] = target_part;
+    out["targetFs"] = target_fs;
+    out["isDirty"] = is_dirty;
+    out["isHibernated"] = is_hibernated;
+    out["minDiskBytes"] = Json::UInt64(min_disk_bytes);
+    return out;
+}
+
+// disk resize DISK --bytes N: the file, its last partition and the file system in that. Of a VHDX without snapshots, or a
+// raw image. What has to be so is looked at before anything changes.
+Json::Value op_disk_resize(const std::string &path, u64 bytes) {
+    const int fd = open(path.c_str(), O_RDWR | O_CLOEXEC);
+    check_open(fd, path, true);
+    struct Closer { int fd; ~Closer() { close(fd); } } closer{fd};
+    struct stat st{};
+    uint8_t magic[4]{};
+    if (fstat(fd, &st) || pread(fd, magic, sizeof magic, 0) < 0)
+        throw std::system_error(errno, std::generic_category(), "read " + path);
+    const bool vhdx = wt_vhdx::is_vhdx(fd);
+    if (!S_ISREG(st.st_mode) || std::memcmp(magic, "QFI\xfb", 4) == 0 || (vhdx && wt_vhdx::chain(path).size() != 1))
+        throw UserError("disk_format_unsupported", path + ": only a raw image and a VHDX without snapshots get another size",
+                        {{"path", path}});
+    if (vhdx && !wt_vhdx::resizable(fd))
+        throw UserError("disk_format_unsupported", path + ": this VHDX cannot get another size: its blocks are not at the end of the file",
+                        {{"path", path}});
+    tell_progress("check_file_system", 0, 0);
+    Json::Value plan;
+    {
+        const auto d = open_disk(fd);
+        plan = resize_plan(*d);
+    }
+    const u64 now = plan["virtualSize"].asUInt64(), least = plan["minDiskBytes"].asUInt64();
+    const bool larger = bytes > now, empty = plan["partitions"].empty();
+    const int part = plan["targetPartition"].asInt();
+    if (plan["isHibernated"].asBool() || plan["isDirty"].asBool())
+        throw UserError(plan["isHibernated"].asBool() ? "ntfs_hibernated" : "ntfs_journal_open",
+                        path + ": Windows has to check its file system first: start it and shut it down fully", {{"path", path}});
+    constexpr u64 max = 64ULL << 40;
+    if (bytes % (1ULL << 20) || bytes == now || bytes > max || (!larger && !empty && (!plan["canSafeShrink"].asBool() || !least || bytes < least)))
+        bad_size("the disk", bytes, plan["canSafeShrink"].asBool() && least ? least : now, max, now, "whole MiB only");
+
+    // A raw image has its size from the file; a VHDX says it.
+    const auto set_file = [&](u64 to, bool tell) {
+        if (!vhdx) {
+            if (ftruncate(fd, off_t(to)) || fsync(fd)) throw std::system_error(errno, std::generic_category(), "resize " + path);
+        } else if (to > wt_vhdx::virtual_size(fd))
+            (void)wt_vhdx::grow(fd, to, [&](u64 done, u64 total) { if (tell) tell_progress("grow_disk", done, total); });
+        else if (to < wt_vhdx::virtual_size(fd))
+            (void)wt_vhdx::shrink(fd, to);
+    };
+    Json::Value out(Json::objectValue);
+    if (larger) {
+        // Until the partition table or the file system knows of it, more room is nothing but a tail to cut off again.
+        const auto known = [&] {
+            std::vector<uint8_t> bytes(std::min<u64>(now, 64 << 10) + 4096);
+            const auto d = open_disk(fd);
+            d->read(0, bytes.data(), bytes.size() - 4096);
+            for (const auto &p : plan["partitions"])
+                if (p["index"].asInt() == part && p["sizeBytes"].asUInt64() >= 4096)
+                    d->read(p["startBytes"].asUInt64(), bytes.data() + bytes.size() - 4096, 4096);
+            return bytes;
+        };
+        const auto before = known();
+        try {
+            set_file(bytes, true);
+            if (!empty) {
+                const auto d = open_writable_disk(fd);
+                out = op_part_resize(*d, parent_dir_of(path), part, 0, true, plan["hasTrailingRecovery"].asBool());
+            }
+        } catch (...) {
+            const auto failed = std::current_exception();
+            try {
+                if (known() == before) set_file(now, false);
+            } catch (const std::exception &) {
+                // The larger disk is as good as the one before.
+            }
+            std::rethrow_exception(failed);
+        }
+    } else {
+        if (!empty) {
+            const auto d = open_writable_disk(fd);
+            out = op_shrink_partition(*d, parent_dir_of(path), part, bytes, 0, plan["hasTrailingRecovery"].asBool());
+        }
+        tell_progress("shrink_disk", 0, 0);
+        set_file(bytes, true);
+    }
+    out["ok"] = true;
+    out["oldDiskBytes"] = Json::UInt64(now);
+    out["newDiskBytes"] = Json::UInt64(bytes);
+    return out;
+}
+
 // One of the two copies of a GPT: its header is at sector `at`.
 struct GptCopy {
     bool sound = false;
@@ -2416,11 +2600,30 @@ Json::Value op_inspect(Disk &d, int fd, const std::string &path) {
 
 int disk_command(int argc, char **argv) {
     if (argc < 3) {
-        std::cerr << "usage: wintool disk <inspect|list-partitions|resize-plan|init-table|part-create|part-delete|part-format|part-resize|part-edit|expand-partition|shrink-partition|part-apply|verify-winre-backup|restore-winre-backup> DISK ...\n";
+        std::cerr << "usage: wintool disk <inspect|list-partitions|resize-plan|resize|init-table|part-create|part-delete|part-format|part-resize|part-edit|expand-partition|shrink-partition|part-apply|verify-winre-backup|restore-winre-backup> DISK ...\n";
         return 2;
     }
     const std::string sub = argv[1];
     const std::string disk_path = argv[2];
+
+    const bool resizes = sub == "resize" || sub == "part-resize" || sub == "expand-partition" || sub == "shrink-partition";
+    std::vector<char *> rest(argv, argv + argc);
+    if (const auto wanted = std::find_if(rest.begin() + 3, rest.end(), [](const char *a) { return !std::strcmp(a, "--progress"); });
+        resizes && wanted != rest.end()) {
+        rest.erase(wanted);
+        progress_fd = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
+        if (progress_fd < 0) throw std::system_error(errno, std::generic_category(), "standard output");
+        wt_ntfs_resize_progress = [](const char *phase, unsigned done) { tell_progress(phase, done, 10000); };
+    }
+    argc = int(rest.size());
+    rest.push_back(nullptr);
+    argv = rest.data();
+    if (sub == "resize") {
+        if (argc < 5 || std::string_view(argv[3]) != "--bytes") argument_missing("--bytes");
+        if (argc > 5) argument_unknown(argv[5]);
+        print_result(op_disk_resize(disk_path, argument_number("--bytes", argv[4], 1)));
+        return 0;
+    }
 
     if (sub == "verify-winre-backup") {
         if (argc < 4) argument_missing("BACKUP_FILE");
@@ -2458,72 +2661,9 @@ int disk_command(int argc, char **argv) {
         int fd = open(disk_path.c_str(), O_RDONLY | O_CLOEXEC);
         check_open(fd, disk_path);
         auto d = open_disk(fd);
-        Json::Value out = inspect_partitions(*d);
+        const Json::Value out = sub == "resize-plan" ? resize_plan(*d) : inspect_partitions(*d);
         d.reset();
         close(fd);
-        if (sub == "resize-plan") {
-            bool any_bitlocker = false;
-            bool trailing_recovery = false;
-            bool is_dirty = false;
-            bool is_hibernated = false;
-            int target_part = 0;
-            std::string target_fs;
-            u64 target_start = 0;
-            u64 target_min_shrink = 0;
-            u64 trailing_rec_bytes = 0;
-            int non_rec_after_target = 0;
-            const auto &parts = out["partitions"];
-            if (parts.isArray() && !parts.empty()) {
-                for (const auto &p : parts) {
-                    if (p["isBitLocker"].asBool()) any_bitlocker = true;
-                }
-                const auto &last_p = parts[parts.size() - 1];
-                trailing_recovery = last_p["isRecovery"].asBool();
-                if (trailing_recovery) trailing_rec_bytes = last_p["sizeBytes"].asUInt64();
-                // Pick the last non-recovery partition as the resize target.
-                int best_i = -1;
-                u64 best_end = 0;
-                for (Json::ArrayIndex i = 0; i < parts.size(); ++i) {
-                    if (parts[i]["isRecovery"].asBool()) continue;
-                    const u64 en = parts[i]["endLba"].asUInt64();
-                    if (best_i < 0 || en >= best_end) { best_end = en; best_i = static_cast<int>(i); }
-                }
-                if (best_i >= 0) {
-                    const auto &tp = parts[static_cast<Json::ArrayIndex>(best_i)];
-                    target_part = tp["index"].asInt();
-                    target_fs = tp["fsType"].asString();
-                    target_start = tp["startBytes"].asUInt64();
-                    target_min_shrink = tp["minShrinkBytes"].asUInt64();
-                    is_dirty = tp["isDirty"].asBool();
-                    is_hibernated = tp["isHibernated"].asBool();
-                    for (Json::ArrayIndex i = 0; i < parts.size(); ++i) {
-                        if (static_cast<int>(i) == best_i) continue;
-                        if (parts[i]["startLba"].asUInt64() > best_end && !parts[i]["isRecovery"].asBool())
-                            ++non_rec_after_target;
-                    }
-                }
-            }
-            const bool shrinkable_fs = (target_fs == "ntfs" || target_fs == "ext4" || target_fs == "ext3"
-                                        || target_fs == "ext2" || target_fs == "swap");
-            const bool can_safe_shrink = !any_bitlocker && !is_dirty && !is_hibernated
-                                         && target_part > 0 && shrinkable_fs && non_rec_after_target == 0;
-            u64 min_disk_bytes = 0;
-            if (target_part > 0 && target_min_shrink > 0) {
-                const u64 raw_min = target_start + target_min_shrink + trailing_rec_bytes + (16ULL << 20);
-                min_disk_bytes = ((raw_min + (1ULL << 20) - 1) / (1ULL << 20)) * (1ULL << 20);
-                const u64 vs = out["virtualSize"].asUInt64();
-                if (vs > 0 && min_disk_bytes > vs) min_disk_bytes = vs;
-            }
-            out["canExpand"] = !any_bitlocker;
-            out["canShrink"] = !any_bitlocker;
-            out["canSafeShrink"] = can_safe_shrink;
-            out["hasTrailingRecovery"] = trailing_recovery;
-            out["targetPartition"] = target_part;
-            out["targetFs"] = target_fs;
-            out["isDirty"] = is_dirty;
-            out["isHibernated"] = is_hibernated;
-            out["minDiskBytes"] = Json::UInt64(min_disk_bytes);
-        }
         std::cout << json_compact(out) << '\n';
         return 0;
     }
@@ -2640,7 +2780,7 @@ int disk_command(int argc, char **argv) {
                                          sub == "expand-partition", relocate_recovery, winre_backup_file);
         d.reset();
         close(fd);
-        std::cout << json_compact(out) << '\n';
+        print_result(out);
         return 0;
     }
     if (sub == "shrink-partition") {
@@ -2663,7 +2803,7 @@ int disk_command(int argc, char **argv) {
                                               target_disk_bytes, target_part_bytes, relocate_recovery, winre_backup_file);
         d.reset();
         close(fd);
-        std::cout << json_compact(out) << '\n';
+        print_result(out);
         return 0;
     }
     if (sub == "part-apply") {

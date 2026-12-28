@@ -302,6 +302,12 @@ u64 virtual_size(int fd) {
     return read_places(fd, places, true).size;
 }
 
+bool resizable(int fd) {
+    Places places;
+    (void)read_places(fd, places, true);
+    return places.dynamic || places.before;
+}
+
 Extent grow(int fd, u64 bytes, const Progress &progress) {
     Places p;
     Extent x = read_places(fd, p, true);
