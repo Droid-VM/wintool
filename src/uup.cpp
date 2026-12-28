@@ -4290,7 +4290,7 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
             disk.trim_live_hives(280U << 20);
         }
         if (rss >= 395 && !disk.fast_build()) {
-            disk.flush_catalogs();
+            disk.flush_catalogs(false);
             wt_spill::trim_heap_deep();
             rss = wt_spill::current_rss_mib();
         }
@@ -4332,7 +4332,7 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
     psfx::clear_dcs_cache();
     clear_catalog_cache();
     if (!disk.fast_build())
-        disk.flush_catalogs();
+        disk.flush_catalogs(false);
     hive_cache.backup_flagged.reset();
     hive_cache.install_members.clear();
     disk.trim_live_hives(0);
@@ -9337,7 +9337,7 @@ static J install_dotnet_rollup(std::unique_ptr<PackageCabinet> contents, const S
     psfx::clear_dcs_cache();
     clear_catalog_cache();
     if (!disk.fast_build())
-        disk.flush_catalogs();
+        disk.flush_catalogs(false);
     hive_cache.backup_flagged.reset();
     hive_cache.install_members.clear();
     disk.trim_live_hives(0);

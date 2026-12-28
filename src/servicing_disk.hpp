@@ -200,9 +200,11 @@ class ServicingDisk {
     void catalog_link(const std::string &package, const std::string &store_digest = {});
     void package_catalog(const std::string &package, std::span<const uint8_t> bytes);
     void verify_package_catalog(const std::string &package, std::span<const uint8_t> bytes) const;
-    // Request the boot file servicing (bfsvc) action; it runs in flush_catalogs().
+    // Request the boot file servicing (bfsvc) action; it runs in the last flush_catalogs().
     void service_boot_files();
-    void flush_catalogs();
+    // last: false when it only frees memory and the transaction goes on. The boot files
+    // of an existing ESP wait then: they must not be newer than a Windows that failed.
+    void flush_catalogs(bool last = true);
     // \Windows\System32\catroot2 and its two catalog database directories:
     // relative path (directory as spelled in catroot2_dirs, file name
     // lowercase) to contents.

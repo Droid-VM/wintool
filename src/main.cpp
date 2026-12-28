@@ -2753,11 +2753,11 @@ static void service_existing_boot_files();
 void ServicingDisk::service_boot_files() {
     impl->boot_files = true;
 }
-void ServicingDisk::flush_catalogs() {
+void ServicingDisk::flush_catalogs(bool last) {
     // Boot file servicing (bfsvc) runs once, after every component of the
     // transaction has projected its \Windows\Boot files. A new ESP is built
     // from those files after servicing, so only an existing one is updated.
-    if (impl->boot_files) {
+    if (last && impl->boot_files) {
         if (!impl->provision_new_esp) {
             TargetScope scope(impl->layout, false);
             service_existing_boot_files();
