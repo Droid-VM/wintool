@@ -750,9 +750,10 @@ class SpillBlob {
 
     static uint64_t fnv1a_update(uint64_t h, const uint8_t *p, size_t n) noexcept {
         // Use zlib's hardware-accelerated CRC32 (ARMv8 CRC32X) instead of
-        // byte-by-byte FNV-1a; combines two halves with length for fast pre-check.
+        // byte-by-byte FNV-1a, as a fast check before the bytes themselves are compared.
+        // It must not depend on the pieces that the data comes in: a blob read from a file
+        // is added by the 256 KiB, one from memory at once.
         uint32_t c1 = uint32_t(h);
-        uint32_t c2 = uint32_t(h >> 32);
         const uint8_t *cur = p;
         size_t rem = n;
         while (rem > 0) {
@@ -761,8 +762,7 @@ class SpillBlob {
             cur += take;
             rem -= take;
         }
-        c2 = uint32_t((c2 * 16777619U) ^ uint32_t(n) ^ c1);
-        return (uint64_t(c2) << 32) | uint64_t(c1);
+        return c1;
     }
     static uint64_t fnv1a(std::span<const uint8_t> d) noexcept {
         return fnv1a_update(14695981039346656037ULL, d.data(), d.size());
