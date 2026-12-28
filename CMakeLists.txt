@@ -157,6 +157,13 @@ add_executable(mem_budget_test tests/mem_budget_test.cpp)
 target_include_directories(mem_budget_test PRIVATE src)
 target_link_libraries(mem_budget_test PRIVATE Threads::Threads ZLIB::ZLIB)
 add_test(NAME mem_budget COMMAND mem_budget_test)
+add_executable(delta_parallel_test tests/delta_parallel_test.cpp src/delta.cpp src/delta_lz.cpp
+  src/delta_pe.cpp src/delta_cli.cpp src/reversal.cpp)
+add_dependencies(delta_parallel_test prepare_libs)
+target_include_directories(delta_parallel_test PRIVATE src "${libs}/wimlib/include")
+target_link_libraries(delta_parallel_test PRIVATE "${W}/.libs/libwim.a" "${N}/libntfs-3g/.libs/libntfs-3g.a"
+  Threads::Threads OpenSSL::Crypto ZLIB::ZLIB)
+add_test(NAME delta_parallel COMMAND delta_parallel_test)
 add_executable(zip_test tests/zip_test.cpp src/zip.cpp)
 target_include_directories(zip_test PRIVATE src)
 target_link_libraries(zip_test PRIVATE ZLIB::ZLIB)

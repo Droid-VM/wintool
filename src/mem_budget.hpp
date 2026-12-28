@@ -60,4 +60,29 @@ inline size_t clamp_active_chunk_cache_budget(size_t current_budget, size_t avai
     return current_budget;
 }
 
+// Choose worker thread count for multi-chunk LZMS decode / multi-block DCS
+// compression. Caps at `max_threads` (default 3 to limit phone thermal load)
+// and scales down dynamically so RSS + worker working sets stay strictly below
+// 512 MiB (448 MiB soft ceiling with 64 MiB headroom).
+inline unsigned delta_worker_threads(size_t item_count, size_t per_worker_mib, size_t avail_mib,
+                                     size_t rss_mib, unsigned hw_cores,
+                                     unsigned max_threads = 3) noexcept {
+    if (item_count <= 1 || hw_cores <= 1 || max_threads <= 1)
+        return 1;
+    if (avail_mib > 0 && avail_mib < 768)
+        return 1;
+    unsigned w = std::min(hw_cores, max_threads);
+    if (size_t(w) > item_count)
+        w = unsigned(item_count);
+    constexpr size_t kPeakCeilingMib = 448;
+    const size_t unit = per_worker_mib ? per_worker_mib : 1;
+    while (w > 1) {
+        const size_t need = size_t(w) * unit;
+        if (rss_mib + need <= kPeakCeilingMib && (avail_mib == 0 || need * 2 <= avail_mib))
+            break;
+        --w;
+    }
+    return w;
+}
+
 } // namespace wt_mem

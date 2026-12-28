@@ -2011,6 +2011,7 @@ class RestorePipeline {
             std::sort(order.begin(), order.end(),
                       [&](size_t a, size_t b) { return item_size(a) > item_size(b); });
             wt_spill::parallel_for(count, threads, [&](size_t off) {
+                psfx::ScopedOuterParallel outer_guard(count > 1 && threads > 1);
                 const size_t i = order[off];
                 try {
                     auto r = restore_lcu_file(source, locked, ranges, *items[i].component, *items[i].name, *items[i].file);
@@ -2117,7 +2118,8 @@ class RestorePipeline {
         inflight_from = from;
         inflight_end = end;
 
-        async_pool().start_async(actual_count, threads, [this](size_t off) {
+        async_pool().start_async(actual_count, threads, [this, nested = (actual_count > 1 && threads > 1)](size_t off) {
+            psfx::ScopedOuterParallel outer_guard(nested);
             const size_t i = inflight_order[off];
             auto &it = items[i];
             if (it.pre_kind == 99)

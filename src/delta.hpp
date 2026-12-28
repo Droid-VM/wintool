@@ -47,4 +47,15 @@ bool is_dcs(std::span<const uint8_t> file);
 std::vector<uint8_t> pack_dcs(std::span<const uint8_t> file);
 std::shared_ptr<const wt_spill::SpillBlob> pack_dcs_blob(const wt_spill::SpillBlob &file);
 void clear_dcs_cache();
+// Suppress nested multi-core fan-out inside delta codecs when the caller is
+// already executing several independent files concurrently on worker threads.
+struct ScopedOuterParallel {
+    bool active = false;
+    explicit ScopedOuterParallel(bool enable = true) noexcept;
+    ScopedOuterParallel(const ScopedOuterParallel &) = delete;
+    ScopedOuterParallel &operator=(const ScopedOuterParallel &) = delete;
+    ~ScopedOuterParallel() noexcept;
+};
+// Test hook: 0 = automatic (capped at 3), 1..3 = cap max delta worker threads.
+void set_delta_max_threads_override(unsigned max_threads) noexcept;
 } // namespace psfx

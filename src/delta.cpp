@@ -3,20 +3,37 @@
 #include "reversal.hpp"
 #include "crc32.hpp"
 #include "spill_store.hpp"
+#include "mem_budget.hpp"
 #include <wimlib.h>
 #include <openssl/evp.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <thread>
 #include <unistd.h>
 
 namespace psfx {
 namespace {
+thread_local unsigned t_outer_parallel_depth = 0;
+std::atomic<unsigned> g_delta_max_threads_override{0};
+unsigned choose_delta_workers(size_t items, size_t per_worker_mib) noexcept {
+    if (items <= 1 || t_outer_parallel_depth > 0)
+        return 1;
+    const unsigned ov = g_delta_max_threads_override.load(std::memory_order_relaxed);
+    if (ov == 1)
+        return 1;
+    const unsigned cap = (ov > 0 && ov < 3U) ? ov : 3U;
+    return wt_mem::delta_worker_threads(items, per_worker_mib, wt_mem::mem_available_mib(),
+                                        wt_spill::current_rss_mib(), std::thread::hardware_concurrency(), cap);
+}
 using namespace detail;
 View take(View &v, size_t n) {
     need(n <= v.size(), "truncated delta");
@@ -107,23 +124,70 @@ Bytes unpack_lzms(View p) {
          "LZMS header CRC mismatch");
     auto total = le(h.subspan(8, 8)), chunk = le(h.subspan(16, 4));
     need(total <= max_file && chunk && chunk <= (64U << 20), "invalid LZMS size");
-    Bytes out(total);
-    wimlib_decompressor *raw = nullptr;
-    need(!wimlib_create_decompressor(WIMLIB_COMPRESSION_TYPE_LZMS, chunk, &raw), "create LZMS decoder");
-    std::unique_ptr<wimlib_decompressor, decltype(&wimlib_free_decompressor)> dec(
-        raw, wimlib_free_decompressor);
+    struct ChunkDesc {
+        View src;
+        size_t out_off;
+        size_t count;
+    };
+    std::vector<ChunkDesc> chunks;
     for (size_t pos = 0; pos < total;) {
-        auto count = std::min<uint64_t>(chunk, total - pos);
+        auto count = size_t(std::min<uint64_t>(chunk, total - pos));
         auto n = le(take(p, 4));
         need(n && n <= count, "invalid LZMS chunk");
-        auto src = take(p, n);
-        if (n == count)
-            std::memcpy(out.data() + pos, src.data(), n);
-        else
-            need(!wimlib_decompress(src.data(), n, out.data() + pos, count, raw), "corrupt LZMS chunk");
+        auto src = take(p, size_t(n));
+        chunks.push_back({src, pos, count});
         pos += count;
     }
     need(p.empty(), "trailing LZMS data");
+    Bytes out(total);
+    const size_t chunk_mib = size_t((chunk + (1U << 20) - 1) >> 20);
+    const size_t per_worker_mib = std::max<size_t>(4, chunk_mib / 2 + 12);
+    const unsigned workers =
+        (chunks.size() >= 2 && total >= (2U << 20)) ? choose_delta_workers(chunks.size(), per_worker_mib) : 1;
+    if (workers <= 1) {
+        wimlib_decompressor *raw = nullptr;
+        need(!wimlib_create_decompressor(WIMLIB_COMPRESSION_TYPE_LZMS, chunk, &raw), "create LZMS decoder");
+        std::unique_ptr<wimlib_decompressor, decltype(&wimlib_free_decompressor)> dec(
+            raw, wimlib_free_decompressor);
+        for (const auto &c : chunks) {
+            if (c.src.size() == c.count)
+                std::memcpy(out.data() + c.out_off, c.src.data(), c.count);
+            else
+                need(!wimlib_decompress(c.src.data(), c.src.size(), out.data() + c.out_off, c.count, raw),
+                     "corrupt LZMS chunk");
+        }
+        return out;
+    }
+    using DecPtr = std::unique_ptr<wimlib_decompressor, decltype(&wimlib_free_decompressor)>;
+    std::vector<DecPtr> decs;
+    decs.reserve(workers);
+    for (unsigned w = 0; w < workers; ++w) {
+        wimlib_decompressor *raw = nullptr;
+        need(!wimlib_create_decompressor(WIMLIB_COMPRESSION_TYPE_LZMS, chunk, &raw), "create LZMS decoder");
+        decs.emplace_back(raw, wimlib_free_decompressor);
+    }
+    std::mutex err_mu;
+    std::exception_ptr first_err;
+    for (size_t base = 0; base < chunks.size(); base += workers) {
+        const size_t wave_n = std::min<size_t>(workers, chunks.size() - base);
+        wt_spill::parallel_for(wave_n, workers, [&](size_t wi) {
+            try {
+                const auto &c = chunks[base + wi];
+                if (c.src.size() == c.count)
+                    std::memcpy(out.data() + c.out_off, c.src.data(), c.count);
+                else
+                    need(!wimlib_decompress(c.src.data(), c.src.size(), out.data() + c.out_off, c.count,
+                                            decs[wi].get()),
+                         "corrupt LZMS chunk");
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(err_mu);
+                if (!first_err)
+                    first_err = std::current_exception();
+            }
+        });
+        if (first_err)
+            std::rethrow_exception(first_err);
+    }
     return out;
 }
 template <typename SrcByte>
@@ -595,13 +659,12 @@ std::shared_ptr<const wt_spill::SpillBlob> apply_baseless_delta_to_blob(const wt
     need(total == size && chunk && chunk <= (64U << 20), "invalid LZMS size");
     wt_spill::SpillFile out;
     {
-        wimlib_decompressor *raw_dec = nullptr;
-        need(!wimlib_create_decompressor(WIMLIB_COMPRESSION_TYPE_LZMS, chunk, &raw_dec),
-             "create LZMS decoder");
-        std::unique_ptr<wimlib_decompressor, decltype(&wimlib_free_decompressor)> dec(
-            raw_dec, wimlib_free_decompressor);
-        Bytes chunk_out(size_t(std::min<uint64_t>(chunk, total)));
-        Bytes chunk_in;
+        struct ChunkDesc {
+            uint64_t in_off;
+            uint32_t comp_len;
+            uint32_t out_count;
+        };
+        std::vector<ChunkDesc> chunks;
         uint64_t in_off = patch_file_off + 24;
         const uint64_t patch_end = patch_file_off + patch_len;
         uint64_t out_off = 0;
@@ -613,21 +676,82 @@ std::shared_ptr<const wt_spill::SpillBlob> apply_baseless_delta_to_blob(const wt
             in_off += 4;
             uint64_t n = le(View(nb, 4));
             need(n && n <= count && in_off + n <= patch_end, "invalid LZMS chunk");
-            if (n == count) {
-                delta_blob.pread_exact(in_off, chunk_out.data(), size_t(n));
-            } else {
-                if (chunk_in.size() < n)
-                    chunk_in.resize(size_t(n));
-                delta_blob.pread_exact(in_off, chunk_in.data(), size_t(n));
-                need(!wimlib_decompress(chunk_in.data(), size_t(n), chunk_out.data(), size_t(count),
-                                        dec.get()),
-                     "corrupt LZMS chunk");
-            }
+            chunks.push_back({in_off, uint32_t(n), uint32_t(count)});
             in_off += n;
-            (void)out.append(std::span<const uint8_t>(chunk_out.data(), size_t(count)));
             out_off += count;
         }
         need(in_off == patch_end, "trailing LZMS data");
+
+        const size_t chunk_mib = size_t((chunk + (1U << 20) - 1) >> 20);
+        const size_t per_worker_mib = std::max<size_t>(6, chunk_mib + chunk_mib / 3 + 12);
+        const unsigned workers =
+            (chunks.size() >= 2 && total >= (2U << 20)) ? choose_delta_workers(chunks.size(), per_worker_mib) : 1;
+        if (workers <= 1) {
+            wimlib_decompressor *raw_dec = nullptr;
+            need(!wimlib_create_decompressor(WIMLIB_COMPRESSION_TYPE_LZMS, chunk, &raw_dec),
+                 "create LZMS decoder");
+            std::unique_ptr<wimlib_decompressor, decltype(&wimlib_free_decompressor)> dec(
+                raw_dec, wimlib_free_decompressor);
+            Bytes chunk_out(size_t(std::min<uint64_t>(chunk, total)));
+            Bytes chunk_in;
+            for (const auto &c : chunks) {
+                if (c.comp_len == c.out_count) {
+                    delta_blob.pread_exact(c.in_off, chunk_out.data(), c.comp_len);
+                } else {
+                    if (chunk_in.size() < c.comp_len)
+                        chunk_in.resize(c.comp_len);
+                    delta_blob.pread_exact(c.in_off, chunk_in.data(), c.comp_len);
+                    need(!wimlib_decompress(chunk_in.data(), c.comp_len, chunk_out.data(), c.out_count,
+                                            dec.get()),
+                         "corrupt LZMS chunk");
+                }
+                (void)out.append(std::span<const uint8_t>(chunk_out.data(), c.out_count));
+            }
+        } else {
+            using DecPtr = std::unique_ptr<wimlib_decompressor, decltype(&wimlib_free_decompressor)>;
+            std::vector<DecPtr> decs;
+            decs.reserve(workers);
+            for (unsigned w = 0; w < workers; ++w) {
+                wimlib_decompressor *raw_dec = nullptr;
+                need(!wimlib_create_decompressor(WIMLIB_COMPRESSION_TYPE_LZMS, chunk, &raw_dec),
+                     "create LZMS decoder");
+                decs.emplace_back(raw_dec, wimlib_free_decompressor);
+            }
+            std::vector<Bytes> wave_in(workers);
+            std::vector<Bytes> wave_out(workers);
+            std::mutex err_mu;
+            std::exception_ptr first_err;
+            for (size_t base = 0; base < chunks.size(); base += workers) {
+                const size_t wave_n = std::min<size_t>(workers, chunks.size() - base);
+                wt_spill::parallel_for(wave_n, workers, [&](size_t wi) {
+                    try {
+                        const auto &c = chunks[base + wi];
+                        auto &dst = wave_out[wi];
+                        dst.resize(c.out_count);
+                        if (c.comp_len == c.out_count) {
+                            delta_blob.pread_exact(c.in_off, dst.data(), c.comp_len);
+                        } else {
+                            auto &src = wave_in[wi];
+                            if (src.size() < c.comp_len)
+                                src.resize(c.comp_len);
+                            delta_blob.pread_exact(c.in_off, src.data(), c.comp_len);
+                            need(!wimlib_decompress(src.data(), c.comp_len, dst.data(), c.out_count,
+                                                    decs[wi].get()),
+                                 "corrupt LZMS chunk");
+                        }
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lk(err_mu);
+                        if (!first_err)
+                            first_err = std::current_exception();
+                    }
+                });
+                if (first_err)
+                    std::rethrow_exception(first_err);
+                for (size_t wi = 0; wi < wave_n; ++wi) {
+                    (void)out.append(std::span<const uint8_t>(wave_out[wi].data(), chunks[base + wi].out_count));
+                }
+            }
+        }
     }
     wt_spill::trim_heap();
     if (flags & e8_flag) {
@@ -814,16 +938,9 @@ std::vector<uint8_t> pack_dcs(View file) {
         const char *e = std::getenv("WINTOOL_VERIFY_DCS");
         return e && *e && *e != '0';
     }();
+    const size_t nblocks = (file.size() + block - 1) / block;
+    const unsigned workers = (nblocks >= 2) ? choose_delta_workers(nblocks, 8) : 1;
     auto &cc = dcs_codec_cache();
-    struct Guard {
-        DcsCodecPool &p;
-        wimlib_compressor *e = nullptr;
-        wimlib_decompressor *d = nullptr;
-        ~Guard() {
-            p.release_enc(e);
-            p.release_dec(d);
-        }
-    } g{cc, cc.acquire_enc(block), verify_rt ? cc.acquire_dec(block) : nullptr};
     Bytes out;
     out.reserve(file.size() / 2 + 64);
     auto put = [&](uint64_t v) {
@@ -831,24 +948,89 @@ std::vector<uint8_t> pack_dcs(View file) {
             out.push_back(uint8_t(v >> (8 * i)));
     };
     put(0x01534344);
-    put((file.size() + block - 1) / block);
+    put(nblocks);
     put(file.size());
-    Bytes tmp(block);
-    Bytes check;
-    if (verify_rt)
-        check.resize(block);
-    for (size_t p = 0; p < file.size(); p += block) {
-        auto n = std::min(block, file.size() - p);
-        auto c = wimlib_compress(file.data() + p, n, tmp.data(), tmp.size(), g.e);
-        // Every DCS block seen holds LZMS; a block that does not compress has no reference.
-        need(c > 0, "DCS block does not compress (unverified layout)");
+    if (workers <= 1) {
+        struct Guard {
+            DcsCodecPool &p;
+            wimlib_compressor *e = nullptr;
+            wimlib_decompressor *d = nullptr;
+            ~Guard() {
+                p.release_enc(e);
+                p.release_dec(d);
+            }
+        } g{cc, cc.acquire_enc(block), verify_rt ? cc.acquire_dec(block) : nullptr};
+        Bytes tmp(block);
+        Bytes check;
         if (verify_rt)
-            need(!wimlib_decompress(tmp.data(), c, check.data(), n, g.d) &&
-                     std::memcmp(check.data(), file.data() + p, n) == 0,
-                 "DCS round trip mismatch");
-        put(c + 4);
-        put(n);
-        out.insert(out.end(), tmp.begin(), tmp.begin() + c);
+            check.resize(block);
+        for (size_t p = 0; p < file.size(); p += block) {
+            auto n = std::min(block, file.size() - p);
+            auto c = wimlib_compress(file.data() + p, n, tmp.data(), tmp.size(), g.e);
+            // Every DCS block seen holds LZMS; a block that does not compress has no reference.
+            need(c > 0, "DCS block does not compress (unverified layout)");
+            if (verify_rt)
+                need(!wimlib_decompress(tmp.data(), c, check.data(), n, g.d) &&
+                         std::memcmp(check.data(), file.data() + p, n) == 0,
+                     "DCS round trip mismatch");
+            put(c + 4);
+            put(n);
+            out.insert(out.end(), tmp.begin(), tmp.begin() + c);
+        }
+        return out;
+    }
+    struct PoolGuard {
+        DcsCodecPool &p;
+        std::vector<wimlib_compressor *> encs;
+        std::vector<wimlib_decompressor *> decs;
+        ~PoolGuard() {
+            for (auto *e : encs)
+                p.release_enc(e);
+            for (auto *d : decs)
+                p.release_dec(d);
+        }
+    } pg{cc, {}, {}};
+    pg.encs.reserve(workers);
+    if (verify_rt)
+        pg.decs.reserve(workers);
+    for (unsigned w = 0; w < workers; ++w) {
+        pg.encs.push_back(cc.acquire_enc(block));
+        if (verify_rt)
+            pg.decs.push_back(cc.acquire_dec(block));
+    }
+    std::vector<Bytes> tmps(workers, Bytes(block));
+    std::vector<Bytes> checks(verify_rt ? workers : 0, Bytes(block));
+    std::vector<size_t> comp_lens(workers, 0);
+    std::vector<size_t> raw_lens(workers, 0);
+    std::mutex err_mu;
+    std::exception_ptr first_err;
+    for (size_t base = 0; base < nblocks; base += workers) {
+        const size_t wave_n = std::min<size_t>(workers, nblocks - base);
+        wt_spill::parallel_for(wave_n, workers, [&](size_t wi) {
+            try {
+                const size_t p = (base + wi) * block;
+                const size_t n = std::min(block, file.size() - p);
+                const size_t c = wimlib_compress(file.data() + p, n, tmps[wi].data(), tmps[wi].size(), pg.encs[wi]);
+                need(c > 0, "DCS block does not compress (unverified layout)");
+                if (verify_rt)
+                    need(!wimlib_decompress(tmps[wi].data(), c, checks[wi].data(), n, pg.decs[wi]) &&
+                             std::memcmp(checks[wi].data(), file.data() + p, n) == 0,
+                         "DCS round trip mismatch");
+                comp_lens[wi] = c;
+                raw_lens[wi] = n;
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(err_mu);
+                if (!first_err)
+                    first_err = std::current_exception();
+            }
+        });
+        if (first_err)
+            std::rethrow_exception(first_err);
+        for (size_t wi = 0; wi < wave_n; ++wi) {
+            put(comp_lens[wi] + 4);
+            put(raw_lens[wi]);
+            out.insert(out.end(), tmps[wi].begin(), tmps[wi].begin() + comp_lens[wi]);
+        }
     }
     return out;
 }
@@ -859,42 +1041,114 @@ std::shared_ptr<const wt_spill::SpillBlob> pack_dcs_blob(const wt_spill::SpillBl
         const char *e = std::getenv("WINTOOL_VERIFY_DCS");
         return e && *e && *e != '0';
     }();
+    const size_t nblocks = (file.size() + block - 1) / block;
+    const unsigned workers = (nblocks >= 2) ? choose_delta_workers(nblocks, 8) : 1;
     auto &cc = dcs_codec_cache();
-    struct Guard {
-        DcsCodecPool &p;
-        wimlib_compressor *e = nullptr;
-        wimlib_decompressor *d = nullptr;
-        ~Guard() {
-            p.release_enc(e);
-            p.release_dec(d);
-        }
-    } g{cc, cc.acquire_enc(block), verify_rt ? cc.acquire_dec(block) : nullptr};
     wt_spill::SpillFile out("wt-dcs");
     auto put32 = [&](uint32_t v) {
         uint8_t b[4] = {uint8_t(v), uint8_t(v >> 8), uint8_t(v >> 16), uint8_t(v >> 24)};
         (void)out.append(b);
     };
     put32(0x01534344);
-    put32(uint32_t((file.size() + block - 1) / block));
+    put32(uint32_t(nblocks));
     put32(uint32_t(file.size()));
-    Bytes in_buf(block), tmp(block);
-    Bytes check;
-    if (verify_rt)
-        check.resize(block);
-    for (size_t p = 0; p < file.size(); p += block) {
-        auto n = std::min(block, file.size() - p);
-        file.pread_exact(p, in_buf.data(), n);
-        auto c = wimlib_compress(in_buf.data(), n, tmp.data(), tmp.size(), g.e);
-        need(c > 0, "DCS block does not compress (unverified layout)");
+    if (workers <= 1) {
+        struct Guard {
+            DcsCodecPool &p;
+            wimlib_compressor *e = nullptr;
+            wimlib_decompressor *d = nullptr;
+            ~Guard() {
+                p.release_enc(e);
+                p.release_dec(d);
+            }
+        } g{cc, cc.acquire_enc(block), verify_rt ? cc.acquire_dec(block) : nullptr};
+        Bytes in_buf(block), tmp(block);
+        Bytes check;
         if (verify_rt)
-            need(!wimlib_decompress(tmp.data(), c, check.data(), n, g.d) &&
-                     std::memcmp(check.data(), in_buf.data(), n) == 0,
-                 "DCS round trip mismatch");
-        put32(uint32_t(c + 4));
-        put32(uint32_t(n));
-        (void)out.append(std::span<const uint8_t>(tmp.data(), c));
+            check.resize(block);
+        for (size_t p = 0; p < file.size(); p += block) {
+            auto n = std::min(block, file.size() - p);
+            file.pread_exact(p, in_buf.data(), n);
+            auto c = wimlib_compress(in_buf.data(), n, tmp.data(), tmp.size(), g.e);
+            need(c > 0, "DCS block does not compress (unverified layout)");
+            if (verify_rt)
+                need(!wimlib_decompress(tmp.data(), c, check.data(), n, g.d) &&
+                         std::memcmp(check.data(), in_buf.data(), n) == 0,
+                     "DCS round trip mismatch");
+            put32(uint32_t(c + 4));
+            put32(uint32_t(n));
+            (void)out.append(std::span<const uint8_t>(tmp.data(), c));
+        }
+        return wt_spill::SpillBlob::from_file(std::move(out));
+    }
+    struct PoolGuard {
+        DcsCodecPool &p;
+        std::vector<wimlib_compressor *> encs;
+        std::vector<wimlib_decompressor *> decs;
+        ~PoolGuard() {
+            for (auto *e : encs)
+                p.release_enc(e);
+            for (auto *d : decs)
+                p.release_dec(d);
+        }
+    } pg{cc, {}, {}};
+    pg.encs.reserve(workers);
+    if (verify_rt)
+        pg.decs.reserve(workers);
+    for (unsigned w = 0; w < workers; ++w) {
+        pg.encs.push_back(cc.acquire_enc(block));
+        if (verify_rt)
+            pg.decs.push_back(cc.acquire_dec(block));
+    }
+    std::vector<Bytes> in_bufs(workers, Bytes(block));
+    std::vector<Bytes> tmps(workers, Bytes(block));
+    std::vector<Bytes> checks(verify_rt ? workers : 0, Bytes(block));
+    std::vector<size_t> comp_lens(workers, 0);
+    std::vector<size_t> raw_lens(workers, 0);
+    std::mutex err_mu;
+    std::exception_ptr first_err;
+    for (size_t base = 0; base < nblocks; base += workers) {
+        const size_t wave_n = std::min<size_t>(workers, nblocks - base);
+        wt_spill::parallel_for(wave_n, workers, [&](size_t wi) {
+            try {
+                const size_t p = (base + wi) * block;
+                const size_t n = std::min(block, file.size() - p);
+                file.pread_exact(p, in_bufs[wi].data(), n);
+                const size_t c =
+                    wimlib_compress(in_bufs[wi].data(), n, tmps[wi].data(), tmps[wi].size(), pg.encs[wi]);
+                need(c > 0, "DCS block does not compress (unverified layout)");
+                if (verify_rt)
+                    need(!wimlib_decompress(tmps[wi].data(), c, checks[wi].data(), n, pg.decs[wi]) &&
+                             std::memcmp(checks[wi].data(), in_bufs[wi].data(), n) == 0,
+                         "DCS round trip mismatch");
+                comp_lens[wi] = c;
+                raw_lens[wi] = n;
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(err_mu);
+                if (!first_err)
+                    first_err = std::current_exception();
+            }
+        });
+        if (first_err)
+            std::rethrow_exception(first_err);
+        for (size_t wi = 0; wi < wave_n; ++wi) {
+            put32(uint32_t(comp_lens[wi] + 4));
+            put32(uint32_t(raw_lens[wi]));
+            (void)out.append(std::span<const uint8_t>(tmps[wi].data(), comp_lens[wi]));
+        }
     }
     return wt_spill::SpillBlob::from_file(std::move(out));
+}
+ScopedOuterParallel::ScopedOuterParallel(bool enable) noexcept : active(enable) {
+    if (active)
+        ++t_outer_parallel_depth;
+}
+ScopedOuterParallel::~ScopedOuterParallel() noexcept {
+    if (active && t_outer_parallel_depth > 0)
+        --t_outer_parallel_depth;
+}
+void set_delta_max_threads_override(unsigned max_threads) noexcept {
+    g_delta_max_threads_override.store(max_threads, std::memory_order_relaxed);
 }
 std::vector<uint8_t> unpack_cix(View delta) {
     return decode({}, delta, true, true);
