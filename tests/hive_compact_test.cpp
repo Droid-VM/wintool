@@ -200,6 +200,17 @@ int main() {
     out = after.finish();
     CHECK(HiveEdit(std::span<const uint8_t>(out)).has_key("Sub\\Svchost"));
     CHECK(HiveEdit(std::span<const uint8_t>(out)).values("Sub\\Svchost").empty());
+    // So does a tree that this edit wrote itself, and not a key whose name only begins like it.
+    HiveEdit trees{std::span<const uint8_t>(make_hive(5, {}))};
+    trees.ensure("Sub\\Kept\\Below");
+    trees.set("Sub\\Kept\\Below", "Value", pair);
+    trees.set("Sub\\Kept", "Value", pair);
+    trees.ensure("Sub\\Kept2");
+    trees.set("Sub\\Kept2", "Value", pair);
+    trees.retire_tree("sub\\KEPT");
+    out = trees.finish();
+    CHECK(!HiveEdit(std::span<const uint8_t>(out)).has_key("Sub\\Kept"));
+    CHECK(HiveEdit(std::span<const uint8_t>(out)).read("Sub\\Kept2", "Value") == pair);
     // Streaming compaction to SpillBlob must be byte-for-byte identical to flat compact_hive().
     {
         const auto flat = compact_hive(old);

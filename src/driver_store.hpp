@@ -1,6 +1,7 @@
 #pragma once
 #include "hive_edit.hpp"
 #include "servicing_disk.hpp"
+#include <functional>
 #include <json/json.h>
 #include <span>
 #include <string>
@@ -23,7 +24,7 @@ struct DriverStoreVolume {
 };
 
 Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, HiveEdit &software, HiveEdit *drivers,
-                                    const std::string &inf_path);
+                                    const std::string &inf_path, bool force = false);
 
 // Offline DISM /Add-Driver of one INF package into an ARM64, x64 or x86 image
 // (the image's PROCESSOR_ARCHITECTURE picks the NTARM64/NTAMD64/NTX86 models),
@@ -46,9 +47,11 @@ Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, 
 // to be installed anew at the next start ("reinstall_marked"). Those that Windows starts from get the new
 // driver here ("bound"), as nothing could install it before they are needed; when one cannot, that is the
 // error driver_boot_device and nothing is to be written. "update_in_windows" stays empty.
+// With `force` every device that the package names gets it here, an older version as well, and a package that is in
+// the store already can be chosen again: left to PnP they would get the best one.
 // `drivers` is the DRIVERS hive, or null when the image has none.
 Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit &software, HiveEdit *drivers,
-                               const std::string &inf_path);
+                               const std::string &inf_path, bool force = false);
 
 // Offline `devcon install`'s device node: the root-enumerated instance
 // ROOT\<NAME>\0000 of HARDWARE_ID (ROOT\<NAME>), with only its HardwareID and
@@ -59,10 +62,25 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
 // such a node.
 Json::Value add_root_device(HiveEdit &system, const HiveEdit *drivers, const std::string &hardware_id);
 
-// What the devices of this Windows need before a driver package goes: the error driver_in_use when Windows starts from
-// one that it drives, as that one would have no driver at the next start. The others are marked to be installed anew,
-// and their names returned.
+// The registry's part of remove_driver_package(). `has_file` says whether a package in the store has a file.
+struct RemovedDriver {
+    std::string published, package;
+    std::vector<std::string> service_images; // names in System32\drivers of the removed services
+};
+RemovedDriver remove_driver_registration(HiveEdit &system, HiveEdit &software, HiveEdit *drivers, const std::string &name,
+                                         const std::function<bool(const std::string &package, const std::string &file)> &has_file,
+                                         Json::Value &out);
+// Takes the driver from the devices that it drives, before its package goes: they have no service and no driver then,
+// and are marked to be installed anew. Returns their names. Windows may not start until one that it needs has a
+// driver again; add_driver_package() gives it one.
+// The settings of a boot service that are not from its INF are kept with the device's class key, for restore_settings().
+void restore_settings(HiveEdit &system, const std::string &control_set, const std::string &class_key);
 std::vector<std::string> release_devices(HiveEdit &system, const std::string &control_set, const std::string &published_name);
+// After that: those of its "reinstall_marked" devices that Windows starts from get the best driver that is still in the
+// store at once, as PnP would come too late, and are listed as "bound" instead. A disk whose driver only added a filter
+// is one of Windows' own disk.inf again.
+void give_stored_drivers(const DriverStoreVolume &image, HiveEdit &system, HiveEdit &software, HiveEdit *drivers,
+                         Json::Value &removed);
 // Takes a service that goes out of the filters of all devices and classes: one that is named and not there keeps the
 // device from starting.
 void drop_filter(HiveEdit &system, const std::string &control_set, const std::string &service);

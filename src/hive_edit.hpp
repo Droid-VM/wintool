@@ -97,6 +97,8 @@ class HiveEdit {
     void retire_list(const std::string &path, const std::string &name);
     // Delete a key and everything under it (image remove-driver).
     void delete_tree(const std::string &path);
+    // The same for keys that this transaction may itself have written.
+    void retire_tree(const std::string &path);
     // The same for any key but the root, a top-level one too (image reg-delete-key).
     void delete_key_tree(const std::string &path);
     // Delete a key that has neither values nor subkeys; returns whether it did.

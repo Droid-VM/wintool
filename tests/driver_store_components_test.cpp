@@ -1249,6 +1249,10 @@ Class     = DiskDrive
 ClassGuid = )" + guid + R"(
 Provider  = "Microsoft"
 DriverVer = 06/21/2006,10.0.0.1
+[Manufacturer]
+%Text% = GenDisk,NTarm64
+[GenDisk.NTarm64]
+"Disk drive" = disk_install, GenDisk
 [disk_install.NT]
 AddReg = disk_reg
 [disk_reg]
@@ -1278,6 +1282,16 @@ Text = "text of disk.inf"
         system.set(dev, "Driver", reg_string(guid + "\\0002"));
         system.set(dev, "Service", reg_string("disk"));
         system.set(dev, "UpperFilters", make_multi_sz({"other"}));
+        // disk.inf in the store, as Windows has it.
+        const S db = "DriverDatabase\\", package = db + "DriverPackages\\disk.inf_arm64_1";
+        system.ensure(db + "DeviceIds\\GenDisk");
+        system.set(db + "DeviceIds\\GenDisk", "disk.inf", {3, Bytes{1, 0xff, 0, 0}});
+        system.ensure(db + "DriverInfFiles\\disk.inf");
+        system.set(db + "DriverInfFiles\\disk.inf", "Active", reg_string("disk.inf_arm64_1"));
+        system.ensure(package + "\\Configurations\\disk_install.NT");
+        system.set(package, "SignerScore", reg_dword(0x0d000003));
+        system.set(package, "Version", {3, driver_package_version({guid, 6, 21, 2006, {10, 0, 0, 1}}, 12)});
+        system.set(package + "\\Configurations\\disk_install.NT", "Service", reg_string("disk"));
         system.ensure(cls);
         system.set(cls, "InfPath", reg_string("disk.inf"));
         system.set(cls, "MatchingDeviceId", reg_string("GenDisk"));
@@ -1307,6 +1321,36 @@ Text = "text of disk.inf"
               CHECK(reg_text(*system.read("ControlSet001\\Services\\hide", "ImagePath")).find(res["driver_store_name"].asString()) != S::npos);
               CHECK(reg_text(*system.read(cls, "FromDisk")) == "text of disk.inf"); // with the strings of that INF
               CHECK(reg_text(*system.read(cls, "InfPath")) == res["published_name"].asString());
+
+              // Taken away and given back: the same again, in between nothing names the filter.
+              const S hide = "ControlSet001\\Services\\hide";
+              const auto tag = system.read(hide, "Tag"), path = system.read(hide, "ImagePath");
+              HiveEdit with(system.finish()), software(make_empty_hive()), drivers(make_empty_hive());
+              Json::Value gone;
+              const auto removed = remove_driver_registration(with, software, nullptr, res["published_name"].asString(),
+                                                              [](const S &, const S &) { return false; }, gone);
+              CHECK(removed.package == res["driver_store_name"].asString() && gone["services_removed"].size() == 1);
+              CHECK(decode_multi_sz(with.read(dev, "UpperFilters")) == std::vector<S>{"other"});
+              CHECK(!with.has_key(hide) && with.has_key("ControlSet001\\Services\\disk") && !with.read(dev, "Service"));
+              init_drivers_hive(drivers);
+              FakeDriverStoreVolume vol;
+              vol.files["/Windows/INF/disk.inf"] = Bytes(disk_inf.begin(), disk_inf.end());
+              // Windows may be on that disk: it gets disk.inf again, and not only at the next start.
+              give_stored_drivers(vol, with, software, &drivers, gone);
+              CHECK(gone["bound"].size() == 1 && gone["reinstall_marked"].empty());
+              CHECK(reg_text(*with.read(dev, "Service")) == "disk" && decode_dword(with.read(dev, "ConfigFlags")) == 0);
+              CHECK(reg_text(*with.read(cls, "InfPath")) == "disk.inf" && reg_text(*with.read(cls, "MatchingDeviceId")) == "GenDisk");
+              CHECK(reg_text(*with.read(cls, "DriverVersion")) == "10.0.0.1" && reg_text(*with.read(cls, "ProviderName")) == "Microsoft");
+              CHECK(decode_multi_sz(with.read(dev, "UpperFilters")) == std::vector<S>{"other"});
+              CHECK(reg_text(*with.read("ControlSet001\\Services\\disk", "DisplayName")) == "as it was");
+              CHECK(!with.read("ControlSet001\\Services\\disk", "Owners"));
+              HiveEdit back(with.finish());
+              const auto again = add_driver_package_into(vol, back, software, &drivers, (dir / "hide.inf").string());
+              CHECK(again["bound"].size() == 1 && again["published_name"] == res["published_name"]);
+              CHECK(reg_text(*back.read(dev, "Service")) == "disk" && decode_dword(back.read(dev, "ConfigFlags")) == 0);
+              CHECK(decode_multi_sz(back.read(dev, "UpperFilters")) == (std::vector<S>{"other", "hide"}));
+              CHECK(tag && back.read(hide, "ImagePath") == path);
+              CHECK(!back.finish().empty());
           }) == "done");
     const auto none = [](HiveEdit &, const Json::Value &) {};
     CHECK(run(inf(needs, upper), false, none) == "driver_boot_device");        // no disk.inf
@@ -1315,7 +1359,7 @@ Text = "text of disk.inf"
     std::cout << "PASS: test_boot_device_with_needs_and_filter\n";
 }
 
-// Before a package goes: a device that Windows starts from keeps its driver, and no filter list names what is gone.
+// Before a package goes: its devices have no driver then, and no filter list names what is gone.
 void test_release_devices() {
     const Bytes empty = make_empty_hive();
     HiveEdit first(empty);
@@ -1341,13 +1385,23 @@ void test_release_devices() {
     first.set(cls + "\\0003", "LowerFilters", make_multi_sz({"gone2"}));
     HiveEdit system(first.finish());
 
-    try {
-        (void)release_devices(system, cs, "oem5.inf");
-        CHECK(!"refused");
-    } catch (const UserError &e) {
-        CHECK(e.code == "driver_in_use");
-    }
-    CHECK(decode_dword(system.read(boot, "ConfigFlags")) == 0x40);
+    // Also one that Windows starts from: it is the user who takes its driver away, and gives it one again.
+    // What was set for its service beside the INF is kept for the driver that comes back: without it winvdisks did not
+    // know from where to start Windows.
+    const S files = "DriverDatabase\\DriverInfFiles\\oem5.inf", svc = cs + "\\Services\\bootsvc";
+    const S configured = "DriverDatabase\\DriverPackages\\boot.inf_1\\Configurations\\Install.NT\\Services\\bootsvc\\Parameters";
+    system.ensure(files);
+    system.set(files, "Active", reg_string("boot.inf_1"));
+    system.ensure(configured);
+    system.set(configured, "FromInf", reg_dword(1));
+    system.ensure(svc + "\\Parameters\\Boot");
+    system.set(svc + "\\Parameters", "FromInf", reg_dword(1));
+    system.set(svc + "\\Parameters\\Boot", "Path", reg_string("/disks/a.vhdx"));
+    CHECK(release_devices(system, cs, "oem5.inf") == std::vector<S>{"ACPI\\BOOT\\0"});
+    const S saved = cls + "\\0001\\Settings of removed service bootsvc\\Parameters";
+    CHECK(reg_text(*system.read(saved + "\\Boot", "Path")) == "/disks/a.vhdx" && !(system.has_key(saved) && system.read(saved, "FromInf")));
+    CHECK(decode_dword(system.read(boot, "ConfigFlags")) == 0x60 && !system.read(boot, "Service"));
+    CHECK(system.read(boot, "Driver") && !system.read(cls + "\\0001", "InfPath"));
     CHECK(release_devices(system, cs, "oem6.inf") == std::vector<S>{"ACPI\\LATER\\0"});
     CHECK(decode_dword(system.read(later, "ConfigFlags")) == 0x60 && decode_dword(system.read(other, "ConfigFlags")) == 0x40);
     CHECK(release_devices(system, cs, "oem99.inf").empty());
@@ -1358,6 +1412,38 @@ void test_release_devices() {
     CHECK(decode_multi_sz(system.read(cls, "UpperFilters")) == std::vector<S>{"partmgr"});
     CHECK(decode_multi_sz(system.read(cls + "\\0003", "LowerFilters")) == std::vector<S>{"gone2"});
     CHECK(!system.finish().empty());
+
+    // A service that two packages have, and the removal of the one whose file it runs: with the file of the other, or
+    // gone when that one has none.
+    for (const bool other_has : {true, false}) {
+        HiveEdit both(empty), software(empty);
+        init_system_hive(both, "ARM64", true);
+        const S shared = cs + "\\Services\\shared", root = "System32\\DriverStore\\FileRepository\\";
+        for (const S &n : {S("1"), S("2")}) {
+            const S package = "DriverDatabase\\DriverPackages\\shared.inf_" + n, inf = "DriverDatabase\\DriverInfFiles\\oem" + n + ".inf";
+            both.ensure(package);
+            both.set(package, "", reg_string("oem" + n + ".inf"));
+            both.ensure(inf);
+            both.set(inf, "", make_multi_sz({"shared.inf_" + n}));
+            both.set(inf, "Active", reg_string("shared.inf_" + n));
+        }
+        both.ensure(shared);
+        both.set(shared, "Owners", make_multi_sz({"oem2.inf", "oem1.inf"}));
+        both.set(shared, "ImagePath", {2, reg_utf16(root + "shared.inf_2\\shared.sys")});
+        HiveEdit hive(both.finish());
+        Json::Value out;
+        (void)remove_driver_registration(hive, software, nullptr, "oem2.inf",
+                                         [&](const S &package, const S &file) {
+                                             CHECK(package == "shared.inf_1" && file == "shared.sys");
+                                             return other_has;
+                                         }, out);
+        HiveEdit after(hive.finish());
+        CHECK(after.has_key(shared) == other_has && out["services_removed"].size() == (other_has ? 0u : 1u));
+        if (other_has) {
+            CHECK(reg_text(*after.read(shared, "ImagePath")) == root + "shared.inf_1\\shared.sys");
+            CHECK(decode_multi_sz(after.read(shared, "Owners")) == std::vector<S>{"oem1.inf"});
+        }
+    }
     std::cout << "PASS: test_release_devices\n";
 }
 

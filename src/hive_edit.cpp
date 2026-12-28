@@ -923,6 +923,18 @@ void HiveEdit::retire_list(const std::string &path, const std::string &name) {
     });
     need(retire_value(path, name, true), "emptied registry list is not registered");
 }
+void HiveEdit::retire_tree(const std::string &path) {
+    auto below = [&](const std::string &key) {
+        return key.size() >= path.size() && (key.size() == path.size() || key[path.size()] == '\\') &&
+               std::equal(path.begin(), path.end(), key.begin(), [](char x, char y) {
+                   return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
+               });
+    };
+    std::erase_if(impl->keys, below);
+    std::erase_if(impl->wanted, [&](const auto &w) { return below(w.first.first); });
+    std::erase_if(impl->descriptors, [&](const auto &d) { return below(d.first); });
+    delete_tree(path);
+}
 void HiveEdit::carry_driver_config(const std::string &old_repo, const std::string &new_repo,
                                    const std::string &cfg, const std::set<std::string> &rewritten,
                                    const std::set<std::string> &skipped) {

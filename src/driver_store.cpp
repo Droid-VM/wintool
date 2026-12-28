@@ -286,7 +286,9 @@ struct Install {
     S config_key;                      // DriverPackages\<pkg>\Configurations\<cfg>
     std::set<S> services;              // services of this package already written (folded)
     S windows = "X:\\Windows";         // what the directory IDs stand for
+    std::map<S, uint32_t> tags;        // of services with their group (folded) that were removed and come back
 };
+uint32_t dword_or(const std::optional<HiveValue> &v, uint32_t otherwise);
 // %13% and the other directory IDs as offline DISM writes them into
 // registry strings (an X: volume), %KEY% from [Strings], %% a literal '%'.
 S expand(const Install &in, const S &text, bool *dirid = nullptr) {
@@ -554,7 +556,7 @@ HiveValue property_value(const Install &in, uint32_t type, const S &text) {
 }
 S property_key(const S &fmtid, uint32_t pid) {
     char b[8];
-    snprintf(b, sizeof b, "%04x", pid);
+    snprintf(b, sizeof b, "%04X", pid);
     return "Properties\\" + inf_fold(fmtid) + "\\" + b;
 }
 // An "HKR,,NAME" of DDInstall.HW that SetupAPI takes as a property of the device,
@@ -616,6 +618,11 @@ uint32_t next_tag(HiveEdit &system, const S &control_set, const S &group) {
         tag++;
     return tag;
 }
+// With the class key of a device whose driver was removed: the Tag of its service, which GroupOrderList keeps, and the
+// group that it is of. The service that comes back is loaded where it was, unless the driver has another group now.
+constexpr const char *kTagOf = "Tag of removed service ", *kTagIn = " in group ";
+// Below it: what the service's key had that is not from its INF, as where winvdisks finds the disk of Windows.
+constexpr const char *kSettingsOf = "Settings of removed service ";
 // Allocate the group's next Tag and append it to the group's GroupOrderList
 // (DISM: Base [14,1..17] gains 18, SCSI Miniport 63 entries gains 33).
 uint32_t allocate_tag(HiveEdit &system, const S &control_set, const S &group) {
@@ -702,8 +709,11 @@ void add_service(Install &in, const S &config, const InfLine &line) {
         const auto old = in.system.read(key, "Group");
         const bool tagged = old && fold_equal(reg_text(*old), g) && in.system.read(key, "Tag");
         in.system.replace(key, "Group", reg_string(g));
-        if (start <= 1 && first && !tagged)
-            in.system.replace(key, "Tag", reg_dword(allocate_tag(in.system, in.control_set, g)));
+        if (start <= 1 && first && !tagged) {
+            const auto had = in.tags.find(inf_fold(name + kTagIn + g));
+            in.system.replace(key, "Tag", reg_dword(had != in.tags.end() ? had->second
+                                                                          : allocate_tag(in.system, in.control_set, g)));
+        }
     }
     if (auto *s = in.inf.section(section))
         for (const auto &l : *s)
@@ -987,12 +997,15 @@ struct OfferedDriver {
     uint64_t date = 0, version = 0;
     bool extension = false; // comes on top of the device's driver, and competes with none
     bool components = false; // which come only with a new installation, whatever drives the device now
+    bool force = false; // whatever drives the device now; PnP would take the better one again, so nothing is left to it
+    std::set<S> starts_windows; // the (folded) IDs that get a service which starts with the kernel
 };
-// A device that Windows starts from, and that is to get the new driver.
+// A device that is to get the new driver here.
 struct BootDevice {
     S name, instance; // "ACPI\QCOMF10D\0", and its key
     S id;             // the ID of the INF that it matches (folded)
     uint32_t rank = 0;
+    bool starts_windows = false;
 };
 // Existing devices (ControlSet<Current>\Enum\*) that the new driver suits better than what drives them now, or that
 // have no driver: CONFIGFLAG_REINSTALL (0x20) makes PnP install them anew at the next start, before the old driver
@@ -1022,23 +1035,24 @@ std::vector<BootDevice> mark_matching_enum_reinstall(HiveEdit &system, HiveEdit 
                                     offer.version};
                 if (fit.rank == ~0u)
                     continue;
-                bool starts_windows = false;
-                if (const auto service = system.read(inst_path, "Service"), driver = system.read(inst_path, "Driver");
-                    service && driver) {
+                // A device whose driver was removed has no service: then it is what the new one gives it.
+                bool starts_windows = !offer.extension && offer.starts_windows.contains(matched);
+                if (const auto service = system.read(inst_path, "Service")) {
                     const S at = control_set + "\\Services\\" + reg_text(*service);
-                    starts_windows = system.has_key(at) && dword_or(system.read(at, "Start"), 3) == 0 &&
-                                     system.has_key(control_set + "\\Control\\Class\\" + reg_text(*driver));
+                    if (system.has_key(at))
+                        starts_windows = dword_or(system.read(at, "Start"), 3) == 0;
                 }
+                const bool here = starts_windows || (offer.force && !offer.extension);
                 const uint32_t flags = dword_or(system.read(inst_path, "ConfigFlags"), 0);
-                if (!starts_windows && (flags & 0x20u) != 0)
+                if (!here && (flags & 0x20u) != 0)
                     continue;
-                if (!offer.extension && (!offer.components || starts_windows))
+                if (!offer.force && !offer.extension && (!offer.components || here))
                     if (const auto now = installed_driver(system, drivers, control_set, inst_path, hardware_ids, compatible_ids);
                         now && !fit.better_than(*now))
                         continue;
                 const S id = bus + "\\" + dev + "\\" + inst;
-                if (starts_windows) {
-                    boot.push_back({id, inst_path, matched, fit.rank});
+                if (here) {
+                    boot.push_back({id, inst_path, matched, fit.rank, starts_windows});
                     continue;
                 }
                 system.replace(inst_path, "ConfigFlags", reg_dword(flags | 0x20u));
@@ -1129,7 +1143,7 @@ uint32_t node_hash(S text) {
     return h;
 }
 [[noreturn]] void cannot_bind(const S &device, const S &reason) {
-    throw UserError("driver_boot_device", "cannot replace the driver of " + device + ", which Windows starts from: " + reason,
+    throw UserError("driver_boot_device", "cannot give " + device + " the driver while Windows is off: " + reason,
                     {{"device", device}, {"reason", reason}});
 }
 // The driver of a device that Windows starts from is loaded before PnP could install another, so what Windows writes
@@ -1177,14 +1191,55 @@ std::vector<NeededSection> needed_sections(const Inf &own, const S &section, con
     walk(nullptr, "", section);
     return out;
 }
+// Whether the service that a configuration gives its device starts with the kernel.
+bool service_starts_windows(const Inf &inf, const S &config, const WindowsInf &windows_inf) {
+    const auto look = [](const Inf &from, const S &section) -> std::optional<bool> {
+        if (auto *s = from.section(section))
+            for (const auto &l : *s)
+                if (l.has_key && inf_fold(l.key) == "addservice" && l.fields.size() >= 3 && !l.fields[0].empty() &&
+                    !l.fields[1].empty() && (number(from.expand(l.fields[1])) & 2)) {
+                    const S start = from.expand(from.value(l.fields[2], "StartType"));
+                    return !start.empty() && number(start) == 0;
+                }
+        return {};
+    };
+    const S section = config + ".Services";
+    if (const auto own = look(inf, section))
+        return *own;
+    try {
+        for (const auto &needed : needed_sections(inf, section, windows_inf, ""))
+            if (const auto found = look(needed.inf ? *needed.inf : inf, needed.section))
+                return *found;
+    } catch (const UserError &) { // the section is missing: said when a device needs it
+    }
+    return false;
+}
 void bind_boot_device(Install in, const BootDevice &device, const BoundDriver &driver, HiveEdit *drivers,
                       const WindowsInf &windows_inf) {
     HiveEdit &system = in.system;
     const S &instance = device.instance;
-    const S class_key = in.control_set + "\\Control\\Class\\" + reg_text(*system.read(instance, "Driver"));
-    const auto class_guid = system.read(instance, "ClassGUID");
-    if (class_guid && !fold_equal(reg_text(*class_guid), driver.version.class_guid))
-        cannot_bind(device.name, "the new driver is of another class");
+    const S classes = in.control_set + "\\Control\\Class\\", guid = inf_fold(driver.version.class_guid);
+    const auto class_guid = system.read(instance, "ClassGUID"), old_driver = system.read(instance, "Driver");
+    S class_key = old_driver ? classes + reg_text(*old_driver) : S();
+    if (!class_key.empty() && !system.has_key(class_key))
+        class_key.clear();
+    if (class_guid && !fold_equal(reg_text(*class_guid), guid)) {
+        if (!class_key.empty())
+            cannot_bind(device.name, "the new driver is of another class");
+        system.replace(instance, "ClassGUID", reg_string(guid));
+    } else if (!class_guid)
+        system.replace(instance, "ClassGUID", reg_string(guid));
+    if (class_key.empty()) { // it had no driver
+        char number[8];
+        for (unsigned n = 0; class_key.empty(); ++n) {
+            need(n < 10000, "no free number in the class " + guid);
+            snprintf(number, sizeof number, "%04u", n);
+            if (!system.has_key(classes + guid + "\\" + number))
+                class_key = classes + guid + "\\" + number;
+        }
+        system.ensure(class_key);
+        system.replace(instance, "Driver", reg_string(guid + "\\" + number));
+    }
     // Real paths: no PnP comes after this to resolve them.
     if (const S now = "Microsoft\\Windows NT\\CurrentVersion"; in.software.has_key(now))
         if (const auto root = in.software.read(now, "SystemRoot"))
@@ -1223,16 +1278,24 @@ void bind_boot_device(Install in, const BootDevice &device, const BoundDriver &d
             add_service(from, needed.section, l);
         }
     }
-    add_services(in, driver.config);
-    add_wdf(in, driver.config);
     auto service = system.read(in.config_key, "Service");
+    // Windows' own driver that is given back: its service is there, with what this Windows has set in it.
+    if (!service || inf_fold(in.published).starts_with("oem") ||
+        !system.has_key(in.control_set + "\\Services\\" + reg_text(*service))) {
+        add_services(in, driver.config);
+        add_wdf(in, driver.config);
+        service = system.read(in.config_key, "Service");
+    }
     if (!service && needed_service) {
         service = reg_string(*needed_service);
         system.replace(in.config_key, "Service", *service);
     }
-    if (!service)
+    if (service)
+        system.replace(instance, "Service", *service);
+    else if (device.starts_windows)
         cannot_bind(device.name, "the new driver gives it no service");
-    system.replace(instance, "Service", *service);
+    else if (system.read(instance, "Service"))
+        (void)system.retire_value(instance, "Service", true);
 
     // DelReg and AddReg of a section, for a key of the device: below `key`, or as `hkr` has it.
     const auto apply = [&](Install &from, const S &section, const S &key, const std::function<void(const RegLine &)> &hkr) {
@@ -1396,10 +1459,154 @@ void expand_configuration(Install &in, const S &config) {
         expand_components_section(in, config + ".Components", visited);
     }
 }
+// The models of an INF for an architecture: every hardware ID, its install section and rank (1: the first ID of a
+// model line, 2: the compatible IDs after it).
+struct InfModels {
+    struct Line {
+        S manufacturer, description, config;
+        std::vector<S> ids;
+    };
+    std::vector<S> configurations;
+    std::vector<std::pair<S, uint8_t>> device_ids;
+    std::map<S, uint8_t> feature_scores; // of the install section of each ID
+    std::vector<Line> lines;
+    std::optional<uint32_t> floor;
+    bool any = false;
+    // The driver of a (folded) ID: the first line that has it wins.
+    std::optional<BoundDriver> driver_of(const S &id, const DriverInfVersion &version) const {
+        for (const auto &line : lines)
+            for (const auto &has : line.ids)
+                if (inf_fold(has) == id)
+                    return BoundDriver{line.config, line.manufacturer, line.description, has, version};
+        return {};
+    }
+};
+InfModels read_models(const Inf &inf, const Arch &arch) {
+    InfModels out;
+    if (auto *mf = inf.section("Manufacturer"))
+        for (const auto &entry : *mf) {
+            auto models = arch_models(inf, entry, arch);
+            if (!models)
+                continue;
+            out.any = true;
+            if (models->floor)
+                out.floor = out.floor ? std::min(*out.floor, *models->floor) : *models->floor;
+            for (const auto &line : *inf.section(models->section)) {
+                if (line.fields.size() < 2)
+                    continue;
+                auto config = install_section(inf, line.fields[0], arch);
+                out.lines.push_back({entry.key, line.key, config, {line.fields.begin() + 1, line.fields.end()}});
+                if (std::none_of(out.configurations.begin(), out.configurations.end(),
+                                 [&](const S &c) { return inf_fold(c) == inf_fold(config); }))
+                    out.configurations.push_back(config);
+                for (size_t i = 1; i < line.fields.size(); i++) {
+                    const auto &id = line.fields[i];
+                    if (id.empty() || std::any_of(out.device_ids.begin(), out.device_ids.end(),
+                                                  [&](const auto &d) { return inf_fold(d.first) == inf_fold(id); }))
+                        continue;
+                    out.device_ids.emplace_back(id, uint8_t(i == 1 ? 1 : 2));
+                    out.feature_scores.emplace(id, feature_score(inf, config));
+                }
+            }
+        }
+    return out;
+}
+// The Tags that were kept with a device's class key, which has them no longer (see kTagOf).
+std::map<S, uint32_t> take_tags(HiveEdit &system, const S &class_key) {
+    std::map<S, uint32_t> tags;
+    for (const auto &value : system.values(class_key))
+        if (value.starts_with(kTagOf)) {
+            tags.emplace(inf_fold(value.substr(S(kTagOf).size())), dword_or(system.read(class_key, value), 0));
+            system.retire_list(class_key, value); // it may have been kept only just now
+        }
+    return tags;
+}
+S current_control_set(const HiveEdit &system) {
+    const auto current = system.read("Select", "Current");
+    need(current && current->type == 4 && current->bytes.size() == 4, "image has no current control set");
+    char cs[24];
+    snprintf(cs, sizeof cs, "ControlSet%03u", unsigned(current->bytes[0] | current->bytes[1] << 8));
+    return cs;
+}
+// Windows' own INFs, read once each.
+WindowsInf windows_infs(const DriverStoreVolume &image) {
+    const auto names = std::make_shared<const std::vector<S>>(image.list_files("/Windows/INF"));
+    const auto read = std::make_shared<std::map<S, std::shared_ptr<const Inf>>>();
+    return [&image, names, read](const S &name) {
+        const auto [at, first] = read->try_emplace(inf_fold(name));
+        if (first)
+            for (const auto &file : *names)
+                if (fold_equal(file, name))
+                    at->second = std::make_shared<const Inf>(image.read_file("/Windows/INF", file));
+        return at->second;
+    };
+}
+// The best driver in the store for a device, as PnP chooses.
+struct StoredDriver {
+    S inf, package, id; // "disk.inf"; the ID that it matches (folded)
+    DriverFit fit;
+};
+std::optional<StoredDriver> best_stored(const HiveEdit &system, const S &instance) {
+    const S db = "DriverDatabase\\";
+    const auto hardware_ids = multi_sz_items(system.read(instance, "HardwareID")),
+               compatible_ids = multi_sz_items(system.read(instance, "CompatibleIDs"));
+    std::map<S, OfferedIds> offers; // by INF
+    for (const auto *ids : {&hardware_ids, &compatible_ids})
+        for (const auto &id : *ids)
+            if (const S at = db + "DeviceIds\\" + id; system.has_key(at))
+                for (const auto &inf : system.values(at))
+                    if (const auto how = system.read(at, inf); how && how->bytes.size() >= 2 && how->bytes[0] != 3)
+                        offers[inf].emplace(inf_fold(id), std::pair{how->bytes[0], how->bytes[1]});
+    std::optional<StoredDriver> best;
+    for (const auto &[inf, ids] : offers) {
+        const S files = db + "DriverInfFiles\\" + inf;
+        const auto active = system.has_key(files) ? system.read(files, "Active") : std::nullopt;
+        const S package = active ? db + "DriverPackages\\" + reg_text(*active) : S();
+        if (package.empty() || !system.has_key(package))
+            continue;
+        StoredDriver driver{inf, reg_text(*active), "", {}};
+        const bool trusted = dword_or(system.read(package, "SignerScore"), 0) < 0x80000000u;
+        driver.fit.rank = driver_rank(hardware_ids, compatible_ids, ids, trusted, &driver.id);
+        if (const auto version = system.read(package, "Version"); version && version->bytes.size() >= 40)
+            driver.fit.date = qword_at(version->bytes, 24), driver.fit.version = qword_at(version->bytes, 32);
+        if (!best || driver.fit.better_than(best->fit))
+            best = driver;
+    }
+    return best;
+}
 } // namespace
 
+void give_stored_drivers(const DriverStoreVolume &image, HiveEdit &system, HiveEdit &software, HiveEdit *drivers,
+                         Json::Value &removed) {
+    const S control_set = current_control_set(system);
+    const auto windows_inf = windows_infs(image);
+    const Arch arch = image_arch(system, control_set);
+    Json::Value marked = Json::arrayValue, bound = Json::arrayValue;
+    for (const auto &device : removed["reinstall_marked"]) {
+        const S name = device.asString(), instance = control_set + "\\Enum\\" + name;
+        marked.append(name); // until it has one
+        const auto stored = best_stored(system, instance);
+        const auto inf = stored ? windows_inf(stored->inf) : nullptr;
+        if (!inf)
+            continue;
+        const auto version = driver_inf_version(image.read_file("/Windows/INF", stored->inf));
+        const auto driver = read_models(*inf, arch).driver_of(stored->id, version);
+        const S config = driver ? "DriverDatabase\\DriverPackages\\" + stored->package + "\\Configurations\\" + driver->config : S();
+        if (!driver || !system.has_key(config) || !service_starts_windows(*inf, driver->config, windows_inf))
+            continue; // PnP installs it at the next start
+        Install in{*inf, system, software, stored->package, stored->inf, control_set, config};
+        const S class_key = control_set + "\\Control\\Class\\" + reg_text(*system.read(instance, "Driver"));
+        in.tags = take_tags(system, class_key);
+        bind_boot_device(in, {name, instance, stored->id, stored->fit.rank, true}, *driver, drivers, windows_inf);
+        restore_settings(system, control_set, class_key);
+        marked.resize(marked.size() - 1);
+        bound.append(name);
+    }
+    removed["reinstall_marked"] = marked;
+    removed["bound"] = bound;
+}
 Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, HiveEdit &software, HiveEdit *drivers,
-                                    const std::string &inf_path) {
+                                    const std::string &inf_path, bool force) {
     const fs::path inf_file = fs::absolute(inf_path);
     const fs::path dir = inf_file.parent_path();
     const auto inf_bytes = read_host(inf_file);
@@ -1419,45 +1626,13 @@ Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, 
     snprintf(cs, sizeof cs, "ControlSet%03u", unsigned(current->bytes[0] | current->bytes[1] << 8));
     const Arch arch = image_arch(system, cs);
 
-    // Models: every hardware ID, its install section and rank (1: the first
-    // ID of a model line, 2: the compatible IDs after it).
-    std::vector<S> configurations;
-    std::vector<std::pair<S, uint8_t>> device_ids;
-    std::map<S, uint8_t> feature_scores; // of the install section of each ID
-    struct ModelLine {
-        S manufacturer, description, config;
-        std::vector<S> ids;
-    };
-    std::vector<ModelLine> model_lines;
-    std::optional<uint32_t> floor;
-    bool any_models = false;
-    if (auto *mf = inf.section("Manufacturer"))
-        for (const auto &entry : *mf) {
-            auto models = arch_models(inf, entry, arch);
-            if (!models)
-                continue;
-            any_models = true;
-            if (models->floor)
-                floor = floor ? std::min(*floor, *models->floor) : *models->floor;
-            for (const auto &line : *inf.section(models->section)) {
-                if (line.fields.size() < 2)
-                    continue;
-                auto config = install_section(inf, line.fields[0], arch);
-                model_lines.push_back({entry.key, line.key, config, {line.fields.begin() + 1, line.fields.end()}});
-                if (std::none_of(configurations.begin(), configurations.end(),
-                                 [&](const S &c) { return inf_fold(c) == inf_fold(config); }))
-                    configurations.push_back(config);
-                for (size_t i = 1; i < line.fields.size(); i++) {
-                    const auto &id = line.fields[i];
-                    if (id.empty() || std::any_of(device_ids.begin(), device_ids.end(),
-                                                  [&](const auto &d) { return inf_fold(d.first) == inf_fold(id); }))
-                        continue;
-                    device_ids.emplace_back(id, uint8_t(i == 1 ? 1 : 2));
-                    feature_scores.emplace(id, feature_score(inf, config));
-                }
-            }
-        }
-    if (!any_models) {
+    const InfModels models = read_models(inf, arch);
+    const auto &configurations = models.configurations;
+    const auto &device_ids = models.device_ids;
+    const auto &feature_scores = models.feature_scores;
+    const auto &model_lines = models.lines;
+    const auto &floor = models.floor;
+    if (!models.any) {
         // "NTamd64.10.0...22000" names what a manufacturer's models are for.
         std::set<S> archs;
         unsigned build = 0;
@@ -1546,6 +1721,8 @@ Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, 
     const bool extension_class = inf_fold(version.class_guid) == kExtensionClass;
     const Bytes extension = parsed([&] { return extension_id(inf, version); });
     const bool has_components = configurations_have_components(inf, configurations);
+    const auto inf_names = image.list_files("/Windows/INF");
+    const auto windows_inf = windows_infs(image);
     // Which present devices get the package: before its services are written, as whether Windows starts from a device
     // is what the service that it has now says.
     Json::Value marked = Json::arrayValue;
@@ -1557,7 +1734,12 @@ Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, 
                 offer.ids.emplace(inf_fold(id), std::pair{how, feature_scores.at(id)});
         const auto packed = driver_package_version(version, 0);
         offer.date = qword_at(packed, 24), offer.version = qword_at(packed, 32);
-        offer.extension = extension_class, offer.components = has_components;
+        offer.extension = extension_class, offer.components = has_components, offer.force = force;
+        if (system.has_key(S(cs) + "\\Enum") && !extension_class)
+            for (const auto &m : model_lines)
+                if (service_starts_windows(inf, m.config, windows_inf))
+                    for (const auto &id : m.ids)
+                        offer.starts_windows.insert(inf_fold(id));
         boot = mark_matching_enum_reinstall(system, drivers, cs, offer, marked);
     }
     if (!boot.empty() && extension_class)
@@ -1574,32 +1756,53 @@ Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, 
             out["bound"].append(device.name);
         out["update_in_windows"] = Json::arrayValue;
     };
+    std::optional<S> present; // the published name of the package when it is in the store
     for (HiveEdit *h : {&system, drivers}) {
         const S there = db + "\\DriverPackages\\" + package;
         if (!h || !h->has_key(there))
             continue;
+        const auto name = h->read(there, "");
+        const auto describe = [&] {
+            Json::Value out;
+            out["published_name"] = name ? reg_text(*name) : S();
+            out["driver_store_name"] = package;
+            out["original_file_name"] = inf_name;
+            out["database"] = h == drivers ? "DRIVERS" : "SYSTEM";
+            report_devices(out);
+            return out;
+        };
+        if (force && extension.empty() && name) { // an earlier version that is still there, chosen again
+            if (boot.empty())
+                return describe();
+            present = reg_text(*name);
+            if (h == drivers) { // configured, it belongs to SYSTEM
+                h->delete_tree(there);
+                if (const S files = db + "\\DriverInfFiles\\" + *present; h->has_key(files))
+                    h->delete_tree(files);
+                for (const auto &[id, rank] : device_ids)
+                    if (const S at = db + "\\DeviceIds\\" + id; !id.empty() && h->has_key(at) && h->read(at, *present))
+                        h->retire_value(at, *present);
+                if (const S at = db + "\\DeviceIds\\" + inf_fold(version.class_guid); h->has_key(at) && h->read(at, *present))
+                    h->retire_value(at, *present);
+            }
+            break;
+        }
         need(!extension.empty() && !h->read(there, "ExtensionId"), "package already in the driver store: " + package);
         // Imported before the ID was written: PnP passes such an extension over.
         h->set(there, "ExtensionId", {3, extension});
-        Json::Value out;
-        const auto name = h->read(there, "");
-        out["published_name"] = name ? reg_text(*name) : S();
-        out["driver_store_name"] = package;
-        out["original_file_name"] = inf_name;
-        out["database"] = h == drivers ? "DRIVERS" : "SYSTEM";
+        auto out = describe();
         out["repaired"].append("ExtensionId");
-        report_devices(out);
         return out;
     }
     const S repository = "/Windows/System32/DriverStore/FileRepository";
-    need(!image.has_directory(repository + "/" + package), "package directory already exists: " + package);
+    const bool store_files = !image.has_directory(repository + "/" + package);
+    need(store_files || present, "package directory already exists: " + package);
 
     // The first free published name (OemInfMap: one bit per oemN.inf, MSB first).
     Bytes map;
     if (auto v = system.read(db, "OemInfMap"); v && v->type == 3)
         map = v->bytes;
     unsigned oem = 0;
-    auto inf_names = image.list_files("/Windows/INF");
     auto taken = [&](unsigned n) {
         const S name = "oem" + std::to_string(n) + ".inf";
         return (n / 8 < map.size() && (map[n / 8] & (0x80 >> (n % 8)))) ||
@@ -1607,8 +1810,12 @@ Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, 
                (drivers && drivers->has_key(db + "\\DriverInfFiles\\" + name)) ||
                std::any_of(inf_names.begin(), inf_names.end(), [&](const S &f) { return inf_fold(f) == name; });
     };
-    while (taken(oem))
-        need(++oem < 100000, "no free oemN.inf name");
+    if (present) {
+        need(inf_fold(*present).starts_with("oem"), "not a third-party package: " + *present);
+        oem = unsigned(std::stoul(present->substr(3)));
+    } else
+        while (taken(oem))
+            need(++oem < 100000, "no free oemN.inf name");
     const S published = "oem" + std::to_string(oem) + ".inf";
     if (map.size() <= oem / 8)
         map.resize(oem / 8 + 1);
@@ -1797,23 +2004,25 @@ Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, 
         (image.*put)(drivers_dir, name, data.at(name), drivers_sd);
     for (const auto &[folded, name] : system32_files)
         (image.*put)(system32_dir, name, data.at(name), system32_sd);
-    image.directory(repository + "/" + package, dir_sd);
-    std::set<S> made; // folded: Windows does not tell Serial from serial
-    for (const auto &[name, folder] : folders)
-        for (size_t p = folder.find('/');; p = folder.find('/', p + 1)) {
-            const S part = folder.substr(0, p);
-            if (made.insert(inf_fold(part)).second)
-                image.directory(repository + "/" + package + "/" + part, inherited_security_descriptor(dir_sd, true));
-            if (p == S::npos)
-                break;
+    if (store_files) {
+        image.directory(repository + "/" + package, dir_sd);
+        std::set<S> made; // folded: Windows does not tell Serial from serial
+        for (const auto &[name, folder] : folders)
+            for (size_t p = folder.find('/');; p = folder.find('/', p + 1)) {
+                const S part = folder.substr(0, p);
+                if (made.insert(inf_fold(part)).second)
+                    image.directory(repository + "/" + package + "/" + part, inherited_security_descriptor(dir_sd, true));
+                if (p == S::npos)
+                    break;
+            }
+        for (const auto &[name, b] : data) {
+            const auto in = folders.find(name);
+            image.store_file(repository + "/" + package + (in == folders.end() ? "" : "/" + in->second), name, b,
+                             in == folders.end() ? file_sd : inherited_security_descriptor(dir_sd, false));
         }
-    for (const auto &[name, b] : data) {
-        const auto in = folders.find(name);
-        image.store_file(repository + "/" + package + (in == folders.end() ? "" : "/" + in->second), name, b,
-                         in == folders.end() ? file_sd : inherited_security_descriptor(dir_sd, false));
+        image.store_file("/Windows/INF", published, inf_bytes, inf_sd);
+        image.store_file(catroot, published_cat, cat_it->second, cat_sd);
     }
-    image.store_file("/Windows/INF", published, inf_bytes, inf_sd);
-    image.store_file(catroot, published_cat, cat_it->second, cat_sd);
 
     // The DriverDatabase of the store the package goes to.
     const auto now = filetime_now();
@@ -1899,6 +2108,10 @@ Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, 
     // Install expansion: each configuration, its services, and the
     // descriptors and strings the device picker reads.
     Install in{inf, system, software, package, published, cs, ""};
+    for (const auto &device : boot)
+        if (const auto at = system.read(device.instance, "Driver"))
+            if (const S cls = S(cs) + "\\Control\\Class\\" + reg_text(*at); system.has_key(cls))
+                in.tags.merge(take_tags(system, cls));
     for (const auto &config : configurations) {
         in.config_key = key + "\\Configurations\\" + config;
         expand_configuration(in, config);
@@ -1930,57 +2143,47 @@ Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, 
         for (const auto &[k, v] : strings)
             system.set(key + "\\Strings", k, reg_string(v));
     }
-    std::map<S, std::shared_ptr<const Inf>> windows_infs;
-    const WindowsInf windows_inf = [&](const S &name) {
-        const auto [at, first] = windows_infs.try_emplace(inf_fold(name));
-        if (first)
-            for (const auto &file : inf_names)
-                if (fold_equal(file, name))
-                    at->second = std::make_shared<const Inf>(image.read_file("/Windows/INF", file));
-        return at->second;
-    };
     for (const auto &device : boot) {
-        std::optional<BoundDriver> driver;
-        for (const auto &m : model_lines) // the first line of an ID wins, as above
-            for (const auto &id : m.ids)
-                if (!driver && inf_fold(id) == device.id)
-                    driver.emplace(BoundDriver{m.config, m.manufacturer, m.description, id, version});
+        const auto driver = models.driver_of(device.id, version);
         need(driver.has_value(), "no model line for " + device.id);
         in.config_key = key + "\\Configurations\\" + driver->config;
         bind_boot_device(in, device, *driver, drivers, windows_inf);
+        restore_settings(system, cs, S(cs) + "\\Control\\Class\\" + reg_text(*system.read(device.instance, "Driver")));
     }
     return out;
 }
 
 #ifndef WINTOOL_DRIVER_STORE_CORE_ONLY
+namespace {
+struct ServicingDiskVolume final : DriverStoreVolume {
+    ServicingDisk &disk;
+    explicit ServicingDiskVolume(ServicingDisk &d) : disk(d) {}
+    bool has_directory(const std::string &dir) const override { return disk.has_directory(dir); }
+    std::vector<std::string> list_files(const std::string &dir) const override { return disk.list_files(dir); }
+    std::vector<uint8_t> directory_security(const std::string &dir) const override {
+        return disk.directory_security(dir);
+    }
+    void directory(const std::string &dir, std::span<const uint8_t> security) override {
+        disk.directory(dir, security);
+    }
+    void store_file(const std::string &dir, const std::string &file, std::span<const uint8_t> data,
+                    std::span<const uint8_t> security) override {
+        disk.store_file(dir, file, data, security);
+    }
+    void replace_file(const std::string &dir, const std::string &file, std::span<const uint8_t> data,
+                      std::span<const uint8_t> security) override {
+        disk.replace_file(dir, file, data, security);
+    }
+    std::vector<uint8_t> read_file(const std::string &dir, const std::string &file) const override {
+        return disk.read(dir + "/" + file, 64U << 20);
+    }
+};
+} // namespace
 Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit &software, HiveEdit *drivers,
-                               const std::string &inf_path) {
-    struct ServicingDiskVolume final : DriverStoreVolume {
-        ServicingDisk &disk;
-        explicit ServicingDiskVolume(ServicingDisk &d) : disk(d) {}
-        bool has_directory(const std::string &dir) const override { return disk.has_directory(dir); }
-        std::vector<std::string> list_files(const std::string &dir) const override { return disk.list_files(dir); }
-        std::vector<uint8_t> directory_security(const std::string &dir) const override {
-            return disk.directory_security(dir);
-        }
-        void directory(const std::string &dir, std::span<const uint8_t> security) override {
-            disk.directory(dir, security);
-        }
-        void store_file(const std::string &dir, const std::string &file, std::span<const uint8_t> data,
-                        std::span<const uint8_t> security) override {
-            disk.store_file(dir, file, data, security);
-        }
-        void replace_file(const std::string &dir, const std::string &file, std::span<const uint8_t> data,
-                          std::span<const uint8_t> security) override {
-            disk.replace_file(dir, file, data, security);
-        }
-        std::vector<uint8_t> read_file(const std::string &dir, const std::string &file) const override {
-            return disk.read(dir + "/" + file, 64U << 20);
-        }
-    };
+                               const std::string &inf_path, bool force) {
     ServicingDiskVolume adapter(image);
     try {
-        return add_driver_package_into(adapter, system, software, drivers, inf_path);
+        return add_driver_package_into(adapter, system, software, drivers, inf_path, force);
     } catch (const UserError &) {
         throw;
     } catch (const std::system_error &) {
@@ -1994,6 +2197,8 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
         throw;
     }
 }
+
+#endif // !WINTOOL_DRIVER_STORE_CORE_ONLY
 
 namespace {
 // Every key under `path` (relative to it, depth first, parents before children).
@@ -2017,8 +2222,6 @@ bool drop_owner(HiveEdit &hive, const S &key, const S &published, bool &owned) {
 }
 } // namespace
 
-#endif // !WINTOOL_DRIVER_STORE_CORE_ONLY
-
 namespace {
 // Every device: its name ("ACPI\QCOMF10D\0") and its key.
 void each_device(const HiveEdit &system, const S &control_set, const std::function<void(const S &, const S &)> &f) {
@@ -2033,27 +2236,88 @@ void each_device(const HiveEdit &system, const S &control_set, const std::functi
             }
 }
 } // namespace
+namespace {
+// The values below a service's subkeys that no configuration of its package wrote.
+void keep_settings(HiveEdit &system, const S &published, const S &service, const S &from, const S &to) {
+    std::vector<S> written; // the service in the package's configurations
+    const S files = "DriverDatabase\\DriverInfFiles\\" + published;
+    if (const auto active = system.has_key(files) ? system.read(files, "Active") : std::nullopt) {
+        const S configs = "DriverDatabase\\DriverPackages\\" + reg_text(*active) + "\\Configurations";
+        if (system.has_key(configs))
+            for (const auto &config : system.children(configs))
+                if (const S at = configs + "\\" + config + "\\Services\\" + service; system.has_key(at))
+                    written.push_back(at);
+    }
+    std::vector<S> below;
+    walk_keys(system, from, "", below);
+    for (const auto &key : below)
+        for (const auto &value : system.values(from + "\\" + key)) {
+            if (std::any_of(written.begin(), written.end(), [&](const S &at) {
+                    return system.has_key(at + "\\" + key) && system.read(at + "\\" + key, value);
+                }))
+                continue;
+            system.ensure(to + "\\" + key);
+            system.replace(to + "\\" + key, value, *system.read(from + "\\" + key, value));
+        }
+}
+} // namespace
+void restore_settings(HiveEdit &system, const S &control_set, const S &class_key) {
+    for (const auto &name : system.children(class_key)) {
+        if (!name.starts_with(kSettingsOf))
+            continue;
+        const S from = class_key + "\\" + name, to = control_set + "\\Services\\" + name.substr(S(kSettingsOf).size());
+        if (!system.has_key(to))
+            continue; // the device got another service
+        std::vector<S> below;
+        walk_keys(system, from, "", below);
+        for (const auto &key : below)
+            for (const auto &value : system.values(from + "\\" + key)) {
+                system.ensure(to + "\\" + key);
+                if (!system.read(to + "\\" + key, value))
+                    system.replace(to + "\\" + key, value, *system.read(from + "\\" + key, value));
+            }
+        system.retire_tree(from); // they may have been kept only just now
+    }
+}
 std::vector<S> release_devices(HiveEdit &system, const S &control_set, const S &published_name) {
     std::vector<S> names;
-    std::vector<std::pair<S, uint32_t>> marks;
+    std::vector<std::pair<S, S>> used; // the key of the device, and its key of the class
     each_device(system, control_set, [&](const S &name, const S &key) {
-        const auto driver = system.read(key, "Driver"), service = system.read(key, "Service");
+        const auto driver = system.read(key, "Driver");
         const S cls = driver ? control_set + "\\Control\\Class\\" + reg_text(*driver) : S();
         if (cls.empty() || !system.has_key(cls))
             return;
         const auto inf = system.read(cls, "InfPath");
         if (!inf || !fold_equal(reg_text(*inf), published_name))
             return;
-        if (service)
-            if (const S at = control_set + "\\Services\\" + reg_text(*service);
-                system.has_key(at) && dword_or(system.read(at, "Start"), 3) == 0)
-                throw UserError("driver_in_use", "cannot remove " + published_name + ": Windows starts from " + name + ", which it drives",
-                                {{"name", published_name}, {"device", name}});
         names.push_back(name);
-        marks.emplace_back(key, dword_or(system.read(key, "ConfigFlags"), 0) | 0x20u);
+        used.emplace_back(key, cls);
     });
-    for (const auto &[key, flags] : marks)
-        system.replace(key, "ConfigFlags", reg_dword(flags));
+    for (const auto &[key, cls] : used) {
+        // What the driver's section wrote beside these stays, with what other packages and the user did, so that the
+        // device is as before when it gets the driver again.
+        for (const S value : {"InfPath", "InfSection", "InfSectionExt", "ProviderName", "DriverDateData", "DriverDate",
+                              "DriverVersion", "MatchingDeviceId", "DriverDesc"})
+            if (system.read(cls, value))
+                (void)system.retire_value(cls, value, true);
+        if (const auto service = system.read(key, "Service")) {
+            const S name = reg_text(*service), at = control_set + "\\Services\\" + name;
+            if (system.has_key(at))
+            {
+                if (const auto tag = system.read(at, "Tag"), group = system.read(at, "Group"); tag && group)
+                    system.replace(cls, kTagOf + name + kTagIn + reg_text(*group), *tag);
+                if (dword_or(system.read(at, "Start"), 3) == 0)
+                    keep_settings(system, published_name, name, at, cls + "\\" + kSettingsOf + name);
+            }
+            (void)system.retire_value(key, "Service", true);
+        }
+        const S properties = key + "\\Properties\\";
+        for (const S gone : {"{a8b865dd-2e3d-4094-ad97-e593a70c75d6}", "{540b947e-8b40-45bc-a8a2-6a0b894cbda2}\\0007",
+                             "{83da6326-97a6-4088-9453-a1923f573b29}\\0003"})
+            if (system.has_key(properties + gone))
+                system.delete_tree(properties + gone);
+        system.replace(key, "ConfigFlags", reg_dword(dword_or(system.read(key, "ConfigFlags"), 0) | 0x20u));
+    }
     std::sort(names.begin(), names.end());
     return names;
 }
@@ -2082,9 +2346,9 @@ void drop_filter(HiveEdit &system, const S &control_set, const S &service) {
         }
 }
 
-#ifndef WINTOOL_DRIVER_STORE_CORE_ONLY
-Json::Value remove_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit &software, HiveEdit *drivers,
-                                  const std::string &name) {
+RemovedDriver remove_driver_registration(HiveEdit &system, HiveEdit &software, HiveEdit *drivers, const S &name,
+                                         const std::function<bool(const S &package, const S &file)> &has_file,
+                                         Json::Value &out) {
     const S published = inf_fold(name);
     need(published.size() > 7 && published.starts_with("oem") && published.ends_with(".inf") &&
              published.find_first_not_of("0123456789", 3) == published.size() - 4,
@@ -2105,7 +2369,6 @@ Json::Value remove_driver_package(ServicingDisk &image, HiveEdit &system, HiveEd
     need(current && current->type == 4 && current->bytes.size() == 4, "image has no current control set");
     char cs[24];
     snprintf(cs, sizeof cs, "ControlSet%03u", unsigned(current->bytes[0] | current->bytes[1] << 8));
-    Json::Value out;
     out["published_name"] = published;
     out["driver_store_name"] = package;
     out["database"] = staged ? "DRIVERS" : "SYSTEM";
@@ -2119,10 +2382,34 @@ Json::Value remove_driver_package(ServicingDisk &image, HiveEdit &system, HiveEd
     const S services = S(cs) + "\\Services";
     std::vector<S> service_images; // System32\drivers leaves of the removed services
     for (const auto &svc : system.children(services, "Owners")) {
-        bool owned = false;
-        if (!drop_owner(system, services + "\\" + svc, published, owned))
+        const S at_service = services + "\\" + svc;
+        const auto image_path = system.read(at_service, "ImagePath");
+        auto others = multi_sz_items(system.read(at_service, "Owners"));
+        if (!std::erase_if(others, [&](const S &owner) { return fold_equal(owner, published); }))
             continue;
-        if (auto v = system.read(services + "\\" + svc, "ImagePath"); v && (v->type == 1 || v->type == 2)) {
+        if (!others.empty()) {
+            // Another package has it as well: then it runs that one's file, not one that is gone. When none has the
+            // file, the service goes too. Decided before anything is written to its key.
+            const S mine = "\\filerepository\\" + inf_fold(package) + "\\", path = image_path ? reg_text(*image_path) : S();
+            const auto at = inf_fold(path).find(mine);
+            S other;
+            if (at != S::npos)
+                for (const auto &owner : others)
+                    for (HiveEdit *h : {&system, drivers})
+                        if (const S files = db + "\\DriverInfFiles\\" + owner; other.empty() && h && h->has_key(files))
+                            if (const auto active = h->read(files, "Active");
+                                active && has_file(reg_text(*active), path.substr(at + mine.size())))
+                                other = reg_text(*active);
+            if (at == S::npos || !other.empty()) {
+                system.replace(at_service, "Owners", multi_sz(others));
+                if (!other.empty())
+                    system.replace(at_service, "ImagePath",
+                                   {image_path->type, reg_utf16(path.substr(0, at + S("\\filerepository\\").size()) + other +
+                                                                "\\" + path.substr(at + mine.size()))});
+                continue;
+            }
+        }
+        if (auto v = image_path; v && (v->type == 1 || v->type == 2)) {
             const S path = reg_text(*v);
             for (const S prefix : {S("system32\\drivers\\"), S("\\systemroot\\system32\\drivers\\")})
                 if (inf_fold(path).starts_with(prefix) && path.find('\\', prefix.size()) == S::npos &&
@@ -2203,6 +2490,23 @@ Json::Value remove_driver_package(ServicingDisk &image, HiveEdit &system, HiveEd
         system.replace(db, "OemInfMap", {3, b});
     }
     store.replace(db, "UpdateDate", filetime_value(filetime_now()));
+    return {published, package, service_images};
+}
+
+#ifndef WINTOOL_DRIVER_STORE_CORE_ONLY
+Json::Value remove_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit &software, HiveEdit *drivers,
+                                  const std::string &name) {
+    Json::Value out;
+    const auto in_store = [&](const S &package, const S &file) {
+        const S dir = "/Windows/System32/DriverStore/FileRepository/" + package;
+        if (!image.has_directory(dir))
+            return false;
+        const auto files = image.list_files(dir);
+        return std::any_of(files.begin(), files.end(), [&](const S &f) { return fold_equal(f, file); });
+    };
+    const auto [published, package, service_images] =
+        remove_driver_registration(system, software, drivers, name, in_store, out);
+    give_stored_drivers(ServicingDiskVolume(image), system, software, drivers, out);
 
     out["system_drivers_removed"] = Json::Value(Json::arrayValue);
     if (!service_images.empty()) {

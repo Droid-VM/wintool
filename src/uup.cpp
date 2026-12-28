@@ -7821,13 +7821,13 @@ struct DriverHives {
 // directive) leaves the image as it was, rather than its files staged without
 // their registry; then the package files are written and SYSTEM, SOFTWARE and
 // DRIVERS replaced.
-J add_driver_infs(const S &disk_path, const std::vector<S> &infs) {
+J add_driver_infs(const S &disk_path, const std::vector<S> &infs, bool force = false) {
     {
         Fd ro(disk_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         ServicingDisk trial(ro.n);
         DriverHives hives(trial);
         for (const auto &inf : infs)
-            (void)add_driver_package(trial, hives.system, hives.software, hives.drivers_edit(), inf);
+            (void)add_driver_package(trial, hives.system, hives.software, hives.drivers_edit(), inf, force);
         hives.check();
     }
     Fd disk(disk_path, O_RDWR | O_CLOEXEC | O_NONBLOCK);
@@ -7838,7 +7838,7 @@ J add_driver_infs(const S &disk_path, const std::vector<S> &infs) {
     J out;
     out["drivers"] = J(Json::arrayValue);
     for (const auto &inf : infs)
-        out["drivers"].append(add_driver_package(image, hives.system, hives.software, hives.drivers_edit(), inf));
+        out["drivers"].append(add_driver_package(image, hives.system, hives.software, hives.drivers_edit(), inf, force));
     hives.write(image);
     raw->sync();
     return out;
@@ -7848,15 +7848,17 @@ J add_driver_infs(const S &disk_path, const std::vector<S> &infs) {
 // directory and searched with its subdirectories. The package's OemPath then
 // names that scratch directory.
 J image_add_driver(const std::vector<S> &a) {
-    require(a.size() == 3 || (a.size() == 4 && a[3] == "--recurse"),
-            "usage: wintool image add-driver DISK INF|DIR|CAB|ZIP [--recurse]");
+    bool recurse = false, force = false;
+    for (size_t i = 3; i < a.size(); ++i)
+        (a[i] == "--force" ? force : a[i] == "--recurse" ? recurse : throw std::runtime_error("unknown option: " + a[i])) = true;
+    require(a.size() >= 3, "usage: wintool image add-driver DISK INF|DIR|CAB|ZIP [--recurse] [--force]");
     namespace fs = std::filesystem;
     const auto ext = lowercase(fs::path(a[2]).extension().string());
     std::optional<DriverScratch> scratch;
     std::vector<S> infs;
     J unpacked;
     if (fs::is_directory(a[2]))
-        infs = driver_infs(a[2], a.size() == 4);
+        infs = driver_infs(a[2], recurse);
     else if (ext == ".cab" || ext == ".zip") {
         { Fd archive(a[2], O_RDONLY | O_CLOEXEC | O_NONBLOCK); }
         require(fs::is_regular_file(a[2]), "not a regular file: " + a[2]);
@@ -7869,9 +7871,9 @@ J image_add_driver(const std::vector<S> &a) {
     if (infs.empty())
         throw UserError("driver_not_found",
                         "no driver (.inf file) in " + a[2] +
-                            (fs::is_directory(a[2]) && a.size() == 3 ? "; its subfolders were not searched (--recurse)" : ""),
+                            (fs::is_directory(a[2]) && !recurse ? "; its subfolders were not searched (--recurse)" : ""),
                         {{"name", a[2]}});
-    J out = add_driver_infs(a[1], infs);
+    J out = add_driver_infs(a[1], infs, force);
     if (scratch)
         out["unpacked"] = unpacked;
     return out;
