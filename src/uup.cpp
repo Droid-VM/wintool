@@ -4043,6 +4043,7 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
             auto t_ssu1 = prof_now();
             wt_spill::trim_heap();
             wt_spill::log_rss("after_stage_stack");
+            progress("flush_registry", 0, 0);
             disk.flush_hives();
             if (prof)
                 fprintf(stderr, "[prof] stage_stack=%lldms flush_stack_hives=%lldms\n",
@@ -4282,20 +4283,23 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
         wt_spill::log_hwm_jump("after_pkg:" + name);
         size_t rss = wt_spill::current_rss_mib();
         if (rss >= 370) {
+            byte_progress.emit_activity("reclaim_memory");
             source.metadata.clear_cache();
             psfx::clear_dcs_cache();
             disk.trim_live_hives(160U << 20);
             rss = wt_spill::current_rss_mib();
         } else {
-            disk.trim_live_hives(280U << 20);
+            disk.trim_live_hives(280U << 20, [&] { byte_progress.emit_activity("reclaim_memory"); });
         }
         if (rss >= 395 && !disk.fast_build()) {
+            byte_progress.emit_activity("flush_catalogs");
             disk.flush_catalogs(false);
             wt_spill::trim_heap_deep();
             rss = wt_spill::current_rss_mib();
         }
         const size_t flush_extra = disk.estimated_flush_extra_mib();
         if (rss >= 420 || (flush_extra > 0 && rss + flush_extra >= 445)) {
+            byte_progress.emit_activity("flush_registry");
             disk.flush_hives_and_clear(false);
             wt_spill::trim_heap_deep();
         }
@@ -4329,6 +4333,7 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
     // Release payload-loop caches, metadata/patch indexes, and cold live hives
     // before superseded-content cleanup scans store manifests and updates
     // COMPONENTS/SOFTWARE.
+    progress("cleanup_superseded", 0, 0);
     source.release_after_payloads();
     psfx::clear_dcs_cache();
     clear_catalog_cache();
@@ -4358,12 +4363,14 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
     psfx::clear_dcs_cache();
     clear_catalog_cache();
     wt_spill::trim_heap_deep();
+    progress("flush_registry", 0, 0);
     disk.flush_hives_and_clear(true);
     disk.flush_retained_mofs();
     if (!disk.fast_build())
         disk.flush_catalogs();
     // Never write UBR as a shortcut. The versioned payload, component
     // actions and package state must agree before the next checkpoint starts.
+    progress("verify_serviced_image", 0, 0);
     installed.clear();
     // image_to: the version the image reports afterwards when it differs from
     // the rollup's (a 26200 enablement image serviced by a 26100 rollup).
@@ -9173,7 +9180,9 @@ static bool language_pack(PackageMetadata &contents, const S &root) {
 // lacks, is installed or staged as its own parents decide, the way the
 // cumulative update engine executes a planned transaction; the pack then owns
 // them as hidden children (0x30070, staged ones included) and is visible itself.
-static J install_language_pack(std::unique_ptr<PackageCabinet> contents, const S &root, ServicingDisk &disk) {
+static J install_language_pack(std::unique_ptr<PackageCabinet> contents, const S &root, ServicingDisk &disk,
+                               UupProgress progress) {
+    progress("resolve_cbs_transaction", 0, 0);
     CbsPackages installed;
     CbsFeatures features;
     CbsOwners owners;
@@ -9216,12 +9225,18 @@ static J install_language_pack(std::unique_ptr<PackageCabinet> contents, const S
         DeferMofs() { RegistryTransaction::defer_new_mofs(true); }
         ~DeferMofs() { RegistryTransaction::defer_new_mofs(false); }
     } defer_mofs;
+    PayloadProgressTracker byte_progress(
+        "install_package_content", execution.order.size(), 0,
+        [&](const J &ev) { emit_progress_json(ev, progress); });
+    byte_progress.emit_start();
+    size_t done_count = 0;
     for (const auto &name : execution.order) {
         auto r = execute_selected(source, name, execution.packages.at(name), disk, prior,
-                                  [](const char *, uint64_t, uint64_t) {}, arch);
+                                  nullptr, arch, &byte_progress);
         for (const auto &b : r["recovery_backups"])
             backups.append(b);
         trim_heap();
+        byte_progress.finish_item(++done_count, name);
     }
     std::vector<S> children;
     for (const char *bucket : {"installed_parent_children", "staged_parent_children", "other_parent_children"})
@@ -9254,6 +9269,7 @@ static J install_language_pack(std::unique_ptr<PackageCabinet> contents, const S
     psfx::clear_dcs_cache();
     clear_catalog_cache();
     wt_spill::trim_heap_deep();
+    progress("flush_registry", 0, 0);
     disk.flush_hives_and_clear(true);
     disk.flush_retained_mofs();
     if (!disk.fast_build())
@@ -9272,7 +9288,9 @@ static J install_language_pack(std::unique_ptr<PackageCabinet> contents, const S
 // (Package_for_DotNetRollup_481, e.g. KB5137299): the packages it names whose
 // parents the image has, each update installed or staged by whether the image
 // has the component it updates; an older rollup and its packages are superseded.
-static J install_dotnet_rollup(std::unique_ptr<PackageCabinet> contents, const S &root, ServicingDisk &disk) {
+static J install_dotnet_rollup(std::unique_ptr<PackageCabinet> contents, const S &root, ServicingDisk &disk,
+                               UupProgress progress) {
+    progress("resolve_cbs_transaction", 0, 0);
     CbsPackages installed;
     auto id = read_cbs_identity([&](const S &p) { return disk.read(p, 256U << 20); }, "", &installed);
     require(!id["reboot_pending"].asBool() && !id["packages_pending"].asBool(), "unfinished CBS transaction");
@@ -9309,16 +9327,22 @@ static J install_dotnet_rollup(std::unique_ptr<PackageCabinet> contents, const S
         DeferMofs() { RegistryTransaction::defer_new_mofs(true); }
         ~DeferMofs() { RegistryTransaction::defer_new_mofs(false); }
     } defer_mofs;
+    PayloadProgressTracker byte_progress(
+        "install_rollup_payloads", execution.order.size(), 0,
+        [&](const J &ev) { emit_progress_json(ev, progress); });
+    byte_progress.emit_start();
+    size_t done_count = 0;
     for (const auto &name : execution.order) {
         try {
             auto r = execute_selected(source, name, execution.packages.at(name), disk, prior,
-                                      [](const char *, uint64_t, uint64_t) {}, arch);
+                                      nullptr, arch, &byte_progress);
             for (const auto &b : r["recovery_backups"])
                 backups.append(b);
         } catch (const std::exception &e) {
             throw std::runtime_error(name + ": " + e.what());
         }
         trim_heap();
+        byte_progress.finish_item(++done_count, name);
     }
     auto mum = meta->read(root + ".mum", 32U << 20), cat = meta->catalog(root);
     S name = root;
@@ -9334,6 +9358,7 @@ static J install_dotnet_rollup(std::unique_ptr<PackageCabinet> contents, const S
         reg.register_package_indexes(name, indexes);
         out["registry"] = reg.commit();
     }
+    progress("cleanup_superseded", 0, 0);
     source.release_after_payloads();
     psfx::clear_dcs_cache();
     clear_catalog_cache();
@@ -9361,6 +9386,7 @@ static J install_dotnet_rollup(std::unique_ptr<PackageCabinet> contents, const S
     psfx::clear_dcs_cache();
     clear_catalog_cache();
     wt_spill::trim_heap_deep();
+    progress("flush_registry", 0, 0);
     disk.flush_hives_and_clear(true);
     disk.flush_retained_mofs();
     if (!disk.fast_build())
@@ -9397,7 +9423,7 @@ bool psfx_msu(int fd) {
         return false;
     }
 }
-J install_psfx_msu(int fd, ServicingDisk &disk) {
+J install_psfx_msu(int fd, ServicingDisk &disk, UupProgress progress) {
     auto aggregate_range = msu_member(fd, "onepackage.AggregatedMetadata.cab");
     require(aggregate_range.length <= (8U << 20), "oversized aggregated metadata");
     Cabinet aggregate(fd, aggregate_range.offset, aggregate_range.length);
@@ -9438,6 +9464,25 @@ J install_psfx_msu(int fd, ServicingDisk &disk) {
     };
     collect(lroot);
     collect(sroot);
+    const uint64_t verify_total = parts.metadata.length + parts.psf.length + parts.mumx.length + parts.stack.length;
+    uint64_t verify_done = 0;
+    auto last_verify_emit = std::chrono::steady_clock::time_point{};
+    auto emit_verify = [&](bool force) {
+        if (!g_uup_progress_json && !progress)
+            return;
+        const auto now = std::chrono::steady_clock::now();
+        if (!force && last_verify_emit != std::chrono::steady_clock::time_point{} &&
+            now - last_verify_emit < std::chrono::milliseconds(200))
+            return;
+        last_verify_emit = now;
+        J ev(Json::objectValue);
+        ev["phase"] = "verify_package";
+        ev["done"] = Json::UInt64(verify_done);
+        if (verify_total)
+            ev["total"] = Json::UInt64(verify_total);
+        emit_progress_json(ev, progress);
+    };
+    emit_verify(true);
     auto check = [&](const S &suffix, UpdateRange range) -> S {
         const S *hash = nullptr;
         for (const auto &[path, v] : payloads)
@@ -9454,6 +9499,8 @@ J install_psfx_msu(int fd, ServicingDisk &disk) {
             require(pread(fd, buf.data(), n, off_t(range.offset + off)) == ssize_t(n), "cannot read the MSU");
             sha.add(buf.data(), n);
             off += n;
+            verify_done += n;
+            emit_verify(false);
         }
         require(sha.finish() == *hash, "MSU payload does not match its CompDB: *" + suffix);
         return *hash;
@@ -9463,6 +9510,7 @@ J install_psfx_msu(int fd, ServicingDisk &disk) {
     if (parts.mumx.length)
         check(".mumx.esd", parts.mumx);
     const S stack_sha = check(".cab", parts.stack);
+    emit_verify(true);
 
     // The image: identity, edition, default UI language.
     auto identity = read_cbs_identity([&](const S &p) { return disk.read(p, 256U << 20); }, "");
@@ -9520,7 +9568,7 @@ J install_psfx_msu(int fd, ServicingDisk &disk) {
     out["edge"] = from + " -> " + to;
     out["language"] = language;
     out["receipt"] = install_checkpoint(fd, step, disk, arch, lowercase(identity["edition"].asString()), language,
-                                        [](const char *, uint64_t, uint64_t) {}, required);
+                                        progress ? progress : +[](const char *, uint64_t, uint64_t) {}, required);
     return out;
 }
 } // namespace
@@ -9538,9 +9586,11 @@ static void require_update_space(const ServicingDisk &disk, uint64_t package, bo
                                                       " update=" + std::to_string(update) + " reserve=" +
                                                       std::to_string(reserve) + " available=" + std::to_string(free));
 }
-J image_add_package(const std::vector<S> &a) {
+J image_add_package(const std::vector<S> &a, UupProgress progress = nullptr) {
     const bool ignore_reserve = a.size() == 4 && a[3] == "--ignore-reserve";
-    require(a.size() == 3 || ignore_reserve, "usage: wintool image add-package DISK PACKAGE [--ignore-reserve]");
+    require(a.size() == 3 || ignore_reserve, "usage: wintool image add-package DISK PACKAGE [--ignore-reserve] [--progress]");
+    UupProgress noop = +[](const char *, uint64_t, uint64_t) {};
+    UupProgress safe_progress = progress ? progress : noop;
     Fd cab(a[2], O_RDONLY | O_CLOEXEC);
     struct NgenTickler {
         NgenTickler() { RegistryTransaction::flag_ngen_tickler(true); }
@@ -9563,24 +9613,24 @@ J image_add_package(const std::vector<S> &a) {
         // 8115: CmCleanup) keeps the registration the image had before.
         TaskBaseline tasks(image.hive_blob("SOFTWARE"));
         image.use_task_baseline(tasks);
-        auto out = install_psfx_msu(cab.n, image);
+        auto out = install_psfx_msu(cab.n, image, safe_progress);
         ntfs_cache.flush();
         raw->sync();
         out["missing_service_files"] = newly_missing_service_files(image, before);
         return out;
     }
     S root;
-    auto install = [&](ServicingDisk &disk) {
+    auto install = [&](ServicingDisk &disk, UupProgress p) {
         std::unique_ptr<PackageCabinet> contents = open_package_file(cab.n);
         root = contents->root_package();
         if (language_pack(*contents, root))
-            return install_language_pack(std::move(contents), root, disk);
+            return install_language_pack(std::move(contents), root, disk, p);
         if (lowercase(root).starts_with("package_for_dotnetrollup_"))
-            return install_dotnet_rollup(std::move(contents), root, disk);
+            return install_dotnet_rollup(std::move(contents), root, disk, p);
         LcuSource source(std::move(contents), installed_manifest_dictionary(disk));
         std::map<S, S> prior;
-        auto r = apply_package(source, root, disk, prior, [](const char *, uint64_t, uint64_t) {},
-                               CbsIntent::install, true);
+        auto r = apply_package(source, root, disk, prior, p, CbsIntent::install, true);
+        p("flush_registry", 0, 0);
         disk.flush_catalogs();
         r["migration_manifests"] = Json::UInt64(disk.add_migration_manifests(source.migration_manifests));
         {
@@ -9594,12 +9644,18 @@ J image_add_package(const std::vector<S> &a) {
     };
     uint64_t trial_bytes = 0;
     {
+        safe_progress("preflight_image", 0, 0);
+        struct SuppressProgressJson {
+            UupProgressJson saved;
+            SuppressProgressJson() : saved(g_uup_progress_json) { g_uup_progress_json = nullptr; }
+            ~SuppressProgressJson() { g_uup_progress_json = saved; }
+        } suppress_trial_progress;
         Fd disk(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         ServicingDisk trial(disk.n);
         ServicingDisk::NtfsCacheScope ntfs_cache;
         TaskBaseline tasks(trial.hive_blob("SOFTWARE")); // as above (.NET's NGEN tasks)
         trial.use_task_baseline(tasks);
-        (void)install(trial);
+        (void)install(trial, noop);
         ntfs_cache.flush();
         trial_bytes = trial.changed_bytes();
     }
@@ -9613,9 +9669,10 @@ J image_add_package(const std::vector<S> &a) {
     J out;
     const auto before = missing_service_files(image);
     out["package"] = root;
-    out["result"] = install(image);
+    out["result"] = install(image, safe_progress);
     ntfs_cache.flush();
     raw->sync();
+    safe_progress("verify_serviced_image", 0, 0);
     out["missing_service_files"] = newly_missing_service_files(image, before);
     out["trial_changed_bytes"] = Json::UInt64(trial_bytes);
     return out;
@@ -12374,8 +12431,10 @@ J image_import_catroot2(const std::vector<S> &a) {
 }
 // `wintool image ACTION DISK ...`: DISM-style operations on a built image.
 // Reads and set-* accept a raw or a standalone QCOW2 v2/v3 disk; set-* edits it in place.
-Json::Value run_image(const std::vector<std::string> &args) {
+Json::Value run_image(const std::vector<std::string> &args, UupProgress progress) {
     require(!args.empty(), "missing image action");
+    if (args[0] == "add-package")
+        return image_add_package(args, progress);
     static const std::map<S, J (*)(const std::vector<S> &)> actions{
         {"packages", image_packages},
         {"package-info", image_package_info},
@@ -12421,7 +12480,7 @@ Json::Value run_image(const std::vector<std::string> &args) {
         {"set-edition", image_set_edition},
         {"import-catroot2", image_import_catroot2},
         {"reset-specialize", image_reset_specialize},
-        {"add-package", image_add_package},
+        {"add-package", [](const std::vector<S> &a) { return image_add_package(a, nullptr); }},
         {"capabilities", image_capabilities},
         {"capability-info", image_capability_info},
         {"set-sys-ui-lang", image_set_sys_ui_lang},

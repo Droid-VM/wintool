@@ -3663,7 +3663,7 @@ void ServicingDisk::replace_hive(const std::string &name, std::span<const uint8_
     wt_spill::SpillBlob b(before, "wt-hive-b"), a(after, "wt-hive-a");
     replace_hive_blob(name, b, a);
 }
-void ServicingDisk::trim_live_hives(size_t max_bytes) {
+void ServicingDisk::trim_live_hives(size_t max_bytes, const std::function<void()> &on_work) {
     if (!impl->hives || !impl->hives->live_edits || impl->hives->poisoned)
         return;
     // Periodically compact any live hive that has accumulated append-only
@@ -3679,6 +3679,8 @@ void ServicingDisk::trim_live_hives(size_t max_bytes) {
             ptr->total_changed() >= 30000 || (high_rss && ptr->total_changed() >= 5000))
             bloated.push_back(k);
     }
+    if (!bloated.empty() && on_work)
+        on_work();
     for (const auto &k : bloated) {
         auto it = impl->hives->live.find(k);
         if (it == impl->hives->live.end() || !it->second || it->second.use_count() != 1)
@@ -5747,7 +5749,7 @@ static int usage(bool requested = false) {
            "                                        which PnP binds to a staged driver at first boot\n"
            "  image export-driver DISK DEST [oemN.inf...]\n"
            "                                        /Export-Driver\n"
-           "  image add-package DISK PACKAGE [--ignore-reserve]\n"
+           "  image add-package DISK PACKAGE [--ignore-reserve] [--progress]\n"
            "                                        /Add-Package of a complete CBS package cabinet or ESD,\n"
            "                                        e.g. a UUP Feature on Demand (OpenSSH-Server-Package~...cab)\n"
            "                                        or language pack (...Client-LanguagePack-Package~...esd),\n"
@@ -6926,6 +6928,7 @@ int main(int argc, char **argv) {
     wimlib_set_print_errors(true);
     signal(SIGPIPE, SIG_IGN);
     std::vector<char *> named; // argv is this below; the handler reads it too
+    bool progress_stream = false;
     try {
         if (argc < 2)
             return usage();
@@ -7185,13 +7188,15 @@ int main(int argc, char **argv) {
             (void)nice(5);
         }
         auto result = [&](Json::Value v) {
-            if (background) {
+            if (background || progress_stream) {
                 Json::Value e;
                 e["phase"] = "complete";
                 e["result"] = std::move(v);
                 v = std::move(e);
             }
             std::cout << json(v) << '\n';
+            if (background || progress_stream)
+                std::cout << std::flush;
         };
         if (cmd == "uup" && (argc == 2 || (argc == 3 && (std::string_view(argv[2]) == "--help" ||
                                                          std::string_view(argv[2]) == "-h")))) {
@@ -7243,7 +7248,34 @@ int main(int argc, char **argv) {
                 return usage();
             if (std::string_view(argv[2]) == "--help" || std::string_view(argv[2]) == "-h")
                 return usage(true);
-            result(run_image({argv + 2, argv + argc}));
+            std::vector<std::string> image_args(argv + 2, argv + argc);
+            if (!image_args.empty() && image_args[0] == "add-package") {
+                for (auto it = image_args.begin() + 1; it != image_args.end(); ++it) {
+                    if (*it == "--progress") {
+                        progress_stream = true;
+                        image_args.erase(it);
+                        break;
+                    }
+                }
+            }
+            if (progress_stream) {
+                active_phase = "add_package";
+                auto progress_json_bg = +[](const Json::Value &e) {
+                    static std::string last_phase;
+                    if (e.isObject() && e["phase"].isString()) {
+                        last_phase = e["phase"].asString();
+                        active_phase = last_phase.c_str();
+                    }
+                    std::cout << json(e) << '\n' << std::flush;
+                };
+                struct ResetProgress {
+                    ~ResetProgress() { set_uup_progress_json(nullptr); }
+                } reset_progress;
+                set_uup_progress_json(progress_json_bg);
+                result(run_image(image_args, phase));
+            } else {
+                result(run_image(image_args));
+            }
         } else if ((cmd == "inspect" || cmd == "--inspect-worker") && argc == 3) {
             Source s(argv[2]);
             Wim w(s);
@@ -7355,9 +7387,10 @@ int main(int argc, char **argv) {
                 ? std::string("ntfs_journal_open: ") + ntfs_reason + " (" + e.what() + ")"
                 : std::string(e.what());
         const bool worker = argc > 1 && std::string(argv[1]).ends_with("worker");
+        const bool stream_error = worker || progress_stream;
         const bool json_errors = json_errors_wanted();
         Json::Value v;
-        if (worker || json_errors) {
+        if (stream_error || json_errors) {
             v = error_json(e, device_error);
             v["error"] = final_err;
             v["failed_phase"] = active_phase;
@@ -7375,7 +7408,7 @@ int main(int argc, char **argv) {
             if (wt_parts::reinstall()) // is the old Windows still there?
                 v["details"]["touched"] = wt_parts::touched();
         }
-        if (worker)
+        if (stream_error)
             std::cout << json(v) << '\n' << std::flush;
         std::cerr << "wintool: " << final_err << '\n';
         if (json_errors) // always the last line on stderr

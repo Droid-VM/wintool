@@ -229,6 +229,8 @@ if(Python3_FOUND)
   set_tests_properties(uup_links PROPERTIES SKIP_RETURN_CODE 77)
   add_test(NAME errors
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/error_test.py" "$<TARGET_FILE:wintool>")
+  add_test(NAME add_package_progress
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/add_package_progress_test.py" "$<TARGET_FILE:wintool>")
   # Skipped without root.
   add_test(NAME partition_nodes
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/partition_nodes_test.py" "$<TARGET_FILE:wintool>")

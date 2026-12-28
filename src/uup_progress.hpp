@@ -98,6 +98,23 @@ class PayloadProgressTracker {
         emit_now(now);
     }
 
+    // Emit a transient sub-activity (e.g. "reclaim_memory", "flush_registry",
+    // "flush_catalogs") while keeping the current phase, item counts, and byte
+    // totals intact so progress bars never flicker or go backwards.
+    void emit_activity(const std::string &activity, Clock::time_point now = Clock::now()) {
+        if (activity.empty() || !emit_)
+            return;
+        if (active_activity_ == activity && has_emitted_ && min_interval_.count() > 0 &&
+            now - last_emit_ < min_interval_)
+            return;
+        active_activity_ = activity;
+        has_emitted_ = true;
+        last_emit_ = now;
+        auto ev = snapshot();
+        ev["activity"] = activity;
+        emit_(ev);
+    }
+
     Json::Value snapshot() const {
         Json::Value ev(Json::objectValue);
         ev["phase"] = phase_;
@@ -143,6 +160,7 @@ class PayloadProgressTracker {
     }
 
     void emit_now(Clock::time_point now) {
+        active_activity_.clear();
         has_emitted_ = true;
         last_emit_ = now;
         if (emit_)
@@ -159,6 +177,7 @@ class PayloadProgressTracker {
     std::string current_file_;
     uint64_t file_done_ = 0;
     uint64_t file_total_ = 0;
+    std::string active_activity_;
     EmitFn emit_;
     std::chrono::milliseconds min_interval_;
     bool has_emitted_ = false;

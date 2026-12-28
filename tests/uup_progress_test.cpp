@@ -119,6 +119,46 @@ int main() {
         CHECK(events.back()["bytes_total"].asUInt64() == 3072);
     }
 
+    // 3. Transient sub-activities inside a payload phase keep counts/bytes monotonic,
+    // throttle duplicate activities, and clear on the next normal progress event.
+    {
+        std::vector<Json::Value> events;
+        PayloadProgressTracker tr(
+            "install_rollup_payloads", 4, 2000,
+            [&](const Json::Value &v) { events.push_back(v); }, milliseconds(200));
+        tr.emit_start(t0);
+        tr.begin_component("comp_1", 500, 500, t0 + milliseconds(250));
+        tr.advance_file(500, 500, false, t0 + milliseconds(500));
+        const size_t before_act = events.size();
+
+        // Transitioning into an activity emits immediately even within min_interval.
+        tr.emit_activity("reclaim_memory", t0 + milliseconds(520));
+        CHECK(events.size() == before_act + 1);
+        CHECK(events.back()["phase"].asString() == "install_rollup_payloads");
+        CHECK(events.back()["activity"].asString() == "reclaim_memory");
+        CHECK(events.back()["done"].asUInt64() == 0);
+        CHECK(events.back()["total"].asUInt64() == 4);
+        CHECK(events.back()["bytes_done"].asUInt64() == 500);
+        CHECK(events.back()["bytes_total"].asUInt64() == 2000);
+
+        // Repeated identical activity within min_interval is throttled.
+        tr.emit_activity("reclaim_memory", t0 + milliseconds(560));
+        CHECK(events.size() == before_act + 1);
+
+        // Switching to a different activity emits immediately.
+        tr.emit_activity("flush_registry", t0 + milliseconds(570));
+        CHECK(events.size() == before_act + 2);
+        CHECK(events.back()["activity"].asString() == "flush_registry");
+        CHECK(events.back()["bytes_done"].asUInt64() == 500);
+
+        // Finishing the item clears the transient activity and advances done monotonically.
+        tr.finish_item(1, "pkg_1", t0 + milliseconds(600));
+        CHECK(events.size() == before_act + 3);
+        CHECK(!events.back().isMember("activity"));
+        CHECK(events.back()["done"].asUInt64() == 1);
+        CHECK(events.back()["bytes_done"].asUInt64() == 500);
+    }
+
     puts("uup_progress_test: OK");
     return 0;
 }

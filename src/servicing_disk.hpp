@@ -272,7 +272,8 @@ class ServicingDisk {
     // Serialize any dirty live HiveEdit handles to SpillBlobs and drop all open live handles.
     void release_live_hives();
     // Evict cold idle live hives beyond max_bytes (keeps hot hives open for speed).
-    void trim_live_hives(size_t max_bytes = 210U << 20);
+    // If non-empty, on_work is invoked once before compacting bloated live hives.
+    void trim_live_hives(size_t max_bytes = 210U << 20, const std::function<void()> &on_work = {});
     // Drop per-checkpoint staging/digest caches between chained updates.
     void clear_checkpoint_caches();
     // The live HiveEdit of a machine hive, or nullptr without live_edits.
