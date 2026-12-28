@@ -8,12 +8,14 @@
 #include <algorithm>
 #include <bit>
 #include <cerrno>
+#include <csignal>
 #include <cstring>
 #include <endian.h>
 #include <limits>
 #include <optional>
 #include <stdexcept>
 #include <system_error>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 #include <fcntl.h>
@@ -1386,9 +1388,37 @@ std::unique_ptr<Disk> open_volume(int fd, bool writable) {
     d->logical_sector = ss;
     return d;
 }
+static volatile sig_atomic_t *cancelled_flag;
+static volatile sig_atomic_t stop_asked;
+static std::thread::id writing; // the thread that may stop
+void finish_writes(volatile sig_atomic_t *cancelled) {
+    cancelled_flag = cancelled;
+}
+void begin_writing() {
+    if (!cancelled_flag || writing != std::thread::id())
+        return;
+    writing = std::this_thread::get_id();
+    sigset_t both;
+    sigemptyset(&both);
+    for (const int s : {SIGINT, SIGTERM}) {
+        signal(s, [](int) { stop_asked = 1; }); // for the threads that are there already
+        sigaddset(&both, s);
+    }
+    sigprocmask(SIG_BLOCK, &both, nullptr); // which a program started from here on inherits
+}
+void stop_if_asked() {
+    if (writing == std::thread::id() || writing != std::this_thread::get_id())
+        return;
+    sigset_t waiting;
+    if (!stop_asked && (sigpending(&waiting) || (!sigismember(&waiting, SIGINT) && !sigismember(&waiting, SIGTERM))))
+        return;
+    *cancelled_flag = 1;
+    throw std::runtime_error("cancelled");
+}
 std::unique_ptr<Disk> open_writable_disk(int fd) {
     struct stat st{};
     check_image_file(fd, st, true);
+    begin_writing();
     if (S_ISBLK(st.st_mode)) {
         if (wt_parts::is_named_windows(st))
             return wt_parts::open_pair(fd, true);

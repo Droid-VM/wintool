@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <csignal>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -87,6 +88,12 @@ std::unique_ptr<Disk> open_disk(int fd);
 // block device holding a raw disk (DISM-style /Set-* operations, bcd edits).
 // QCOW2 clusters are appended at the end of the file.
 std::unique_ptr<Disk> open_writable_disk(int fd);
+// For a command that changes a disk: once it has opened one for writing, SIGINT and SIGTERM do not end the program, nor
+// the programs that it starts. It finishes, and is not cancelled then, or stop_if_asked() throws where the file systems
+// are whole, with *cancelled set. begin_writing(): for one that changes the file before it opens it as a disk.
+void finish_writes(volatile sig_atomic_t *cancelled);
+void begin_writing();
+void stop_if_asked();
 // GPT with 512- or 4096-byte sectors, one EFI system partition and one basic
 // data (Windows) partition; MSR, recovery and other partitions may be present.
 // Of a disk with esp_start and windows_start, those two, whatever else it has.

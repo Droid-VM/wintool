@@ -2405,6 +2405,7 @@ Json::Value op_disk_resize(const std::string &path, u64 bytes) {
     if (bytes % (1ULL << 20) || bytes == now || bytes > max || (!larger && !plan["isBlank"].asBool() && (!plan["canSafeShrink"].asBool() || !least || bytes < least)))
         bad_size("the disk", bytes, plan["canSafeShrink"].asBool() && least ? least : now, max, now, "whole MiB only");
 
+    begin_writing();
     // A raw image has its size from the file; a VHDX says it.
     const auto set_file = [&](u64 to, bool tell) {
         if (!vhdx) {

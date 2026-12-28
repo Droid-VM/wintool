@@ -801,6 +801,7 @@ void check_capacity(int dir, const std::map<S, uint64_t> &objects) {
                         {{"required", remaining}, {"available", available}});
 }
 static void emit_progress_json(const J &v, UupProgress fallback) {
+    stop_if_asked(); // no file is half written here
     if (g_uup_progress_json) {
         g_uup_progress_json(v);
     } else if (fallback) {

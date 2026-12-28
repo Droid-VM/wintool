@@ -4812,7 +4812,7 @@ int wt_ntfs_fs_mv(const char *src, const char *dst) {
 }
 
 
-int wt_ntfs_zero_free(uint64_t *clusters_zeroed, uint64_t *bytes_zeroed) {
+int wt_ntfs_zero_free(uint64_t *clusters_zeroed, uint64_t *bytes_zeroed, int (*stop)(void)) {
     wt_ntfs_bcache_invalidate();
     if (clusters_zeroed) *clusters_zeroed = 0;
     if (bytes_zeroed) *bytes_zeroed = 0;
@@ -4856,6 +4856,7 @@ int wt_ntfs_zero_free(uint64_t *clusters_zeroed, uint64_t *bytes_zeroed) {
                     if (buf[k] != 0) { nonzero = 1; break; }
                 }
                 if (!nonzero) continue;
+                if (stop && stop()) { errno = EINTR; rc = -1; break; }
                 if (wt_write(WT_NTFS, off, zeros, (size_t)csize) != 0) { rc = -1; break; }
                 zeroed_c++;
                 zeroed_b += csize;

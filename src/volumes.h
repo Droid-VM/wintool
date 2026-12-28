@@ -170,7 +170,8 @@ int wt_ntfs_fs_mv(const char *src, const char *dst);
 int wt_ntfs_fs_df(uint64_t *total_out, uint64_t *free_out);
 int wt_ntfs_fs_pwrite(const char *path, uint64_t offset, int in_fd, uint64_t *bytes_out, uint64_t *size_out);
 int wt_ntfs_fs_truncate(const char *path, uint64_t new_size, uint64_t *size_out);
-int wt_ntfs_zero_free(uint64_t *clusters_zeroed, uint64_t *bytes_zeroed);
+// `stop` is asked before every write; when it says so, this ends with EINTR.
+int wt_ntfs_zero_free(uint64_t *clusters_zeroed, uint64_t *bytes_zeroed, int (*stop)(void));
 int wt_verify_ntfs_file_range(const char *path, int expected_fd, uint64_t expected_off, size_t expected_size);
 int wt_verify_ntfs_file_mem(const char *path, const void *expected, size_t expected_size);
 int wt_store_metadata_fd(const char *dir, const char *name, int src_fd, uint64_t src_off, size_t size);

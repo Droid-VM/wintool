@@ -7136,9 +7136,11 @@ int main(int argc, char **argv) {
             return wmi::wmi_command(argc - 1, argv + 1);
         if (cmd == "driver")
             return wt_driver_sig::driver_command(argc - 1, argv + 1);
+        if (cmd == "disk" && argc >= 3 && !strcmp(argv[2], "serve"))
+            return serve_command({argv + 3, argv + argc});
+        if (cmd == "disk" || cmd == "image" || cmd == "fs" || cmd == "bcd")
+            finish_writes(&stop_requested);
         if (cmd == "disk") {
-            if (argc >= 3 && !strcmp(argv[2], "serve"))
-                return serve_command({argv + 3, argv + argc});
             if (argc >= 3)
                 if (const auto done = layers_command({argv + 2, argv + argc}))
                     return *done;
@@ -7202,6 +7204,7 @@ int main(int argc, char **argv) {
                             bool nz = false;
                             for (uint8_t v : bbuf) if (v) { nz = true; break; }
                             if (!nz) continue;
+                            stop_if_asked();
                             disk->write(off, zeros.data(), bsize);
                             wt_ntfs_bcache_invalidate();
                             clusters++;
@@ -7217,7 +7220,16 @@ int main(int argc, char **argv) {
                     {
                         TargetScope scope(layout, false);
                         if (layout.windows.size > 0) {
-                            if (wt_ntfs_zero_free(&clusters, &bytes) != 0)
+                            const int failed = wt_ntfs_zero_free(&clusters, &bytes, [] {
+                                try {
+                                    stop_if_asked();
+                                    return 0;
+                                } catch (const std::exception &) {
+                                    return 1;
+                                }
+                            });
+                            checked();
+                            if (failed)
                                 throw std::system_error(errno ? errno : EIO, std::generic_category(), "ntfs zero-free");
                             scanned++;
                         }
@@ -7255,6 +7267,7 @@ int main(int argc, char **argv) {
                                     bool nz = false;
                                     for (uint8_t v : cbuf) if (v) { nz = true; break; }
                                     if (!nz) continue;
+                                    stop_if_asked();
                                     disk->write(coff, zeros.data(), csize);
                                     wt_ntfs_bcache_invalidate();
                                     clusters++;
@@ -7265,6 +7278,7 @@ int main(int argc, char **argv) {
                         }
                     }
                 } catch (const std::exception &) {
+                    checked();
                     // Non-Windows or non-GPT image: fall through to Linux ext2/3/4 partition scan.
                 }
 
