@@ -2532,8 +2532,7 @@ Json::Value op_inspect(Disk &d, int fd, const std::string &path) {
 
     // A Windows that cannot be read is one all the same: what repairs it is offered for a disk with Windows.
     bool has_linux = false, has_windows = windows_at != 0, closed = true;
-    Json::Value parts(Json::arrayValue);
-    for (const auto &p : table["partitions"]) {
+    const auto look = [&](const Json::Value &p) {
         Json::Value q(Json::objectValue);
         const int index = p["index"].asInt();
         const u64 start = p["startBytes"].asUInt64(), size = p["sizeBytes"].asUInt64();
@@ -2605,8 +2604,24 @@ Json::Value op_inspect(Disk &d, int fd, const std::string &path) {
                     : of_linux                                                                       ? "linux"
                                                                                                      : "other";
         if (windows_at && start == windows_at) windows["partition"] = index;
-        parts.append(std::move(q));
-    }
+        return q;
+    };
+    // One file system from the first sector on, and no table. Its boot sector ends as that of an MBR does.
+    Json::Value parts(Json::arrayValue);
+    const std::string whole = table["tableType"] == "gpt" ? "unknown" : probe_fs(d, 0, d.size, false).fs;
+    if (whole != "unknown" && (table["partitions"].empty() || whole == "ntfs" || whole == "bitlocker")) {
+        Json::Value p(Json::objectValue);
+        p["startBytes"] = 0;
+        p["sizeBytes"] = Json::UInt64(d.size);
+        p["fsType"] = whole;
+        p["flags"] = Json::Value(Json::arrayValue);
+        p["usedBytes"] = -1;
+        auto volume = look(p);
+        for (auto k : {"index", "name", "start", "flags"}) volume.removeMember(k);
+        out["table"] = "none";
+        out["volume"] = std::move(volume);
+    } else
+        for (const auto &p : table["partitions"]) parts.append(look(p));
     out["partitions"] = std::move(parts);
     out["guest_os"] = has_windows ? (has_linux ? "dual" : "windows") : has_linux ? "linux" : "unknown";
     out["windows"] = std::move(windows);

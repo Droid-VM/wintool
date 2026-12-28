@@ -133,6 +133,29 @@ def main(wintool):
         out = inspect(patch("b.img", ROOT[0] * 512, bytes(128 << 10)))
         assert out["partitions"][2]["fs"] == "unknown" and out["partitions"][2]["role"] == "linux" and out["guest_os"] == "linux", out
 
+        # One file system on the whole disk, without a table: the same is looked at and said.
+        whole = path("whole.img")
+        for tool, fs, role in ((["mkfs.ntfs", "-Q", "-F", "-L", "Data"], "ntfs", "data"), (["mkfs.vfat", "-F", "32"], "fat32", "other"),
+                               (["mke2fs", "-q", "-t", "ext4", "-F", "-L", "root"], "ext4", "linux")):
+            with open(whole, "wb") as f:
+                f.truncate(64 << 20)
+            write_slice_fs(whole, 0, 64 << 20, tool)
+            out = inspect(whole)
+            assert out["table"] == "none" and out["partitions"] == [] and out["issues"] == [] and out["writable"], out
+            v = out["volume"]
+            assert (v["fs"], v["role"], v["size"]) == (fs, role, 64 << 20) and "index" not in v, out
+            assert out["guest_os"] == ("linux" if fs == "ext4" else "unknown"), out
+            if fs != "ntfs":
+                continue
+            assert v["label"] == "Data" and not v["hibernated"], out
+            for at, data, code in ((3, b"-FVE-FS-", "bitlocker"), (48, b"\xff" * 8, "filesystem_damaged")):
+                shutil.copyfile(whole, path("b.img"))
+                with open(path("b.img"), "r+b") as f:
+                    f.seek(at)
+                    f.write(data)
+                out = inspect(path("b.img"))
+                assert codes(out) == [(code, None)] and not out["writable"] and out["partitions"] == [], out
+
         # Nothing on it at all.
         with open(path("b.img"), "wb") as f:
             f.truncate(1 << 20)
