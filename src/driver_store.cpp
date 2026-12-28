@@ -1790,7 +1790,8 @@ Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, 
             }
             break;
         }
-        need(!extension.empty() && !h->read(there, "ExtensionId"), "package already in the driver store: " + package);
+        if (extension.empty() || h->read(there, "ExtensionId"))
+            throw DriverPresent(inf_name, package);
         // Imported before the ID was written: PnP passes such an extension over.
         h->set(there, "ExtensionId", {3, extension});
         auto out = describe();
@@ -2594,28 +2595,58 @@ Json::Value add_root_device(HiveEdit &system, const HiveEdit *drivers, const std
     return out;
 }
 
+std::string find_root_device(const HiveEdit &system, const std::string &hardware_id) {
+    const S root = current_control_set(system) + "\\Enum\\ROOT";
+    if (!system.has_key(root))
+        return {};
+    S named;
+    for (const auto &dev : system.children(root))
+        for (const auto &inst : system.children(root + "\\" + dev)) {
+            const auto ids = multi_sz_items(system.read(root + "\\" + dev + "\\" + inst, "HardwareID"));
+            const S name = "ROOT\\" + dev + "\\" + inst;
+            if (std::any_of(ids.begin(), ids.end(), [&](const S &has) { return fold_equal(has, hardware_id); }))
+                return name;
+            if (named.empty() && fold_equal("ROOT\\" + dev, hardware_id))
+                named = name;
+        }
+    return named;
+}
+std::map<std::string, std::string> stored_driver_versions(const HiveEdit &system, const HiveEdit *drivers) {
+    std::map<S, std::pair<uint64_t, S>> newest;
+    for (const HiveEdit *h : {&system, drivers}) {
+        const S packages = "DriverDatabase\\DriverPackages";
+        if (!h || !h->has_key(packages))
+            continue;
+        for (const auto &package : h->children(packages)) {
+            const auto version = h->read(packages + "\\" + package, "Version");
+            const auto end = inf_fold(package).find(".inf_");
+            if (!version || version->bytes.size() < 40 || end == S::npos)
+                continue;
+            const uint64_t v = qword_at(version->bytes, 32);
+            auto &has = newest[inf_fold(package.substr(0, end + 4))];
+            if (has.second.empty() || v > has.first)
+                has = {v, std::to_string(v >> 48) + "." + std::to_string(v >> 32 & 0xffff) + "." +
+                              std::to_string(v >> 16 & 0xffff) + "." + std::to_string(v & 0xffff)};
+        }
+    }
+    std::map<S, S> out;
+    for (auto &[inf, v] : newest)
+        out.emplace(inf, v.second);
+    return out;
+}
 Json::Value set_boot_disk(const DriverStoreVolume &image, HiveEdit &system, HiveEdit &software, HiveEdit *drivers,
                           const BootDisk &disk) {
     const S id = "ROOT\\winvdisks", ids = "DriverDatabase\\DeviceIds\\" + id;
     if (!system.has_key(ids) || system.values(ids).empty())
         throw UserError("driver_not_found", "this Windows has no driver for " + id + "; add winvdisks first",
                         {{"name", "winvdisks"}});
-    const S cs = current_control_set(system), root = cs + "\\Enum\\ROOT", services = cs + "\\Services\\";
-    S name;
-    if (system.has_key(root))
-        for (const auto &dev : system.children(root))
-            for (const auto &inst : system.children(root + "\\" + dev))
-                for (const auto &has : multi_sz_items(system.read(root + "\\" + dev + "\\" + inst, "HardwareID")))
-                    if (name.empty() && fold_equal(has, id))
-                        name = "ROOT\\" + dev + "\\" + inst;
-    if (name.empty()) {
-        name = id + "\\0000";
-        if (const S at = cs + "\\Enum\\" + name; system.has_key(at))
-            system.set(at, "HardwareID", multi_sz({id})); // written by hand, without one
-        else
-            add_root_device(system, drivers, id);
-    }
+    const S cs = current_control_set(system), services = cs + "\\Services\\";
+    S name = find_root_device(system, id);
+    if (name.empty())
+        name = add_root_device(system, drivers, id)["instance_id"].asString();
     const S instance = cs + "\\Enum\\" + name;
+    if (!system.read(instance, "HardwareID")) // written by hand, without one
+        system.set(instance, "HardwareID", multi_sz({id}));
     if (!system.read(instance, "Capabilities"))
         system.set(instance, "Capabilities", reg_dword(0));
     const auto class_key = [&]() -> S {

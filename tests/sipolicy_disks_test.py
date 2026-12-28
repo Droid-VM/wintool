@@ -62,6 +62,10 @@ def make_minimal_system_hive():
         pos += size
         return cell_off
 
+    # The security that all three keys have (an empty DACL): a new key takes its parent's.
+    sd = struct.pack("<BBHIIII", 1, 0, 0x8004, 0, 0, 0, 20) + struct.pack("<BBHHH", 2, 0, 8, 0, 0)
+    sk = alloc_cell(b"sk\0\0" + struct.pack("<IIII", pos, pos, 3, len(sd)) + sd)
+
     def make_nk(name: bytes, flags: int, parent: int, subkeys_cnt: int, subkeys_off: int,
                 values_cnt: int, values_off: int) -> int:
         # nk record: 76 bytes fixed + name
@@ -74,7 +78,7 @@ def make_minimal_system_hive():
         struct.pack_into("<I", buf, 32, 0xFFFFFFFF)  # volatile subkeys
         struct.pack_into("<I", buf, 36, values_cnt)
         struct.pack_into("<I", buf, 40, values_off)
-        struct.pack_into("<I", buf, 44, 0xFFFFFFFF)  # sk
+        struct.pack_into("<I", buf, 44, sk)
         struct.pack_into("<I", buf, 48, 0xFFFFFFFF)  # class
         struct.pack_into("<H", buf, 72, len(name))
         buf[76 : 76 + len(name)] = name

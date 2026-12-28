@@ -1,6 +1,7 @@
 #pragma once
 #include "hive_edit.hpp"
 #include "servicing_disk.hpp"
+#include "user_error.hpp"
 #include <functional>
 #include <json/json.h>
 #include <map>
@@ -62,6 +63,18 @@ Json::Value add_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit 
 // DRIVERS) must offer the ID; INF staging (DISM /Add-Driver) never creates
 // such a node.
 Json::Value add_root_device(HiveEdit &system, const HiveEdit *drivers, const std::string &hardware_id);
+// The device that has it ("ROOT\PVMPOWER\0000"), or that is named so; empty when there is none.
+std::string find_root_device(const HiveEdit &system, const std::string &hardware_id);
+// The newest version in the store of every INF, by the name that its maker gave it ("wvdufs.inf" -> "1.0.16.0").
+std::map<std::string, std::string> stored_driver_versions(const HiveEdit &system, const HiveEdit *drivers);
+// add_driver_package() without `force` when the image has that very package.
+struct DriverPresent : UserError {
+    std::string package;
+    DriverPresent(const std::string &inf, const std::string &name)
+        : UserError("driver_invalid", "cannot use the driver " + inf + ": package already in the driver store: " + name,
+                    {{"name", inf}, {"reason", "package already in the driver store: " + name}}),
+          package(name) {}
+};
 
 // Windows starts from a disk image on a partition of the machine, which winvdisks makes a disk of. Its package must be in
 // the store. The device ROOT\winvdisks is added if there is none and gets the best driver of the store, as PnP would do so

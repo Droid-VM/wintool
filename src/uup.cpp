@@ -7985,6 +7985,7 @@ J image_set_boot_disk(const std::vector<S> &a) {
     DriverHives hives(image);
     J out = set_boot_disk(image, hives.system, hives.software, hives.drivers_edit(), disk);
     if (out["changed"].asBool()) {
+        hives.check();
         hives.write(image);
         raw->sync();
     }
@@ -11251,25 +11252,29 @@ J image_set_registry(const std::vector<S> &a) {
 // properties CERT_SHA1_HASH_PROP_ID (3) and CERT_CERT_PROP_ID (32, the DER
 // certificate), each as id, 1, length, data, as the image's own CA store keeps
 // its intermediates. The certificate is DER or PEM.
-J image_add_certificate(const std::vector<S> &a) {
-    require(a.size() >= 4, "usage: wintool image add-certificate DISK CERT STORE [STORE ...]");
+struct Certificate {
+    S thumbprint;
+    J about;
+    std::vector<uint8_t> der, blob;
+};
+Certificate read_certificate(const S &path) {
     std::vector<uint8_t> der;
     {
-        std::ifstream f(a[2], std::ios::binary);
-        require(bool(f), "cannot read " + a[2]);
+        std::ifstream f(path, std::ios::binary);
+        require(bool(f), "cannot read " + path);
         der.assign(std::istreambuf_iterator<char>(f), {});
     }
-    require(!der.empty() && der.size() <= (1U << 20), "invalid certificate file size: " + a[2]);
+    require(!der.empty() && der.size() <= (1U << 20), "invalid certificate file size: " + path);
     using X509Ptr = std::unique_ptr<X509, decltype(&X509_free)>;
     X509Ptr cert(nullptr, X509_free);
     if (der[0] == 0x30) {
         const unsigned char *p = der.data();
         cert.reset(d2i_X509(nullptr, &p, long(der.size())));
-        require(cert && p == der.data() + der.size(), "not a DER certificate: " + a[2]);
+        require(cert && p == der.data() + der.size(), "not a DER certificate: " + path);
     } else {
         std::unique_ptr<BIO, decltype(&BIO_free)> bio(BIO_new_mem_buf(der.data(), int(der.size())), BIO_free);
         cert.reset(PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr));
-        require(bool(cert), "not a DER or PEM certificate: " + a[2]);
+        require(bool(cert), "not a DER or PEM certificate: " + path);
         unsigned char *out = nullptr;
         int n = i2d_X509(cert.get(), &out);
         require(n > 0, "cannot encode certificate");
@@ -11311,58 +11316,314 @@ J image_add_certificate(const std::vector<S> &a) {
     std::vector<uint8_t> blob;
     property(blob, 3, std::span<const uint8_t>(sha1, sha1_len));
     property(blob, 32, der);
+    return {thumbprint, out, std::move(der), std::move(blob)};
+}
+// Adds the names to `stores`, as Windows spells them and each once.
+void add_certificate_store(std::vector<S> &stores, const S &name) {
     static const std::vector<S> known{"ROOT", "CA", "TrustedPublisher", "TrustedPeople", "Disallowed"};
-    std::vector<S> stores;
-    for (size_t i = 3; i < a.size(); ++i) {
-        auto it = std::find_if(known.begin(), known.end(), [&](const S &k) { return lowercase(k) == lowercase(a[i]); });
-        require(it != known.end(), "unsupported certificate store: " + a[i] +
-                                       " (ROOT, CA, TrustedPublisher, TrustedPeople, Disallowed)");
-        if (std::find(stores.begin(), stores.end(), *it) == stores.end())
-            stores.push_back(*it);
+    auto it = std::find_if(known.begin(), known.end(), [&](const S &k) { return lowercase(k) == lowercase(name); });
+    require(it != known.end(), "unsupported certificate store: " + name +
+                                   " (ROOT, CA, TrustedPublisher, TrustedPeople, Disallowed)");
+    if (std::find(stores.begin(), stores.end(), *it) == stores.end())
+        stores.push_back(*it);
+}
+// What was done in each store; `h` is SOFTWARE.
+J put_certificate(HiveEdit &h, const Certificate &cert, const std::vector<S> &stores, bool &changed) {
+    J rows(Json::arrayValue);
+    for (const auto &store : stores) {
+        const S base = "Microsoft\\SystemCertificates\\" + store;
+        const S key = base + "\\Certificates\\" + cert.thumbprint;
+        J row;
+        row["store"] = store;
+        const bool existed = h.has_key(key);
+        const auto before = existed ? h.read(key, "Blob") : std::nullopt;
+        bool same = false;
+        if (before && before->type == 3) {
+            // Windows adds properties of its own; the certificate is what must match.
+            for (size_t i = 0; i + 12 <= before->bytes.size();) {
+                uint32_t id = 0, len = 0;
+                for (int j = 0; j < 4; ++j) {
+                    id |= uint32_t(before->bytes[i + j]) << (8 * j);
+                    len |= uint32_t(before->bytes[i + 8 + j]) << (8 * j);
+                }
+                if (len > before->bytes.size() - i - 12)
+                    break;
+                if (id == 32)
+                    same = std::equal(cert.der.begin(), cert.der.end(), before->bytes.begin() + i + 12,
+                                      before->bytes.begin() + i + 12 + len) &&
+                           len == cert.der.size();
+                i += 12 + len;
+            }
+        }
+        if (same)
+            row["action"] = "present";
+        else {
+            if (!h.has_key(base)) {
+                h.ensure(base + "\\CRLs");
+                h.ensure(base + "\\CTLs");
+            }
+            h.set(key, "Blob", HiveValue{3, cert.blob});
+            row["action"] = before ? "replaced" : "added";
+            changed = true;
+        }
+        rows.append(row);
     }
-    out["stores"] = J(Json::arrayValue);
+    return rows;
+}
+J image_add_certificate(const std::vector<S> &a) {
+    require(a.size() >= 4, "usage: wintool image add-certificate DISK CERT STORE [STORE ...]");
+    const auto cert = read_certificate(a[2]);
+    std::vector<S> stores;
+    for (size_t i = 3; i < a.size(); ++i)
+        add_certificate_store(stores, a[i]);
+    J out = cert.about;
     out["changed"] = edit_offline_hive(a[1], "SOFTWARE", [&](HiveEdit &h) {
         bool changed = false;
-        for (const auto &store : stores) {
-            const S base = "Microsoft\\SystemCertificates\\" + store;
-            const S key = base + "\\Certificates\\" + thumbprint;
-            J row;
-            row["store"] = store;
-            const bool existed = h.has_key(key);
-            const auto before = existed ? h.read(key, "Blob") : std::nullopt;
-            bool same = false;
-            if (before && before->type == 3) {
-                // Windows adds properties of its own; the certificate is what must match.
-                for (size_t i = 0; i + 12 <= before->bytes.size();) {
-                    uint32_t id = 0, len = 0;
-                    for (int j = 0; j < 4; ++j) {
-                        id |= uint32_t(before->bytes[i + j]) << (8 * j);
-                        len |= uint32_t(before->bytes[i + 8 + j]) << (8 * j);
-                    }
-                    if (len > before->bytes.size() - i - 12)
-                        break;
-                    if (id == 32)
-                        same = std::equal(der.begin(), der.end(), before->bytes.begin() + i + 12,
-                                          before->bytes.begin() + i + 12 + len) &&
-                               len == der.size();
-                    i += 12 + len;
-                }
-            }
-            if (same)
-                row["action"] = "present";
-            else {
-                if (!h.has_key(base)) {
-                    h.ensure(base + "\\CRLs");
-                    h.ensure(base + "\\CTLs");
-                }
-                h.set(key, "Blob", HiveValue{3, blob});
-                row["action"] = before ? "replaced" : "added";
-                changed = true;
-            }
-            out["stores"].append(row);
-        }
+        out["stores"] = put_certificate(h, cert, stores, changed);
         return changed;
     });
+    return out;
+}
+// A folder of driver packages with a manifest.json, as the DroidVM and AuxiliaryOS Apps bring one:
+//   "drivers": [{"id", "path" (drivers/<id>), "rootDevice", "cert", "set"}], "cert": FILE,
+//   "certs": [FILE | {"path", "stores"}]
+// Drivers of one "set" only work together in the same version.
+struct DriverPacks {
+    using Certs = std::vector<std::pair<S, std::vector<S>>>; // and the stores that each belongs in
+    struct Driver {
+        S id, root_device, set, dir;
+        std::vector<S> infs;
+        Certs certs; // what it may be signed with
+    };
+    std::vector<Driver> drivers;
+    std::map<S, Certs> certs;         // of each folder
+    std::map<S, std::set<S>> members; // the INFs of each set
+};
+S inf_name(const S &path) {
+    return lowercase(std::filesystem::path(path).filename().string());
+}
+S inf_version(const S &path) {
+    std::ifstream f(path, std::ios::binary);
+    require(bool(f), "cannot read " + path);
+    const std::vector<uint8_t> bytes(std::istreambuf_iterator<char>(f), {});
+    const auto v = driver_inf_version(bytes).version;
+    return std::to_string(v[0]) + "." + std::to_string(v[1]) + "." + std::to_string(v[2]) + "." + std::to_string(v[3]);
+}
+// A driver takes the place of the one with its ID from a folder before.
+void read_driver_pack(DriverPacks &packs, const S &dir) {
+    namespace fs = std::filesystem;
+    J manifest;
+    {
+        const auto text = read_small((fs::path(dir) / "manifest.json").string());
+        Json::CharReaderBuilder b;
+        std::unique_ptr<Json::CharReader> r(b.newCharReader());
+        S error;
+        require(r->parse(text.data(), text.data() + text.size(), &manifest, &error) && manifest.isObject() &&
+                    manifest["drivers"].isArray(),
+                "invalid driver pack: " + dir + "/manifest.json: " + (error.empty() ? "it lists no drivers" : error));
+    }
+    const auto inside = [&](const S &name) {
+        const fs::path p(name);
+        require(!name.empty() && p.is_relative() && std::none_of(p.begin(), p.end(), [](const fs::path &q) { return q == ".."; }),
+                "invalid driver pack: not a path in it: " + name);
+        const S path = (fs::path(dir) / p).string();
+        if (!fs::exists(path))
+            throw UserError("driver_not_found", "the driver pack lacks " + name, {{"name", name}});
+        return path;
+    };
+    DriverPacks::Certs certs;
+    const auto cert = [&](const S &name, const J &stores) {
+        const S path = inside(name);
+        auto at = std::find_if(certs.begin(), certs.end(), [&](const auto &c) { return c.first == path; });
+        if (at == certs.end())
+            at = certs.insert(at, {path, {}});
+        for (const auto &store : stores)
+            add_certificate_store(at->second, store.asString());
+        return path;
+    };
+    for (const auto &c : manifest["certs"])
+        (void)(c.isString() ? cert(c.asString(), J()) : cert(c["path"].asString(), c["stores"]));
+    if (manifest["cert"].isString())
+        (void)cert(manifest["cert"].asString(), J());
+    std::vector<std::pair<DriverPacks::Driver, S>> drivers; // and the certificate that it names
+    for (const auto &d : manifest["drivers"]) {
+        DriverPacks::Driver driver{d["id"].asString(), d["rootDevice"].asString(), d["set"].asString(), dir, {}, {}};
+        require(!driver.id.empty(), "invalid driver pack: a driver without an ID");
+        const S folder = inside(d["path"].isString() && !d["path"].asString().empty() ? d["path"].asString() : "drivers/" + driver.id);
+        driver.infs = driver_infs(folder, true);
+        if (driver.infs.empty())
+            throw UserError("driver_not_found", "no driver (.inf file) in " + folder, {{"name", driver.id}});
+        if (!driver.set.empty())
+            for (const auto &inf : driver.infs)
+                packs.members[driver.set].insert(inf_name(inf));
+        drivers.emplace_back(std::move(driver), d["cert"].isString() ? cert(d["cert"].asString(), J()) : S());
+    }
+    for (auto &[_, stores] : certs)
+        if (stores.empty())
+            stores = {"ROOT", "TrustedPublisher"};
+    for (auto &[driver, named] : drivers) {
+        for (const auto &c : certs)
+            if (named.empty() || c.first == named)
+                driver.certs.push_back(c);
+        const auto at = std::find_if(packs.drivers.begin(), packs.drivers.end(), [&](const auto &d) { return d.id == driver.id; });
+        if (at == packs.drivers.end())
+            packs.drivers.push_back(std::move(driver));
+        else
+            *at = std::move(driver);
+    }
+    packs.certs[dir] = std::move(certs);
+}
+// The drivers of a pack, the certificates that they are signed with, and the devices that nothing finds by itself: in one
+// go, and when one part fails nothing is written. What the image has already is no error.
+J image_add_driver_pack(const std::vector<S> &a, UupProgress progress = nullptr) {
+    const S usage = "usage: wintool image add-driver-pack DISK DIR... [--only ID]... [--force] [--no-certificates] [--progress]";
+    require(a.size() >= 3, usage);
+    std::vector<S> dirs;
+    std::set<S> only;
+    bool force = false, certificates = true;
+    for (size_t i = 2; i < a.size(); ++i)
+        if (!a[i].starts_with("--"))
+            dirs.push_back(a[i]);
+        else if (a[i] == "--force")
+            force = true;
+        else if (a[i] == "--no-certificates")
+            certificates = false;
+        else if (a[i] == "--only") {
+            require(i + 1 < a.size(), usage);
+            only.insert(a[++i]);
+        } else
+            throw std::runtime_error("unknown option: " + a[i]);
+    require(!dirs.empty(), usage);
+    DriverPacks pack;
+    for (const auto &dir : dirs)
+        read_driver_pack(pack, dir);
+    for (const auto &id : only)
+        if (std::none_of(pack.drivers.begin(), pack.drivers.end(), [&](const auto &d) { return d.id == id; }))
+            throw UserError("driver_not_found", "the driver pack has no driver " + id, {{"name", id}});
+    if (!only.empty())
+        std::erase_if(pack.drivers, [&](const auto &d) { return !only.contains(d.id); });
+    require(!pack.drivers.empty(), "invalid driver pack: it lists no drivers");
+    // One certificate can be there under several names.
+    std::vector<std::pair<Certificate, std::vector<S>>> certs;
+    DriverPacks::Certs wanted;
+    std::set<S> from;
+    for (const auto &d : pack.drivers)
+        if (!only.empty())
+            wanted.insert(wanted.end(), d.certs.begin(), d.certs.end());
+        else if (from.insert(d.dir).second) // all of a folder that is used
+            wanted.insert(wanted.end(), pack.certs[d.dir].begin(), pack.certs[d.dir].end());
+    if (certificates)
+        for (const auto &[path, stores] : wanted) {
+            auto cert = read_certificate(path);
+            auto at = std::find_if(certs.begin(), certs.end(), [&](const auto &c) { return c.first.thumbprint == cert.thumbprint; });
+            if (at == certs.end())
+                at = certs.insert(at, {std::move(cert), {}});
+            for (const auto &store : stores)
+                add_certificate_store(at->second, store);
+        }
+    size_t infs = 0;
+    std::vector<S> roots;
+    for (const auto &d : pack.drivers) {
+        infs += d.infs.size();
+        if (!d.root_device.empty() && std::none_of(roots.begin(), roots.end(), [&](const S &r) { return lowercase(r) == lowercase(d.root_device); }))
+            roots.push_back(d.root_device);
+    }
+
+    const auto run = [&](ServicingDisk &image, DriverHives &hives, const char *phase) {
+        const auto tell = [&](size_t done, const S &item) {
+            J e;
+            e["phase"] = phase;
+            e["done"] = Json::UInt64(done);
+            e["total"] = Json::UInt64(infs);
+            if (!item.empty())
+                e["item"] = item;
+            emit_progress_json(e, progress);
+        };
+        J out;
+        bool changed = false;
+        out["certificates"] = J(Json::arrayValue);
+        for (const auto &[cert, stores] : certs) {
+            J row = cert.about;
+            row["stores"] = put_certificate(hives.software, cert, stores, changed);
+            out["certificates"].append(row);
+        }
+        out["drivers"] = J(Json::arrayValue);
+        size_t done = 0, added = 0;
+        for (const auto &d : pack.drivers)
+            for (const auto &inf : d.infs) {
+                const S name = std::filesystem::path(inf).filename().string();
+                tell(done++, name);
+                J row;
+                try {
+                    row = add_driver_package(image, hives.system, hives.software, hives.drivers_edit(), inf, force);
+                    row["status"] = "added";
+                    ++added;
+                } catch (const DriverPresent &e) {
+                    row["driver_store_name"] = e.package;
+                    row["original_file_name"] = name;
+                    row["status"] = "present";
+                }
+                row["id"] = d.id;
+                row["from"] = d.dir;
+                out["drivers"].append(row);
+            }
+        tell(infs, "");
+        // The versions that a set has now: what this gives, and what the image has of the others.
+        const auto stored = stored_driver_versions(hives.system, hives.drivers_edit());
+        for (const auto &[set, members] : pack.members) {
+            if (std::none_of(pack.drivers.begin(), pack.drivers.end(), [&](const auto &d) { return d.set == set; }))
+                continue;
+            std::map<S, S> versions;
+            for (const auto &inf : members)
+                if (const auto at = stored.find(inf); at != stored.end())
+                    versions.insert(*at);
+            for (const auto &d : pack.drivers)
+                if (d.set == set)
+                    for (const auto &inf : d.infs)
+                        versions[inf_name(inf)] = inf_version(inf);
+            S list;
+            std::set<S> different;
+            for (const auto &[inf, version] : versions) {
+                list += (list.empty() ? "" : ", ") + inf + " " + version;
+                different.insert(version);
+            }
+            if (different.size() > 1)
+                throw UserError("driver_invalid", "the drivers of the set " + set + " must have the same version: " + list,
+                                {{"name", set}, {"reason", "its drivers must have the same version: " + list}});
+        }
+        out["root_devices"] = J(Json::arrayValue);
+        for (const auto &id : roots) {
+            J row;
+            row["hardware_id"] = id;
+            row["action"] = "present";
+            if (find_root_device(hives.system, id).empty()) {
+                row = add_root_device(hives.system, hives.drivers_edit(), id);
+                row["action"] = "added";
+                changed = true;
+            }
+            out["root_devices"].append(row);
+        }
+        out["device_names"] = driver_device_names(read_device_display_names(hives.system), out["drivers"]);
+        out["changed"] = changed || added;
+        return out;
+    };
+    {
+        Fd ro(a[1], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        ServicingDisk trial(ro.n);
+        DriverHives hives(trial);
+        J out = run(trial, hives, "check_drivers");
+        if (!out["changed"].asBool())
+            return out;
+        hives.check();
+    }
+    Fd disk(a[1], O_RDWR | O_CLOEXEC | O_NONBLOCK);
+    auto raw = open_writable_disk(disk.n);
+    const auto layout = read_layout(*raw);
+    ServicingDisk image(layout);
+    DriverHives hives(image);
+    J out = run(image, hives, "add_drivers");
+    hives.write(image);
+    raw->sync();
     return out;
 }
 // The script `image stage-driver` leaves in \Windows\wintool: it runs as SYSTEM
@@ -12475,6 +12736,8 @@ Json::Value run_image(const std::vector<std::string> &args, UupProgress progress
     require(!args.empty(), "missing image action");
     if (args[0] == "add-package")
         return image_add_package(args, progress);
+    if (args[0] == "add-driver-pack")
+        return image_add_driver_pack(args, progress);
     static const std::map<S, J (*)(const std::vector<S> &)> actions{
         {"packages", image_packages},
         {"package-info", image_package_info},

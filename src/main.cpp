@@ -5764,6 +5764,9 @@ static int usage(bool requested = false) {
            "                                        /Add-Driver /ForceUnsigned (ARM64, x64 or x86 image);\n"
            "                                        a .cab or .zip is unpacked and searched recursively;\n"
            "                                        --force: its devices get it even if theirs is newer\n"
+           "  image add-driver-pack DISK DIR... [--only ID]... [--force] [--no-certificates] [--progress]\n"
+           "                                        the drivers of folders with a manifest.json, their\n"
+           "                                        certificates and root devices, all or nothing\n"
            "  image add-catalog-driver DISK UPDATE_ID\n"
            "                                        download a driver update from the Microsoft Update\n"
            "                                        Catalog (catalog search) and add its INFs\n"
@@ -7275,7 +7278,8 @@ int main(int argc, char **argv) {
             if (std::string_view(argv[2]) == "--help" || std::string_view(argv[2]) == "-h")
                 return usage(true);
             std::vector<std::string> image_args(argv + 2, argv + argc);
-            if (!image_args.empty() && image_args[0] == "add-package") {
+            const bool pack = !image_args.empty() && image_args[0] == "add-driver-pack";
+            if (pack || (!image_args.empty() && image_args[0] == "add-package")) {
                 for (auto it = image_args.begin() + 1; it != image_args.end(); ++it) {
                     if (*it == "--progress") {
                         progress_stream = true;
@@ -7285,7 +7289,7 @@ int main(int argc, char **argv) {
                 }
             }
             if (progress_stream) {
-                active_phase = "add_package";
+                active_phase = pack ? "add_driver_pack" : "add_package";
                 auto progress_json_bg = +[](const Json::Value &e) {
                     static std::string last_phase;
                     if (e.isObject() && e["phase"].isString()) {
