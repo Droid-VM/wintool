@@ -4724,6 +4724,8 @@ static Json::Value build_disk(Wim &w, const Options &o, Json::Value origin = Jso
         phase("apply_windows");
         wimlib_register_progress_function(w.w, progress, nullptr);
         wc(wimlib_extract_image(w.w, o.index, "wintool:windows", WIMLIB_EXTRACT_FLAG_NTFS), "apply WIM");
+        if (wt_ntfs_mark_root())
+            throw std::runtime_error(std::string("cannot set the attributes of the root directory: ") + strerror(errno));
         if (servicing && servicing->release_source) {
             servicing->release_source();
             w.w = nullptr;

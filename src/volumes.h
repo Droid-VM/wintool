@@ -31,6 +31,7 @@ struct wt_ntfs_volume {
 };
 int wt_ntfs_describe(struct wt_ntfs_volume *out);
 int wt_ntfs_set_label(const char *label); /* "" for none */
+int wt_ntfs_mark_root(void);              /* hidden and system, as on every NTFS volume */
 int wt_ntfs_clear_dirty(int *previous_state, int *hiberfil_removed, int *journal_reset);
 int wt_ntfs_resize_info(int64_t *used_bytes, int64_t *min_bytes,
                         int *is_dirty, int *is_hibernated,

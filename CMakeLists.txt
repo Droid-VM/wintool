@@ -186,6 +186,10 @@ if(Python3_FOUND)
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/boot_diag_disks_test.py" "$<TARGET_FILE:wintool>")
   add_test(NAME fs_get_no_empty_dest
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/fs_get_test.py" "$<TARGET_FILE:wintool>")
+  # Skipped without wimlib-imagex.
+  add_test(NAME root_attributes
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/root_attributes_test.py" "$<TARGET_FILE:wintool>")
+  set_tests_properties(root_attributes PROPERTIES SKIP_RETURN_CODE 77)
   add_test(NAME uup_api
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/uup_api_test.py" "$<TARGET_FILE:wintool>")
   add_test(NAME errors

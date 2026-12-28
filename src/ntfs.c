@@ -383,6 +383,29 @@ int wt_ntfs_set_label(const char *label) {
     errno = saved;
     return rc;
 }
+/* An image has the attributes of an ordinary directory for its root. Without
+ * "system", chkdsk finds file record 5 incorrect and stops. */
+int wt_ntfs_mark_root(void) {
+    ntfs_volume *v = wt_mount_target();
+    if (!v)
+        return -1;
+    const FILE_ATTR_FLAGS wanted = FILE_ATTR_HIDDEN | FILE_ATTR_SYSTEM;
+    ntfs_inode *root = ntfs_inode_open(v, FILE_root);
+    int rc = root ? 0 : -1, saved = errno;
+    if (root && (root->flags & wanted) != wanted) {
+        const u32 attrib = le32_to_cpu(root->flags | wanted);
+        if (ntfs_set_ntfs_attrib(root, (const char *)&attrib, sizeof attrib, 0))
+            rc = -1, saved = errno;
+    }
+    if (root && ntfs_inode_close(root) && !rc)
+        rc = -1, saved = errno;
+    if (ntfs_umount(v, FALSE) && !rc)
+        rc = -1, saved = errno;
+    if (!rc && wt_sync())
+        rc = -1, saved = errno;
+    errno = saved;
+    return rc;
+}
 extern int wt_mkntfs(int argc, char **argv);
 int wt_format_ntfs(const char *label) {
     char sectors[32], start[32], sector_size[8];
