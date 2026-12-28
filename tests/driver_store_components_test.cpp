@@ -1255,8 +1255,10 @@ DriverVer = 06/21/2006,10.0.0.1
 "Disk drive" = disk_install, GenDisk
 [disk_install.NT]
 AddReg = disk_reg
+ExcludeID = GenSFloppy, SCSI\DiskOLD
 [disk_reg]
 HKR,,FromDisk,,%Text%
+HKLM,SYSTEM\CurrentControlSet\Control\Everywhere,FromDisk,,"not again"
 [disk_install.NT.Services]
 AddService = disk, 0x00000002, disk_service
 [disk_service]
@@ -1265,18 +1267,25 @@ ServiceType   = 1
 StartType     = 0
 ErrorControl  = 1
 ServiceBinary = %12%\disk.sys
+AddReg        = disk_service_reg
+[disk_service_reg]
+HKR,Parameters,StorageSupportedFeatures,0x10001,1
 [Strings]
 Text = "text of disk.inf"
 )";
     const S dev = "ControlSet001\\Enum\\SCSI\\Disk&Ven_Test&Prod_userdata\\1", cls = "ControlSet001\\Control\\Class\\" + guid + "\\0002";
-    const auto run = [&](const S &text, bool with_disk_inf, const std::function<void(HiveEdit &, const Json::Value &)> &look) {
+    const auto run = [&](const S &text, bool with_disk_inf, const std::function<void(HiveEdit &, const Json::Value &)> &look, bool with_disk = true) {
         write_file(dir / "hide.inf", text);
         const Bytes empty = make_empty_hive();
         HiveEdit system(empty), software(empty), drivers(empty);
         init_system_hive(system, "ARM64", true);
         init_drivers_hive(drivers);
+        const S flag = "ControlSet001\\Control\\Class\\" + guid + "\\Properties\\{6a3433f4-5626-40e8-a9b9-dbd9ecd2884b}\\0009";
+        system.ensure(flag); // the kernel needs the drivers of this class, as of the other
+        system.set(flag, "", {0xffff0011, Bytes{0xff}});
         system.ensure(dev);
-        system.set(dev, "HardwareID", make_multi_sz({"SCSI\\DiskTest____userdata________1", "SCSI\\DiskTest____userdata", "GenDisk"}));
+        system.set(dev, "HardwareID", make_multi_sz(with_disk ? std::vector<S>{"SCSI\\DiskTest____userdata________1", "SCSI\\DiskTest____userdata", "GenDisk"}
+                                                              : std::vector<S>{"SCSI\\DiskOther___disk", "GenDisk"}));
         system.set(dev, "ConfigFlags", reg_dword(0));
         system.set(dev, "ClassGUID", reg_string(guid));
         system.set(dev, "Driver", reg_string(guid + "\\0002"));
@@ -1352,9 +1361,37 @@ Text = "text of disk.inf"
               CHECK(tag && back.read(hide, "ImagePath") == path);
               CHECK(!back.finish().empty());
           }) == "done");
+    // A Windows that has not seen such a disk yet: the kernel installs it from what the package keeps, before there is any
+    // PnP that reads an INF. Without the service of disk.inf there the disk would have none, and Windows no disk.
+    CHECK(run(inf(needs, upper), true, [&](HiveEdit &system, const Json::Value &res) {
+              CHECK(res["bound"].empty() && res["reinstall_marked"].empty() && res["database"] == "SYSTEM");
+              CHECK(reg_text(*system.read(dev, "Service")) == "disk" && decode_multi_sz(system.read(dev, "UpperFilters")) == std::vector<S>{"other"});
+              const S kept = "DriverDatabase\\DriverPackages\\" + res["driver_store_name"].asString() + "\\Configurations\\Install.NT";
+              CHECK(reg_text(*system.read(kept, "Service")) == "disk" && decode_dword(system.read(kept, "ConfigScope")) == 0xf7f);
+              const auto filter = system.read(kept + "\\Filters\\*Upper", "hide");
+              CHECK(filter && filter->type == 0 && filter->bytes.empty());
+              CHECK(decode_multi_sz(system.read(kept, "IncludedInfs")) == std::vector<S>{"disk.inf"});
+              CHECK(decode_multi_sz(system.read(kept, "IncludeScope")) == std::vector<S>{"Services"});
+              CHECK(decode_multi_sz(system.read(kept, "ExcludeIds")) == (std::vector<S>{"GenSFloppy", "SCSI\\DiskOLD"}));
+              CHECK(decode_dword(system.read(kept + "\\Services\\disk\\Parameters", "StorageSupportedFeatures")) == 1);
+              CHECK(reg_text(*system.read(kept + "\\Driver", "FromDisk")) == "text of disk.inf");
+              // What Windows has of its own INF already stays as it is.
+              CHECK(reg_text(*system.read("ControlSet001\\Services\\disk", "DisplayName")) == "as it was");
+              CHECK(!system.has_key("ControlSet001\\Services\\disk\\Parameters") && !system.has_key("ControlSet001\\Control\\Everywhere"));
+              CHECK(!system.read("ControlSet001\\Services\\disk", "Owners"));
+              CHECK(decode_dword(system.read("ControlSet001\\Services\\hide", "Start")) == 0);
+
+              HiveEdit with(system.finish()), software(make_empty_hive());
+              Json::Value gone;
+              (void)remove_driver_registration(with, software, nullptr, res["published_name"].asString(), [](const S &, const S &) { return false; }, gone);
+              CHECK(gone["services_removed"].size() == 1 && gone["services_removed"][0] == "hide" && gone["reinstall_marked"].empty());
+              CHECK(with.has_key("ControlSet001\\Services\\disk") && !with.has_key(kept) && !with.finish().empty());
+          }, false) == "done");
     const auto none = [](HiveEdit &, const Json::Value &) {};
-    CHECK(run(inf(needs, upper), false, none) == "driver_boot_device");        // no disk.inf
-    CHECK(run(inf("no_such_section", upper), true, none) == "driver_boot_device");
+    for (const bool with_disk : {true, false}) { // said at once, and not by a Windows that does not start
+        CHECK(run(inf(needs, upper), false, none, with_disk) == "driver_invalid"); // no disk.inf
+        CHECK(run(inf("no_such_section", upper), true, none, with_disk) == "driver_invalid");
+    }
     CHECK(run(inf(needs, "FilterLevel = x"), true, none) == "driver_boot_device"); // where it goes is not known
     std::cout << "PASS: test_boot_device_with_needs_and_filter\n";
 }

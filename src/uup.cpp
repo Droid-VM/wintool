@@ -11481,11 +11481,12 @@ void read_driver_pack(DriverPacks &packs, const S &dir) {
 // The drivers of a pack, the certificates that they are signed with, and the devices that nothing finds by itself: in one
 // go, and when one part fails nothing is written. What the image has already is no error.
 J image_add_driver_pack(const std::vector<S> &a, UupProgress progress = nullptr) {
-    const S usage = "usage: wintool image add-driver-pack DISK DIR... [--only ID]... [--force] [--no-certificates] [--progress]";
+    const S usage = "usage: wintool image add-driver-pack DISK DIR... [--only ID]... [--force] [--no-certificates] "
+                    "[--no-root-devices] [--progress]";
     require(a.size() >= 3, usage);
     std::vector<S> dirs;
     std::set<S> only;
-    bool force = false, certificates = true;
+    bool force = false, certificates = true, root_devices = true;
     for (size_t i = 2; i < a.size(); ++i)
         if (!a[i].starts_with("--"))
             dirs.push_back(a[i]);
@@ -11493,6 +11494,8 @@ J image_add_driver_pack(const std::vector<S> &a, UupProgress progress = nullptr)
             force = true;
         else if (a[i] == "--no-certificates")
             certificates = false;
+        else if (a[i] == "--no-root-devices")
+            root_devices = false;
         else if (a[i] == "--only") {
             require(i + 1 < a.size(), usage);
             only.insert(a[++i]);
@@ -11530,7 +11533,7 @@ J image_add_driver_pack(const std::vector<S> &a, UupProgress progress = nullptr)
     std::vector<S> roots;
     for (const auto &d : pack.drivers) {
         infs += d.infs.size();
-        if (!d.root_device.empty() && std::none_of(roots.begin(), roots.end(), [&](const S &r) { return lowercase(r) == lowercase(d.root_device); }))
+        if (root_devices && !d.root_device.empty() && std::none_of(roots.begin(), roots.end(), [&](const S &r) { return lowercase(r) == lowercase(d.root_device); }))
             roots.push_back(d.root_device);
     }
 

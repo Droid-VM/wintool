@@ -287,6 +287,7 @@ struct Install {
     std::set<S> services;              // services of this package already written (folded)
     S windows = "X:\\Windows";         // what the directory IDs stand for
     std::map<S, uint32_t> tags;        // of services with their group (folded) that were removed and come back
+    bool only_kept = false;            // Windows' own INF: what it says is kept with the package, nothing else changes
 };
 uint32_t dword_or(const std::optional<HiveValue> &v, uint32_t otherwise);
 // %13% and the other directory IDs as offline DISM writes them into
@@ -535,7 +536,7 @@ void apply_addreg(Install &in, const S &section, HiveEdit &hive, const S &hkr_ba
                     need(!hkr_base.empty(), "HKR AddReg without a key in [" + reg + "]");
                     (hkr_base.starts_with(in.config_key) ? write_value : write_live)(hive, join(hkr_base, r.subkey), r);
                 }
-            } else
+            } else if (!in.only_kept)
                 write_global(in, r, expand(in, l.fields.size() > 1 ? l.fields[1] : S()));
         }
     }
@@ -663,10 +664,16 @@ void add_service(Install &in, const S &config, const InfLine &line) {
     const S name = line.fields[0];
     const uint32_t flags = uint32_t(number(expand(in, line.fields[1].empty() ? S("0") : line.fields[1])));
     if (flags & 0x2)
-        in.system.set(in.config_key, "Service", reg_string(name));
+        in.system.replace(in.config_key, "Service", reg_string(name)); // after that of a section that this one needs
     const S section = line.fields[2];
     need(in.inf.has_section(section), "missing service install section [" + section + "]");
     const S key = in.control_set + "\\Services\\" + name;
+    if (in.only_kept && in.system.has_key(key)) { // it has what this Windows has set in it
+        apply_addreg(in, section, in.system, "", [&](const RegLine &r) {
+            write_value(in.system, join(in.config_key + "\\Services\\" + name, r.subkey), r);
+        });
+        return;
+    }
     const bool first = in.services.insert(inf_fold(name)).second;
     in.system.ensure(key);
     auto get = [&](const char *k) { return in.inf.value(section, k); };
@@ -1191,6 +1198,19 @@ std::vector<NeededSection> needed_sections(const Inf &own, const S &section, con
     walk(nullptr, "", section);
     return out;
 }
+// An install of what a needed section says: with the strings and the folder of the INF that has it.
+Install install_of(const Install &in, const NeededSection &needed, HiveEdit *drivers) {
+    if (!needed.inf)
+        return in;
+    S package;
+    for (HiveEdit *h : {&in.system, drivers})
+        if (const S files = "DriverDatabase\\DriverInfFiles\\" + needed.file; h && package.empty() && h->has_key(files))
+            if (const auto active = h->read(files, "Active"))
+                package = reg_text(*active);
+    Install other{*needed.inf, in.system, in.software, package, needed.file, in.control_set, in.config_key, in.services};
+    other.windows = in.windows;
+    return other;
+}
 // Whether the service that a configuration gives its device starts with the kernel.
 bool service_starts_windows(const Inf &inf, const S &config, const WindowsInf &windows_inf) {
     const auto look = [](const Inf &from, const S &section) -> std::optional<bool> {
@@ -1248,20 +1268,7 @@ void bind_boot_device(Install in, const BootDevice &device, const BoundDriver &d
 
     // Every configuration of the package has written the services, and what several write is the last one's. The
     // device's own has the last word.
-    // An install of what a needed section says: with the strings and the folder of the INF that has it.
-    const auto part = [&](const NeededSection &needed) {
-        Install sub = in;
-        if (!needed.inf)
-            return sub;
-        S package;
-        for (HiveEdit *h : {&system, drivers})
-            if (const S files = "DriverDatabase\\DriverInfFiles\\" + needed.file; h && package.empty() && h->has_key(files))
-                if (const auto active = h->read(files, "Active"))
-                    package = reg_text(*active);
-        Install other{*needed.inf, in.system, in.software, package, needed.file, in.control_set, in.config_key, in.services};
-        other.windows = in.windows;
-        return other;
-    };
+    const auto part = [&](const NeededSection &needed) { return install_of(in, needed, drivers); };
     std::optional<S> needed_service;
     for (const auto &needed : needed_sections(in.inf, driver.config + ".Services", windows_inf, device.name)) {
         Install from = part(needed);
@@ -1417,41 +1424,108 @@ void bind_boot_device(Install in, const BootDevice &device, const BoundDriver &d
                     h->replace(old, "NeedsReconfig", reg_dword(1));
         }
 }
-// One configuration: Configurations\<cfg>, its services, Wdf, Components and global AddReg.
-void expand_configuration(Install &in, const S &config) {
+// The filters of a [DDInstall.Filters], as Windows' own mshidkmdf.inf is kept (26300): Filters\*Upper, or the name of a
+// level, with an empty value for each.
+void keep_filters(const Install &in, const S &section) {
+    if (auto *s = in.inf.section(section))
+        for (const auto &l : *s) {
+            if (!l.has_key || inf_fold(l.key) != "addfilter")
+                continue;
+            need(l.fields.size() >= 3 && !l.fields[0].empty(), "unsupported AddFilter line in [" + section + "]");
+            const S level = in.inf.expand(in.inf.value(l.fields[2], "FilterLevel")),
+                    position = inf_fold(in.inf.expand(in.inf.value(l.fields[2], "FilterPosition")));
+            need(!level.empty() || position == "upper" || position == "lower",
+                 "the filter " + l.fields[0] + " has neither a FilterPosition nor a FilterLevel");
+            const S key = in.config_key + "\\Filters\\" + (!level.empty() ? level : position == "upper" ? "*Upper" : "*Lower");
+            in.system.ensure(key);
+            in.system.replace(key, l.fields[0], {0, {}});
+        }
+}
+// One configuration: Configurations\<cfg>, its services, Wdf, Components and global AddReg. What it needs of Windows' own
+// INFs is put into it, as Windows keeps it: the kernel installs a disk that it finds at the first start from this alone.
+void expand_configuration(Install &in, const S &config, const WindowsInf &windows_inf, HiveEdit *drivers) {
     in.system.ensure(in.config_key);
     in.system.set(in.config_key, "ConfigFlags", reg_dword(0));
     in.system.set(in.config_key, "ConfigScope", reg_dword(0xf7f));
+    std::vector<S> included, excluded;
+    const auto once = [](std::vector<S> &list, const S &item) {
+        if (std::none_of(list.begin(), list.end(), [&](const S &has) { return fold_equal(has, item); }))
+            list.push_back(item);
+    };
+    bool services_included = false;
+    // `f` for every section that this one needs, and then for itself.
+    const auto each = [&](const S &suffix, const std::function<void(Install &, const S &)> &f) {
+        std::vector<NeededSection> all;
+        try {
+            all = needed_sections(in.inf, config + suffix, windows_inf, "");
+        } catch (const UserError &e) {
+            // Without the service the device would have no driver. The rest PnP looks for when it installs the device.
+            if (suffix == ".Services")
+                for (const auto &[name, value] : e.details)
+                    if (name == "reason")
+                        driver_invalid(in.package.substr(0, in.package.find(".inf") + 4), value.text);
+        }
+        for (const auto &needed : all) {
+            Install from = install_of(in, needed, drivers);
+            from.only_kept = needed.inf != nullptr;
+            if (from.only_kept) {
+                once(included, needed.file);
+                services_included |= suffix == ".Services";
+            }
+            f(from, needed.section);
+            if (!from.only_kept)
+                in.services = from.services;
+        }
+        f(in, config + suffix);
+    };
     // DDInstall: DelReg (recorded, before AddReg), global AddReg, HKR into the
     // driver key, AddProperty.
-    apply_delreg(in, config, [&](const S &subkey, const S &value) {
-        record_delreg(in, in.config_key + "\\Driver", subkey, value);
+    each("", [&](Install &from, const S &section) {
+        apply_delreg(from, section, [&](const S &subkey, const S &value) {
+            record_delreg(from, in.config_key + "\\Driver", subkey, value);
+        });
+        apply_addreg(from, section, in.system, in.config_key + "\\Driver");
+        add_properties(from, section);
+        for (const auto &id : directive_sections(from.inf, section, "ExcludeID"))
+            once(excluded, id);
     });
-    apply_addreg(in, config, in.system, in.config_key + "\\Driver");
-    add_properties(in, config);
     // DDInstall.HW: HKR is the device key; "HKR,,Security" and its like are
     // properties of the device, not values of it. Values written with a
     // directory ID are listed for path resolution.
     std::map<S, std::vector<S>> resolve;
     // DDInstall.HW DelReg, recorded in the Device key before its AddReg (qcpep:
     // HKR,HWDRIPS\Sensors; rt640: HKR,"DMA Management",RemappingSupported).
-    apply_delreg(in, config + ".HW", [&](const S &subkey, const S &value) {
-        record_delreg(in, in.config_key + "\\Device", subkey, value);
-    });
-    apply_addreg(in, config + ".HW", in.system, "", [&](const RegLine &r) {
-        if (write_device_security(in, r))
-            return;
-        if (r.subkey.empty() && !r.keyonly && !r.remove && write_device_property(in, r))
-            return;
-        write_value(in.system, join(in.config_key + "\\Device", r.subkey), r);
-        if (r.dirid)
-            resolve[join("Device", r.subkey)].push_back(r.name);
+    each(".HW", [&](Install &from, const S &section) {
+        apply_delreg(from, section, [&](const S &subkey, const S &value) {
+            record_delreg(from, in.config_key + "\\Device", subkey, value);
+        });
+        apply_addreg(from, section, in.system, "", [&](const RegLine &r) {
+            if (write_device_security(from, r))
+                return;
+            if (r.subkey.empty() && !r.keyonly && !r.remove && write_device_property(from, r))
+                return;
+            write_value(in.system, join(in.config_key + "\\Device", r.subkey), r);
+            if (r.dirid)
+                resolve[join("Device", r.subkey)].push_back(r.name);
+        });
     });
     for (const auto &[path, names] : resolve) {
         in.system.ensure(in.config_key + "\\Setup\\ResolveFilePaths");
         in.system.replace(in.config_key + "\\Setup\\ResolveFilePaths", path, multi_sz(names));
     }
-    add_services(in, config);
+    each(".Services", [&](Install &from, const S &section) {
+        if (auto *s = from.inf.section(section))
+            for (const auto &l : *s)
+                if (l.has_key && inf_fold(l.key) == "addservice")
+                    add_service(from, section, l);
+    });
+    each(".Filters", [&](Install &from, const S &section) { keep_filters(from, section); });
+    if (!excluded.empty())
+        in.system.set(in.config_key, "ExcludeIds", multi_sz(excluded));
+    if (!included.empty())
+        in.system.set(in.config_key, "IncludedInfs", multi_sz(included));
+    if (services_included)
+        in.system.set(in.config_key, "IncludeScope", multi_sz({"Services"}));
     add_wdf(in, config);
     // DDInstall.Components: software component children (AddComponent).
     {
@@ -2118,7 +2192,7 @@ Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, 
                 in.tags.merge(take_tags(system, cls));
     for (const auto &config : configurations) {
         in.config_key = key + "\\Configurations\\" + config;
-        expand_configuration(in, config);
+        expand_configuration(in, config, windows_inf, drivers);
     }
     std::map<S, S> strings;
     auto note = [&](const S &raw) {

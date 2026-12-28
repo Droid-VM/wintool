@@ -130,6 +130,15 @@ def main():
         fails("driver_not_found", disk, "image", "set-boot-disk", disk, *here, name="winvdisks")
         fails("driver_not_found", disk, "image", "add-driver-pack", disk, one, "--only", "nothing", name="nothing")
 
+        copy = path("b.raw")
+        shutil.copyfile(disk, copy)
+        out = ok("image", "add-driver-pack", copy, one, "--no-root-devices", "--no-certificates")
+        assert out["root_devices"] == [] and out["certificates"] == [] and len(out["drivers"]) == 3 and out["changed"], out
+        # Then the devices alone: that is a change as well.
+        out = ok("image", "add-driver-pack", copy, one, "--no-certificates")
+        assert out["root_devices"][0]["action"] == "added" and {d["status"] for d in out["drivers"]} == {"present"} and out["changed"], out
+        os.unlink(copy)
+
         *events, last = ok("image", "add-driver-pack", disk, one, "--progress")
         assert last["phase"] == "complete", last
         out = last["result"]
