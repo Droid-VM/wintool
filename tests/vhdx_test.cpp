@@ -2,6 +2,7 @@
 // A new VHDX opens as the disk it was made for, and one that cannot be written in place is refused.
 #include "../src/disk.hpp"
 #include "../src/vhdx.hpp"
+#include "../src/vhdx_chain.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -145,6 +146,41 @@ int main() {
         struct stat before{}, after{};
         check(!fstat(fd, &before) && wt_vhdx::grow(fd, 640 * MiB, {}).size == 640 * MiB && !fstat(fd, &after), "a full dynamic disk grows");
         check(after.st_size < before.st_size + int64_t(32 * MiB), "and does not become a fixed one");
+        close(fd);
+    }
+    // A dynamic disk: its blocks are where the first writes to them put them, here from the end to the start.
+    for (const uint32_t sector : {512u, 4096u}) {
+        const int fd = temporary();
+        wt_vhdx::create_dynamic(fd, 200 * MiB, sector);
+        const std::vector<uint8_t> data(4096, 0xa5);
+        const auto put = [&](uint64_t at) {
+            auto disk = open_writable_disk(fd);
+            disk->write(at, data.data(), data.size());
+            disk->sync();
+        };
+        const auto first_byte = [&](uint64_t at) {
+            uint8_t byte = 1;
+            open_disk(fd)->read(at, &byte, 1);
+            return byte;
+        };
+        for (const uint64_t at : {190 * MiB, 70 * MiB, 39 * MiB, 0 * MiB})
+            put(at);
+        check(refused(fd) && wt_vhdx::virtual_size(fd) == 200 * MiB, "a dynamic disk has a size but no base");
+        struct stat before{}, after{};
+        check(!fstat(fd, &before), "size of the file");
+        check(wt_vhdx::grow(fd, 300 * MiB, {}).size == 300 * MiB && open_disk(fd)->size == 300 * MiB, "a dynamic disk grows");
+        check(!fstat(fd, &after) && after.st_size == before.st_size, "without room for what is not written");
+        check(first_byte(0) == 0xa5 && first_byte(39 * MiB) == 0xa5 && first_byte(190 * MiB) == 0xa5 && !first_byte(299 * MiB), "and reads as before, then zeros");
+        put(299 * MiB);
+        check(first_byte(299 * MiB) == 0xa5, "its new end takes data");
+        check(wt_vhdx::shrink(fd, 40 * MiB).size == 40 * MiB && open_disk(fd)->size == 40 * MiB, "it gets smaller");
+        check(first_byte(0) == 0xa5 && first_byte(39 * MiB) == 0xa5, "and keeps the rest");
+        check(!fstat(fd, &after) && after.st_blocks < before.st_blocks, "and gives room back");
+        // What the larger disk had behind this size must not come back
+        check(wt_vhdx::grow(fd, 200 * MiB, {}).size == 200 * MiB, "it grows again");
+        check(!first_byte(41 * MiB) && !first_byte(70 * MiB) && !first_byte(190 * MiB) && first_byte(39 * MiB) == 0xa5, "with zeros");
+        put(70 * MiB);
+        check(first_byte(70 * MiB) == 0xa5 && first_byte(0) == 0xa5 && first_byte(39 * MiB) == 0xa5, "and new blocks take no other's place");
         close(fd);
     }
     std::puts("vhdx_test: ok");

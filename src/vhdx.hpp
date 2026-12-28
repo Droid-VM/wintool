@@ -16,6 +16,9 @@ using Progress = std::function<void(uint64_t done, uint64_t total)>; // may thro
 bool is_vhdx(int fd);
 // Throws unless the file is a consistent VHDX of this kind with no log to replay.
 Extent open(int fd);
+// Of a dynamic one too, whose blocks get their places when they are written. grow() and shrink() take those as well:
+// nothing is written for the new room then, and there is no `base`.
+uint64_t virtual_size(int fd);
 // Makes the empty regular file such a VHDX of `bytes`, all zero. Every byte is written: a file system may
 // report space that was only reserved as unwritten, and it cannot be used without the file system. On f2fs
 // the file is pinned before it gets its blocks, so that cleaning never moves them.

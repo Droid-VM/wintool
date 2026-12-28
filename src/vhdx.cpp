@@ -123,6 +123,7 @@ namespace {
 struct Places {
     u64 size_item = 0, block = 0, bat = 0, bat_len = 0, blocks = 0;
     bool before = false; // everything but the blocks comes before them
+    bool dynamic = false; // blocks are missing or lie in another order; there is no base then
 };
 void zeros(int fd, u64 from, u64 to, const Progress &progress) {
     std::vector<uint8_t> zero(4 * MiB);
@@ -148,7 +149,7 @@ void allocate(int fd, u64 from, u64 to, const Progress &progress) {
     }
     zeros(fd, from, to, progress);
 }
-Extent read_places(int fd, Places &places) {
+Extent read_places(int fd, Places &places, bool any = false) { // `any`: a dynamic disk too
     struct stat st{};
     if (fstat(fd, &st))
         sysfail("stat VHDX");
@@ -237,6 +238,17 @@ Extent read_places(int fd, Places &places) {
     if (entries > bat_len / 8)
         bad("the block table is too short");
     const auto table = load(fd, bat, entries * 8);
+    places.block = block, places.bat = bat, places.bat_len = bat_len, places.blocks = blocks;
+    if (any) {
+        for (u64 i = 0, first = 0; i < blocks && !places.dynamic; i++) {
+            const u64 e = get(&table[(i + i / chunk) * 8], 8), at = e >> 20 << 20;
+            if (!i)
+                first = at;
+            places.dynamic = (e & 7) != block_present || at != first + i * block;
+        }
+        if (places.dynamic)
+            return x;
+    }
     for (u64 i = 0; i < blocks; i++) {
         const u64 e = get(&table[(i + i / chunk) * 8], 8);
         if ((e & 7) != block_present)
@@ -252,9 +264,31 @@ Extent read_places(int fd, Places &places) {
     if (x.base < MiB || x.base > file || blocks * block > file - x.base || !apart(bat, bat_len) ||
         !apart(meta, meta_len) || !apart(log, get(&head[68], 4)))
         bad("blocks outside their place");
-    places.block = block, places.bat = bat, places.bat_len = bat_len, places.blocks = blocks;
     places.before = bat < x.base && meta < x.base && log < x.base && others <= x.base;
     return x;
+}
+u64 entry_place(const Places &p, u64 chunk, u64 i) {
+    return p.bat + (i + i / chunk) * 8;
+}
+// Where block `i` of a dynamic disk is in the file, 0 if it has none.
+u64 block_place(int fd, const Places &p, u64 chunk, u64 i) {
+    const u64 e = get(load(fd, entry_place(p, chunk, i), 8).data(), 8);
+    if ((e & 7) != block_present)
+        return 0;
+    struct stat st{};
+    if (fstat(fd, &st))
+        sysfail("stat VHDX");
+    const u64 at = e >> 20 << 20, file = u64(st.st_size);
+    if (at < MiB || at > file || p.block > file - at)
+        bad("a block outside the file");
+    return at;
+}
+void write_size(int fd, const Places &p, u64 bytes) {
+    uint8_t size[8];
+    put(size, bytes, 8);
+    transfer(fd, p.size_item, size, 8, true);
+    if (fsync(fd))
+        sysfail("sync VHDX");
 }
 } // namespace
 
@@ -263,15 +297,34 @@ Extent open(int fd) {
     return read_places(fd, places);
 }
 
+u64 virtual_size(int fd) {
+    Places places;
+    return read_places(fd, places, true).size;
+}
+
 Extent grow(int fd, u64 bytes, const Progress &progress) {
     Places p;
-    Extent x = read_places(fd, p);
+    Extent x = read_places(fd, p, true);
     if (bytes % MiB || bytes <= x.size)
         throw std::invalid_argument("a VHDX only grows, to a whole number of MiB");
     const u64 blocks = (bytes - 1) / p.block + 1, chunk = chunk_blocks(x.sector, p.block);
-    const u64 end = x.base + p.blocks * p.block, to = x.base + blocks * p.block;
     if (blocks + (blocks - 1) / chunk > p.bat_len / 8)
         bad("its block table has no room for this size");
+    if (p.dynamic) {
+        // Nothing gets a place in the file yet. What an earlier, larger disk left has to read as zero.
+        if (const u64 at = block_place(fd, p, chunk, p.blocks - 1); at && x.size % p.block)
+            zeros(fd, at + x.size % p.block, at + p.block, {});
+        for (u64 i = p.blocks; i < blocks; i++) {
+            uint8_t entry[8]{};
+            transfer(fd, entry_place(p, chunk, i), entry, 8, true);
+        }
+        if (fsync(fd))
+            sysfail("sync VHDX");
+        write_size(fd, p, bytes);
+        x.size = bytes;
+        return x;
+    }
+    const u64 end = x.base + p.blocks * p.block, to = x.base + blocks * p.block;
     if (!p.before)
         bad("its blocks are not at the end of the file");
     // What an attempt that was given up left behind the last block is written again.
@@ -299,12 +352,30 @@ Extent grow(int fd, u64 bytes, const Progress &progress) {
 
 Extent shrink(int fd, u64 bytes) {
     Places p;
-    Extent x = read_places(fd, p);
+    Extent x = read_places(fd, p, true);
     if (!bytes || bytes % x.sector || bytes >= x.size)
         throw std::invalid_argument("a VHDX is made smaller to a whole number of sectors");
+    const u64 blocks = (bytes - 1) / p.block + 1, chunk = chunk_blocks(x.sector, p.block);
+    if (p.dynamic) {
+        std::vector<u64> freed;
+        for (u64 i = blocks; i < p.blocks; i++)
+            if (const u64 at = block_place(fd, p, chunk, i))
+                freed.push_back(at);
+        write_size(fd, p, bytes);
+        for (u64 i = blocks; i < p.blocks; i++) {
+            uint8_t entry[8]{};
+            transfer(fd, entry_place(p, chunk, i), entry, 8, true);
+        }
+        if (fsync(fd))
+            sysfail("sync VHDX");
+        // They stay in the file as holes: the blocks behind them keep their places. Without holes the room is only not given back.
+        for (const u64 at : freed)
+            (void)fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, off_t(at), off_t(p.block));
+        x.size = bytes;
+        return x;
+    }
     if (!p.before)
         bad("its blocks are not at the end of the file");
-    const u64 blocks = (bytes - 1) / p.block + 1, chunk = chunk_blocks(x.sector, p.block);
     uint8_t size[8];
     put(size, bytes, 8);
     transfer(fd, p.size_item, size, 8, true); // from here on it is the smaller disk, with something behind it
