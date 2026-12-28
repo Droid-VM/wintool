@@ -1,6 +1,7 @@
 #pragma once
 #include "uup.hpp"
 #include <ctime>
+#include <functional>
 #include <map>
 #include <span>
 
@@ -17,5 +18,7 @@ struct DeliveryLink {
     std::time_t expires = 0;
 };
 using Locations = std::map<std::string, DeliveryLink>;
-Locations resolve(const Json::Value &revision, std::span<const std::string> ids);
+// Told about once a second how long the answer has been awaited and which attempt this is; false gives up.
+using Waiting = std::function<bool(unsigned seconds, unsigned attempt)>;
+Locations resolve(const Json::Value &revision, std::span<const std::string> ids, const Waiting &waiting = {});
 } // namespace uup_api

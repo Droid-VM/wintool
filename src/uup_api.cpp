@@ -125,9 +125,50 @@ size_t collect(char *p, size_t a, size_t b, void *ctx) noexcept {
 class Api {
     S base;
     uup_http::Easy c;
+    Waiting waiting;
+    std::chrono::steady_clock::time_point asked{};
+    unsigned attempt = 1, told = 0;
+    std::exception_ptr error;
+
+    // Whether to go on waiting; says so to whoever wants to know once a second.
+    bool tell() noexcept {
+        if (!waiting)
+            return true;
+        const auto seconds = unsigned((std::chrono::steady_clock::now() - asked) / 1s);
+        if (seconds == told)
+            return true;
+        told = seconds;
+        try {
+            return waiting(seconds, attempt);
+        } catch (...) {
+            error = std::current_exception();
+            return false;
+        }
+    }
+    static int tick(void *ctx, curl_off_t, curl_off_t, curl_off_t, curl_off_t) noexcept {
+        return static_cast<Api *>(ctx)->tell() ? 0 : 1;
+    }
+    [[noreturn]] void given_up() {
+        if (error)
+            std::rethrow_exception(error);
+        throw std::runtime_error("the request was given up");
+    }
+    // The connection never came up or broke before an answer. Every request here may be
+    // sent again, and a new connection is sooner there than TCP's own ever slower repeats.
+    bool lost(CURLcode err) {
+        curl_off_t ready = 0;
+        curl_easy_getinfo(c.h.get(), CURLINFO_PRETRANSFER_TIME_T, &ready);
+        return (err == CURLE_OPERATION_TIMEDOUT && ready == 0) || err == CURLE_SSL_CONNECT_ERROR ||
+               err == CURLE_SEND_ERROR || err == CURLE_RECV_ERROR || err == CURLE_GOT_NOTHING;
+    }
 
   public:
-    explicit Api(const S &url) : base(url) {
+    explicit Api(const S &url, Waiting w = {}) : base(url), waiting(std::move(w)) {
+        if (waiting) {
+            c.set(CURLOPT_NOPROGRESS, 0L);
+            c.set(CURLOPT_XFERINFOFUNCTION, tick);
+            c.set(CURLOPT_XFERINFODATA, this);
+        }
         if (base.starts_with("http://"))
             c.set(CURLOPT_PROTOCOLS_STR, "http");
         c.set(CURLOPT_USERAGENT, "wintool/uup-v1");
@@ -136,6 +177,8 @@ class Api {
         c.set(CURLOPT_ACCEPT_ENCODING, "");
         c.set(CURLOPT_WRITEFUNCTION, collect);
     }
+    Api(const Api &) = delete;
+    Api &operator=(const Api &) = delete;
     J request(const S &path, const J *post = nullptr) {
         auto url = base + path;
         S body;
@@ -155,12 +198,24 @@ class Api {
         // A busy service serves one revision's links at a time, and fetching them
         // from Microsoft can take it minutes. Outlast one such fetch.
         curl_off_t patience = 300;
+        static constexpr long connect_seconds[] = {5, 5, 10, 10, 20, 20};
+        asked = std::chrono::steady_clock::now();
+        attempt = 1;
+        told = 0;
         for (;;) {
             S data;
             c.set(CURLOPT_WRITEDATA, &data);
+            c.set(CURLOPT_CONNECTTIMEOUT, connect_seconds[attempt - 1]);
             auto err = curl_easy_perform(c.h.get());
-            if (err != CURLE_OK)
+            if (err == CURLE_ABORTED_BY_CALLBACK)
+                given_up();
+            if (err != CURLE_OK) {
+                if (attempt < std::size(connect_seconds) && lost(err)) {
+                    ++attempt;
+                    continue;
+                }
                 uup_http::network_unreachable(base, err);
+            }
             auto status = c.status();
             curl_off_t wait = 0;
             if (status == 429 || status == 503) {
@@ -168,7 +223,11 @@ class Api {
                 wait = std::max<curl_off_t>(1, wait);
                 if (wait <= patience) {
                     patience -= wait;
-                    std::this_thread::sleep_for(std::chrono::seconds(wait));
+                    for (; wait > 0; --wait) {
+                        std::this_thread::sleep_for(1s);
+                        if (!tell())
+                            given_up();
+                    }
                     continue;
                 }
             }
@@ -386,7 +445,7 @@ J plan(const std::vector<S> &a, UupProgress progress) {
     check(count == total, "incomplete UUP revision");
     return u;
 }
-Locations resolve(const J &u, std::span<const S> ids) {
+Locations resolve(const J &u, std::span<const S> ids, const Waiting &waiting) {
     auto base = endpoint();
     check(u["api"] == base, "manifest belongs to a different UUP API");
     const auto path = revision_path(field(u, "id", 36), field(u, "revision", 10));
@@ -398,7 +457,7 @@ Locations resolve(const J &u, std::span<const S> ids) {
               "file outside locked revision");
         body["fileIds"].append(id);
     }
-    Api api(base);
+    Api api(base, waiting);
     auto data = api.request(path + "/download-links", &body);
     check(data["items"].isArray() && data["items"].size() == ids.size(),
           "incomplete UUP download links");

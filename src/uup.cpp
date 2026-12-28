@@ -56,6 +56,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <map>
 #include <set>
 #include <memory>
@@ -809,7 +810,34 @@ static S file_basename(const S &raw) {
     auto pos = raw.find_last_of("/\\");
     return pos == S::npos ? raw : raw.substr(pos + 1);
 }
+// The addresses of the files after the next few, asked for while those still download.
+struct LinksAhead {
+    static constexpr unsigned enough = 8; // files whose address is known and valid: no need to ask yet
+    std::atomic<bool> stop{false};
+    std::atomic<unsigned> attempt{1};
+    std::future<uup_api::Locations> links;
+    LinksAhead(const J &u, std::vector<S> ids) {
+        J part; // of the revision, only what the request takes
+        for (auto k : {"api", "id", "revision"})
+            part[k] = u[k];
+        for (const auto &id : ids)
+            part["files"][id] = J(Json::objectValue);
+        links = std::async(std::launch::async, [this, part = std::move(part), ids = std::move(ids)] {
+            return uup_api::resolve(part, ids, [this](unsigned, unsigned n) {
+                attempt = n;
+                return !stop;
+            });
+        });
+    }
+    ~LinksAhead() {
+        stop = true;
+        if (links.valid())
+            links.wait();
+    }
+};
 struct DownloadBatch {
+    std::unique_ptr<LinksAhead> ahead;
+    bool ask_ahead = true; // not after it failed, until asking has worked again
     uint64_t cached_files = 0;
     uint64_t cached_bytes = 0;
     uint64_t download_files = 0;
@@ -976,6 +1004,7 @@ bool download(const J &u, std::span<const S> pending, int dir, Locations &loc, U
     const uint64_t file_cnt = batch ? std::max(batch->download_files, file_idx) : 1;
     const uint64_t batch_base = batch ? batch->completed_download_bytes : 0;
     const uint64_t batch_total = batch ? std::max(batch->download_bytes, batch_base + size) : size;
+    unsigned waited = 0, attempt = 0; // of the request for addresses
     auto emit_file_progress = [&](const char *ph, uint64_t file_pos, uint64_t speed_bps) {
         uint64_t overall_done = std::min(batch_total, batch_base + file_pos);
         if (batch) {
@@ -994,6 +1023,10 @@ bool download(const J &u, std::span<const S> pending, int dir, Locations &loc, U
         ev["file_index"] = Json::UInt64(file_idx);
         ev["file_count"] = Json::UInt64(file_cnt);
         ev["speed_bps"] = Json::UInt64(speed_bps);
+        if (attempt) {
+            ev["waited_seconds"] = waited;
+            ev["attempt"] = attempt;
+        }
         if (batch) {
             ev["cached_files"] = Json::UInt64(batch->cached_files);
             ev["cached_bytes"] = Json::UInt64(batch->cached_bytes);
@@ -1001,6 +1034,48 @@ bool download(const J &u, std::span<const S> pending, int dir, Locations &loc, U
             ev["download_bytes"] = Json::UInt64(batch->download_bytes);
         }
         emit_progress_json(ev, progress);
+    };
+    const bool v1 = u["provider"] == "uup-v1";
+    auto known = [&](const S &id) {
+        auto it = loc.find(id);
+        return it != loc.end() && (!it->second.expires || it->second.expires > time(nullptr) + 10);
+    };
+    auto missing = [&](const S &id) {
+        struct stat st{};
+        return fstatat(dir, u["files"][id]["sha256"].asCString(), &st, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT;
+    };
+    // Takes over what was asked for ahead. A failure there counts for nothing: the
+    // address is then asked for when it is needed, and that says what is wrong.
+    auto take_ahead = [&] {
+        auto next = std::exchange(batch->ahead, nullptr);
+        try {
+            for (auto &[id, link] : next->links.get())
+                loc.insert_or_assign(id, std::move(link));
+        } catch (const std::exception &) {
+            batch->ask_ahead = false;
+        }
+    };
+    auto look_ahead = [&] {
+        if (!v1 || supplied || !batch)
+            return;
+        if (batch->ahead && batch->ahead->links.wait_for(0s) == std::future_status::ready)
+            take_ahead();
+        if (batch->ahead || !batch->ask_ahead)
+            return;
+        unsigned have = 0;
+        std::vector<S> ids;
+        for (const auto &next : pending.subspan(1)) {
+            if (known(next)) {
+                if (++have >= LinksAhead::enough)
+                    return;
+            } else if (missing(next)) {
+                ids.push_back(next);
+                if (ids.size() == 128)
+                    break;
+            }
+        }
+        if (!ids.empty())
+            batch->ahead = std::make_unique<LinksAhead>(u, std::move(ids));
     };
     S part = digest + ".part";
     Fd f(openat(dir, part.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600));
@@ -1029,21 +1104,40 @@ bool download(const J &u, std::span<const S> pending, int dir, Locations &loc, U
             loc.erase(it);
         if (!loc.count(key)) {
             require(!supplied, "missing or expired Microsoft link; supply a fresh locations response");
+            waited = 0;
+            attempt = 1;
             emit_file_progress("resolve", offset, 0);
-            if (u["provider"] == "uup-v1") {
-                std::vector<S> ids{key};
-                for (const auto &next : pending.subspan(1)) {
-                    if (ids.size() == 128)
-                        break;
-                    struct stat st{};
-                    const auto hash = u["files"][next]["sha256"].asString();
-                    if (fstatat(dir, hash.c_str(), &st, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT)
-                        ids.push_back(next);
+            if (v1) {
+                if (batch && batch->ahead) {
+                    while (batch->ahead->links.wait_for(1s) != std::future_status::ready) {
+                        ++waited;
+                        attempt = batch->ahead->attempt;
+                        emit_file_progress("resolve", offset, 0);
+                    }
+                    take_ahead();
                 }
-                loc = uup_api::resolve(u, ids);
+                if (!known(key)) {
+                    std::vector<S> ids{key};
+                    for (const auto &next : pending.subspan(1)) {
+                        if (ids.size() == 128)
+                            break;
+                        if (missing(next))
+                            ids.push_back(next);
+                    }
+                    loc = uup_api::resolve(u, ids, [&](unsigned seconds, unsigned n) {
+                        waited = seconds;
+                        attempt = n;
+                        emit_file_progress("resolve", offset, 0);
+                        return true;
+                    });
+                    if (batch)
+                        batch->ask_ahead = true;
+                }
             } else
                 loc = resolve(u);
+            attempt = 0;
         }
+        look_ahead();
         require(loc.count(key), "file digest missing from Microsoft response");
         S next = cdn_url(loc.at(key).url, allow_http);
         emit_file_progress("transfer", offset, 0);
@@ -4495,7 +4589,7 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
             update_bundles.push_back(std::move(msu));
         }
         required_servicing = std::move(plan);
-        batch_opt = shared_batch;
+        batch_opt = std::move(shared_batch);
     }
     const auto metadata = info["metadata_sha256"].asString();
     require(digest_id(metadata) && db.payload.count(metadata),
