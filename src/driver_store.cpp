@@ -2586,3 +2586,73 @@ Json::Value add_root_device(HiveEdit &system, const HiveEdit *drivers, const std
         out["offered_by"].append(p);
     return out;
 }
+
+namespace {
+S strip_indirect_name(S text) {
+    auto trim = [](S &s) {
+        auto is_space = [](unsigned char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+        while (!s.empty() && is_space(static_cast<unsigned char>(s.front())))
+            s.erase(s.begin());
+        while (!s.empty() && is_space(static_cast<unsigned char>(s.back())))
+            s.pop_back();
+    };
+    trim(text);
+    if (text.starts_with("@")) {
+        const auto semi = text.find(';');
+        if (semi == S::npos)
+            return {};
+        text.erase(0, semi + 1);
+        trim(text);
+    }
+    return text;
+}
+} // namespace
+
+std::map<std::string, std::string> read_device_display_names(const HiveEdit &system) {
+    std::map<S, S> out;
+    const auto current = system.read("Select", "Current");
+    if (!current || current->type != 4 || current->bytes.size() != 4)
+        return out;
+    char cs[24];
+    snprintf(cs, sizeof cs, "ControlSet%03u", unsigned(current->bytes[0] | current->bytes[1] << 8));
+    each_device(system, cs, [&](const S &name, const S &key) {
+        auto read_name = [&](const char *value) -> S {
+            const auto v = system.read(key, value);
+            if (!v || (v->type != 1 && v->type != 2))
+                return {};
+            return strip_indirect_name(reg_text(*v));
+        };
+        S label = read_name("FriendlyName");
+        if (label.empty())
+            label = read_name("DeviceDesc");
+        if (!label.empty())
+            out.emplace(name, std::move(label));
+    });
+    return out;
+}
+
+Json::Value driver_device_names(const std::map<std::string, std::string> &all_names, const Json::Value &rows) {
+    Json::Value out(Json::objectValue);
+    if (!rows.isArray())
+        return out;
+    auto take = [&](const Json::Value &list) {
+        if (!list.isArray())
+            return;
+        for (const auto &item : list) {
+            if (!item.isString())
+                continue;
+            const S path = item.asString();
+            if (out.isMember(path))
+                continue;
+            if (const auto it = all_names.find(path); it != all_names.end() && !it->second.empty())
+                out[path] = it->second;
+        }
+    };
+    for (const auto &row : rows) {
+        if (!row.isObject())
+            continue;
+        take(row["bound"]);
+        take(row["reinstall_marked"]);
+    }
+    return out;
+}

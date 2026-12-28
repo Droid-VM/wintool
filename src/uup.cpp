@@ -7839,6 +7839,7 @@ J add_driver_infs(const S &disk_path, const std::vector<S> &infs, bool force = f
     out["drivers"] = J(Json::arrayValue);
     for (const auto &inf : infs)
         out["drivers"].append(add_driver_package(image, hives.system, hives.software, hives.drivers_edit(), inf, force));
+    out["device_names"] = driver_device_names(read_device_display_names(hives.system), out["drivers"]);
     hives.write(image);
     raw->sync();
     return out;
@@ -7923,11 +7924,13 @@ J image_remove_driver(const std::vector<S> &a) {
     const auto layout = read_layout(*raw);
     ServicingDisk image(layout);
     DriverHives hives(image);
+    const auto names_before = read_device_display_names(hives.system);
     J out;
     out["removed"] = J(Json::arrayValue);
     for (size_t i = 2; i < a.size(); i++)
         out["removed"].append(
             remove_driver_package(image, hives.system, hives.software, hives.drivers_edit(), a[i]));
+    out["device_names"] = driver_device_names(names_before, out["removed"]);
     hives.write(image);
     raw->sync();
     return out;

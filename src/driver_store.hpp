@@ -3,6 +3,7 @@
 #include "servicing_disk.hpp"
 #include <functional>
 #include <json/json.h>
+#include <map>
 #include <span>
 #include <string>
 #include <vector>
@@ -95,3 +96,11 @@ void drop_filter(HiveEdit &system, const std::string &control_set, const std::st
 // UpdateDate is refreshed; GroupOrderList keeps the tags.
 Json::Value remove_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit &software, HiveEdit *drivers,
                                   const std::string &published_name);
+
+// Display names (FriendlyName, falling back to DeviceDesc, with any leading "@inf,%key%;"
+// prefix stripped) of the devices in the current control set, keyed by Enum path.
+// Devices with neither name are omitted.
+std::map<std::string, std::string> read_device_display_names(const HiveEdit &system);
+// Top-level "device_names" map for the devices that appear in "bound" or
+// "reinstall_marked" of any row in `rows`.
+Json::Value driver_device_names(const std::map<std::string, std::string> &all_names, const Json::Value &rows);

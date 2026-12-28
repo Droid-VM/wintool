@@ -1667,6 +1667,141 @@ Name = "Test Touch"
     std::cout << "PASS: test_device_properties\n";
 }
 
+void test_device_display_names(const fs::path &root) {
+    const fs::path d = root / "device_names";
+    fs::create_directories(d);
+    write_file(d / "dev.cat", "cat");
+    write_file(d / "dev.sys", "sys");
+    write_file(d / "dev.inf", R"(
+[Version]
+Signature = "$WINDOWS NT$"
+Class = System
+ClassGuid = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider = "Test"
+CatalogFile = dev.cat
+DriverVer = 12/28/2026,2.0.0.0
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = "Disk",,,""
+
+[SourceDisksFiles]
+dev.sys = 1,,
+
+[Manufacturer]
+"Test" = Models,NTARM64
+
+[Models.NTARM64]
+%BootDesc% = BootInst, ACPI\DEVBOOT
+%PnpDesc% = PnpInst, ACPI\DEVP001
+%NamelessDesc% = PnpInst, ACPI\DEVNONE
+
+[BootInst.NT]
+CopyFiles = CopySys
+
+[PnpInst.NT]
+CopyFiles = CopySys
+
+[CopySys]
+dev.sys
+
+[BootInst.NT.Services]
+AddService = devboot, 0x00000002, BootSvc
+
+[PnpInst.NT.Services]
+AddService = devpnp, 0x00000002, PnpSvc
+
+[BootSvc]
+ServiceType = 1
+StartType = 0
+ErrorControl = 1
+ServiceBinary = %13%\dev.sys
+
+[PnpSvc]
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %13%\dev.sys
+
+[Strings]
+BootDesc = "Qualcomm GPI Boot Controller"
+PnpDesc = "PNP Peripheral"
+NamelessDesc = "Nameless Peripheral"
+)");
+
+    const Bytes empty = make_empty_hive();
+    HiveEdit system(empty), software(empty);
+    init_system_hive(system, "ARM64", true);
+
+    const S cs = "ControlSet001";
+    const S kBoot = cs + "\\Enum\\ACPI\\DEVBOOT\\0";
+    system.ensure(kBoot);
+    system.set(kBoot, "HardwareID", make_multi_sz({"ACPI\\DEVBOOT"}));
+    system.set(kBoot, "ConfigFlags", reg_dword(0));
+    system.set(kBoot, "DeviceDesc", reg_string("@old.inf,%old%;Old Boot"));
+
+    // FriendlyName wins over DeviceDesc, and "@inf,%key%;" is stripped.
+    const S kPnp = cs + "\\Enum\\ACPI\\DEVP001\\0";
+    system.ensure(kPnp);
+    system.set(kPnp, "HardwareID", make_multi_sz({"ACPI\\DEVP001"}));
+    system.set(kPnp, "ConfigFlags", reg_dword(0));
+    system.set(kPnp, "FriendlyName", reg_string("@oem1.inf,%friendly%;  Friendly Peripheral  "));
+    system.set(kPnp, "DeviceDesc", reg_string("@oem1.inf,%desc%;Fallback Desc"));
+
+    // Unresolved "@" FriendlyName without ';' falls back to DeviceDesc; empty DeviceDesc omits key.
+    const S kFallback = cs + "\\Enum\\ACPI\\DEVP001\\1";
+    system.ensure(kFallback);
+    system.set(kFallback, "HardwareID", make_multi_sz({"ACPI\\DEVP001"}));
+    system.set(kFallback, "ConfigFlags", reg_dword(0));
+    system.set(kFallback, "FriendlyName", reg_string("@oem1.inf,%unresolved%"));
+    system.set(kFallback, "DeviceDesc", reg_string("@oem2.inf,%tok%;Qualcomm GPI; Rev 2"));
+
+    const S kNameless = cs + "\\Enum\\ACPI\\DEVNONE\\0";
+    system.ensure(kNameless);
+    system.set(kNameless, "HardwareID", make_multi_sz({"ACPI\\DEVNONE"}));
+    system.set(kNameless, "ConfigFlags", reg_dword(0));
+    system.set(kNameless, "FriendlyName", reg_string("@oem3.inf,%empty%;   "));
+
+    // Unrelated device must NOT appear in driver_device_names output.
+    const S kOther = cs + "\\Enum\\ACPI\\OTHER\\0";
+    system.ensure(kOther);
+    system.set(kOther, "HardwareID", make_multi_sz({"ACPI\\OTHER"}));
+    system.set(kOther, "FriendlyName", reg_string("Unrelated Device"));
+
+    FakeDriverStoreVolume vol;
+    const auto added = add_driver_package_into(vol, system, software, nullptr, (d / "dev.inf").string());
+    CHECK(added["bound"].size() == 1 && added["bound"][0].asString() == "ACPI\\DEVBOOT\\0");
+    CHECK(added["reinstall_marked"].size() == 3);
+
+    Json::Value add_rows(Json::arrayValue);
+    add_rows.append(added);
+    const auto add_names = driver_device_names(read_device_display_names(system), add_rows);
+    CHECK(add_names.isObject());
+    CHECK(add_names["ACPI\\DEVBOOT\\0"].asString() == "Qualcomm GPI Boot Controller");
+    CHECK(add_names["ACPI\\DEVP001\\0"].asString() == "Friendly Peripheral");
+    CHECK(add_names["ACPI\\DEVP001\\1"].asString() == "Qualcomm GPI; Rev 2");
+    CHECK(!add_names.isMember("ACPI\\DEVNONE\\0"));
+    CHECK(!add_names.isMember("ACPI\\OTHER\\0"));
+    CHECK(add_names.size() == 3);
+
+    // Removal: snapshot before remove_driver_registration preserves names even if device keys change.
+    HiveEdit remove_hive(system.finish());
+    const auto names_before = read_device_display_names(remove_hive);
+    Json::Value removed;
+    (void)remove_driver_registration(remove_hive, software, nullptr, added["published_name"].asString(),
+                                     [](const S &, const S &) { return false; }, removed);
+    CHECK(removed["reinstall_marked"].size() == 1 && removed["reinstall_marked"][0].asString() == "ACPI\\DEVBOOT\\0");
+    Json::Value rem_rows(Json::arrayValue);
+    rem_rows.append(removed);
+    const auto rem_names = driver_device_names(names_before, rem_rows);
+    CHECK(rem_names.isObject() && rem_names.size() == 1);
+    CHECK(rem_names["ACPI\\DEVBOOT\\0"].asString() == "Qualcomm GPI Boot Controller");
+    CHECK(!rem_names.isMember("ACPI\\OTHER\\0"));
+    std::cout << "PASS: test_device_display_names\n";
+}
+
 int main() {
     const fs::path tmp = fs::temp_directory_path() / ("wintool-comp-test-" + std::to_string(::getpid()));
     fs::remove_all(tmp);
@@ -1684,6 +1819,7 @@ int main() {
     test_release_devices();
     test_extension_id(tmp);
     test_device_properties(tmp);
+    test_device_display_names(tmp);
     fs::remove_all(tmp);
     std::cout << "ALL DRIVER STORE COMPONENTS TESTS PASSED\n";
     return 0;
