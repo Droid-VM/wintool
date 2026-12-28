@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""wintool disk inspect: one look at a disk says what is on it and what is wrong, and
+changes nothing. Skipped (77) without the programs that make the disk."""
+
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+from boot_diag_disks_test import run, sha256_file, write_slice_fs
+from sipolicy_disks_test import make_minimal_system_hive
+
+BASIC, LINUX = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7", "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+# first sector, sectors, type, name
+ESP, WIN, ROOT = (2048, 131072, "U", "EFI"), (133120, 180000, BASIC, "Basic data partition"), (315392, 40960, LINUX, "root")
+SIZE = 180 << 20
+
+
+def main(wintool):
+    if not all(shutil.which(t) for t in ("sfdisk", "mkfs.vfat", "mkfs.ntfs", "mke2fs", "qemu-img")):
+        print("skipped: a program that makes disks is missing")
+        return 77
+
+    def inspect(path):
+        before = sha256_file(path)
+        r = subprocess.run([wintool, "disk", "inspect", path], capture_output=True, text=True)
+        assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
+        assert sha256_file(path) == before, path
+        return json.loads(r.stdout)
+
+    def codes(out):
+        return [(i["code"], i.get("partition")) for i in out["issues"]]
+
+    with tempfile.TemporaryDirectory(prefix="wintool-inspect-") as td:
+        path = lambda name: os.path.join(td, name)
+
+        def patch(name, at, data):
+            copy = path(name)
+            shutil.copyfile(disk, copy)
+            with open(copy, "r+b") as f:
+                f.seek(at)
+                f.write(data)
+            return copy
+
+        disk = path("a.img")
+        with open(disk, "wb") as f:
+            f.truncate(SIZE)
+        run(["sfdisk", "-q", disk], input_text="label: gpt\n" + "".join(
+            f'start={at}, size={n}, type={kind}, name="{name}"\n' for at, n, kind, name in (ESP, WIN, ROOT)))
+        write_slice_fs(disk, ESP[0] * 512, ESP[1] * 512, ["mkfs.vfat", "-F", "32"])
+        write_slice_fs(disk, WIN[0] * 512, WIN[1] * 512, ["mkfs.ntfs", "-Q", "-F", "-L", "System"])
+        write_slice_fs(disk, ROOT[0] * 512, ROOT[1] * 512, ["mke2fs", "-q", "-t", "ext4", "-F", "-L", "debian"])
+
+        out = inspect(disk)  # a volume for Windows, and none on it yet
+        assert out["guest_os"] == "linux" and out["windows"]["error_code"], out
+        assert [p["role"] for p in out["partitions"]] == ["esp", "data", "linux"], out
+
+        with open(path("SOFTWARE"), "wb") as f:
+            f.write(make_minimal_system_hive())
+        made = ""
+        for name in ("Windows", "System32", "config"):
+            made += "/" + name
+            run([wintool, "fs", "mkdir", disk, "windows", made])
+        run([wintool, "fs", "put", disk, "windows", path("SOFTWARE"), made + "/SOFTWARE"])
+        for name, kind, value in (("CurrentBuild", "REG_SZ", "26200"), ("UBR", "REG_DWORD", "9550"), ("EditionID", "REG_SZ", "Professional"),
+                                  ("BuildLabEx", "REG_SZ", "26100.1.arm64fre.ge_release.240331-1435")):
+            run([wintool, "image", "set-registry", disk, "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", name, kind, value])
+
+        out = inspect(disk)
+        assert (out["format"], out["virtual_size"], out["sector_size"], out["table"]) == ("raw", SIZE, 512, "gpt"), out
+        assert out["guest_os"] == "dual" and out["writable"] and out["issues"] == [], out
+        w = out["windows"]
+        assert (w["partition"], w["version"], w["arch"], w["EditionID"]) == (2, "10.0.26200.9550", "arm64", "Professional"), w
+        parts = out["partitions"]
+        assert [(p["index"], p["name"], p["start"], p["size"], p["fs"], p["role"]) for p in parts] == [
+            (1, "EFI", ESP[0] * 512, ESP[1] * 512, "fat32", "esp"),
+            (2, "Basic data partition", WIN[0] * 512, WIN[1] * 512, "ntfs", "windows"),
+            (3, "root", ROOT[0] * 512, ROOT[1] * 512, "ext4", "linux")], parts
+        assert (parts[1]["label"], parts[2]["label"]) == ("System", "debian") and parts[1]["type_guid"] == BASIC.lower(), parts
+        assert all(0 < p["used"] < p["size"] for p in parts), parts
+        assert not any(parts[1][k] for k in ("hibernated", "journal_open", "needs_check")), parts
+
+        for kind in ("qcow2", "vhdx"):
+            other = path("a." + kind)
+            run(["qemu-img", "convert", "-O", kind, disk, other])
+            got = inspect(other)
+            assert got["format"] == kind and got["virtual_size"] == SIZE and got["partitions"] == parts, got
+            assert got["windows"] == w and got["issues"] == [], got
+            assert got.get("log_pending") is (False if kind == "vhdx" else None), got
+
+        # A byte in the header or in the entries of either copy of the table.
+        assert codes(inspect(patch("b.img", SIZE - 512 + 60, b"\xff"))) == [("gpt_backup_damaged", None)]
+        assert codes(inspect(patch("b.img", SIZE - 512 * 33 + 60, b"\xff"))) == [("gpt_backup_damaged", None)]
+        assert codes(inspect(patch("b.img", 512 * 2 + 128 * 9, b"\0" * 56 + b"x"))) == [("gpt_damaged", None)]
+        shutil.copyfile(disk, path("b.img"))
+        os.truncate(path("b.img"), SIZE + (1 << 20))
+        assert codes(inspect(path("b.img"))) == [("gpt_backup_not_at_end", None)]
+
+        # ext4: mounted when the machine stopped, and with errors.
+        sb = ROOT[0] * 512 + 1024
+        with open(disk, "rb") as f:
+            f.seek(sb + 96)
+            incompat = struct.unpack("<I", f.read(4))[0]
+        out = inspect(patch("b.img", sb + 96, struct.pack("<I", incompat | 4)))
+        assert out["partitions"][2]["journal_open"] and codes(out) == [], out
+        out = inspect(patch("b.img", sb + 58, struct.pack("<H", 2)))
+        assert out["partitions"][2]["needs_check"] and codes(out) == [("filesystem_needs_check", 3)], out
+
+        # An NTFS that cannot be read is said so; the rest is there.
+        out = inspect(patch("b.img", WIN[0] * 512 + 48, b"\xff" * 8))
+        assert codes(out) == [("filesystem_damaged", 2)] and out["partitions"][1]["error_code"] and not out["writable"], out
+        assert out["guest_os"] == "linux" and out["partitions"][0]["role"] == "esp", out
+
+        # Nothing on it at all.
+        with open(path("b.img"), "wb") as f:
+            f.truncate(1 << 20)
+        out = inspect(path("b.img"))
+        assert out["table"] == "none" and out["partitions"] == [] and out["guest_os"] == "unknown", out
+    print("disk inspect: ok")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1]))

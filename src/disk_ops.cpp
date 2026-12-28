@@ -4,6 +4,7 @@
 #include "disk.hpp"
 #include "error_json.hpp"
 #include "partition_nodes.hpp"
+#include "uup.hpp"
 #include <optional>
 #include <algorithm>
 #include <array>
@@ -2250,11 +2251,172 @@ Json::Value op_restore_winre_backup(Disk &d, const std::string &backup_path) {
     return out;
 }
 
+// One of the two copies of a GPT: its header is at sector `at`.
+struct GptCopy {
+    bool sound = false;
+    u64 other = 0; // where it says that the other copy is
+    std::string disk_guid;
+    std::vector<uint8_t> entries;
+};
+GptCopy read_gpt_copy(Disk &d, uint32_t ss, u64 at) {
+    GptCopy out;
+    if (at < 1 || at >= d.size / ss) return out;
+    std::vector<uint8_t> h(ss);
+    d.read(at * ss, h.data(), ss);
+    if (std::memcmp(h.data(), "EFI PART", 8) != 0) return out;
+    const uint32_t length = rd32(&h[12]), count = rd32(&h[80]), each = rd32(&h[84]);
+    const u64 table = rd64(&h[72]);
+    out.other = rd64(&h[32]);
+    if (length < 92 || length > ss || rd64(&h[24]) != at || each < 128 || each > 4096 || !count || count > 4096
+        || table < 2 || table > d.size / ss || u64(count) * each > d.size - table * ss) return out;
+    out.disk_guid = format_guid(&h[56]);
+    out.entries.resize(size_t(count) * each);
+    d.read(table * ss, out.entries.data(), out.entries.size());
+    const uint32_t crc = rd32(&h[16]);
+    std::memset(&h[16], 0, 4);
+    out.sound = crc == ieee_crc32(h.data(), length) && rd32(&h[88]) == ieee_crc32(out.entries.data(), out.entries.size());
+    return out;
+}
+
+// What a VHDX was left with when nobody closed it. Both headers count; the later one that is whole says it.
+bool vhdx_log_pending(int fd) {
+    u64 newest = 0;
+    bool pending = false;
+    for (const u64 at : {u64(64) << 10, u64(128) << 10}) {
+        uint8_t h[64];
+        if (pread(fd, h, sizeof h, off_t(at)) != ssize_t(sizeof h) || std::memcmp(h, "head", 4) != 0) continue;
+        if (const u64 number = rd64(h + 8); number >= newest) {
+            newest = number;
+            pending = std::any_of(h + 48, h + 64, [](uint8_t b) { return b != 0; });
+        }
+    }
+    return pending;
+}
+
+// disk inspect DISK: all that a page about a disk shows, with one look at it. Nothing is written, and what cannot be read
+// is said of that part ("error_code") instead of failing.
+Json::Value op_inspect(Disk &d, int fd, const std::string &path) {
+    Json::Value out(Json::objectValue), issues(Json::arrayValue);
+    const auto issue = [&](const std::string &code, int partition = 0) {
+        Json::Value i(Json::objectValue);
+        i["code"] = code;
+        if (partition) i["partition"] = partition;
+        issues.append(std::move(i));
+    };
+    struct stat st{};
+    uint8_t magic[8]{};
+    if (fstat(fd, &st) || pread(fd, magic, sizeof magic, 0) < 0)
+        throw std::system_error(errno, std::generic_category(), "read " + path);
+    const bool vhdx = std::memcmp(magic, "vhdxfile", 8) == 0;
+    out["format"] = vhdx ? "vhdx" : std::memcmp(magic, "QFI\xfb", 4) == 0 ? "qcow2" : "raw";
+    out["virtual_size"] = Json::UInt64(d.size);
+    if (S_ISREG(st.st_mode)) {
+        out["file_size"] = Json::UInt64(st.st_size);
+        out["allocated"] = Json::UInt64(u64(st.st_blocks) * 512);
+    }
+    if (vhdx) {
+        out["log_pending"] = vhdx_log_pending(fd);
+        if (out["log_pending"].asBool()) issue("vhdx_log_pending");
+    }
+
+    const auto table = inspect_partitions(d, false);
+    const auto ss = table["sectorSize"].asUInt();
+    out["sector_size"] = ss;
+    out["table"] = table["tableType"];
+    if (table["tableType"] == "gpt") {
+        const auto first = read_gpt_copy(d, ss, 1);
+        const u64 end = d.size / ss - 1, at = first.sound ? first.other : end;
+        const auto second = read_gpt_copy(d, ss, at);
+        out["disk_guid"] = first.disk_guid;
+        if (!first.sound) issue("gpt_damaged");
+        if (!second.sound) issue("gpt_backup_damaged");
+        else if (first.sound && (first.disk_guid != second.disk_guid || first.entries != second.entries)) issue("gpt_backup_differs");
+        if (first.sound && second.sound && at != end) issue("gpt_backup_not_at_end");
+    }
+
+    // The volume that a Windows starts from, when the disk has one that this can service.
+    u64 windows_at = 0;
+    Json::Value windows(Json::objectValue);
+    try {
+        windows = run_image({"info", path});
+        windows_at = read_layout(d).windows.start;
+    } catch (const std::exception &e) {
+        windows = Json::Value();
+        windows["error_code"] = error_json(e)["error_code"];
+        windows["error"] = e.what();
+    }
+
+    bool has_linux = false, closed = true;
+    Json::Value parts(Json::arrayValue);
+    for (const auto &p : table["partitions"]) {
+        Json::Value q(Json::objectValue);
+        const int index = p["index"].asInt();
+        const u64 start = p["startBytes"].asUInt64(), size = p["sizeBytes"].asUInt64();
+        q["index"] = index;
+        q["name"] = p["name"];
+        q["start"] = Json::UInt64(start);
+        q["size"] = Json::UInt64(size);
+        for (const auto &[to, from] : {std::pair{"type_guid", "typeGuid"}, std::pair{"guid", "partGuid"},
+                                       std::pair{"mbr_type", "mbrType"}, std::pair{"attributes", "attributes"}})
+            if (p.isMember(from)) q[to] = p[from];
+        q["flags"] = p["flags"];
+        std::string fs = p["fsType"].asString();
+        const std::string type = p["typeGuid"].asString();
+        const bool ext = fs == "ext2" || fs == "ext3" || fs == "ext4";
+        if (fs == "ntfs") {
+            try {
+                const auto v = describe_slice_ntfs(d, start, size, probe_fs(d, start, size, false).sector_size);
+                q["label"] = v.label;
+                q["used"] = Json::UInt64(v.used_bytes);
+                q["hibernated"] = v.hibernated;
+                q["journal_open"] = v.journal_open;
+                q["needs_check"] = v.needs_check;
+                if (v.hibernated) issue("ntfs_hibernated", index);
+                if (v.journal_open) issue("ntfs_journal_open", index);
+                if (v.needs_check) issue("filesystem_needs_check", index);
+                closed = closed && v.refused.empty();
+            } catch (const std::exception &e) {
+                q["error_code"] = error_json(e)["error_code"];
+                q["error"] = e.what();
+                issue("filesystem_damaged", index);
+                closed = false;
+            }
+        } else if (p["usedBytes"].asInt64() >= 0)
+            q["used"] = p["usedBytes"];
+        if (ext) {
+            uint8_t sb[256];
+            d.read(start + 1024, sb, sizeof sb);
+            q["label"] = std::string(reinterpret_cast<const char *>(sb + 120), strnlen(reinterpret_cast<const char *>(sb + 120), 16));
+            q["journal_open"] = (rd32(sb + 96) & 0x4u) != 0; // it was mounted when the machine stopped
+            q["needs_check"] = !(rd16(sb + 58) & 1u) || (rd16(sb + 58) & 2u);
+            if (rd16(sb + 58) & 2u) issue("filesystem_needs_check", index);
+        }
+        if (fs == "bitlocker") issue("bitlocker", index), closed = false;
+        has_linux = has_linux || ext || fs == "btrfs" || fs == "f2fs";
+        q["fs"] = std::move(fs);
+        q["role"] = windows_at && start == windows_at                                               ? "windows"
+                    : type == "c12a7328-f81f-11d2-ba4b-00a0c93ec93b" || p["mbrType"].asInt() == 0xef ? "esp"
+                    : type == "e3c9e316-0b5c-4db8-817d-f92df00215ae"                                 ? "msr"
+                    : p["isRecovery"].asBool()                                                       ? "recovery"
+                    : q["fs"] == "ntfs" || q["fs"] == "exfat"                                        ? "data"
+                    : ext || q["fs"] == "btrfs" || q["fs"] == "f2fs" || q["fs"] == "swap"            ? "linux"
+                                                                                                     : "other";
+        if (windows_at && start == windows_at) windows["partition"] = index;
+        parts.append(std::move(q));
+    }
+    out["partitions"] = std::move(parts);
+    out["guest_os"] = windows_at ? (has_linux ? "dual" : "windows") : has_linux ? "linux" : "unknown";
+    out["windows"] = std::move(windows);
+    out["writable"] = closed; // offline: nothing that Windows still has open or keeps encrypted
+    out["issues"] = std::move(issues);
+    return out;
+}
+
 } // namespace
 
 int disk_command(int argc, char **argv) {
     if (argc < 3) {
-        std::cerr << "usage: wintool disk <list-partitions|resize-plan|init-table|part-create|part-delete|part-format|part-resize|part-edit|expand-partition|shrink-partition|part-apply|verify-winre-backup|restore-winre-backup> DISK ...\n";
+        std::cerr << "usage: wintool disk <inspect|list-partitions|resize-plan|init-table|part-create|part-delete|part-format|part-resize|part-edit|expand-partition|shrink-partition|part-apply|verify-winre-backup|restore-winre-backup> DISK ...\n";
         return 2;
     }
     const std::string sub = argv[1];
@@ -2283,6 +2445,15 @@ int disk_command(int argc, char **argv) {
         return 0;
     }
 
+    if (sub == "inspect") {
+        const int fd = open(disk_path.c_str(), O_RDONLY | O_CLOEXEC);
+        check_open(fd, disk_path);
+        auto d = open_disk(fd);
+        std::cout << json_compact(op_inspect(*d, fd, disk_path)) << '\n';
+        d.reset();
+        close(fd);
+        return 0;
+    }
     if (sub == "list-partitions" || sub == "resize-plan") {
         int fd = open(disk_path.c_str(), O_RDONLY | O_CLOEXEC);
         check_open(fd, disk_path);

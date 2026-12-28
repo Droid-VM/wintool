@@ -213,6 +213,10 @@ if(Python3_FOUND)
   add_test(NAME root_attributes
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/root_attributes_test.py" "$<TARGET_FILE:wintool>")
   set_tests_properties(root_attributes PROPERTIES SKIP_RETURN_CODE 77)
+  # Skipped without the programs that make its disks.
+  add_test(NAME disk_inspect
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/disk_inspect_test.py" "$<TARGET_FILE:wintool>")
+  set_tests_properties(disk_inspect PROPERTIES SKIP_RETURN_CODE 77)
   # Skipped without wimlib-imagex or openssl.
   add_test(NAME driver_pack
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/driver_pack_test.py" "$<TARGET_FILE:wintool>")

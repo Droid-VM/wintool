@@ -5221,6 +5221,11 @@ J image_info(const std::vector<S> &a) {
                                    uint32_t(v->bytes[2]) << 16 | uint32_t(v->bytes[3]) << 24);
     if (out.isMember("CurrentBuild") && out.isMember("UBR"))
         out["version"] = "10.0." + out["CurrentBuild"].asString() + "." + std::to_string(out["UBR"].asUInt());
+    // "26100.1.arm64fre.ge_release.240331-1435"
+    const S lab = out["BuildLabEx"].asString();
+    for (const auto &[mark, arch] : {std::pair{".arm64fre.", "arm64"}, std::pair{".amd64fre.", "amd64"}, std::pair{".x86fre.", "x86"}})
+        if (lab.find(mark) != S::npos)
+            out["arch"] = arch;
     return out;
 }
 // DISM /Get-PackageInfo for an offline image: the package's .mum attributes
