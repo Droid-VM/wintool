@@ -24,6 +24,7 @@ namespace fs = std::filesystem;
 S esp_path, windows_path;
 Reinstall anew{{}, {}, false};
 bool written[2]; // the EFI system partition, the Windows one
+std::function<void()> esp_question;
 std::array<uint8_t, 16> windows_type{};
 bool type_given = false;
 
@@ -123,6 +124,8 @@ class PairDisk final : public Disk {
             throw std::runtime_error("the partitions were opened read-only");
         for (const auto &q : parts)
             if (off >= q.start && off - q.start <= q.size && n <= q.size - (off - q.start)) {
+                if (&q == parts)
+                    ask_for_esp(); // whoever writes, and wherever the caller asked before
                 written[&q - parts] = true;
                 return transfer(q.fd, off - q.start, const_cast<void *>(data), n, true);
             }
@@ -197,6 +200,13 @@ void expect_type(const S &guid) {
 const std::array<uint8_t, 16> *expected_type() { return type_given ? &windows_type : nullptr; }
 const Reinstall *reinstall() { return anew.windows.empty() ? nullptr : &anew; }
 const char *touched() { return written[0] ? written[1] ? "both" : "esp" : written[1] ? "windows" : "none"; }
+void before_esp(std::function<void()> ask) { esp_question = std::move(ask); }
+void ask_for_esp() {
+    if (!esp_question)
+        return;
+    esp_question(); // stays until it has been answered with yes
+    esp_question = nullptr;
+}
 bool pair_named() {
     return !windows_path.empty();
 }

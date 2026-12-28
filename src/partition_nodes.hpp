@@ -2,6 +2,7 @@
 #pragma once
 #include "disk.hpp"
 #include <array>
+#include <functional>
 #include <memory>
 #include <string>
 #include <sys/stat.h>
@@ -42,6 +43,9 @@ struct Reinstall {
 const Reinstall *reinstall();
 // What this process has written to: "none", "windows", "esp" or "both".
 const char *touched();
+// Runs once, before the first write to the EFI system partition; if it throws, there is none.
+void before_esp(std::function<void()> ask);
+void ask_for_esp(); // now, unless it has been
 bool is_named_windows(const struct stat &st);
 std::unique_ptr<Disk> open_pair(int windows_fd, bool writable);
 

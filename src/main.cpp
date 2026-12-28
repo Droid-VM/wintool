@@ -162,6 +162,28 @@ static void phase(const char *name, uint64_t done = 0, uint64_t total = 0) {
     v["total"] = total ? Json::Value(Json::UInt64(total)) : Json::Value();
     std::cout << json(v) << '\n' << std::flush;
 }
+// With WINTOOL_ESP_PERMIT_FD the caller decides, by a '1' from there, when a build into partitions may begin
+// to write the EFI system partition, which can hold the boot files of other systems: from then on it must not
+// be killed. Anything else, or the end of the file, cancels.
+static void ask_esp_permit(int fd) {
+    phase("esp_permit");
+    // A signal must end the wait, whether it comes before or during it.
+    sigset_t both, before;
+    sigemptyset(&both);
+    sigaddset(&both, SIGINT);
+    sigaddset(&both, SIGTERM);
+    sigprocmask(SIG_BLOCK, &both, &before);
+    pollfd p{fd, POLLIN, 0};
+    int ready = 0;
+    while (!stop_requested && (ready = ppoll(&p, 1, nullptr, &before)) < 0 && errno == EINTR) {
+    }
+    sigprocmask(SIG_SETMASK, &before, nullptr);
+    char c = 0;
+    if (stop_requested || ready != 1 || read(fd, &c, 1) != 1 || c != '1' || stop_requested) {
+        stop_requested = 1;
+        checked();
+    }
+}
 static void wc(int r, const char *where) {
     if (r)
         throw std::runtime_error(std::string(where) + ": " +
@@ -4669,6 +4691,10 @@ static Json::Value build_disk(Wim &w, const Options &o, Json::Value origin = Jso
     const bool boot_arm64 = w.prop(o.index, "WINDOWS/ARCH") == "12";
     checked();
     const auto *anew = wt_parts::reinstall();
+    if (const char *permit = anew ? getenv("WINTOOL_ESP_PERMIT_FD") : nullptr) {
+        const int fd = int(argument_number("WINTOOL_ESP_PERMIT_FD", permit, 0, INT_MAX));
+        wt_parts::before_esp([fd] { ask_esp_permit(fd); });
+    }
     const char *fallback = "replaced";
     Output dst(o.out, o.overwrite_device || anew);
     CatalogBindings catalog_bindings;
@@ -4751,6 +4777,7 @@ static Json::Value build_disk(Wim &w, const Options &o, Json::Value origin = Jso
             checked();
         }
         if (o.boot) {
+            wt_parts::ask_for_esp();
             phase("configure_boot");
             {
                 NtfsCacheGuard ntfs_cache;
