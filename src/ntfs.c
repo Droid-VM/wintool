@@ -1,5 +1,6 @@
 // User-space NTFS partition view. None of these operations touches a host block device.
 #include "volumes.h"
+#include "ntfs_bcache.h"
 #include <config.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -66,6 +67,10 @@ static s64 part_seek(struct ntfs_device *d, s64 off, int whence) {
     }
     return c->pos = v;
 }
+static int ntfs_bcache_raw_read(void *ctx, uint64_t offset, void *buf, size_t n) {
+    (void)ctx;
+    return wt_read(WT_NTFS, offset, buf, n);
+}
 static s64 part_pread(struct ntfs_device *d, void *p, s64 n, s64 o) {
     (void)d;
     if (n < 0 || o < 0) {
@@ -77,7 +82,7 @@ static s64 part_pread(struct ntfs_device *d, void *p, s64 n, s64 o) {
         return 0;
     if ((uint64_t)n > size - o)
         n = size - o;
-    return wt_read(WT_NTFS, o, p, n) ? -1 : n;
+    return wt_ntfs_bcache_pread(size, (uint64_t)o, p, (size_t)n, ntfs_bcache_raw_read, NULL) ? -1 : n;
 }
 static s64 part_pwrite(struct ntfs_device *d, const void *p, s64 n, s64 o) {
     if (n < 0 || o < 0) {
@@ -133,7 +138,10 @@ static int part_ioctl(struct ntfs_device *d, unsigned long cmd, void *p) {
 }
 static int part_sync(struct ntfs_device *d) {
     (void)d;
-    return wt_sync();
+    int rc = wt_sync();
+    if (rc)
+        wt_ntfs_bcache_invalidate();
+    return rc;
 }
 static struct ntfs_device_operations ops = {part_open,  part_close,  part_seek, part_read, part_write,
                                             part_pread, part_pwrite, part_sync, part_stat, part_ioctl};
@@ -216,6 +224,7 @@ static void explain_refused_write(void) {
 static int delete_repo_entry(ntfs_volume *v, const char *dir, const char *name);
 
 int wt_ntfs_clear_dirty(int *previous_state, int *hiberfil_removed, int *journal_reset) {
+    wt_ntfs_bcache_invalidate();
     if (previous_state)
         *previous_state = WT_NTFS_CLOSED;
     if (hiberfil_removed)
@@ -325,6 +334,7 @@ int wt_ntfs_clear_dirty(int *previous_state, int *hiberfil_removed, int *journal
     }
 
     g_refused_write_state = WT_NTFS_CLOSED;
+    wt_ntfs_bcache_invalidate();
     return 0;
 }
 ntfs_volume *wt_mount_target(void) {
@@ -367,6 +377,7 @@ int wt_ntfs_describe(struct wt_ntfs_volume *out) {
     return ntfs_umount(v, FALSE);
 }
 int wt_ntfs_set_label(const char *label) {
+    wt_ntfs_bcache_invalidate();
     ntfs_volume *v = wt_mount_target();
     if (!v)
         return -1;
@@ -380,12 +391,14 @@ int wt_ntfs_set_label(const char *label) {
         rc = -1, saved = errno;
     if (!rc && wt_sync())
         rc = -1, saved = errno;
+    wt_ntfs_bcache_invalidate();
     errno = saved;
     return rc;
 }
 /* An image has the attributes of an ordinary directory for its root. Without
  * "system", chkdsk finds file record 5 incorrect and stops. */
 int wt_ntfs_mark_root(void) {
+    wt_ntfs_bcache_invalidate();
     ntfs_volume *v = wt_mount_target();
     if (!v)
         return -1;
@@ -403,11 +416,13 @@ int wt_ntfs_mark_root(void) {
         rc = -1, saved = errno;
     if (!rc && wt_sync())
         rc = -1, saved = errno;
+    wt_ntfs_bcache_invalidate();
     errno = saved;
     return rc;
 }
 extern int wt_mkntfs(int argc, char **argv);
 int wt_format_ntfs(const char *label) {
+    wt_ntfs_bcache_invalidate();
     char sectors[32], start[32], sector_size[8];
     const unsigned ss = wt_sector_size();
     snprintf(sectors, sizeof sectors, "%llu", (unsigned long long)(wt_size(WT_NTFS) / ss));
@@ -434,7 +449,9 @@ int wt_format_ntfs(const char *label) {
                     labelled ? "-L" : NULL,
                     labelled ? (char *)label : NULL,
                     NULL};
-    return wt_mkntfs((int)(sizeof(args) / sizeof(args[0])) - (labelled ? 1 : 3), args);
+    int rc = wt_mkntfs((int)(sizeof(args) / sizeof(args[0])) - (labelled ? 1 : 3), args);
+    wt_ntfs_bcache_invalidate();
+    return rc;
 }
 /* CBS identities are normalized independently of the spelling stored in NTFS.
  * Resolve both existing files and new hardlinks with the volume's own upcase
@@ -501,8 +518,10 @@ static void wt_dir_cache_clear(void) {
 
 int wt_ntfs_cache_flush(void) {
     wt_dir_cache_clear();
-    if (!wt_cached_vol)
+    if (!wt_cached_vol) {
+        wt_ntfs_bcache_reset(1);
         return 0;
+    }
     ntfs_volume *v = wt_cached_vol;
     wt_cached_vol = NULL;
     wt_cached_vol_ro = 0;
@@ -514,14 +533,19 @@ int wt_ntfs_cache_flush(void) {
         (void)ntfs_inode_close(v->secure_ni);
         v->secure_ni = NULL;
     }
-    return ntfs_umount(v, FALSE);
+    int rc = ntfs_umount(v, FALSE);
+    wt_ntfs_bcache_reset(1);
+    return rc;
 }
 void wt_ntfs_cache_begin(void) {
-    ++wt_ntfs_cache_depth;
+    if (++wt_ntfs_cache_depth == 1)
+        wt_ntfs_bcache_set_enabled(1);
 }
 void wt_ntfs_cache_end(void) {
-    if (wt_ntfs_cache_depth > 0 && --wt_ntfs_cache_depth == 0)
+    if (wt_ntfs_cache_depth > 0 && --wt_ntfs_cache_depth == 0) {
         (void)wt_ntfs_cache_flush();
+        wt_ntfs_bcache_set_enabled(0);
+    }
 }
 static ntfs_volume *wt_mount_windows(void) {
     if (wt_ntfs_cache_depth > 0) {
@@ -4787,6 +4811,7 @@ int wt_ntfs_fs_mv(const char *src, const char *dst) {
 
 
 int wt_ntfs_zero_free(uint64_t *clusters_zeroed, uint64_t *bytes_zeroed) {
+    wt_ntfs_bcache_invalidate();
     if (clusters_zeroed) *clusters_zeroed = 0;
     if (bytes_zeroed) *bytes_zeroed = 0;
     ntfs_volume *v = wt_mount_target();
@@ -4841,6 +4866,7 @@ int wt_ntfs_zero_free(uint64_t *clusters_zeroed, uint64_t *bytes_zeroed) {
     free(zeros);
     if (wt_umount_windows(v) && rc == 0) rc = -1;
     if (rc == 0 && wt_sync()) rc = -1;
+    wt_ntfs_bcache_invalidate();
     if (clusters_zeroed) *clusters_zeroed = zeroed_c;
     if (bytes_zeroed) *bytes_zeroed = zeroed_b;
     return rc;

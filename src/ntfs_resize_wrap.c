@@ -237,6 +237,7 @@ int wt_ntfs_resize_info(int64_t *used_bytes, int64_t *min_bytes,
 }
 
 int wt_ntfs_resize(uint64_t new_bytes, char *err, size_t err_cap) {
+    wt_ntfs_bcache_invalidate();
     /* First run read-only --info WITHOUT -f to enforce dirty/hibernation/min-size safety. */
     int64_t used = -1, min_b = -1;
     int dirty = 0, hib = 0;
@@ -269,6 +270,7 @@ int wt_ntfs_resize(uint64_t new_bytes, char *err, size_t err_cap) {
     snprintf(size_arg, sizeof(size_arg), "%llu", (unsigned long long)new_bytes);
     char *args[] = {"ntfsresize", "-f", "-P", "-s", size_arg, "wintool:windows", NULL};
     int rc = wt_nr_invoke(6, args);
+    wt_ntfs_bcache_invalidate();
     if (rc != 0 && err && err_cap > 0) {
         snprintf(err, err_cap, "%s", wt_nr_err[0] ? wt_nr_err : "ntfsresize failed");
     }

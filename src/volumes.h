@@ -15,6 +15,7 @@ int wt_sync(void);
 void wt_ntfs_cache_begin(void);
 int wt_ntfs_cache_flush(void);
 void wt_ntfs_cache_end(void);
+void wt_ntfs_bcache_invalidate(void);
 /* `label` is the UTF-8 volume label; NULL or "" for none. */
 int wt_format_ntfs(const char *label);
 /* Why libntfs-3g would refuse to write to the NTFS volume, from a read-only look at it. */

@@ -8,6 +8,7 @@
 #include "disk_ops.hpp"
 #include "ext2_fs.hpp"
 #include "volumes.h"
+#include "ntfs_bcache.h"
 #include "jobs.hpp"
 #include "uup.hpp"
 #include "error_json.hpp"
@@ -126,14 +127,25 @@ template <class F> static int adapter(F f) noexcept {
 extern "C" int wt_read(int i, uint64_t o, void *p, size_t n) {
     return adapter([&] { part(i).read(o, p, n); });
 }
+static int wt_ntfs_raw_write(void *, uint64_t o, const void *p, size_t n) {
+    return adapter([&] {
+        checked();
+        part(WT_NTFS).write(o, p, n);
+    });
+}
 extern "C" int wt_write(int i, uint64_t o, const void *p, size_t n) {
+    if (i == WT_NTFS)
+        return wt_ntfs_bcache_pwrite(o, p, n, wt_ntfs_raw_write, nullptr);
     return adapter([&] {
         checked();
         part(i).write(o, p, n);
     });
 }
 extern "C" int wt_sync() {
-    return adapter([&] { target->esp.disk.sync(); });
+    int rc = adapter([&] { target->esp.disk.sync(); });
+    if (rc)
+        wt_ntfs_bcache_invalidate();
+    return rc;
 }
 extern "C" int wt_media_dup_fd() {
     if (input->fd >= 0)
@@ -1014,15 +1026,19 @@ static Bytes file_from_windows(const char *path, size_t limit = 64U << 20) {
     return Bytes((uint8_t *)ptr, (uint8_t *)ptr + n);
 }
 static Layout *ntfs_cached_layout = nullptr;
+static Layout *ntfs_bcache_layout = nullptr;
 static int flush_ntfs_cache_safe() {
     Layout *saved_target = target;
     bool saved_ro = readonly;
     if (ntfs_cached_layout) {
         target = ntfs_cached_layout;
         readonly = false;
+        if (ntfs_bcache_layout != ntfs_cached_layout)
+            wt_ntfs_bcache_invalidate(); // blocks of another disk
     }
     int rc = wt_ntfs_cache_flush();
     ntfs_cached_layout = nullptr;
+    ntfs_bcache_layout = nullptr;
     target = saved_target;
     readonly = saved_ro;
     return rc;
@@ -1033,13 +1049,20 @@ struct TargetScope {
     TargetScope(Layout &layout, bool ro) {
         if (ntfs_cached_layout && ntfs_cached_layout != &layout)
             (void)flush_ntfs_cache_safe();
+        if (ntfs_bcache_layout && ntfs_bcache_layout != &layout)
+            wt_ntfs_bcache_invalidate();
         ntfs_cached_layout = &layout;
+        ntfs_bcache_layout = &layout;
         target = &layout;
         readonly = ro;
     }
     ~TargetScope() {
         target = old;
         readonly = was_readonly;
+        if (old && ntfs_bcache_layout && ntfs_bcache_layout != old) {
+            wt_ntfs_bcache_invalidate();
+            ntfs_bcache_layout = old;
+        }
     }
 };
 struct NtfsCacheGuard {
@@ -1064,6 +1087,7 @@ void format_slice_fat32(Disk &disk, uint64_t start_bytes, uint64_t size_bytes, u
     if (wipe_sz > 0) {
         std::vector<uint8_t> zeros(wipe_sz, 0);
         disk.write(start_bytes, zeros.data(), zeros.size());
+        wt_ntfs_bcache_invalidate();
     }
     Layout layout{{disk, start_bytes, size_bytes}, {disk, start_bytes, size_bytes}, {}, {}, {}, sector_size};
     TargetScope scope(layout, false);
@@ -1644,6 +1668,10 @@ bool ServicingDisk::fast_build() const noexcept {
 ServicingDisk::~ServicingDisk() {
     if (impl && ntfs_cached_layout == &impl->layout)
         (void)flush_ntfs_cache_safe();
+    else if (impl && ntfs_bcache_layout == &impl->layout) {
+        wt_ntfs_bcache_invalidate();
+        ntfs_bcache_layout = nullptr;
+    }
 }
 ServicingDisk::NtfsCacheScope::NtfsCacheScope() {
     wt_ntfs_cache_begin();
@@ -4753,6 +4781,7 @@ static Json::Value build_disk(Wim &w, const Options &o, Json::Value origin = Jso
             const std::vector<uint8_t> zeros(1 << 20);
             layout.windows.write(0, zeros.data(), zeros.size());
             layout.windows.write(layout.windows.size - zeros.size(), zeros.data(), zeros.size());
+            wt_ntfs_bcache_invalidate();
         }
         phase("format");
         // Windows' own partition first: until it is complete, what else starts from
@@ -6834,6 +6863,7 @@ int main(int argc, char **argv) {
                             for (uint8_t v : bbuf) if (v) { nz = true; break; }
                             if (!nz) continue;
                             disk->write(off, zeros.data(), bsize);
+                            wt_ntfs_bcache_invalidate();
                             clusters++;
                             bytes += bsize;
                         }
@@ -6886,6 +6916,7 @@ int main(int argc, char **argv) {
                                     for (uint8_t v : cbuf) if (v) { nz = true; break; }
                                     if (!nz) continue;
                                     disk->write(coff, zeros.data(), csize);
+                                    wt_ntfs_bcache_invalidate();
                                     clusters++;
                                     bytes += csize;
                                 }
