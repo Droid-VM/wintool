@@ -56,9 +56,9 @@ def main(wintool):
         print("skipped: a program that makes disks is missing")
         return 77
 
-    def inspect(path):
+    def inspect(path, *more):
         before = sha256_file(path)
-        r = subprocess.run([wintool, "disk", "inspect", path], capture_output=True, text=True)
+        r = subprocess.run([wintool, "disk", "inspect", path, *more], capture_output=True, text=True)
         assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
         assert sha256_file(path) == before, path
         return json.loads(r.stdout)
@@ -140,6 +140,25 @@ def main(wintool):
             assert got["format"] == kind and got["virtual_size"] == SIZE and got["partitions"] == parts, got
             assert got["windows"] == w and got["issues"] == [], got
             assert got.get("log_pending") is (False if kind == "vhdx" else None), got
+            assert got["resizable"] is (kind == "vhdx") and "resize" not in got, got
+            assert ("resize" in inspect(other, "--resize")) is (kind == "vhdx")
+
+        # How small it can get, as `disk resize` sees it: not below that.
+        out = inspect(disk, "--resize")
+        size = out["resize"]
+        assert out["resizable"] and size["can_expand"] and size["can_shrink"] and size["partition"] == 3, out
+        assert ROOT[0] * 512 < size["min_size"] <= SIZE and size["min_size"] % (1 << 20) == 0, out
+        size = inspect(patch("b.img", WIN[0] * 512 + 3, b"-FVE-FS-"), "--resize")["resize"]
+        assert size == {"can_expand": False, "can_shrink": False, "partition": 3}, size
+        assert subprocess.run([wintool, "disk", "inspect", disk, "--size"], capture_output=True).returncode != 0
+
+        # An MBR is known by its signature.
+        mbr = path("mbr.img")
+        with open(mbr, "wb") as f:
+            f.truncate(32 << 20)
+        run(["sfdisk", "-q", mbr], input_text="label: dos\nlabel-id: 0x1a2b3c4d\nstart=2048, size=40960, type=83\n")
+        out = inspect(mbr)
+        assert (out["table"], out["disk_guid"], len(out["partitions"])) == ("mbr", "0x1A2B3C4D", 1), out
 
         # A byte in the header or in the entries of either copy of the table.
         assert codes(inspect(patch("b.img", SIZE - 512 + 60, b"\xff"))) == [("gpt_backup_damaged", None)]
@@ -191,6 +210,7 @@ def main(wintool):
             write_slice_fs(whole, 0, 64 << 20, tool)
             out = inspect(whole)
             assert out["table"] == "none" and out["partitions"] == [] and out["issues"] == [] and out["writable"], out
+            assert "disk_guid" not in out, out
             v = out["volume"]
             assert (v["fs"], v["role"], v["size"]) == (fs, role, 64 << 20) and "index" not in v, out
             assert out["guest_os"] == ("linux" if fs == "ext4" else "unknown"), out

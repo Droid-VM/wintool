@@ -2297,6 +2297,21 @@ Json::Value resize_plan(Disk &d) {
     u64 target_min_shrink = 0;
     u64 trailing_rec_bytes = 0;
     int non_rec_after_target = 0;
+    // One file system from the first sector on has no partition, whatever its boot sector looks like: it stays as it is.
+    bool blank = false;
+    if (out["tableType"] != "gpt") {
+        const auto whole = probe_fs(d, 0, d.size, false);
+        if (whole.fs == "ntfs" || whole.bitlocker) out["partitions"] = Json::Value(Json::arrayValue);
+        any_bitlocker = whole.bitlocker;
+        blank = whole.fs == "unknown";
+        if (out["tableType"] == "none") { // of something that is not known here
+            std::vector<uint8_t> head(std::min<u64>(d.size, 128 << 10));
+            d.read(0, head.data(), head.size());
+            blank = blank && std::all_of(head.begin(), head.end(), [](uint8_t b) { return b == 0; });
+        }
+    } else
+        blank = true;
+    out["isBlank"] = blank && out["partitions"].empty(); // nothing on it
     const auto &parts = out["partitions"];
     if (parts.isArray() && !parts.empty()) {
         for (const auto &p : parts) {
@@ -2351,12 +2366,8 @@ Json::Value resize_plan(Disk &d) {
     return out;
 }
 
-// disk resize DISK --bytes N: the file, its last partition and the file system in that. Of a VHDX without snapshots, or a
-// raw image. What has to be so is looked at before anything changes.
-Json::Value op_disk_resize(const std::string &path, u64 bytes) {
-    const int fd = open(path.c_str(), O_RDWR | O_CLOEXEC);
-    check_open(fd, path, true);
-    struct Closer { int fd; ~Closer() { close(fd); } } closer{fd};
+// Whether a file can get another size here at all, whatever is on it.
+void check_resizable(int fd, const std::string &path) {
     struct stat st{};
     uint8_t magic[4]{};
     if (fstat(fd, &st) || pread(fd, magic, sizeof magic, 0) < 0)
@@ -2368,6 +2379,16 @@ Json::Value op_disk_resize(const std::string &path, u64 bytes) {
     if (vhdx && !wt_vhdx::resizable(fd))
         throw UserError("disk_format_unsupported", path + ": this VHDX cannot get another size: its blocks are not at the end of the file",
                         {{"path", path}});
+}
+
+// disk resize DISK --bytes N: the file, its last partition and the file system in that. Of a VHDX without snapshots, or a
+// raw image. What has to be so is looked at before anything changes.
+Json::Value op_disk_resize(const std::string &path, u64 bytes) {
+    const int fd = open(path.c_str(), O_RDWR | O_CLOEXEC);
+    check_open(fd, path, true);
+    struct Closer { int fd; ~Closer() { close(fd); } } closer{fd};
+    check_resizable(fd, path);
+    const bool vhdx = wt_vhdx::is_vhdx(fd);
     tell_progress("check_file_system", 0, 0);
     Json::Value plan;
     {
@@ -2381,7 +2402,7 @@ Json::Value op_disk_resize(const std::string &path, u64 bytes) {
         throw UserError(plan["isHibernated"].asBool() ? "ntfs_hibernated" : "ntfs_journal_open",
                         path + ": Windows has to check its file system first: start it and shut it down fully", {{"path", path}});
     constexpr u64 max = 64ULL << 40;
-    if (bytes % (1ULL << 20) || bytes == now || bytes > max || (!larger && !empty && (!plan["canSafeShrink"].asBool() || !least || bytes < least)))
+    if (bytes % (1ULL << 20) || bytes == now || bytes > max || (!larger && !plan["isBlank"].asBool() && (!plan["canSafeShrink"].asBool() || !least || bytes < least)))
         bad_size("the disk", bytes, plan["canSafeShrink"].asBool() && least ? least : now, max, now, "whole MiB only");
 
     // A raw image has its size from the file; a VHDX says it.
@@ -2478,8 +2499,9 @@ bool vhdx_log_pending(int fd) {
 }
 
 // disk inspect DISK: all that a page about a disk shows, with one look at it. Nothing is written, and what cannot be read
-// is said of that part ("error_code") instead of failing.
-Json::Value op_inspect(Disk &d, int fd, const std::string &path) {
+// is said of that part ("error_code") instead of failing. [resize]: also how small `disk resize` can make it, which takes
+// longer.
+Json::Value op_inspect(Disk &d, int fd, const std::string &path, bool resize) {
     Json::Value out(Json::objectValue), issues(Json::arrayValue);
     const auto issue = [&](const std::string &code, int partition = 0) {
         Json::Value i(Json::objectValue);
@@ -2501,6 +2523,28 @@ Json::Value op_inspect(Disk &d, int fd, const std::string &path) {
     if (vhdx) {
         out["log_pending"] = vhdx_log_pending(fd);
         if (out["log_pending"].asBool()) issue("vhdx_log_pending");
+    }
+    bool resizable = true;
+    try {
+        check_resizable(fd, path);
+    } catch (const std::exception &) {
+        resizable = false;
+    }
+    out["resizable"] = resizable;
+    if (resize && resizable) {
+        Json::Value &to = out["resize"] = Json::Value(Json::objectValue);
+        try {
+            const auto plan = resize_plan(d);
+            const bool closed = !plan["isHibernated"].asBool() && !plan["isDirty"].asBool();
+            const bool smaller = plan["isBlank"].asBool() || (plan["canSafeShrink"].asBool() && plan["minDiskBytes"].asUInt64());
+            to["can_expand"] = closed && plan["canExpand"].asBool();
+            to["can_shrink"] = closed && smaller;
+            if (closed && smaller && !plan["isBlank"].asBool()) to["min_size"] = plan["minDiskBytes"];
+            if (plan["targetPartition"].asInt()) to["partition"] = plan["targetPartition"];
+        } catch (const std::exception &e) {
+            to["error_code"] = error_json(e)["error_code"];
+            to["error"] = e.what();
+        }
     }
 
     const auto table = inspect_partitions(d, false);
@@ -2620,8 +2664,17 @@ Json::Value op_inspect(Disk &d, int fd, const std::string &path) {
         for (auto k : {"index", "name", "start", "flags"}) volume.removeMember(k);
         out["table"] = "none";
         out["volume"] = std::move(volume);
-    } else
+    } else {
         for (const auto &p : table["partitions"]) parts.append(look(p));
+        // An MBR has a signature in the place of the GUID.
+        uint8_t id[4]{};
+        if (table["tableType"] == "mbr") d.read(440, id, sizeof id);
+        if (rd32(id)) {
+            char text[11];
+            std::snprintf(text, sizeof text, "0x%08X", rd32(id));
+            out["disk_guid"] = text;
+        }
+    }
     out["partitions"] = std::move(parts);
     out["guest_os"] = has_windows ? (has_linux ? "dual" : "windows") : has_linux ? "linux" : "unknown";
     out["windows"] = std::move(windows);
@@ -2683,10 +2736,12 @@ int disk_command(int argc, char **argv) {
     }
 
     if (sub == "inspect") {
+        const bool resize = argc > 3 && std::string_view(argv[3]) == "--resize";
+        if (argc > (resize ? 4 : 3)) argument_unknown(argv[resize ? 4 : 3]);
         const int fd = open(disk_path.c_str(), O_RDONLY | O_CLOEXEC);
         check_open(fd, disk_path);
         auto d = open_disk(fd);
-        std::cout << json_compact(op_inspect(*d, fd, disk_path)) << '\n';
+        std::cout << json_compact(op_inspect(*d, fd, disk_path, resize)) << '\n';
         d.reset();
         close(fd);
         return 0;

@@ -103,6 +103,29 @@ def main(wintool):
         assert [p[0] for p in phases] == ["check_file_system", "move_files", "write_file_system"], phases
         os.unlink(disk)
 
+        # A file system without a partition table is not cut off, and neither is what is not known. Only the disk gets larger.
+        whole = path("whole.img")
+        for make in (["mkfs.ntfs", "-Q", "-F"], ["mkfs.vfat", "-F", "32"], ["mke2fs", "-q", "-t", "ext4", "-F"], None):
+            with open(whole, "wb") as f:
+                f.write(b"" if make else b"something")
+                f.truncate(64 * MIB)
+            if make:
+                run([*make, whole])
+            fails("resize_out_of_range", whole, "disk", "resize", whole, "--bytes", 40 * MIB)
+            [plan] = ok("disk", "resize-plan", whole)
+            assert plan["partitions"] == [] and not plan["isBlank"] and not plan["canSafeShrink"], (make, plan)
+            [out] = ok("disk", "inspect", whole, "--resize")
+            assert not out["resize"]["can_shrink"] and "min_size" not in out["resize"], (make, out)
+            head = open(whole, "rb").read()
+            ok("disk", "resize", whole, "--bytes", 80 * MIB)
+            assert open(whole, "rb").read() == head + bytes(16 * MIB), make
+        # Nothing on it
+        with open(whole, "wb") as f:
+            f.truncate(64 * MIB)
+        ok("disk", "resize", whole, "--bytes", 40 * MIB)
+        assert os.path.getsize(whole) == 40 * MIB
+        os.unlink(whole)
+
         run(["qemu-img", "convert", "-O", "qcow2", path("a.vhdx"), path("a.qcow2")])
         fails("disk_format_unsupported", path("a.qcow2"), "disk", "resize", path("a.qcow2"), "--bytes", LARGE * MIB)
         ok("disk", "snapshot", path("a.vhdx"), path("s.vhdx"))
