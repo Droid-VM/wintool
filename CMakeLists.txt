@@ -145,6 +145,13 @@ target_include_directories(declarations_test PRIVATE src "${libs}/hivex/include"
 target_link_libraries(declarations_test PRIVATE wt_cab "${H}/lib/.libs/libhivex.a" wt_json "${W}/.libs/libwim.a"
   "${N}/libntfs-3g/.libs/libntfs-3g.a" Threads::Threads OpenSSL::Crypto LibXml2::LibXml2 ZLIB::ZLIB)
 add_test(NAME declarations COMMAND declarations_test)
+add_executable(cbs_graph_test tests/cbs_graph_test.cpp src/cbs_graph.cpp src/csi_identity.cpp src/csi_mark.cpp
+  src/hive_edit.cpp src/file_security.cpp src/catalog.cpp)
+add_dependencies(cbs_graph_test prepare_libs)
+target_include_directories(cbs_graph_test PRIVATE src "${libs}/hivex/include")
+target_link_libraries(cbs_graph_test PRIVATE "${H}/lib/.libs/libhivex.a" wt_json
+  Threads::Threads OpenSSL::Crypto LibXml2::LibXml2 ZLIB::ZLIB)
+add_test(NAME cbs_graph COMMAND cbs_graph_test)
 add_executable(uup_apps_test tests/uup_apps_test.cpp src/uup_apps.cpp)
 target_include_directories(uup_apps_test PRIVATE src)
 target_link_libraries(uup_apps_test PRIVATE OpenSSL::Crypto LibXml2::LibXml2)

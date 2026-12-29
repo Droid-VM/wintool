@@ -199,6 +199,10 @@ struct CbsComponent {
     // <appxRegistration/> of an inbox app: its versioned InboxApplications key
     // replaces the predecessor's; AppX registers it from that list at logon.
     bool appx_inbox = false;
+    // Empty <feature/> marker on a deployment manifest (e.g. Camera-CCX-Deployment
+    // 9549 in KB5127648): carries no installer input itself; CBS records the
+    // optional feature from the package MUM.
+    bool empty_feature = false;
     std::map<std::string, uint32_t> transform_versions;
     std::set<std::string> other_actions;
     uint32_t version_index_flags = 0;

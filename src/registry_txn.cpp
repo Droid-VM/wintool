@@ -2035,8 +2035,20 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 software.ensure(perflib + "\\" + id);
             }
         }
+        // A new deployment whose only inherited declaration is an empty
+        // <feature/> marker (Camera-CCX-Deployment 9549 in KB5127648): the
+        // marker installs nothing itself; CBS records the optional feature
+        // from the package MUM.
+        const bool feature_only =
+            install && c.empty_feature && c.inherited_xml.size() == 1 &&
+            c.inherited_xml.contains("feature") && !c.language_pack && c.resource_aliases.empty() &&
+            !c.os_loader_group && !c.inherited_directories && c.tasks.empty() && !c.mui_cache &&
+            c.classic_counter_inis.empty() && c.retained_counter_inis.empty() &&
+            c.profile_actions.empty() && c.retained_profile_keys.empty() &&
+            c.firewall.rules.empty() && c.firewall.authenticated_execute_url.empty() && !deferred;
         return !install || policy_only || aliases_only || directories_only || migration_only || firewall_only ||
-               wow_shared_only || events_only || wcm_only || mof_only || mui_cache_only || counter_text_only;
+               wow_shared_only || events_only || wcm_only || mof_only || mui_cache_only || counter_text_only ||
+               feature_only;
     }();
     // A new component whose only inherited declaration is its OS Loader category
     // membership (BootEnvironment-DVD-EFISys 7019, new in KB5129195): the category

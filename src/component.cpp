@@ -7178,6 +7178,18 @@ CbsComponent parse_component(std::vector<uint8_t> stored, std::span<const uint8_
             if (declarative.contains(tag) && is(f, asm3, tag.c_str()) &&
                 (native_arch(out.assembly.arch) || wow_arch(out.assembly.arch) || out.assembly.arch == "wow64") &&
                 unique(root, asm3, tag.c_str()) == f) {
+                if (tag == "feature" && only_attrs(f, {}) && !xmlChildElementCount(f) &&
+                    unique(root, asm3, "deployment", false) != nullptr) {
+                    bool blank = true;
+                    for (auto ch = f->children; ch; ch = ch->next)
+                        if (ch->type != XML_COMMENT_NODE &&
+                            !(ch->type == XML_TEXT_NODE && xmlIsBlankNode(ch))) {
+                            blank = false;
+                            break;
+                        }
+                    if (blank)
+                        out.empty_feature = true;
+                }
                 out.inherited_xml[tag] = alias_hash(f, out.assembly);
                 continue;
             }

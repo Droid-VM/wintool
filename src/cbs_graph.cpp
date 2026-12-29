@@ -1082,42 +1082,90 @@ class FixedEditionFeatures {
                     visiting.erase(key);
                     if (!policy) {
                         // Some detectUpdate entries name a mandatory payload
-                        // update. Prove the unchanged hidden edge and actual
-                        // installed owner; presence of the package alone is
-                        // insufficient.
+                        // update (a hidden child package, or a component such as
+                        // NetFx4 / NetFx4Extended in NetFx4-US-OC-Package). Prove
+                        // the unchanged edge and actual installed owner; presence
+                        // of the package alone is insufficient.
                         // Unchanged display metadata may sit beside the edge (SecureStartup's
                         // BitLocker update carries a ServerComponent customInformation).
-                        auto x = children(a, "package"), y = children(b, "package");
                         auto ca = children(a, "customInformation"), cb = children(b, "customInformation");
                         if (ca.size() != cb.size() || ca.size() > 1 ||
                             (!ca.empty() && !same_declaration(ca[0], cb[0])) ||
-                            xmlChildElementCount(a) != 1 + ca.size() || xmlChildElementCount(b) != 1 + cb.size() ||
-                            x.size() != 1 || y.size() != 1)
+                            xmlChildElementCount(a) != 1 + ca.size() || xmlChildElementCount(b) != 1 + cb.size())
                             return false;
-                        for (auto op : {x[0], y[0]})
-                            if (!attributes(op, {"contained", "integrate"}) ||
-                                attr(op, "integrate") != "hidden" || attr(op, "contained") != "false" ||
-                                xmlChildElementCount(op) != 1)
+                        auto x = children(a, "package"), y = children(b, "package");
+                        auto cx = children(a, "component"), cy = children(b, "component");
+                        if (x.size() == 1 && y.size() == 1) {
+                            for (auto op : {x[0], y[0]})
+                                if (!attributes(op, {"contained", "integrate"}) ||
+                                    attr(op, "integrate") != "hidden" || attr(op, "contained") != "false" ||
+                                    xmlChildElementCount(op) != 1)
+                                    return false;
+                            auto next_child = id(one(x[0], "assemblyIdentity")),
+                                 old_child = id(one(y[0], "assemblyIdentity"));
+                            auto v = version(old_child.ver), w = version(next_child.ver);
+                            if (next_child.family != old_child.family || v[0] != w[0] || v[1] != w[1] ||
+                                v[2] != w[2] || v > w)
                                 return false;
-                        auto next_child = id(one(x[0], "assemblyIdentity")),
-                             old_child = id(one(y[0], "assemblyIdentity"));
-                        auto v = version(old_child.ver), w = version(next_child.ver);
-                        if (next_child.family != old_child.family || v[0] != w[0] || v[1] != w[1] ||
-                            v[2] != w[2] || v > w)
+                            auto claims = owners.find(old_child.str());
+                            if (claims == owners.end())
+                                return false;
+                            auto owner = claims->second.find(then->identity.str());
+                            if (owner == claims->second.end() || owner->second != 0x30070)
+                                return false;
+                            bool live = false;
+                            for (const auto &[n, st] : packages)
+                                if (lower(n) == old_child.str() && installed_state(st))
+                                    live = true;
+                            if (!live || !archive.contains(next_child.str() + ".mum") &&
+                                             old_child.str() != next_child.str())
+                                return false;
+                        } else if (cx.size() == 1 && cy.size() == 1) {
+                            for (auto op : {cx[0], cy[0]})
+                                if (!attributes(op, {}) || xmlChildElementCount(op) != 1 ||
+                                    children(op, "assemblyIdentity").size() != 1)
+                                    return false;
+                            auto next_node = one(cx[0], "assemblyIdentity"),
+                                 old_node = one(cy[0], "assemblyIdentity");
+                            auto next_id = id(next_node), old_id = id(old_node);
+                            auto next_asm = assembly(next_node), old_asm = assembly(old_node);
+                            auto v = version(old_id.ver), w = version(next_id.ver);
+                            if (next_id.family != old_id.family || old_asm.scope != next_asm.scope ||
+                                old_asm.type != next_asm.type || old_asm.type_name != next_asm.type_name ||
+                                v[0] != w[0] || v[1] != w[1] || v[2] != w[2] || v > w)
+                                return false;
+                            if (!components)
+                                components = std::make_unique<HiveEdit>(read("/Windows/System32/config/COMPONENTS"));
+                            auto path = "CanonicalData\\Deployments\\" + old_asm.deployment_name();
+                            auto app = old_asm.app_id();
+                            if (components->read(path, "appid") != HiveValue{3, {app.begin(), app.end()}})
+                                return false;
+                            uint32_t vote = 0;
+                            for (auto &n : components->values(path)) {
+                                if (!n.starts_with("s!CBS_"))
+                                    continue;
+                                auto value = components->read(path, n);
+                                if (!value)
+                                    continue;
+                                auto mark = CbsSourceMark::parse(n, *value);
+                                if (!mark || lower(mark->package) != then->identity.str() ||
+                                    lower(mark->update) != lower(feature))
+                                    continue;
+                                auto i = n;
+                                i[0] = 'i';
+                                auto live = components->read(path, i);
+                                if (vote || (live && live != value))
+                                    return false;
+                                vote = live ? 112 : 64;
+                            }
+                            if (!installed_state(vote))
+                                return false;
+                            if (old_asm.store_name() != next_asm.store_name() &&
+                                !archive.contains(next_asm.store_name() + ".manifest"))
+                                return false;
+                        } else {
                             return false;
-                        auto claims = owners.find(old_child.str());
-                        if (claims == owners.end())
-                            return false;
-                        auto owner = claims->second.find(then->identity.str());
-                        if (owner == claims->second.end() || owner->second != 0x30070)
-                            return false;
-                        bool live = false;
-                        for (const auto &[n, st] : packages)
-                            if (lower(n) == old_child.str() && installed_state(st))
-                                live = true;
-                        if (!live || !archive.contains(next_child.str() + ".mum") &&
-                                         old_child.str() != next_child.str())
-                            return false;
+                        }
                     }
                 }
                 // A feature no installed parent declares, before or after (PAW's

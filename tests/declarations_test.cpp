@@ -136,5 +136,54 @@ int main() {
           Files{"/Program Files/A B/c.exe"});
     CHECK(service_image_files(image("D:\\x.exe"), 0x10, "x").empty());
     CHECK(service_image_files(image("%Unknown%\\x.exe"), 0x10, "x").empty());
+
+    // Empty <feature/> marker on a deployment manifest (e.g. Camera-CCX-Deployment
+    // 9549 in KB5127648) vs non-empty or non-deployment <feature>.
+    auto read_arm64 = [](const S &body) {
+        const CsiIdentity id{"Microsoft-Windows-Camera-CCX-Deployment", "neutral", "10.0.26100.9549",
+                             "31bf3856ad364e35", "arm64", "nonSxS", "", ""};
+        const S xml = "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v3\" manifestVersion=\"1.0\">"
+                      "<assemblyIdentity name=\"Microsoft-Windows-Camera-CCX-Deployment\" version=\"10.0.26100.9549\" "
+                      "processorArchitecture=\"arm64\" language=\"neutral\" buildType=\"release\" "
+                      "publicKeyToken=\"31bf3856ad364e35\" versionScope=\"nonSxS\"/>" +
+                      body + "</assembly>";
+        const Metadata meta(xml);
+        return read_component(meta, {}, id.store_name());
+    };
+    {
+        const auto c = read_arm64("<deployment xmlns=\"urn:schemas-microsoft-com:asm.v3\"/><feature/>");
+        CHECK(c.other_actions.empty());
+        CHECK(c.empty_feature);
+        CHECK(c.inherited_xml.size() == 1 && c.inherited_xml.contains("feature"));
+    }
+    {
+        const auto c = read_arm64("<deployment/><feature><!-- comment -->  \n\t</feature>");
+        CHECK(c.other_actions.empty());
+        CHECK(c.empty_feature);
+    }
+    {
+        const auto c = read_arm64("<deployment/><feature name=\"x\"/>");
+        CHECK(c.other_actions.empty());
+        CHECK(!c.empty_feature);
+        CHECK(c.inherited_xml.contains("feature"));
+    }
+    {
+        const auto c = read_arm64("<deployment/><feature><child/></feature>");
+        CHECK(c.other_actions.empty());
+        CHECK(!c.empty_feature);
+        CHECK(c.inherited_xml.contains("feature"));
+    }
+    {
+        const auto c = read_arm64("<deployment/><feature>text</feature>");
+        CHECK(c.other_actions.empty());
+        CHECK(!c.empty_feature);
+        CHECK(c.inherited_xml.contains("feature"));
+    }
+    {
+        const auto c = read_arm64("<feature/>");
+        CHECK(c.other_actions.empty());
+        CHECK(!c.empty_feature);
+        CHECK(c.inherited_xml.contains("feature"));
+    }
     std::cout << "declarations: passed\n";
 }
