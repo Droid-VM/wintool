@@ -142,6 +142,9 @@ class ServicingDisk {
     // stay usable (its reserved storage).
     uint64_t free_space() const;
     uint64_t windows_reserve() const;
+    // Read-only snapshot of Windows NTFS $Bitmap (0 = free cluster, 1 = allocated).
+    bool read_ntfs_bitmap(uint64_t &part_start, uint64_t &part_size, uint32_t &cluster_size,
+                          uint64_t &nr_clusters, std::vector<uint8_t> &bitmap) const;
     // Whether DIR/NAME is a regular file: nullopt when that cannot be told.
     std::optional<bool> has_file(const std::string &dir, const std::string &name) const;
     // A purged store entry: 0 servicing\Packages file, 1 WinSxS payload folder,

@@ -161,6 +161,10 @@ add_executable(spill_store_test tests/spill_store_test.cpp)
 target_include_directories(spill_store_test PRIVATE src)
 target_link_libraries(spill_store_test PRIVATE Threads::Threads ZLIB::ZLIB)
 add_test(NAME spill_store COMMAND spill_store_test)
+add_executable(disk_rollback_test tests/disk_rollback_test.cpp)
+target_include_directories(disk_rollback_test PRIVATE src)
+target_link_libraries(disk_rollback_test PRIVATE wt_disk Threads::Threads ZLIB::ZLIB)
+add_test(NAME disk_rollback COMMAND disk_rollback_test)
 add_executable(delta_parallel_test tests/delta_parallel_test.cpp src/delta.cpp src/delta_lz.cpp
   src/delta_pe.cpp src/delta_cli.cpp src/reversal.cpp)
 add_dependencies(delta_parallel_test prepare_libs)
@@ -236,7 +240,9 @@ if(Python3_FOUND)
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/driver_pack_test.py" "$<TARGET_FILE:wintool>")
   add_test(NAME driver_pack_optional_manifest
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/driver_pack_optional_manifest_test.py" "$<TARGET_FILE:wintool>")
-  set_tests_properties(driver_pack driver_pack_optional_manifest PROPERTIES SKIP_RETURN_CODE 77)
+  add_test(NAME driver_write_rollback
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/driver_write_rollback_test.py" "$<TARGET_FILE:wintool>")
+  set_tests_properties(driver_pack driver_pack_optional_manifest driver_write_rollback PROPERTIES SKIP_RETURN_CODE 77)
   add_test(NAME uup_api
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/uup_api_test.py" "$<TARGET_FILE:wintool>")
   # Skipped without root.

@@ -10,6 +10,8 @@
 #include "catalog.hpp"
 #include "file_security.hpp"
 #include "disk.hpp"
+#include "disk_rollback.hpp"
+#include "volumes.h"
 #include "driver_store.hpp"
 #include "driver_inf.hpp"
 #include "servicing_disk.hpp"
@@ -8380,6 +8382,11 @@ std::vector<DriverReplaceRule> collect_dir_replaces(const S &root, bool recurse,
     }
     return out;
 }
+static void load_rollback_free_bitmap(RollbackDisk &guarded, const ServicingDisk &image) {
+    RollbackDisk::FreeClusterMap map;
+    if (image.read_ntfs_bitmap(map.part_start, map.part_size, map.cluster_size, map.nr_clusters, map.bitmap))
+        guarded.set_free_cluster_map(std::move(map));
+}
 // Import every INF into the image: a trial over private changed sectors of
 // the read-only disk first, so a package that fails (an unsupported INF
 // directive) leaves the image as it was, rather than its files staged without
@@ -8452,13 +8459,17 @@ J add_driver_infs(const S &disk_path, const std::vector<S> &infs, bool force = f
     }
     Fd disk(disk_path, O_RDWR | O_CLOEXEC | O_NONBLOCK);
     auto raw = open_writable_disk(disk.n);
-    const auto layout = read_layout(*raw);
-    ServicingDisk image(layout);
-    DriverHives hives(image);
-    J out = apply(image, hives);
-    hives.write(image);
-    raw->sync();
-    return out;
+    return wt_rollback::run_with_disk_rollback(
+        *raw, "add_drivers", [] { wt_ntfs_bcache_invalidate(); },
+        [&](RollbackDisk &guarded) {
+            const auto layout = read_layout(guarded);
+            ServicingDisk image(layout);
+            load_rollback_free_bitmap(guarded, image);
+            DriverHives hives(image);
+            J out = apply(image, hives);
+            hives.write(image);
+            return out;
+        });
 }
 // DISM /Add-Driver /Driver:INF|DIR [/Recurse] on an offline image (see
 // driver_store.cpp), and a driver .cab or .zip: unpacked to a scratch
@@ -8546,19 +8557,23 @@ J image_remove_driver(const std::vector<S> &a) {
     require(a.size() >= 3, "usage: wintool image remove-driver DISK oemN.inf...");
     Fd disk(a[1], O_RDWR | O_CLOEXEC | O_NONBLOCK);
     auto raw = open_writable_disk(disk.n);
-    const auto layout = read_layout(*raw);
-    ServicingDisk image(layout);
-    DriverHives hives(image);
-    const auto names_before = read_device_display_names(hives.system);
-    J out;
-    out["removed"] = J(Json::arrayValue);
-    for (size_t i = 2; i < a.size(); i++)
-        out["removed"].append(
-            remove_driver_package(image, hives.system, hives.software, hives.drivers_edit(), a[i]));
-    out["device_names"] = driver_device_names(names_before, out["removed"]);
-    hives.write(image);
-    raw->sync();
-    return out;
+    return wt_rollback::run_with_disk_rollback(
+        *raw, "remove_drivers", [] { wt_ntfs_bcache_invalidate(); },
+        [&](RollbackDisk &guarded) {
+            const auto layout = read_layout(guarded);
+            ServicingDisk image(layout);
+            load_rollback_free_bitmap(guarded, image);
+            DriverHives hives(image);
+            const auto names_before = read_device_display_names(hives.system);
+            J out;
+            out["removed"] = J(Json::arrayValue);
+            for (size_t i = 2; i < a.size(); i++)
+                out["removed"].append(
+                    remove_driver_package(image, hives.system, hives.software, hives.drivers_edit(), a[i]));
+            out["device_names"] = driver_device_names(names_before, out["removed"]);
+            hives.write(image);
+            return out;
+        });
 }
 // Offline `devcon install HARDWARE-ID`: the root device node a root-enumerated
 // driver binds to (DroidVM's pvmpower: ROOT\PVMPOWER), for PnP to install from
@@ -12415,13 +12430,17 @@ J image_add_driver_pack(const std::vector<S> &a, UupProgress progress = nullptr)
     }
     Fd disk(a[1], O_RDWR | O_CLOEXEC | O_NONBLOCK);
     auto raw = open_writable_disk(disk.n);
-    const auto layout = read_layout(*raw);
-    ServicingDisk image(layout);
-    DriverHives hives(image);
-    J out = run(image, hives, "add_drivers");
-    hives.write(image);
-    raw->sync();
-    return out;
+    return wt_rollback::run_with_disk_rollback(
+        *raw, "add_driver_pack", [] { wt_ntfs_bcache_invalidate(); },
+        [&](RollbackDisk &guarded) {
+            const auto layout = read_layout(guarded);
+            ServicingDisk image(layout);
+            load_rollback_free_bitmap(guarded, image);
+            DriverHives hives(image);
+            J out = run(image, hives, "add_drivers");
+            hives.write(image);
+            return out;
+        });
 }
 // The script `image stage-driver` leaves in \Windows\wintool: it runs as SYSTEM
 // before logon and imports every staged package folder that has no .done

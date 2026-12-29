@@ -5245,3 +5245,69 @@ int wt_ntfs_zero_free(uint64_t *clusters_zeroed, uint64_t *bytes_zeroed, int (*s
     if (bytes_zeroed) *bytes_zeroed = zeroed_b;
     return rc;
 }
+
+int wt_ntfs_read_bitmap(uint32_t *cluster_size, uint64_t *nr_clusters,
+                        uint8_t **bitmap_out, size_t *bitmap_len_out) {
+    if (cluster_size) *cluster_size = 0;
+    if (nr_clusters) *nr_clusters = 0;
+    if (bitmap_out) *bitmap_out = NULL;
+    if (bitmap_len_out) *bitmap_len_out = 0;
+    if (!cluster_size || !nr_clusters || !bitmap_out || !bitmap_len_out) {
+        errno = EINVAL;
+        return -1;
+    }
+    struct ntfs_device *d = wt_ntfs_device();
+    if (!d)
+        return -1;
+    ntfs_volume *v = ntfs_device_mount(d, NTFS_MNT_RDONLY);
+    if (!v) {
+        int saved = errno ? errno : EIO;
+        ntfs_device_free(d);
+        errno = saved;
+        return -1;
+    }
+    int rc = -1;
+    int saved = EIO;
+    if (v->lcnbmp_na && v->cluster_size > 0 && v->nr_clusters > 0) {
+        const uint64_t ncl = (uint64_t)v->nr_clusters;
+        const uint64_t bmp_bytes = (ncl + 7u) / 8u;
+        if (bmp_bytes > 0 && bmp_bytes <= (64ULL << 20)) {
+            uint8_t *buf = (uint8_t *)malloc((size_t)bmp_bytes);
+            if (!buf) {
+                saved = ENOMEM;
+            } else {
+                uint64_t pos = 0;
+                int ok = 1;
+                g_probe_read_fault = 0;
+                while (pos < bmp_bytes) {
+                    const uint64_t want = (bmp_bytes - pos > 65536u) ? 65536u : (bmp_bytes - pos);
+                    errno = 0;
+                    s64 got = ntfs_attr_pread(v->lcnbmp_na, (s64)pos, (s64)want, buf + pos);
+                    if (g_probe_read_fault || got <= 0) {
+                        saved = errno ? errno : EIO;
+                        ok = 0;
+                        break;
+                    }
+                    pos += (uint64_t)got;
+                }
+                if (ok) {
+                    *cluster_size = (uint32_t)v->cluster_size;
+                    *nr_clusters = ncl;
+                    *bitmap_out = buf;
+                    *bitmap_len_out = (size_t)bmp_bytes;
+                    rc = 0;
+                } else {
+                    free(buf);
+                }
+            }
+        } else {
+            saved = ERANGE;
+        }
+    } else {
+        saved = EINVAL;
+    }
+    (void)ntfs_umount(v, FALSE);
+    if (rc != 0)
+        errno = saved;
+    return rc;
+}

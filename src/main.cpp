@@ -2447,6 +2447,27 @@ uint64_t ServicingDisk::windows_reserve() const {
     TargetScope scope(impl->layout, true);
     return static_cast<uint64_t>(wt_disk_ops::windows_free_space_needed());
 }
+bool ServicingDisk::read_ntfs_bitmap(uint64_t &part_start, uint64_t &part_size, uint32_t &cluster_size,
+                                     uint64_t &nr_clusters, std::vector<uint8_t> &bitmap) const {
+    part_start = impl->layout.windows.start;
+    part_size = impl->layout.windows.size;
+    cluster_size = 0;
+    nr_clusters = 0;
+    bitmap.clear();
+    TargetScope scope(impl->layout, true);
+    uint8_t *raw = nullptr;
+    size_t len = 0;
+    if (wt_ntfs_read_bitmap(&cluster_size, &nr_clusters, &raw, &len) != 0 || !raw)
+        return false;
+    try {
+        bitmap.assign(raw, raw + len);
+    } catch (...) {
+        free(raw);
+        throw;
+    }
+    free(raw);
+    return true;
+}
 std::optional<bool> ServicingDisk::has_file(const std::string &dir, const std::string &name) const {
     TargetScope scope(impl->layout, true);
     const int state = wt_regular_file_state(dir.c_str(), name.c_str());

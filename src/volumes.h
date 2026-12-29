@@ -186,6 +186,10 @@ int wt_ntfs_fs_pwrite(const char *path, uint64_t offset, int in_fd, uint64_t *by
 int wt_ntfs_fs_truncate(const char *path, uint64_t new_size, uint64_t *size_out);
 // `stop` is asked before every write; when it says so, this ends with EINTR.
 int wt_ntfs_zero_free(uint64_t *clusters_zeroed, uint64_t *bytes_zeroed, int (*stop)(void));
+/* Read-only snapshot of NTFS $Bitmap (1 bit per cluster; 0 = free, 1 = allocated).
+ * Caller frees *bitmap_out with free(). Returns 0 on success, -1 on failure. */
+int wt_ntfs_read_bitmap(uint32_t *cluster_size, uint64_t *nr_clusters,
+                        uint8_t **bitmap_out, size_t *bitmap_len_out);
 int wt_verify_ntfs_file_range(const char *path, int expected_fd, uint64_t expected_off, size_t expected_size);
 int wt_verify_ntfs_file_mem(const char *path, const void *expected, size_t expected_size);
 int wt_store_metadata_fd(const char *dir, const char *name, int src_fd, uint64_t src_off, size_t size);
