@@ -198,9 +198,9 @@ const char *wt_ntfs_refused_write_reason(int state) {
         return "Windows on it is hibernated or was shut down with fast startup (hiberfil.sys is active). "
                "Boot Windows and shut it down fully (fast startup off), or clear the hibernation state to allow writing";
     case WT_NTFS_JOURNAL_OPEN:
-        return "its NTFS journal ($LogFile) is unclean: Windows did not shut down cleanly (a hard reset, "
+        return "its NTFS journal ($LogFile) has not been replayed: Windows did not shut down cleanly (a hard reset, "
                "power loss, or fast startup) and metadata changes may still be only in the journal. "
-               "Shut Windows down cleanly (fast startup off), or reset the NTFS journal to allow writing";
+               "Boot Windows to replay the journal cleanly, or explicitly discard the journal without replay (--discard-journal)";
     default:
         return NULL;
     }
@@ -223,7 +223,7 @@ static void explain_refused_write(void) {
 
 static int delete_repo_entry(ntfs_volume *v, const char *dir, const char *name);
 
-int wt_ntfs_clear_dirty(int *previous_state, int *hiberfil_removed, int *journal_reset) {
+int wt_ntfs_clear_dirty(int *previous_state, int *hiberfil_removed, int *journal_reset, int discard_journal) {
     wt_ntfs_bcache_invalidate();
     if (previous_state)
         *previous_state = WT_NTFS_CLOSED;
@@ -239,6 +239,11 @@ int wt_ntfs_clear_dirty(int *previous_state, int *hiberfil_removed, int *journal
     int state = wt_ntfs_in_use();
     if (previous_state)
         *previous_state = state;
+    if (state == WT_NTFS_JOURNAL_OPEN && !discard_journal) {
+        g_refused_write_state = WT_NTFS_JOURNAL_OPEN;
+        errno = EOPNOTSUPP;
+        return -1;
+    }
 
     struct ntfs_device *d = wt_ntfs_device();
     if (!d)

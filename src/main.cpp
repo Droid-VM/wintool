@@ -5470,7 +5470,7 @@ BootDiagNtfsState boot_diag_probe_ntfs_state(const std::string &disk) {
     }
     return st;
 }
-BootDiagClearDirtyResult boot_diag_clear_ntfs_dirty(const std::string &disk) {
+BootDiagClearDirtyResult boot_diag_clear_ntfs_dirty(const std::string &disk, bool discard_journal) {
     int f = open(disk.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK);
     if (f < 0)
         throw std::system_error(errno, std::generic_category(), "open disk for writing");
@@ -5485,7 +5485,7 @@ BootDiagClearDirtyResult boot_diag_clear_ntfs_dirty(const std::string &disk) {
     int journal_reset = 0;
     {
         TargetScope scope(l, false);
-        if (wt_ntfs_clear_dirty(&prev_state, &hiber_removed, &journal_reset) != 0)
+        if (wt_ntfs_clear_dirty(&prev_state, &hiber_removed, &journal_reset, discard_journal ? 1 : 0) != 0)
             throw std::system_error(errno ? errno : EIO, std::generic_category(), "clear NTFS dirty state");
     }
     d->sync();
@@ -5997,6 +5997,9 @@ static int usage(bool requested = false) {
            "  fs mkdir DISK PART PATH [--parents]   create directory\n"
            "  fs rm DISK PART PATH [--recursive]    remove file or directory\n"
            "  fs mv DISK PART SRC DST               rename or move entry within partition\n"
+           "  fs clear-dirty DISK PART [--discard-journal]\n"
+           "                                        clear hibernation or (only with --discard-journal)\n"
+           "                                        discard an un-replayed NTFS $LogFile journal\n"
            "  PART: windows (or ntfs) | efi (or esp)\n"
            "\n"
            "Boot configuration:\n"
@@ -6593,14 +6596,35 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
         return 0;
     }
     if (op == "clear-dirty") {
-        if (args.size() != 3)
-            throw std::runtime_error("usage: wintool fs clear-dirty DISK PART");
+        bool discard_journal = false;
+        for (size_t i = 3; i < args.size(); ++i) {
+            if (args[i] == "--discard-journal") {
+                if (discard_journal)
+                    argument_repeated(args[i]);
+                discard_journal = true;
+            } else {
+                argument_unknown(args[i]);
+            }
+        }
         int prev_state = WT_NTFS_CLOSED;
         int hiber_removed = 0;
         int journal_reset = 0;
         if (backend == FsBackend::ntfs) {
-            if (wt_ntfs_clear_dirty(&prev_state, &hiber_removed, &journal_reset))
+            if (wt_ntfs_clear_dirty(&prev_state, &hiber_removed, &journal_reset, discard_journal ? 1 : 0)) {
+                if (prev_state == WT_NTFS_JOURNAL_OPEN && !discard_journal) {
+                    throw UserError(
+                        "ntfs_journal_open",
+                        "NTFS journal ($LogFile) on " + disk_path + " (" + part_name +
+                            ") has not been replayed; refusing to discard it because unflushed metadata in the "
+                            "journal may be lost and corrupt the filesystem. Boot Windows cleanly to replay the "
+                            "journal, or re-run with --discard-journal to discard it without replay",
+                        {{"path", disk_path},
+                         {"partition", part_name},
+                         {"previous_state", "journal_open"},
+                         {"reason", "journal_not_replayed"}});
+                }
                 throw std::system_error(errno, std::generic_category(), "fs clear-dirty " + part_name);
+            }
         }
         Json::Value out(Json::objectValue);
         out["partition"] = part_name;
@@ -6609,6 +6633,12 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
                                                                      : "clean";
         out["hiberfil_removed"] = hiber_removed != 0;
         out["journal_reset"] = journal_reset != 0;
+        if (journal_reset != 0) {
+            out["journal_replayed"] = false;
+            out["warning"] =
+                "NTFS $LogFile journal was discarded without replay; unflushed filesystem metadata may be lost "
+                "or corrupted. Boot Windows and run chkdsk /f.";
+        }
         std::cout << json(out) << '\n';
         return 0;
     }
@@ -7563,7 +7593,8 @@ int main(int argc, char **argv) {
             return usage();
         return 0;
     } catch (const std::exception &e) {
-        const int ntfs_state = wt_ntfs_refused_write_state();
+        const auto *user_err = dynamic_cast<const UserError *>(&e);
+        const int ntfs_state = user_err ? WT_NTFS_CLOSED : wt_ntfs_refused_write_state();
         const char *ntfs_reason = wt_ntfs_refused_write_reason(ntfs_state);
         const std::string final_err =
             (ntfs_state == WT_NTFS_HIBERNATED && ntfs_reason)

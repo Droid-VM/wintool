@@ -1246,10 +1246,10 @@ class DiskBootImageAccess final : public BootImageAccess {
         return boot_diag_probe_ntfs_state(disk_path);
     }
 
-    BootDiagClearDirtyResult clear_ntfs_dirty() override {
+    BootDiagClearDirtyResult clear_ntfs_dirty(bool discard_journal = false) override {
         require_writable("clear_ntfs_dirty");
         reset_ro_cache();
-        return boot_diag_clear_ntfs_dirty(disk_path);
+        return boot_diag_clear_ntfs_dirty(disk_path, discard_journal);
     }
 
     bool has_ntfs_file(const S &path) const override {
@@ -1517,6 +1517,7 @@ Json::Value repair_boot_image(BootImageAccess &image, const RepairBootOptions &o
     J actions(Json::arrayValue);
     J backups(Json::arrayValue);
     bool mutated = false;
+    bool ntfs_still_journal_open = (st.ntfs_in_use_state == 1);
     bool ntfs_still_hibernated = (st.ntfs_in_use_state == 2);
     const char *mode_status = apply ? "applied" : "planned";
 
@@ -1528,22 +1529,39 @@ Json::Value repair_boot_image(BootImageAccess &image, const RepairBootOptions &o
         backups.append(std::move(b));
     };
 
-    // 1. NTFS journal reset vs explicit hibernation discard (--discard-hibernation).
+    // 1. Explicit NTFS journal discard (--discard-journal) vs explicit hibernation discard (--discard-hibernation).
     if (st.ntfs_in_use_state == 1) {
         J act(Json::objectValue);
         act["action"] = "clear_ntfs_dirty";
         act["previous_state"] = "journal_open";
-        act["data_loss"] = false;
-        if (apply) {
-            const auto res = image.clear_ntfs_dirty();
-            mutated = true;
-            act["status"] = "applied";
-            act["journal_reset"] = res.journal_reset;
-            act["hiberfil_removed"] = res.hiberfil_removed;
-            act["detail"] = "Reset unclean NTFS $LogFile journal";
+        act["data_loss"] = true;
+        act["requires_opt_in"] = "discard_journal";
+        if (opts.discard_journal) {
+            if (apply) {
+                const auto res = image.clear_ntfs_dirty(true);
+                mutated = true;
+                ntfs_still_journal_open = false;
+                act["status"] = "applied";
+                act["journal_reset"] = res.journal_reset;
+                act["journal_replayed"] = false;
+                act["hiberfil_removed"] = res.hiberfil_removed;
+                act["warning"] =
+                    "NTFS $LogFile journal was discarded without replay; unflushed filesystem metadata may be lost or corrupted";
+                act["detail"] =
+                    "Discarded un-replayed NTFS $LogFile journal without replay (filesystem metadata may be corrupted)";
+            } else {
+                act["status"] = "planned";
+                act["detail"] =
+                    "Would discard un-replayed NTFS $LogFile journal without replay "
+                    "(DATA LOSS: unflushed filesystem metadata may be lost or corrupted)";
+            }
         } else {
-            act["status"] = "planned";
-            act["detail"] = "Would reset unclean NTFS $LogFile journal";
+            act["status"] = "skipped_requires_opt_in";
+            act["suggestion"] = true;
+            act["detail"] =
+                "Unclean NTFS $LogFile journal has not been replayed and was left untouched "
+                "(discarding it without replay may corrupt filesystem metadata); boot Windows cleanly or "
+                "re-run with --apply --discard-journal to discard it";
         }
         actions.append(std::move(act));
     } else if (st.ntfs_in_use_state == 2) {
@@ -1554,14 +1572,15 @@ Json::Value repair_boot_image(BootImageAccess &image, const RepairBootOptions &o
         act["requires_opt_in"] = "discard_hibernation";
         if (opts.discard_hibernation) {
             if (apply) {
-                const auto res = image.clear_ntfs_dirty();
+                const auto res = image.clear_ntfs_dirty(true);
                 mutated = true;
                 ntfs_still_hibernated = false;
                 act["status"] = "applied";
                 act["journal_reset"] = res.journal_reset;
+                act["journal_replayed"] = false;
                 act["hiberfil_removed"] = res.hiberfil_removed;
                 act["detail"] =
-                    "Discarded active Windows hibernation (hiberfil.sys) and reset NTFS journal";
+                    "Discarded active Windows hibernation (hiberfil.sys) and reset NTFS journal without replay";
             } else {
                 act["status"] = "planned";
                 act["detail"] =
@@ -1658,6 +1677,11 @@ Json::Value repair_boot_image(BootImageAccess &image, const RepairBootOptions &o
                     act["detail"] = "Skipped " + svc_key +
                                     " Start=0 because NTFS volume is still hibernated "
                                     "(pass --discard-hibernation to unlock)";
+                } else if (apply && ntfs_still_journal_open) {
+                    act["status"] = "blocked_by_unclean_journal";
+                    act["detail"] = "Skipped " + svc_key +
+                                    " Start=0 because NTFS journal ($LogFile) has not been replayed "
+                                    "(boot Windows cleanly or pass --discard-journal to discard without replay)";
                 } else {
                     act["status"] = mode_status;
                     act["detail"] =
@@ -1667,7 +1691,7 @@ Json::Value repair_boot_image(BootImageAccess &image, const RepairBootOptions &o
                 }
                 pending_driver_actions.push_back(std::move(act));
             }
-            if (apply && !ntfs_still_hibernated && sys.changed()) {
+            if (apply && !ntfs_still_hibernated && !ntfs_still_journal_open && sys.changed()) {
                 // Fixed-name in-directory backup before overwriting SYSTEM hive.
                 const auto raw_before = image.read_raw_system_hive();
                 const Bytes &backup_bytes = raw_before.has_value() ? *raw_before : *sys_before;
@@ -1899,6 +1923,7 @@ Json::Value repair_boot_image(BootImageAccess &image, const RepairBootOptions &o
 
     J opt_json(Json::objectValue);
     opt_json["discard_hibernation"] = opts.discard_hibernation;
+    opt_json["discard_journal"] = opts.discard_journal;
     opt_json["allow_testsigning"] = opts.allow_testsigning;
 
     J out(Json::objectValue);
@@ -1930,7 +1955,7 @@ Json::Value image_diagnose_boot(const std::vector<std::string> &args) {
 Json::Value image_repair_boot(const std::vector<std::string> &args) {
     const S usage =
         "usage: wintool image repair-boot DISK [--dry-run] [--apply] "
-        "[--discard-hibernation] [--allow-testsigning]";
+        "[--discard-hibernation] [--discard-journal] [--allow-testsigning]";
     require(args.size() >= 2, usage);
     const S &disk = args[1];
     bool dry_run = false;
@@ -1942,6 +1967,8 @@ Json::Value image_repair_boot(const std::vector<std::string> &args) {
             opts.apply = true;
         else if (args[i] == "--discard-hibernation")
             opts.discard_hibernation = true;
+        else if (args[i] == "--discard-journal")
+            opts.discard_journal = true;
         else if (args[i] == "--allow-testsigning")
             opts.allow_testsigning = true;
         else
@@ -1953,6 +1980,7 @@ Json::Value image_repair_boot(const std::vector<std::string> &args) {
     if (!validate_windows_disk_or_non_windows(disk, non_win)) {
         J opt_json(Json::objectValue);
         opt_json["discard_hibernation"] = opts.discard_hibernation;
+        opt_json["discard_journal"] = opts.discard_journal;
         opt_json["allow_testsigning"] = opts.allow_testsigning;
         J out(Json::objectValue);
         out["mode"] = opts.apply ? "apply" : "dry-run";

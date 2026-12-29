@@ -233,10 +233,12 @@ struct InMemoryBootImage final : public BootImageAccess {
 
     BootDiagNtfsState ntfs_state() const override { return ntfs; }
 
-    BootDiagClearDirtyResult clear_ntfs_dirty() override {
-        ++mutation_count;
+    BootDiagClearDirtyResult clear_ntfs_dirty(bool discard_journal = false) override {
         BootDiagClearDirtyResult res;
         res.previous_state = ntfs.in_use_state;
+        if (ntfs.in_use_state == 1 && !discard_journal)
+            throw std::runtime_error("ntfs_journal_open: journal has not been replayed");
+        ++mutation_count;
         if (ntfs.in_use_state != 0)
             res.journal_reset = true;
         if (ntfs.in_use_state == 2) {
@@ -776,14 +778,14 @@ void test_dry_run_no_mutation_and_full_apply() {
     const auto snap_hives = img.hives;
     const int snap_ntfs_state = img.ntfs.in_use_state;
 
-    // --dry-run must NEVER mutate anything
-    const auto dry = repair_boot_image(img, RepairBootOptions{false, false, true});
+    // --dry-run WITHOUT --discard-journal skips journal discard (requires opt-in) and mutates nothing
+    const auto dry = repair_boot_image(img, RepairBootOptions{false, false, true, false});
     CHECK(dry["mode"].asString() == "dry-run");
     CHECK(dry["dry_run"].asBool());
     CHECK(!dry["applied"].asBool());
     CHECK(!dry["mutated"].asBool());
     CHECK(dry["backups"].empty());
-    CHECK(has_action(dry, "clear_ntfs_dirty", "planned"));
+    CHECK(has_action(dry, "clear_ntfs_dirty", "skipped_requires_opt_in"));
     CHECK(has_action(dry, "restore_fallback_loader", "planned"));
     CHECK(has_action(dry, "repair_storage_driver_start", "planned"));
     CHECK(has_action(dry, "repair_bcd_device", "planned"));
@@ -795,12 +797,36 @@ void test_dry_run_no_mutation_and_full_apply() {
     CHECK(img.hives == snap_hives);
     CHECK(img.ntfs.in_use_state == snap_ntfs_state);
 
-    // --apply --allow-testsigning heals all 5 faults and writes fixed-name backups
-    const auto applied = repair_boot_image(img, RepairBootOptions{true, false, true});
+    // --apply WITHOUT --discard-journal MUST NOT silently discard journal_open or mutate NTFS
+    {
+        auto no_discard_img = img;
+        const auto no_discard = repair_boot_image(no_discard_img, RepairBootOptions{true, false, true, false});
+        CHECK(has_action(no_discard, "clear_ntfs_dirty", "skipped_requires_opt_in"));
+        CHECK(has_action(no_discard, "repair_storage_driver_start", "blocked_by_unclean_journal"));
+        CHECK(no_discard_img.ntfs.in_use_state == 1);
+        CHECK(no_discard_img.hives == snap_hives);
+        for (const auto &a : no_discard["actions"]) {
+            if (a["action"].asString() == "clear_ntfs_dirty") {
+                CHECK(a["data_loss"].asBool());
+                CHECK(a["requires_opt_in"].asString() == "discard_journal");
+            }
+        }
+    }
+
+    // --apply --discard-journal --allow-testsigning heals all 5 faults and writes fixed-name backups
+    const auto applied = repair_boot_image(img, RepairBootOptions{true, false, true, true});
     CHECK(applied["applied"].asBool());
     CHECK(applied["mutated"].asBool());
     CHECK(!applied["healthy_before"].asBool());
     CHECK(applied["healthy_after"].asBool());
+    for (const auto &a : applied["actions"]) {
+        if (a["action"].asString() == "clear_ntfs_dirty") {
+            CHECK(a["status"].asString() == "applied");
+            CHECK(a["journal_reset"].asBool());
+            CHECK(!a["journal_replayed"].asBool());
+            CHECK(!a["warning"].asString().empty());
+        }
+    }
     CHECK(has_backup(applied, "EFI/Microsoft/Boot/BCD.droidvm.bak"));
     CHECK(has_backup(applied, "/Windows/System32/config/SYSTEM.droidvm.bak"));
     CHECK(applied["diagnosis"]["esp"]["bcd"]["testsigning"].asBool());
@@ -811,7 +837,7 @@ void test_dry_run_no_mutation_and_full_apply() {
 
     // Idempotent second run
     const size_t before_second = img.mutation_count;
-    const auto second = repair_boot_image(img, RepairBootOptions{true, false, true});
+    const auto second = repair_boot_image(img, RepairBootOptions{true, false, true, true});
     CHECK(!second["applied"].asBool());
     CHECK(second["actions"].empty());
     CHECK(img.mutation_count == before_second);

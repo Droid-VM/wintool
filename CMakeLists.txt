@@ -209,6 +209,8 @@ if(Python3_FOUND)
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/boot_diag_disks_test.py" "$<TARGET_FILE:wintool>")
   add_test(NAME fs_get_no_empty_dest
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/fs_get_test.py" "$<TARGET_FILE:wintool>")
+  add_test(NAME fs_clear_dirty
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/fs_clear_dirty_test.py" "$<TARGET_FILE:wintool>")
   # Skipped without wimlib-imagex.
   add_test(NAME root_attributes
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/root_attributes_test.py" "$<TARGET_FILE:wintool>")

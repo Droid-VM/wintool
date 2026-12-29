@@ -51,6 +51,7 @@ struct RepairBootOptions {
     bool apply = false;
     bool discard_hibernation = false;
     bool allow_testsigning = false;
+    bool discard_journal = false;
 };
 
 struct BootDiagPeInfo {
@@ -94,7 +95,7 @@ struct BootImageAccess {
 
     // NTFS status & file access (paths like "/Windows/System32/winload.efi").
     virtual BootDiagNtfsState ntfs_state() const = 0;
-    virtual BootDiagClearDirtyResult clear_ntfs_dirty() = 0;
+    virtual BootDiagClearDirtyResult clear_ntfs_dirty(bool discard_journal = false) = 0;
     virtual bool has_ntfs_file(const std::string &path) const = 0;
     virtual std::optional<std::vector<uint8_t>> read_ntfs_file(const std::string &path,
                                                                size_t max_bytes) const = 0;
@@ -126,7 +127,7 @@ inline Json::Value repair_boot_image(BootImageAccess &image, bool apply) {
 // Disk helpers implemented in main.cpp (using TargetScope).
 BootDiagDiskIds boot_diag_disk_ids(const std::string &disk);
 BootDiagNtfsState boot_diag_probe_ntfs_state(const std::string &disk);
-BootDiagClearDirtyResult boot_diag_clear_ntfs_dirty(const std::string &disk);
+BootDiagClearDirtyResult boot_diag_clear_ntfs_dirty(const std::string &disk, bool discard_journal = false);
 std::vector<BootDiagNtfsEntry> boot_diag_list_ntfs_dir(const std::string &disk,
                                                        const std::string &path);
 std::optional<std::vector<uint8_t>> boot_diag_read_ntfs_prefix(const std::string &disk,
@@ -135,6 +136,6 @@ std::optional<std::vector<uint8_t>> boot_diag_read_ntfs_prefix(const std::string
 
 // `wintool image diagnose-boot DISK`
 Json::Value image_diagnose_boot(const std::vector<std::string> &args);
-// `wintool image repair-boot DISK [--dry-run] [--apply] [--discard-hibernation] [--allow-testsigning]`
+// `wintool image repair-boot DISK [--dry-run] [--apply] [--discard-hibernation] [--discard-journal] [--allow-testsigning]`
 Json::Value image_repair_boot(const std::vector<std::string> &args);
 #endif
