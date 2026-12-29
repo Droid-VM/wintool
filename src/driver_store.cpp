@@ -2499,6 +2499,119 @@ void drop_filter(HiveEdit &system, const S &control_set, const S &service) {
         }
 }
 
+std::optional<S> system_driver_leaf_from_image_path(const S &raw) {
+    size_t i = 0;
+    while (i < raw.size() && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n'))
+        ++i;
+    if (i >= raw.size())
+        return std::nullopt;
+    S token;
+    if (raw[i] == '"') {
+        const size_t end = raw.find('"', i + 1);
+        token = (end == S::npos) ? raw.substr(i + 1) : raw.substr(i + 1, end - i - 1);
+    } else {
+        const size_t end = raw.find_first_of(" \t\r\n", i);
+        token = (end == S::npos) ? raw.substr(i) : raw.substr(i, end - i);
+    }
+    if (token.empty())
+        return std::nullopt;
+    S slashes;
+    slashes.reserve(token.size());
+    for (char c : token)
+        slashes.push_back((c == '/') ? '\\' : c);
+    // Strip optional NT device / extended-length path prefixes before collapsing slashes.
+    if (slashes.starts_with("\\??\\") || slashes.starts_with("\\\\?\\"))
+        slashes.erase(0, 4);
+    S norm;
+    norm.reserve(slashes.size());
+    for (char c : slashes) {
+        if (c == '\\' && !norm.empty() && norm.back() == '\\')
+            continue;
+        norm.push_back(c);
+    }
+    const S folded = inf_fold(norm);
+    // Strip optional leading drive letter (e.g. C:) when followed by Windows or WinNT.
+    size_t prefix_len = S::npos;
+    if (folded.size() > 3 && folded[0] >= 'a' && folded[0] <= 'z' && folded[1] == ':' && folded[2] == '\\') {
+        for (const S &p : {S("windows\\system32\\drivers\\"), S("winnt\\system32\\drivers\\")}) {
+            if (folded.compare(3, p.size(), p) == 0) {
+                prefix_len = 3 + p.size();
+                break;
+            }
+        }
+    }
+    if (prefix_len == S::npos) {
+        for (const S &p : {
+                 S("system32\\drivers\\"),
+                 S("\\system32\\drivers\\"),
+                 S("\\systemroot\\system32\\drivers\\"),
+                 S("systemroot\\system32\\drivers\\"),
+                 S("%systemroot%\\system32\\drivers\\"),
+                 S("%windir%\\system32\\drivers\\"),
+                 S("\\windows\\system32\\drivers\\"),
+                 S("windows\\system32\\drivers\\"),
+             }) {
+            if (folded.starts_with(p)) {
+                prefix_len = p.size();
+                break;
+            }
+        }
+    }
+    if (prefix_len == S::npos || prefix_len >= norm.size())
+        return std::nullopt;
+    const S leaf = norm.substr(prefix_len);
+    if (leaf.empty() || leaf == "." || leaf == ".." || leaf.find('\\') != S::npos)
+        return std::nullopt;
+    return leaf;
+}
+
+std::set<S> referenced_system_drivers(const HiveEdit &system) {
+    std::set<S> refs;
+    for (const auto &top : system.children("")) {
+        if (!inf_fold(top).starts_with("controlset"))
+            continue;
+        const S services = top + "\\Services";
+        if (!system.has_key(services))
+            continue;
+        for (const auto &svc : system.children(services)) {
+            const S at_service = services + "\\" + svc;
+            const auto image_path = system.read(at_service, "ImagePath");
+            if (image_path && (image_path->type == 1 || image_path->type == 2)) {
+                const S text = reg_text(*image_path);
+                if (!text.empty()) {
+                    if (auto leaf = system_driver_leaf_from_image_path(text))
+                        refs.insert(inf_fold(*leaf));
+                    continue;
+                }
+            }
+            // Kernel/FS driver services (Type 1 or 2) with no ImagePath default to System32\drivers\<service>.sys.
+            const auto type = system.read(at_service, "Type");
+            if (type && type->type == 4 && type->bytes.size() == 4) {
+                const uint32_t kind = uint32_t(type->bytes[0]) | (uint32_t(type->bytes[1]) << 8) |
+                                      (uint32_t(type->bytes[2]) << 16) | (uint32_t(type->bytes[3]) << 24);
+                if (kind == 1 || kind == 2)
+                    refs.insert(inf_fold(svc + ".sys"));
+            }
+        }
+    }
+    return refs;
+}
+
+std::vector<S> filter_unreferenced_system_drivers(const HiveEdit &system, const std::vector<S> &candidates) {
+    if (candidates.empty())
+        return {};
+    const auto refs = referenced_system_drivers(system);
+    std::set<S> seen;
+    std::vector<S> out;
+    for (const auto &leaf : candidates) {
+        const S folded = inf_fold(leaf);
+        if (refs.contains(folded) || !seen.insert(folded).second)
+            continue;
+        out.push_back(leaf);
+    }
+    return out;
+}
+
 RemovedDriver remove_driver_registration(HiveEdit &system, HiveEdit &software, HiveEdit *drivers, const S &name,
                                          const std::function<bool(const S &package, const S &file)> &has_file,
                                          Json::Value &out) {
@@ -2578,11 +2691,8 @@ RemovedDriver remove_driver_registration(HiveEdit &system, HiveEdit &software, H
             }
         }
         if (auto v = image_path; v && (v->type == 1 || v->type == 2)) {
-            const S path = reg_text(*v);
-            for (const S prefix : {S("system32\\drivers\\"), S("\\systemroot\\system32\\drivers\\")})
-                if (inf_fold(path).starts_with(prefix) && path.find('\\', prefix.size()) == S::npos &&
-                    path.size() > prefix.size())
-                    service_images.push_back(path.substr(prefix.size()));
+            if (auto leaf = system_driver_leaf_from_image_path(reg_text(*v)))
+                service_images.push_back(*leaf);
         }
         drop_filter(system, cs, svc);
         system.delete_tree(services + "\\" + svc);
@@ -2658,7 +2768,7 @@ RemovedDriver remove_driver_registration(HiveEdit &system, HiveEdit &software, H
         system.replace(db, "OemInfMap", {3, b});
     }
     store.replace(db, "UpdateDate", filetime_value(filetime_now()));
-    return {published, package, service_images};
+    return {published, package, filter_unreferenced_system_drivers(system, service_images)};
 }
 
 bool driver_store_package_has_file(const DriverStoreVolume &image, const std::string &package,
@@ -2704,9 +2814,11 @@ Json::Value remove_driver_package(ServicingDisk &image, HiveEdit &system, HiveEd
     const auto in_store = [&](const S &package, const S &file) {
         return driver_store_package_has_file(volume, package, file);
     };
-    const auto [published, package, service_images] =
+    const auto [published, package, raw_service_images] =
         remove_driver_registration(system, software, drivers, name, in_store, out);
     give_stored_drivers(volume, system, software, drivers, out);
+    // Re-filter after give_stored_drivers() in case a boot device re-bound a service pointing to System32\drivers.
+    const auto service_images = filter_unreferenced_system_drivers(system, raw_service_images);
 
     out["system_drivers_removed"] = Json::Value(Json::arrayValue);
     if (!service_images.empty()) {

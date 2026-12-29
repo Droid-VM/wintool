@@ -2180,6 +2180,90 @@ void test_shared_service_subdir_and_io_error() {
     std::cout << "PASS: test_shared_service_subdir_and_io_error\n";
 }
 
+void test_remove_driver_preserves_shared_system_driver_binary() {
+    auto make_multi = [](std::initializer_list<S> items) {
+        Bytes b;
+        for (const S &o : items) {
+            for (char c : o) {
+                b.push_back(uint8_t(c));
+                b.push_back(0);
+            }
+            b.push_back(0);
+            b.push_back(0);
+        }
+        b.push_back(0);
+        b.push_back(0);
+        return HiveValue{7, b};
+    };
+    auto dword = [](uint32_t v) {
+        return HiveValue{4, Bytes{uint8_t(v), uint8_t(v >> 8), uint8_t(v >> 16), uint8_t(v >> 24)}};
+    };
+
+    // Exercise every ImagePath spelling on a second distinct service key sharing shared.sys,
+    // plus an implicit kernel-driver service (Type=1, no ImagePath) named "shared".
+    const std::vector<std::pair<S, std::optional<HiveValue>>> other_spellings = {
+        {"OtherSvcPlain", HiveValue{2, reg_string("system32\\drivers\\shared.sys").bytes}},
+        {"OtherSvcSysRoot", HiveValue{2, reg_string("\\SystemRoot\\System32\\drivers\\SHARED.SYS").bytes}},
+        {"OtherSvcEnv", HiveValue{2, reg_string("%SystemRoot%\\System32\\drivers\\Shared.sys").bytes}},
+        {"OtherSvcQuotedArgs", HiveValue{2, reg_string("\"%SystemRoot%\\System32\\drivers\\Shared.sys\" /arg 1").bytes}},
+        {"OtherSvcDriveArgs", HiveValue{1, reg_string("C:\\Windows\\System32\\drivers\\shared.sys -k").bytes}},
+        {"OtherSvcNtPrefix", HiveValue{2, reg_string("\\??\\C:\\Windows\\System32\\drivers\\shared.sys").bytes}},
+        {"OtherSvcWinDir", HiveValue{2, reg_string("%windir%/System32/drivers/shared.sys").bytes}},
+        {"shared", std::nullopt}, // Type=1 without ImagePath -> implicit System32\drivers\shared.sys
+    };
+
+    const auto no_files = [](const S &, const S &) { return false; };
+    for (const auto &[other_svc, other_ip] : other_spellings) {
+        HiveEdit sys(make_empty_hive());
+        init_system_hive(sys, "ARM64", false);
+        const S cs = "ControlSet001";
+        const S db = "DriverDatabase";
+        sys.set(db, "OemInfMap", {3, Bytes{0xC0}});
+        sys.set(db + "\\DriverInfFiles\\oem0.inf", "", make_multi({"pkg_a.inf_arm64_1111111111111111"}));
+        sys.set(db + "\\DriverInfFiles\\oem0.inf", "Active", reg_string("pkg_a.inf_arm64_1111111111111111"));
+        sys.set(db + "\\DriverPackages\\pkg_a.inf_arm64_1111111111111111", "", reg_string("oem0.inf"));
+        sys.set(db + "\\DriverInfFiles\\oem1.inf", "", make_multi({"pkg_b.inf_arm64_2222222222222222"}));
+        sys.set(db + "\\DriverInfFiles\\oem1.inf", "Active", reg_string("pkg_b.inf_arm64_2222222222222222"));
+        sys.set(db + "\\DriverPackages\\pkg_b.inf_arm64_2222222222222222", "", reg_string("oem1.inf"));
+
+        // Service A (owned only by oem0.inf) points to shared.sys
+        const S svc_a = cs + "\\Services\\SvcA";
+        sys.set(svc_a, "Type", dword(1));
+        sys.set(svc_a, "ImagePath", {2, reg_string("System32\\drivers\\shared.sys").bytes});
+        sys.set(svc_a, "Owners", make_multi({"oem0.inf"}));
+
+        // Service Sole (owned only by oem0.inf) points to sole.sys (not shared)
+        const S svc_sole = cs + "\\Services\\SvcSole";
+        sys.set(svc_sole, "Type", dword(1));
+        sys.set(svc_sole, "ImagePath", {2, reg_string("\\SystemRoot\\System32\\drivers\\sole.sys").bytes});
+        sys.set(svc_sole, "Owners", make_multi({"oem0.inf"}));
+
+        // Distinct second service pointing to shared.sys (either owned by oem1.inf or inbox with no Owners)
+        const S svc_b = cs + "\\Services\\" + other_svc;
+        sys.set(svc_b, "Type", dword(1));
+        if (other_ip.has_value())
+            sys.set(svc_b, "ImagePath", *other_ip);
+        if (other_svc == "OtherSvcPlain")
+            sys.set(svc_b, "Owners", make_multi({"oem1.inf"}));
+
+        HiveEdit sw(make_empty_hive());
+        Json::Value out;
+        const auto removed = remove_driver_registration(sys, sw, nullptr, "oem0.inf", no_files, out);
+        CHECK(!sys.has_key(svc_a));
+        CHECK(!sys.has_key(svc_sole));
+        CHECK(sys.has_key(svc_b));
+        // shared.sys MUST NOT be in service_images; sole.sys MUST be!
+        bool has_shared = false, has_sole = false;
+        for (const auto &leaf : removed.service_images) {
+            if (leaf == "shared.sys") has_shared = true;
+            if (leaf == "sole.sys") has_sole = true;
+        }
+        CHECK(!has_shared);
+        CHECK(has_sole);
+    }
+    std::cout << "PASS: test_remove_driver_preserves_shared_system_driver_binary\n";
+}
+
 int main() {
     const fs::path tmp = fs::temp_directory_path() / ("wintool-comp-test-" + std::to_string(::getpid()));
     fs::remove_all(tmp);
@@ -2201,6 +2285,7 @@ int main() {
     test_set_boot_disk(tmp);
     test_existing_package_read_io_error_not_conflict(tmp);
     test_shared_service_subdir_and_io_error();
+    test_remove_driver_preserves_shared_system_driver_binary();
     fs::remove_all(tmp);
     std::cout << "ALL DRIVER STORE COMPONENTS TESTS PASSED\n";
     return 0;

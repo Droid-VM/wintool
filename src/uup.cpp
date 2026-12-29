@@ -12038,7 +12038,8 @@ S inf_version(const S &path) {
     std::ifstream f(path, std::ios::binary);
     require(bool(f), "cannot read " + path);
     const std::vector<uint8_t> bytes(std::istreambuf_iterator<char>(f), {});
-    const auto v = driver_inf_version(bytes).version;
+    const auto info = driver_inf_version(bytes);
+    const auto &v = info.version;
     return std::to_string(v[0]) + "." + std::to_string(v[1]) + "." + std::to_string(v[2]) + "." + std::to_string(v[3]);
 }
 // A driver takes the place of the one with its ID from a folder before.
