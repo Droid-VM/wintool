@@ -108,6 +108,15 @@ struct FakeDriverStoreVolume final : DriverStoreVolume {
         }
         return out;
     }
+    std::vector<S> list_subdirs(const S &dir) const override {
+        std::vector<S> out;
+        const S prefix = dir + "/";
+        for (const auto &d : dirs) {
+            if (d.starts_with(prefix) && d.find('/', prefix.size()) == S::npos)
+                out.push_back(d.substr(prefix.size()));
+        }
+        return out;
+    }
     Bytes directory_security(const S &) const override { return make_minimal_sd(); }
     void directory(const S &dir, std::span<const uint8_t>) override { dirs.insert(dir); }
     void store_file(const S &dir, const S &file, std::span<const uint8_t> data, std::span<const uint8_t>) override {
@@ -1959,6 +1968,218 @@ ServiceBinary = %13%\winvdisks.sys
     std::cout << "PASS: test_set_boot_disk\n";
 }
 
+void test_existing_package_read_io_error_not_conflict(const fs::path &tmp) {
+    struct IoFailingVolume final : DriverStoreVolume {
+        FakeDriverStoreVolume inner;
+        bool fail_read = false;
+        bool has_directory(const S &dir) const override { return inner.has_directory(dir); }
+        std::vector<S> list_files(const S &dir) const override { return inner.list_files(dir); }
+        Bytes directory_security(const S &dir) const override { return inner.directory_security(dir); }
+        void directory(const S &dir, std::span<const uint8_t> sd) override { inner.directory(dir, sd); }
+        void store_file(const S &dir, const S &file, std::span<const uint8_t> data,
+                        std::span<const uint8_t> sd) override {
+            inner.store_file(dir, file, data, sd);
+        }
+        void replace_file(const S &dir, const S &file, std::span<const uint8_t> data,
+                          std::span<const uint8_t> sd) override {
+            inner.replace_file(dir, file, data, sd);
+        }
+        Bytes read_file(const S &dir, const S &file) const override {
+            if (fail_read)
+                throw std::system_error(EIO, std::generic_category(), "simulated I/O read failure");
+            return inner.read_file(dir, file);
+        }
+    };
+
+    const fs::path d = tmp / "io_err_pkg";
+    fs::create_directories(d);
+    write_file(d / "sample.inf",
+               "[Version]\r\n"
+               "Signature = \"$WINDOWS NT$\"\r\n"
+               "Class = System\r\n"
+               "ClassGuid = {4d36e97d-e325-11ce-bfc1-08002be10318}\r\n"
+               "Provider = %P%\r\n"
+               "CatalogFile = sample.cat\r\n"
+               "DriverVer = 01/01/2026,1.0.0.0\r\n"
+               "[Manufacturer]\r\n"
+               "%P% = M,NTARM64\r\n"
+               "[M.NTARM64]\r\n"
+               "%D% = Inst, ROOT\\sample\r\n"
+               "[SourceDisksNames]\r\n1 = %P%\r\n"
+               "[SourceDisksFiles]\r\nsample.sys = 1\r\n"
+               "[DestinationDirs]\r\nDefaultDestDir = 13\r\n"
+               "[Inst.NT]\r\nCopyFiles = F\r\n"
+               "[F]\r\nsample.sys\r\n"
+               "[Inst.NT.Services]\r\nAddService = , 2\r\n"
+               "[Strings]\r\nP = \"Test\"\r\nD = \"Sample\"\r\n");
+    write_file(d / "sample.cat", "cat-bytes");
+    write_file(d / "sample.sys", "sys-bytes");
+
+    HiveEdit system(make_empty_hive());
+    init_system_hive(system, "ARM64", true);
+    HiveEdit software(make_empty_hive());
+    IoFailingVolume vol;
+    const auto added = add_driver_package_into(vol, system, software, nullptr, (d / "sample.inf").string());
+    const S pkg = added["driver_store_name"].asString();
+
+    // 1. I/O read error on an existing package file MUST NOT be misclassified as driver_conflict.
+    vol.fail_read = true;
+    bool caught_io = false, caught_user = false;
+    try {
+        (void)add_driver_package_into(vol, system, software, nullptr, (d / "sample.inf").string());
+    } catch (const UserError &) {
+        caught_user = true;
+    } catch (const std::system_error &e) {
+        caught_io = (e.code().value() == EIO);
+    }
+    CHECK(caught_io && !caught_user);
+
+    // 2. Genuinely missing file in FileRepository/<pkg> reports driver_conflict.
+    vol.fail_read = false;
+    vol.inner.files.erase("/Windows/System32/DriverStore/FileRepository/" + pkg + "/sample.sys");
+    S conflict_code;
+    try {
+        (void)add_driver_package_into(vol, system, software, nullptr, (d / "sample.inf").string());
+    } catch (const UserError &e) {
+        conflict_code = e.code;
+    }
+    CHECK(conflict_code == "driver_conflict");
+
+    // 3. Directory check I/O error MUST propagate EIO instead of reporting driver_conflict.
+    struct DirIoFailingVolume final : DriverStoreVolume {
+        FakeDriverStoreVolume inner;
+        bool fail_dir = false;
+        bool has_directory(const S &dir) const override {
+            if (fail_dir)
+                throw std::system_error(EIO, std::generic_category(), "simulated directory EIO");
+            return inner.has_directory(dir);
+        }
+        std::vector<S> list_files(const S &dir) const override { return inner.list_files(dir); }
+        std::vector<S> list_subdirs(const S &dir) const override { return inner.list_subdirs(dir); }
+        Bytes directory_security(const S &dir) const override { return inner.directory_security(dir); }
+        void directory(const S &dir, std::span<const uint8_t> sd) override { inner.directory(dir, sd); }
+        void store_file(const S &dir, const S &file, std::span<const uint8_t> data,
+                        std::span<const uint8_t> sd) override {
+            inner.store_file(dir, file, data, sd);
+        }
+        void replace_file(const S &dir, const S &file, std::span<const uint8_t> data,
+                          std::span<const uint8_t> sd) override {
+            inner.replace_file(dir, file, data, sd);
+        }
+        Bytes read_file(const S &dir, const S &file) const override { return inner.read_file(dir, file); }
+    };
+    DirIoFailingVolume dvol;
+    dvol.inner = vol.inner;
+    dvol.fail_dir = true;
+    caught_io = false;
+    caught_user = false;
+    try {
+        (void)add_driver_package_into(dvol, system, software, nullptr, (d / "sample.inf").string());
+    } catch (const UserError &) {
+        caught_user = true;
+    } catch (const std::system_error &e) {
+        caught_io = (e.code().value() == EIO);
+    }
+    CHECK(caught_io && !caught_user);
+    std::cout << "PASS: test_existing_package_read_io_error_not_conflict\n";
+}
+
+void test_shared_service_subdir_and_io_error() {
+    struct SharedVol final : DriverStoreVolume {
+        FakeDriverStoreVolume inner;
+        bool fail_dir = false;
+        bool has_directory(const S &dir) const override {
+            if (fail_dir)
+                throw std::system_error(EIO, std::generic_category(), "simulated dir EIO");
+            return inner.has_directory(dir);
+        }
+        std::vector<S> list_files(const S &dir) const override { return inner.list_files(dir); }
+        std::vector<S> list_subdirs(const S &dir) const override { return inner.list_subdirs(dir); }
+        Bytes directory_security(const S &dir) const override { return inner.directory_security(dir); }
+        void directory(const S &dir, std::span<const uint8_t> sd) override { inner.directory(dir, sd); }
+        void store_file(const S &dir, const S &file, std::span<const uint8_t> data,
+                        std::span<const uint8_t> sd) override {
+            inner.store_file(dir, file, data, sd);
+        }
+        void replace_file(const S &dir, const S &file, std::span<const uint8_t> data,
+                          std::span<const uint8_t> sd) override {
+            inner.replace_file(dir, file, data, sd);
+        }
+        Bytes read_file(const S &dir, const S &file) const override { return inner.read_file(dir, file); }
+    };
+
+    auto make_hives = []() {
+        HiveEdit sys(make_empty_hive());
+        init_system_hive(sys, "ARM64", false);
+        const S cs = "ControlSet001";
+        const S db = "DriverDatabase";
+        auto make_multi = [](std::initializer_list<S> items) {
+            Bytes b;
+            for (const S &o : items) {
+                for (char c : o) {
+                    b.push_back(uint8_t(c));
+                    b.push_back(0);
+                }
+                b.push_back(0);
+                b.push_back(0);
+            }
+            b.push_back(0);
+            b.push_back(0);
+            return HiveValue{7, b};
+        };
+        sys.set(db, "OemInfMap", {3, Bytes{0xC0}}); // oem0.inf + oem1.inf
+        sys.set(db + "\\DriverInfFiles\\oem0.inf", "", make_multi({"pkg_a.inf_arm64_1111111111111111"}));
+        sys.set(db + "\\DriverInfFiles\\oem0.inf", "Active", reg_string("pkg_a.inf_arm64_1111111111111111"));
+        sys.set(db + "\\DriverPackages\\pkg_a.inf_arm64_1111111111111111", "", reg_string("oem0.inf"));
+        sys.set(db + "\\DriverInfFiles\\oem1.inf", "", make_multi({"pkg_b.inf_arm64_2222222222222222"}));
+        sys.set(db + "\\DriverInfFiles\\oem1.inf", "Active", reg_string("pkg_b.inf_arm64_2222222222222222"));
+        sys.set(db + "\\DriverPackages\\pkg_b.inf_arm64_2222222222222222", "", reg_string("oem1.inf"));
+        const S svc = cs + "\\Services\\SharedSvc";
+        sys.set(svc, "ImagePath",
+                {2, reg_string("\\SystemRoot\\System32\\DriverStore\\FileRepository\\pkg_a.inf_arm64_1111111111111111\\Sub\\Nested\\shared.sys").bytes});
+        sys.set(svc, "Owners", make_multi({"oem0.inf", "oem1.inf"}));
+        return sys.finish();
+    };
+
+    // 1. Subdirectory ImagePath in another owner's FileRepository preserves the shared service and rewrites ImagePath.
+    SharedVol vol;
+    vol.inner.dirs.insert("/Windows/System32/DriverStore/FileRepository/pkg_b.inf_arm64_2222222222222222");
+    vol.inner.dirs.insert("/Windows/System32/DriverStore/FileRepository/pkg_b.inf_arm64_2222222222222222/sub");
+    vol.inner.dirs.insert("/Windows/System32/DriverStore/FileRepository/pkg_b.inf_arm64_2222222222222222/sub/nested");
+    vol.inner.files["/Windows/System32/DriverStore/FileRepository/pkg_b.inf_arm64_2222222222222222/sub/nested/SHARED.SYS"] =
+        Bytes{1, 2, 3};
+    CHECK(driver_store_package_has_file(vol, "pkg_b.inf_arm64_2222222222222222", "Sub\\Nested\\shared.sys"));
+    CHECK(!driver_store_package_has_file(vol, "pkg_b.inf_arm64_2222222222222222", "Sub\\Nested\\missing.sys"));
+
+    HiveEdit sys(make_hives());
+    HiveEdit sw(make_empty_hive());
+    Json::Value out;
+    const auto in_store = [&](const S &p, const S &f) { return driver_store_package_has_file(vol, p, f); };
+    (void)remove_driver_registration(sys, sw, nullptr, "oem0.inf", in_store, out);
+    CHECK(out["services_removed"].empty());
+    CHECK(sys.has_key("ControlSet001\\Services\\SharedSvc"));
+    const auto new_ip = sys.read("ControlSet001\\Services\\SharedSvc", "ImagePath");
+    CHECK(new_ip.has_value());
+    CHECK(reg_text(*new_ip) ==
+          "\\SystemRoot\\System32\\DriverStore\\FileRepository\\pkg_b.inf_arm64_2222222222222222\\Sub\\Nested\\shared.sys");
+    CHECK(decode_multi_sz(sys.read("ControlSet001\\Services\\SharedSvc", "Owners")) == std::vector<S>{"oem1.inf"});
+
+    // 2. I/O error probing the other owner's FileRepository MUST throw EIO and NOT delete the shared service!
+    HiveEdit sys2(make_hives());
+    HiveEdit sw2(make_empty_hive());
+    vol.fail_dir = true;
+    bool caught_io = false;
+    try {
+        Json::Value out2;
+        (void)remove_driver_registration(sys2, sw2, nullptr, "oem0.inf", in_store, out2);
+    } catch (const std::system_error &e) {
+        caught_io = (e.code().value() == EIO);
+    }
+    CHECK(caught_io);
+    CHECK(sys2.has_key("ControlSet001\\Services\\SharedSvc"));
+    std::cout << "PASS: test_shared_service_subdir_and_io_error\n";
+}
+
 int main() {
     const fs::path tmp = fs::temp_directory_path() / ("wintool-comp-test-" + std::to_string(::getpid()));
     fs::remove_all(tmp);
@@ -1978,6 +2199,8 @@ int main() {
     test_device_properties(tmp);
     test_device_display_names(tmp);
     test_set_boot_disk(tmp);
+    test_existing_package_read_io_error_not_conflict(tmp);
+    test_shared_service_subdir_and_io_error();
     fs::remove_all(tmp);
     std::cout << "ALL DRIVER STORE COMPONENTS TESTS PASSED\n";
     return 0;

@@ -26,7 +26,7 @@ int disk_command(int argc, char **argv);
 int volume_command(int argc, char **argv);
 struct NtfsDescription {
     std::string label, refused; // `refused`: why it must not be written, or empty
-    bool hibernated = false, journal_open = false, needs_check = false;
+    bool hibernated = false, journal_open = false, needs_check = false, probe_failed = false;
     uint32_t sector_size = 0, cluster_size = 0;
     uint64_t used_bytes = 0;
 };

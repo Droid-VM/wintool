@@ -17,8 +17,15 @@ struct BootDiagNtfsEntry {
     uint64_t mtime = 0;
 };
 
+// Bitmask matching src/volumes.h (WT_NTFS_*).
+constexpr int kBootDiagNtfsClosed = 0;
+constexpr int kBootDiagNtfsJournalOpen = 1 << 0;
+constexpr int kBootDiagNtfsHibernated = 1 << 1;
+constexpr int kBootDiagNtfsUnknown = 1 << 2;
+constexpr int kBootDiagNtfsCachedLfs2 = 1 << 3;
+
 struct BootDiagNtfsState {
-    int in_use_state = 0; // 0 = clean, 1 = journal_open, 2 = hibernated
+    int in_use_state = kBootDiagNtfsClosed; // bitmask of kBootDiagNtfs*
     bool hiberfil_present = false;
     uint64_t hiberfil_bytes = 0;
 };
@@ -95,7 +102,7 @@ struct BootImageAccess {
 
     // NTFS status & file access (paths like "/Windows/System32/winload.efi").
     virtual BootDiagNtfsState ntfs_state() const = 0;
-    virtual BootDiagClearDirtyResult clear_ntfs_dirty(bool discard_journal = false) = 0;
+    virtual BootDiagClearDirtyResult clear_ntfs_dirty(bool discard_hibernation, bool discard_journal) = 0;
     virtual bool has_ntfs_file(const std::string &path) const = 0;
     virtual std::optional<std::vector<uint8_t>> read_ntfs_file(const std::string &path,
                                                                size_t max_bytes) const = 0;
@@ -127,7 +134,8 @@ inline Json::Value repair_boot_image(BootImageAccess &image, bool apply) {
 // Disk helpers implemented in main.cpp (using TargetScope).
 BootDiagDiskIds boot_diag_disk_ids(const std::string &disk);
 BootDiagNtfsState boot_diag_probe_ntfs_state(const std::string &disk);
-BootDiagClearDirtyResult boot_diag_clear_ntfs_dirty(const std::string &disk, bool discard_journal = false);
+BootDiagClearDirtyResult boot_diag_clear_ntfs_dirty(const std::string &disk, bool discard_hibernation,
+                                                    bool discard_journal);
 std::vector<BootDiagNtfsEntry> boot_diag_list_ntfs_dir(const std::string &disk,
                                                        const std::string &path);
 std::optional<std::vector<uint8_t>> boot_diag_read_ntfs_prefix(const std::string &disk,

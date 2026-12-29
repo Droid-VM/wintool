@@ -356,7 +356,105 @@ def main():
         assert single_again["added"] == 0 and single_again["present"] == 1 and single_again["removed"] == [], single_again
         assert single_again["changed"] is False and single_again["drivers"][0]["status"] == "present", single_again
         assert digest(partial) == before
+
+        # 10. SHOULD-2 Trigger 1: same INF bytes + arch, DIFFERENT .sys payload MUST NOT be skipped as present!
+        diff_payload = path("alpha_diff_payload")
+        shutil.copytree(os.path.join(r24_like, "alpha"), diff_payload)
+        with open(os.path.join(diff_payload, "alpha.sys"), "w") as f:
+            f.write("TAMPERED PAYLOAD BYTES")
+        fails("driver_conflict", partial, "image", "add-driver", partial, diff_payload, name="alpha.inf")
+        fails("driver_conflict", partial, "image", "add-driver", partial, diff_payload, "--force", name="alpha.inf")
+        fails("driver_conflict", partial, "image", "add-driver-pack", partial, diff_payload, name="alpha.inf")
+
+        # 11. SHOULD-2 Trigger 2: --force on already-present non-boot driver with identical payload and no Enum match
+        # is a no-op and MUST report status=present, added=0, changed=False, writing zero bytes.
+        before = digest(partial)
+        force_noop_add = ok("image", "add-driver", partial, os.path.join(r24_like, "alpha"), "--force")
+        assert force_noop_add["added"] == 0 and force_noop_add["present"] == 1 and force_noop_add["changed"] is False, force_noop_add
+        assert force_noop_add["drivers"][0]["status"] == "present" and digest(partial) == before, force_noop_add
+
+        force_noop_pack = ok("image", "add-driver-pack", partial, os.path.join(r24_like, "alpha"), "--force")
+        assert force_noop_pack["changed"] is False and force_noop_pack["drivers"][0]["status"] == "present", force_noop_pack
+        assert digest(partial) == before
         os.unlink(partial)
+
+        # 12. SHOULD-3 Trigger 1: Case-insensitive Manifest.json MUST be recognized (not silently bypassed).
+        case_manifest = path("case_manifest")
+        write_driver(os.path.join(case_manifest, "drivers/alpha"), "alpha", version="1.0.0.0",
+                     provider="Qualcomm Technologies, Inc.")
+        write_driver(os.path.join(case_manifest, "qcpil"), "qcpil", version="2.0.0.0",
+                     provider="Qualcomm Technologies, Inc.", hwid="ACPI\\QCOMF10C", with_filter=True)
+        with open(os.path.join(case_manifest, "windows-drivers-replaces.txt"), "w") as f:
+            f.write("qcpil\tqcpilfilter8750.inf\n")
+        with open(os.path.join(case_manifest, "Manifest.json"), "w") as f:
+            json.dump({"arch": "arm64", "drivers": [{"id": "alpha_case", "path": "drivers/alpha"}]}, f)
+        dc = path("case_manifest.raw")
+        shutil.copyfile(seeded, dc)
+        out_case = ok("image", "add-driver-pack", dc, case_manifest)
+        assert [(d["id"], d["status"]) for d in out_case["drivers"]] == [("alpha_case", "added")], out_case
+        assert out_case["removed"] == [] and stored_infs(dc) == [
+            "alpha.inf", "foreignfilter.inf", "qcpilfilter8750.inf"
+        ], (out_case, stored_infs(dc))
+        os.unlink(dc)
+
+        # 13. SHOULD-3 Trigger 2: Symlinks escaping the driver pack root MUST be rejected with driver_pack_invalid.
+        outside = path("outside_secret")
+        write_driver(outside, "escape", version="1.0.0.0", provider="EvilVendor")
+        outside_replaces = path("outside_replaces.txt")
+        with open(outside_replaces, "w") as f:
+            f.write("alpha\tqcpilfilter8750.inf\n")
+        outside_manifest = path("outside_manifest.json")
+        with open(outside_manifest, "w") as f:
+            json.dump({"arch": "arm64", "drivers": [{"id": "alpha", "path": "alpha"}]}, f)
+
+        # 13a. Manifest-less pack with symlinked driver directory pointing outside pack root
+        sym_drv_pack = path("sym_drv_pack")
+        os.makedirs(sym_drv_pack)
+        os.symlink(outside, os.path.join(sym_drv_pack, "escape"))
+        fails("driver_pack_invalid", base, "image", "add-driver-pack", base, sym_drv_pack)
+
+        # 13b. Manifest-less pack with symlinked windows-drivers-replaces.txt pointing outside pack root
+        sym_rep_pack = path("sym_rep_pack")
+        write_driver(os.path.join(sym_rep_pack, "alpha"), "alpha", version="1.0.0.0")
+        os.symlink(outside_replaces, os.path.join(sym_rep_pack, "windows-drivers-replaces.txt"))
+        fails("driver_pack_invalid", base, "image", "add-driver-pack", base, sym_rep_pack)
+
+        # 13c. Manifest-based pack with symlinked manifest.json pointing outside pack root
+        sym_man_pack = path("sym_man_pack")
+        write_driver(os.path.join(sym_man_pack, "alpha"), "alpha", version="1.0.0.0")
+        os.symlink(outside_manifest, os.path.join(sym_man_pack, "manifest.json"))
+        fails("driver_pack_invalid", base, "image", "add-driver-pack", base, sym_man_pack)
+
+        # 13d. Manifest-based pack with driver path symlink pointing outside pack root
+        sym_man_drv = path("sym_man_drv")
+        os.makedirs(sym_man_drv)
+        os.symlink(outside, os.path.join(sym_man_drv, "linked_drv"))
+        with open(os.path.join(sym_man_drv, "manifest.json"), "w") as f:
+            json.dump({"arch": "arm64", "drivers": [{"id": "linked", "path": "linked_drv"}]}, f)
+        fails("driver_pack_invalid", base, "image", "add-driver-pack", base, sym_man_drv)
+
+        # 14. SHOULD-3 Trigger 3: Duplicate driver IDs across manifest-less packs MUST fail (never silently overwrite).
+        dup_a = path("dup_a")
+        dup_b = path("dup_b")
+        write_driver(os.path.join(dup_a, "alpha"), "alpha", version="1.0.0.0", provider="VendorA")
+        write_driver(os.path.join(dup_b, "alpha"), "alpha", version="2.0.0.0", provider="VendorB")
+        fails("driver_pack_invalid", base, "image", "add-driver-pack", base, dup_a, dup_b)
+
+        # 15. Report-4 SHOULD-1: Re-importing an existing package with a >64 MiB payload file MUST
+        #     succeed as present (NOT fail with false driver_conflict from a 64 MiB readback cap).
+        big_disk = path("big_payload.raw")
+        shutil.copyfile(base, big_disk)
+        big_dir = path("bigdrv")
+        write_driver(big_dir, "bigdrv", version="1.0.0.0")
+        with open(os.path.join(big_dir, "bigdrv.sys"), "wb") as f:
+            f.truncate(65 * 1024 * 1024)
+        r_big1 = ok("image", "add-driver", big_disk, big_dir)
+        assert r_big1["added"] == 1 and r_big1["changed"] is True, r_big1
+        before_big = digest(big_disk)
+        r_big2 = ok("image", "add-driver", big_disk, big_dir)
+        assert r_big2["added"] == 0 and r_big2["present"] == 1 and r_big2["changed"] is False, r_big2
+        assert r_big2["drivers"][0]["status"] == "present", r_big2
+        assert digest(big_disk) == before_big
 
     print("driver pack optional manifest: ok")
     return 0

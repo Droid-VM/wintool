@@ -12,13 +12,14 @@ import sys
 import tempfile
 
 
-def run(cmd, *, input_text=None, check=True):
+def run(cmd, *, input_text=None, check=True, env=None):
     done = subprocess.run(
         cmd,
         input=input_text,
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        env=env,
     )
     assert not check or done.returncode == 0, (cmd, done.returncode, done.stderr[-900:])
     return done
@@ -275,6 +276,45 @@ def main():
         # 6. Subsequent diagnose-boot confirms healthy
         diag2 = json.loads(run([wintool, "image", "diagnose-boot", disk]).stdout)
         assert diag2["healthy"] is True, diag2
+
+        # 7. CLI repair-boot MUST-1 regression: hibernated + un-replayed $LogFile MUST refuse
+        #    `--apply --discard-hibernation` (without --discard-journal) with ntfs_journal_open
+        #    and write zero bytes, and succeed only when both opt-in flags are passed.
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from fs_clear_dirty_test import patch_logfile_rstr
+
+        win_part_off = 133120 * 512
+        put_file("windows", "/hiberfil.sys", b"hibr" + b"\x00" * 4092)
+        patch_logfile_rstr(disk, win_part_off, major=2, minor=0, clean=False)
+
+        diag_hj = json.loads(run([wintool, "image", "diagnose-boot", disk]).stdout)
+        assert diag_hj["ntfs"]["state"] == "hibernated_journal_open", diag_hj
+        assert diag_hj["ntfs"]["hibernated"] is True and diag_hj["ntfs"]["journal_open"] is True, diag_hj
+
+        before_hj = sha256_file(disk)
+        r_refuse = run(
+            [wintool, "image", "repair-boot", disk, "--apply", "--discard-hibernation"],
+            check=False,
+            env={**os.environ, "WINTOOL_JSON_ERRORS": "1"},
+        )
+        assert r_refuse.returncode == 1, (r_refuse.returncode, r_refuse.stdout, r_refuse.stderr)
+        err_hj = json.loads(r_refuse.stderr.splitlines()[-1])
+        assert err_hj["error_code"] == "ntfs_journal_open", err_hj
+        assert sha256_file(disk) == before_hj, "repair-boot --discard-hibernation mutated hibernated+journal_open disk!"
+
+        rep_both = json.loads(
+            run([wintool, "image", "repair-boot", disk, "--apply", "--discard-hibernation", "--discard-journal"]).stdout
+        )
+        assert rep_both["applied"] is True and rep_both["healthy_after"] is True, rep_both
+
+        # 8. CLI repair-boot fast-startup case: hibernated + CLEAN LFS 2.0 clears with --discard-hibernation alone.
+        put_file("windows", "/hiberfil.sys", b"hibr" + b"\x00" * 4092)
+        patch_logfile_rstr(disk, win_part_off, major=2, minor=0, clean=True)
+        diag_fs = json.loads(run([wintool, "image", "diagnose-boot", disk]).stdout)
+        assert diag_fs["ntfs"]["state"] == "hibernated", diag_fs
+        assert diag_fs["ntfs"]["hibernated"] is True and diag_fs["ntfs"]["journal_open"] is False, diag_fs
+        rep_fs = json.loads(run([wintool, "image", "repair-boot", disk, "--apply", "--discard-hibernation"]).stdout)
+        assert rep_fs["applied"] is True and rep_fs["healthy_after"] is True, rep_fs
 
     print("boot_diag_disks_test: OK")
     return 0

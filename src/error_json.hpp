@@ -16,7 +16,9 @@ inline Json::Value error_json(const std::exception &e, int os_code = 0) {
     if (const auto *user = dynamic_cast<const UserError *>(&e)) {
         v["error_code"] = user->code;
         for (const auto &[name, value] : user->details)
-            v["details"][name] = value.numeric ? Json::Value(Json::UInt64(value.number)) : Json::Value(value.text);
+            v["details"][name] = value.is_bool ? Json::Value(value.boolean)
+                               : value.numeric ? Json::Value(Json::UInt64(value.number))
+                                               : Json::Value(value.text);
         return v;
     }
     if (const auto *sys = dynamic_cast<const std::system_error *>(&e); sys && !os_code)

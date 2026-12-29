@@ -2,6 +2,7 @@
 #include "hive_edit.hpp"
 #include "servicing_disk.hpp"
 #include "user_error.hpp"
+#include <cstring>
 #include <functional>
 #include <json/json.h>
 #include <map>
@@ -20,6 +21,15 @@ struct DriverStoreVolume {
     virtual void store_file(const std::string &dir, const std::string &file, std::span<const uint8_t> data,
                             std::span<const uint8_t> security) = 0;
     virtual std::vector<uint8_t> read_file(const std::string &dir, const std::string &file) const = 0;
+    virtual bool file_equals(const std::string &dir, const std::string &file, std::span<const uint8_t> expected) const {
+        const auto existing = read_file(dir, file);
+        return existing.size() == expected.size() &&
+               (expected.empty() || std::memcmp(existing.data(), expected.data(), expected.size()) == 0);
+    }
+    virtual std::vector<std::string> list_subdirs(const std::string &dir) const {
+        (void)dir;
+        return {};
+    }
     // The same as store_file, but a file of that name gets the new content.
     virtual void replace_file(const std::string &dir, const std::string &file, std::span<const uint8_t> data,
                               std::span<const uint8_t> security) = 0;
@@ -97,6 +107,11 @@ struct RemovedDriver {
     std::string published, package;
     std::vector<std::string> service_images; // names in System32\drivers of the removed services
 };
+// Checks whether FileRepository/<package>/<rel_file> exists (including nested
+// subdirectories, case-insensitively), propagating any directory/list I/O errors.
+bool driver_store_package_has_file(const DriverStoreVolume &image, const std::string &package,
+                                   const std::string &rel_file);
+
 RemovedDriver remove_driver_registration(HiveEdit &system, HiveEdit &software, HiveEdit *drivers, const std::string &name,
                                          const std::function<bool(const std::string &package, const std::string &file)> &has_file,
                                          Json::Value &out);

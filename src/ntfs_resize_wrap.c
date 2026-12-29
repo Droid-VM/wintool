@@ -248,10 +248,15 @@ int wt_ntfs_resize_info(int64_t *used_bytes, int64_t *min_bytes,
     char *args[] = {"ntfsresize", "-i", "-P", "wintool:windows", NULL};
     int rc = wt_nr_invoke(4, args);
     /* ntfsresize looks at the dirty flag only, and resizing empties the journal. */
-    switch (wt_ntfs_in_use()) {
-    case WT_NTFS_JOURNAL_OPEN: wt_nr_dirty = 1; break;
-    case WT_NTFS_HIBERNATED: wt_nr_hibernated = 1; break;
+    const int st = wt_ntfs_in_use();
+    if (st & WT_NTFS_UNKNOWN) {
+        wt_nr_dirty = 1;
+        wt_nr_record_err("NTFS state could not be verified safely (read-only probe failed)");
     }
+    if (st & WT_NTFS_HIBERNATED)
+        wt_nr_hibernated = 1;
+    if (st & (WT_NTFS_JOURNAL_OPEN | WT_NTFS_CACHED_LFS2))
+        wt_nr_dirty = 1;
     if (used_bytes) *used_bytes = wt_nr_used_bytes;
     if (min_bytes) *min_bytes = wt_nr_min_bytes;
     if (is_dirty) *is_dirty = wt_nr_dirty;

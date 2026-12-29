@@ -2,6 +2,7 @@
 // Unit tests for offline Windows boot diagnostics & one-click repair (src/boot_diag.cpp).
 #include "boot_diag.hpp"
 #include "hive_edit.hpp"
+#include "user_error.hpp"
 
 #include <algorithm>
 #include <array>
@@ -233,21 +234,33 @@ struct InMemoryBootImage final : public BootImageAccess {
 
     BootDiagNtfsState ntfs_state() const override { return ntfs; }
 
-    BootDiagClearDirtyResult clear_ntfs_dirty(bool discard_journal = false) override {
+    BootDiagClearDirtyResult clear_ntfs_dirty(bool discard_hibernation, bool discard_journal) override {
         BootDiagClearDirtyResult res;
         res.previous_state = ntfs.in_use_state;
-        if (ntfs.in_use_state == 1 && !discard_journal)
-            throw std::runtime_error("ntfs_journal_open: journal has not been replayed");
-        ++mutation_count;
-        if (ntfs.in_use_state != 0)
+        if (ntfs.in_use_state & kBootDiagNtfsUnknown)
+            throw UserError("ntfs_probe_failed", "cannot verify NTFS state");
+        const bool has_jrn = (ntfs.in_use_state & kBootDiagNtfsJournalOpen) != 0;
+        const bool has_hib = (ntfs.in_use_state & kBootDiagNtfsHibernated) != 0;
+        const bool has_lfs2 = (ntfs.in_use_state & kBootDiagNtfsCachedLfs2) != 0;
+        if (has_jrn && !discard_journal)
+            throw UserError("ntfs_journal_open", "journal has not been replayed");
+        if (has_lfs2 && !has_hib && !discard_journal)
+            throw UserError("ntfs_journal_open", "cached LFS 2.0 journal requires --discard-journal");
+        const bool do_hib = has_hib && discard_hibernation;
+        const bool do_reset = (has_jrn && discard_journal) || (has_lfs2 && (do_hib || discard_journal));
+        if (do_reset || do_hib)
+            ++mutation_count;
+        if (do_reset) {
             res.journal_reset = true;
-        if (ntfs.in_use_state == 2) {
+            ntfs.in_use_state &= ~(kBootDiagNtfsJournalOpen | kBootDiagNtfsCachedLfs2);
+        }
+        if (do_hib) {
             res.hiberfil_removed = true;
             ntfs.hiberfil_present = false;
             ntfs.hiberfil_bytes = 0;
             ntfs_files.erase(norm_ntfs("/hiberfil.sys"));
+            ntfs.in_use_state &= ~kBootDiagNtfsHibernated;
         }
-        ntfs.in_use_state = 0;
         return res;
     }
 
@@ -873,6 +886,118 @@ void test_broken_services_detection() {
     CHECK(has_issue_code(diag, "broken_service"));
 }
 
+void test_hibernated_and_unclean_journal_combined() {
+    auto img = make_clean_arm64_image();
+    img.ntfs.in_use_state = kBootDiagNtfsJournalOpen | kBootDiagNtfsHibernated;
+    img.ntfs.hiberfil_present = true;
+    img.ntfs.hiberfil_bytes = 4096;
+    img.put_ntfs("/hiberfil.sys", Bytes(4096, 0x5A));
+    const Bytes orig_sys =
+        build_system_hive(3u, 0x0d000005u, "Microsoft Windows Hardware Compatibility Publisher");
+    img.hives["SYSTEM"] = orig_sys;
+
+    const auto diag = diagnose_boot_image(img);
+    CHECK(!diag["healthy"].asBool());
+    CHECK(diag["ntfs"]["state"].asString() == "hibernated_journal_open");
+    CHECK(diag["ntfs"]["hibernated"].asBool());
+    CHECK(diag["ntfs"]["journal_open"].asBool());
+    CHECK(has_issue_code(diag, "ntfs_hibernated"));
+    CHECK(has_issue_code(diag, "ntfs_journal_dirty"));
+
+    // 1. --apply --discard-hibernation WITHOUT --discard-journal MUST reject with ntfs_journal_open and zero writes!
+    {
+        auto copy = img;
+        bool threw_journal_open = false;
+        try {
+            (void)repair_boot_image(copy, RepairBootOptions{/*apply=*/true, /*discard_hibernation=*/true,
+                                                            /*allow_testsigning=*/false, /*discard_journal=*/false});
+        } catch (const UserError &e) {
+            threw_journal_open = (e.code == "ntfs_journal_open");
+        }
+        CHECK(threw_journal_open);
+        CHECK(copy.mutation_count == 0);
+        CHECK(copy.has_ntfs_file("/hiberfil.sys"));
+        CHECK(copy.ntfs.in_use_state == (kBootDiagNtfsJournalOpen | kBootDiagNtfsHibernated));
+        CHECK(copy.hives.at("SYSTEM") == orig_sys);
+    }
+
+    // 2. --apply --discard-journal WITHOUT --discard-hibernation resets journal ONLY and preserves hiberfil.sys!
+    {
+        auto copy = img;
+        const auto rep = repair_boot_image(copy, RepairBootOptions{true, false, false, true});
+        CHECK(rep["applied"].asBool());
+        CHECK(copy.ntfs.in_use_state == kBootDiagNtfsHibernated);
+        CHECK(copy.has_ntfs_file("/hiberfil.sys"));
+        CHECK(copy.hives.at("SYSTEM") == orig_sys);
+        CHECK(has_action(rep, "clear_ntfs_dirty", "applied"));
+        CHECK(has_action(rep, "discard_hibernation", "skipped_requires_opt_in"));
+        CHECK(has_action(rep, "repair_storage_driver_start", "blocked_by_hibernation"));
+    }
+
+    // 3. --apply --discard-hibernation --discard-journal clears both and repairs SYSTEM hive!
+    {
+        auto copy = img;
+        const auto rep = repair_boot_image(copy, RepairBootOptions{true, true, false, true});
+        CHECK(rep["applied"].asBool());
+        CHECK(rep["healthy_after"].asBool());
+        CHECK(copy.ntfs.in_use_state == kBootDiagNtfsClosed);
+        CHECK(!copy.has_ntfs_file("/hiberfil.sys"));
+        CHECK(has_action(rep, "clear_ntfs_dirty", "applied"));
+        CHECK(has_action(rep, "discard_hibernation", "applied"));
+        CHECK(has_action(rep, "repair_storage_driver_start", "applied"));
+    }
+}
+
+void test_fast_startup_clean_lfs2_hibernation() {
+    auto img = make_clean_arm64_image();
+    img.ntfs.in_use_state = kBootDiagNtfsHibernated | kBootDiagNtfsCachedLfs2;
+    img.ntfs.hiberfil_present = true;
+    img.ntfs.hiberfil_bytes = 4096;
+    img.put_ntfs("/hiberfil.sys", Bytes(4096, 0x5A));
+    const Bytes orig_sys =
+        build_system_hive(3u, 0x0d000005u, "Microsoft Windows Hardware Compatibility Publisher");
+    img.hives["SYSTEM"] = orig_sys;
+
+    const auto diag = diagnose_boot_image(img);
+    CHECK(!diag["healthy"].asBool());
+    CHECK(diag["ntfs"]["state"].asString() == "hibernated");
+    CHECK(diag["ntfs"]["hibernated"].asBool());
+    CHECK(!diag["ntfs"]["journal_open"].asBool());
+    CHECK(has_issue_code(diag, "ntfs_hibernated"));
+    CHECK(!has_issue_code(diag, "ntfs_journal_dirty"));
+
+    // Fast startup (clean LFS 2.0 + hiberfil.sys) MUST clear with --discard-hibernation alone!
+    const auto rep = repair_boot_image(img, RepairBootOptions{true, true, false, false});
+    CHECK(rep["applied"].asBool());
+    CHECK(rep["healthy_after"].asBool());
+    CHECK(img.ntfs.in_use_state == kBootDiagNtfsClosed);
+    CHECK(!img.has_ntfs_file("/hiberfil.sys"));
+    CHECK(has_action(rep, "discard_hibernation", "applied"));
+    CHECK(has_action(rep, "repair_storage_driver_start", "applied"));
+}
+
+void test_ntfs_probe_unknown_fails_closed() {
+    auto img = make_clean_arm64_image();
+    img.ntfs.in_use_state = 4; // WT_NTFS_UNKNOWN
+    const Bytes orig_sys =
+        build_system_hive(3u, 0x0d000005u, "Microsoft Windows Hardware Compatibility Publisher");
+    img.hives["SYSTEM"] = orig_sys;
+
+    const auto diag = diagnose_boot_image(img);
+    CHECK(!diag["healthy"].asBool());
+    CHECK(diag["ntfs"]["state"].asString() == "unknown");
+    CHECK(diag["ntfs"]["probe_failed"].asBool());
+    CHECK(diag["ntfs"]["blocks_offline_repair"].asBool());
+    CHECK(has_issue_code(diag, "ntfs_probe_failed"));
+
+    const auto rep = repair_boot_image(img, RepairBootOptions{true, true, true, true});
+    CHECK(!rep["applied"].asBool());
+    CHECK(!rep["mutated"].asBool());
+    CHECK(img.mutation_count == 0);
+    CHECK(img.hives.at("SYSTEM") == orig_sys);
+    CHECK(has_action(rep, "repair_storage_driver_start", "blocked_by_ntfs_probe_error"));
+}
+
 } // namespace
 
 int main() {
@@ -884,6 +1009,9 @@ int main() {
     test_pagedu64_minidump_parsing();
     test_dry_run_no_mutation_and_full_apply();
     test_broken_services_detection();
+    test_hibernated_and_unclean_journal_combined();
+    test_fast_startup_clean_lfs2_hibernation();
+    test_ntfs_probe_unknown_fails_closed();
     std::cout << "boot_diag_test: OK\n";
     return 0;
 }

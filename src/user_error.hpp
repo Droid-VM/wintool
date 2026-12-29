@@ -18,10 +18,13 @@ struct UserError : std::runtime_error {
         std::string text;
         uint64_t number = 0;
         bool numeric = false;
+        bool boolean = false;
+        bool is_bool = false;
         Value(const char *s) : text(s) {}
         Value(std::string s) : text(std::move(s)) {}
+        Value(bool b) : text(b ? "true" : "false"), boolean(b), is_bool(true) {}
         template <class T>
-            requires std::is_integral_v<T>
+            requires(std::is_integral_v<T> && !std::is_same_v<T, bool>)
         Value(T n) : text(std::to_string(n)), number(uint64_t(n)), numeric(true) {}
     };
     using Details = std::vector<std::pair<std::string, Value>>;

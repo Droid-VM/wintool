@@ -71,6 +71,8 @@ static int ntfs_bcache_raw_read(void *ctx, uint64_t offset, void *buf, size_t n)
     (void)ctx;
     return wt_read(WT_NTFS, offset, buf, n);
 }
+static int g_probe_read_fault = 0;
+
 static s64 part_pread(struct ntfs_device *d, void *p, s64 n, s64 o) {
     (void)d;
     if (n < 0 || o < 0) {
@@ -78,11 +80,20 @@ static s64 part_pread(struct ntfs_device *d, void *p, s64 n, s64 o) {
         return -1;
     }
     uint64_t size = wt_size(WT_NTFS);
-    if ((uint64_t)o >= size)
+    if ((uint64_t)o >= size) {
+        if (n > 0)
+            g_probe_read_fault = 1;
         return 0;
-    if ((uint64_t)n > size - o)
+    }
+    if ((uint64_t)n > size - o) {
+        g_probe_read_fault = 1;
         n = size - o;
-    return wt_ntfs_bcache_pread(size, (uint64_t)o, p, (size_t)n, ntfs_bcache_raw_read, NULL) ? -1 : n;
+    }
+    if (wt_ntfs_bcache_pread(size, (uint64_t)o, p, (size_t)n, ntfs_bcache_raw_read, NULL)) {
+        g_probe_read_fault = 1;
+        return -1;
+    }
+    return n;
 }
 static s64 part_pwrite(struct ntfs_device *d, const void *p, s64 n, s64 o) {
     if (n < 0 || o < 0) {
@@ -155,35 +166,152 @@ struct ntfs_device *wt_ntfs_device(void) {
  * silent ntfs_log, so say which, once, from a read-only look at the volume.
  * The journal is never reset here: that discards the metadata changes it
  * holds. */
+enum { WT_HIBERFILE_HEADER_SIZE = 4096 };
+
+static ntfs_inode *open_hiberfile_ro(ntfs_volume *v) {
+    ntfs_inode *root = ntfs_inode_open(v, FILE_root);
+    if (!root) {
+        if (!errno)
+            errno = EIO;
+        return NULL;
+    }
+    ntfschar *unicode = NULL;
+    errno = 0;
+    int ulen = ntfs_mbstoucs("hiberfil.sys", &unicode);
+    if (ulen < 0) {
+        int saved = errno ? errno : EIO;
+        ntfs_inode_close(root);
+        errno = saved;
+        return NULL;
+    }
+    errno = 0;
+    u64 ref = ntfs_inode_lookup_by_name(root, unicode, ulen);
+    int saved = errno;
+    free(unicode);
+    if (ntfs_inode_close(root) && ref != (u64)-1) {
+        if (!errno)
+            errno = EIO;
+        return NULL;
+    }
+    if (ref == (u64)-1) {
+        errno = saved ? saved : ENOENT;
+        return NULL;
+    }
+    errno = 0;
+    ntfs_inode *hi = ntfs_inode_open(v, MREF(ref));
+    if (!hi && !errno)
+        errno = EIO;
+    return hi;
+}
+
 int wt_ntfs_in_use(void) {
     struct ntfs_device *d = wt_ntfs_device();
     if (!d)
-        return WT_NTFS_CLOSED;
+        return WT_NTFS_UNKNOWN;
     ntfs_volume *v = ntfs_device_mount(d, NTFS_MNT_RDONLY);
     if (!v) {
         ntfs_device_free(d);
-        return WT_NTFS_CLOSED;
+        return WT_NTFS_UNKNOWN;
     }
     int state = WT_NTFS_CLOSED;
-    if (ntfs_volume_check_hiberfile(v, 0) < 0)
-        state = WT_NTFS_HIBERNATED;
-    else {
-        ntfs_inode *ni = ntfs_inode_open(v, FILE_LogFile);
-        ntfs_attr *na = ni ? ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0) : NULL;
-        RESTART_PAGE_HEADER *rp = NULL;
-        if (na) {
-            const BOOL clean = ntfs_check_logfile(na, &rp) && ntfs_is_logfile_clean(na, rp);
-            const BOOL cached = rp && rp->major_ver == const_cpu_to_le16(2) && rp->minor_ver == const_cpu_to_le16(0);
-            if (!clean || cached)
-                state = WT_NTFS_JOURNAL_OPEN;
+
+    /* Probe 1: hiberfil.sys. Read the header explicitly so short reads and I/O
+     * errors become WT_NTFS_UNKNOWN rather than libntfs-3g's EPERM (hibernated). */
+    g_probe_read_fault = 0;
+    errno = 0;
+    ntfs_inode *hi = open_hiberfile_ro(v);
+    if (!hi) {
+        if (g_probe_read_fault || errno != ENOENT)
+            state |= WT_NTFS_UNKNOWN;
+    } else {
+        ntfs_attr *ha = ntfs_attr_open(hi, AT_DATA, AT_UNNAMED, 0);
+        if (!ha || ha->data_size < 0) {
+            state |= WT_NTFS_UNKNOWN;
+        } else {
+            unsigned char hdr[WT_HIBERFILE_HEADER_SIZE];
+            const s64 want = ha->data_size < WT_HIBERFILE_HEADER_SIZE
+                                 ? ha->data_size
+                                 : WT_HIBERFILE_HEADER_SIZE;
+            if (want > 0) {
+                errno = 0;
+                const s64 got = ntfs_attr_pread(ha, 0, want, hdr);
+                if (g_probe_read_fault || got != want) {
+                    state |= WT_NTFS_UNKNOWN;
+                } else if (ha->data_size < WT_HIBERFILE_HEADER_SIZE) {
+                    state |= WT_NTFS_HIBERNATED;
+                } else if (memcmp(hdr, "hibr", 4) == 0 || memcmp(hdr, "HIBR", 4) == 0) {
+                    state |= WT_NTFS_HIBERNATED;
+                }
+            } else {
+                /* 0-byte hiberfil.sys (same non-system partition rule as libntfs-3g). */
+                state |= WT_NTFS_HIBERNATED;
+            }
         }
-        free(rp);
-        if (na)
-            ntfs_attr_close(na);
-        if (ni)
-            ntfs_inode_close(ni);
+        if (ha)
+            ntfs_attr_close(ha);
+        if (ntfs_inode_close(hi))
+            state |= WT_NTFS_UNKNOWN;
     }
-    ntfs_umount(v, FALSE);
+
+    /* Probe 2: $LogFile. Always inspect even when hibernated: an active
+     * hiberfil.sys and an un-replayed $LogFile can coexist and require separate
+     * opt-ins. Track any part_pread short-read or EIO directly via
+     * g_probe_read_fault (plus a single 4 KiB tail probe to catch tail
+     * truncation without pre-reading the entire 64 MiB $LogFile) so short
+     * reads (even when errno==0), EIO, and OOM ALWAYS become WT_NTFS_UNKNOWN,
+     * while a genuinely readable but corrupt journal stays WT_NTFS_JOURNAL_OPEN. */
+    g_probe_read_fault = 0;
+    ntfs_inode *ni = ntfs_inode_open(v, FILE_LogFile);
+    ntfs_attr *na = ni ? ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0) : NULL;
+    RESTART_PAGE_HEADER *rp = NULL;
+    if (!ni || !na || na->data_size < 0 || g_probe_read_fault) {
+        state |= WT_NTFS_UNKNOWN;
+    } else {
+        s64 to_read = na->data_size;
+        if (to_read > (s64)MaxLogFileSize)
+            to_read = (s64)MaxLogFileSize;
+        int tail_ok = 1;
+        if (to_read > 0) {
+            unsigned char tail_buf[4096];
+            const s64 tail_want = to_read < (s64)sizeof(tail_buf) ? to_read : (s64)sizeof(tail_buf);
+            const s64 tail_pos = to_read - tail_want;
+            errno = 0;
+            const s64 tail_got = ntfs_attr_pread(na, tail_pos, tail_want, tail_buf);
+            if (g_probe_read_fault || tail_got != tail_want)
+                tail_ok = 0;
+        }
+        if (!tail_ok) {
+            state |= WT_NTFS_UNKNOWN;
+        } else {
+            errno = 0;
+            const BOOL valid = ntfs_check_logfile(na, &rp);
+            if (g_probe_read_fault) {
+                state |= WT_NTFS_UNKNOWN;
+            } else if (!valid) {
+                if (errno == ENOMEM || errno == EIO)
+                    state |= WT_NTFS_UNKNOWN;
+                else
+                    state |= WT_NTFS_JOURNAL_OPEN;
+            } else {
+                const BOOL clean = ntfs_is_logfile_clean(na, rp);
+                const BOOL lfs2 = rp && rp->major_ver == const_cpu_to_le16(2) &&
+                                  rp->minor_ver == const_cpu_to_le16(0);
+                if (g_probe_read_fault)
+                    state |= WT_NTFS_UNKNOWN;
+                else if (!clean)
+                    state |= WT_NTFS_JOURNAL_OPEN;
+                else if (lfs2)
+                    state |= WT_NTFS_CACHED_LFS2;
+            }
+        }
+    }
+    free(rp);
+    if (na)
+        ntfs_attr_close(na);
+    if (ni && ntfs_inode_close(ni))
+        state |= WT_NTFS_UNKNOWN;
+    if (ntfs_umount(v, FALSE))
+        state |= WT_NTFS_UNKNOWN;
     return state;
 }
 static int g_refused_write_state = WT_NTFS_CLOSED;
@@ -193,17 +321,29 @@ int wt_ntfs_refused_write_state(void) {
 }
 
 const char *wt_ntfs_refused_write_reason(int state) {
-    switch (state) {
-    case WT_NTFS_HIBERNATED:
+    if (state & WT_NTFS_UNKNOWN) {
+        return "its NTFS state ($LogFile / hibernation) could not be verified safely (read-only probe failed); "
+               "refusing to write to avoid corrupting the volume";
+    }
+    if ((state & WT_NTFS_HIBERNATED) && (state & WT_NTFS_JOURNAL_OPEN)) {
+        return "Windows on it is hibernated (hiberfil.sys is active) and its NTFS journal ($LogFile) has not been "
+               "replayed. Boot Windows cleanly to resume and replay the journal, or explicitly discard both "
+               "hibernation and the journal (--discard-journal)";
+    }
+    if (state & WT_NTFS_JOURNAL_OPEN) {
+        return "its NTFS journal ($LogFile) has not been replayed: Windows did not shut down cleanly (a hard reset, "
+               "power loss, or crash) and metadata changes may still be only in the journal. "
+               "Boot Windows to replay the journal cleanly, or explicitly discard the journal without replay (--discard-journal)";
+    }
+    if (state & WT_NTFS_HIBERNATED) {
         return "Windows on it is hibernated or was shut down with fast startup (hiberfil.sys is active). "
                "Boot Windows and shut it down fully (fast startup off), or clear the hibernation state to allow writing";
-    case WT_NTFS_JOURNAL_OPEN:
-        return "its NTFS journal ($LogFile) has not been replayed: Windows did not shut down cleanly (a hard reset, "
-               "power loss, or fast startup) and metadata changes may still be only in the journal. "
-               "Boot Windows to replay the journal cleanly, or explicitly discard the journal without replay (--discard-journal)";
-    default:
-        return NULL;
     }
+    if (state & WT_NTFS_CACHED_LFS2) {
+        return "its NTFS $LogFile uses version 2.0 cached metadata (Windows fast startup or unclean shutdown). "
+               "Boot Windows and shut it down fully, or explicitly discard the cached journal state (--discard-journal)";
+    }
+    return NULL;
 }
 
 static void explain_refused_write(void) {
@@ -223,7 +363,8 @@ static void explain_refused_write(void) {
 
 static int delete_repo_entry(ntfs_volume *v, const char *dir, const char *name);
 
-int wt_ntfs_clear_dirty(int *previous_state, int *hiberfil_removed, int *journal_reset, int discard_journal) {
+int wt_ntfs_clear_dirty_opts(int *previous_state, int *hiberfil_removed, int *journal_reset,
+                             int discard_hibernation, int discard_journal) {
     wt_ntfs_bcache_invalidate();
     if (previous_state)
         *previous_state = WT_NTFS_CLOSED;
@@ -239,27 +380,53 @@ int wt_ntfs_clear_dirty(int *previous_state, int *hiberfil_removed, int *journal
     int state = wt_ntfs_in_use();
     if (previous_state)
         *previous_state = state;
-    if (state == WT_NTFS_JOURNAL_OPEN && !discard_journal) {
-        g_refused_write_state = WT_NTFS_JOURNAL_OPEN;
+    if (state & WT_NTFS_UNKNOWN) {
+        g_refused_write_state = state;
+        errno = EIO;
+        return -1;
+    }
+    const int has_journal = (state & WT_NTFS_JOURNAL_OPEN) != 0;
+    const int has_hiber = (state & WT_NTFS_HIBERNATED) != 0;
+    const int has_cached_lfs2 = (state & WT_NTFS_CACHED_LFS2) != 0;
+    /* Fail closed BEFORE any write if hibernation is active and caller opted out. */
+    if (has_hiber && !discard_hibernation) {
+        g_refused_write_state = state;
+        errno = has_journal ? EOPNOTSUPP : EPERM;
+        return -1;
+    }
+    /* Un-replayed $LogFile ALWAYS requires --discard-journal, even when hibernated. */
+    if (has_journal && !discard_journal) {
+        g_refused_write_state = state;
+        errno = EOPNOTSUPP;
+        return -1;
+    }
+    /* Non-hibernated clean LFS 2.0 still blocks libntfs-3g RW mount until reset. */
+    if (has_cached_lfs2 && !has_hiber && !discard_journal) {
+        g_refused_write_state = state;
         errno = EOPNOTSUPP;
         return -1;
     }
 
-    struct ntfs_device *d = wt_ntfs_device();
-    if (!d)
-        return -1;
-    ntfs_volume *v = ntfs_device_mount(d, NTFS_MNT_FORENSIC);
-    if (!v) {
-        int saved = errno;
-        ntfs_device_free(d);
-        fprintf(stderr, "wintool: clear-dirty forensic mount failed (errno=%d)\n", saved);
-        errno = saved ? saved : EIO;
-        return -1;
-    }
-    ntfs_create_lru_caches(v);
+    const int want_hiber_clear = has_hiber && discard_hibernation;
+    const int need_logfile_reset =
+        (has_journal && discard_journal) ||
+        (has_cached_lfs2 && (want_hiber_clear || discard_journal));
 
     int rc = 0, saved = 0;
-    if (state != WT_NTFS_CLOSED) {
+    if (need_logfile_reset) {
+        struct ntfs_device *d = wt_ntfs_device();
+        if (!d)
+            return -1;
+        ntfs_volume *v = ntfs_device_mount(d, NTFS_MNT_FORENSIC);
+        if (!v) {
+            saved = errno;
+            ntfs_device_free(d);
+            fprintf(stderr, "wintool: clear-dirty forensic mount failed (errno=%d)\n", saved);
+            errno = saved ? saved : EIO;
+            return -1;
+        }
+        ntfs_create_lru_caches(v);
+
         if (ntfs_logfile_reset(v)) {
             rc = -1;
             saved = errno ? errno : EIO;
@@ -267,7 +434,7 @@ int wt_ntfs_clear_dirty(int *previous_state, int *hiberfil_removed, int *journal
         } else {
             if (journal_reset)
                 *journal_reset = 1;
-            /* Match ntfsfix default: discarding $LogFile may leave uncommitted
+            /* Match ntfsfix default: resetting $LogFile may leave uncommitted
              * metadata inconsistent, so mark the volume dirty for Windows chkdsk
              * on the next boot. Leave already-clean volumes untouched. */
             if (!(v->flags & VOLUME_IS_DIRTY)) {
@@ -278,28 +445,30 @@ int wt_ntfs_clear_dirty(int *previous_state, int *hiberfil_removed, int *journal
                 }
             }
         }
-    }
-    if (ntfs_umount(v, FALSE)) {
-        if (!rc) {
+        if (ntfs_umount(v, FALSE)) {
+            if (!rc) {
+                rc = -1;
+                saved = errno ? errno : EIO;
+                fprintf(stderr, "wintool: clear-dirty forensic umount failed (errno=%d)\n", saved);
+            }
+        }
+        if (!rc && wt_sync()) {
             rc = -1;
             saved = errno ? errno : EIO;
-            fprintf(stderr, "wintool: clear-dirty forensic umount failed (errno=%d)\n", saved);
+        }
+        if (rc) {
+            errno = saved ? saved : EIO;
+            return -1;
         }
     }
-    if (!rc && wt_sync()) {
-        rc = -1;
-        saved = errno ? errno : EIO;
-    }
-    if (rc) {
-        errno = saved ? saved : EIO;
-        return -1;
-    }
 
-    if (state == WT_NTFS_HIBERNATED) {
-        d = wt_ntfs_device();
+    if (want_hiber_clear) {
+        struct ntfs_device *d = wt_ntfs_device();
         if (!d)
             return -1;
-        v = ntfs_device_mount(d, NTFS_MNT_IGNORE_HIBERFILE | NTFS_MNT_RECOVER);
+        /* Do NOT pass NTFS_MNT_RECOVER: any explicit $LogFile reset already ran
+         * above, and libntfs-3g must never silently reset $LogFile here. */
+        ntfs_volume *v = ntfs_device_mount(d, NTFS_MNT_IGNORE_HIBERFILE);
         if (!v) {
             saved = errno;
             ntfs_device_free(d);
@@ -338,9 +507,13 @@ int wt_ntfs_clear_dirty(int *previous_state, int *hiberfil_removed, int *journal
         }
     }
 
-    g_refused_write_state = WT_NTFS_CLOSED;
+    g_refused_write_state = (has_hiber && !want_hiber_clear) ? WT_NTFS_HIBERNATED : WT_NTFS_CLOSED;
     wt_ntfs_bcache_invalidate();
     return 0;
+}
+
+int wt_ntfs_clear_dirty(int *previous_state, int *hiberfil_removed, int *journal_reset, int discard_journal) {
+    return wt_ntfs_clear_dirty_opts(previous_state, hiberfil_removed, journal_reset, 1, discard_journal);
 }
 ntfs_volume *wt_mount_target(void) {
     struct ntfs_device *d = wt_ntfs_device();
@@ -688,6 +861,187 @@ int wt_get_ntfs_file(const char *name, void **data, size_t *size, size_t limit) 
     if (wt_umount_windows(v))
         ret = -1;
     return ret;
+}
+
+int wt_ntfs_file_equals(const char *name, const void *expected, size_t expected_size, size_t limit, int *equal) {
+    if (!name || (!expected && expected_size) || !equal) {
+        errno = EINVAL;
+        return -1;
+    }
+    *equal = 0;
+    ntfs_volume *v = wt_mount_windows();
+    if (!v)
+        return -1;
+    int rc = -1, saved = 0;
+    ntfs_inode *i = wt_open_path(v, name);
+    ntfs_attr *a = NULL;
+    unsigned char *buf = NULL;
+    if (!i) {
+        saved = errno ? errno : ENOENT;
+        goto done;
+    }
+    if ((i->mrec->flags & MFT_RECORD_IS_DIRECTORY) || (i->flags & FILE_ATTR_REPARSE_POINT)) {
+        saved = EINVAL;
+        goto done;
+    }
+    a = ntfs_attr_open(i, AT_DATA, AT_UNNAMED, 0);
+    if (!a || a->data_size < 0) {
+        saved = errno ? errno : EIO;
+        goto done;
+    }
+    if ((uint64_t)a->data_size > limit) {
+        saved = EFBIG;
+        goto done;
+    }
+    if ((uint64_t)a->data_size != expected_size) {
+        *equal = 0;
+        rc = 0;
+        goto done;
+    }
+    if (expected_size == 0) {
+        *equal = 1;
+        rc = 0;
+        goto done;
+    }
+    const size_t chunk = 65536;
+    buf = malloc(chunk);
+    if (!buf) {
+        saved = ENOMEM;
+        goto done;
+    }
+    const unsigned char *exp = (const unsigned char *)expected;
+    int eq = 1;
+    for (size_t pos = 0; pos < expected_size;) {
+        size_t want = expected_size - pos < chunk ? expected_size - pos : chunk;
+        errno = 0;
+        s64 got = ntfs_attr_pread(a, (s64)pos, (s64)want, buf);
+        if (got != (s64)want) {
+            saved = errno ? errno : EIO;
+            goto done;
+        }
+        if (memcmp(buf, exp + pos, want) != 0) {
+            eq = 0;
+            break;
+        }
+        pos += want;
+    }
+    *equal = eq;
+    rc = 0;
+done:
+    free(buf);
+    if (a)
+        ntfs_attr_close(a);
+    if (i && ntfs_inode_close(i) && !rc) {
+        rc = -1;
+        saved = errno ? errno : EIO;
+    }
+    if (wt_umount_windows(v) && !rc) {
+        rc = -1;
+        saved = errno ? errno : EIO;
+    }
+    if (rc)
+        errno = saved ? saved : EIO;
+    return rc;
+}
+
+int wt_ntfs_files_equal(const char *path_a, const char *path_b, size_t limit, int *equal) {
+    if (!path_a || !path_b || !equal) {
+        errno = EINVAL;
+        return -1;
+    }
+    *equal = 0;
+    ntfs_volume *v = wt_mount_windows();
+    if (!v)
+        return -1;
+    int rc = -1, saved = 0;
+    ntfs_inode *ia = NULL, *ib = NULL;
+    ntfs_attr *aa = NULL, *ab = NULL;
+    unsigned char *ba = NULL, *bb = NULL;
+    ia = wt_open_path(v, path_a);
+    if (!ia) {
+        saved = errno ? errno : ENOENT;
+        goto done;
+    }
+    ib = wt_open_path(v, path_b);
+    if (!ib) {
+        saved = errno ? errno : ENOENT;
+        goto done;
+    }
+    if ((ia->mrec->flags & MFT_RECORD_IS_DIRECTORY) || (ia->flags & FILE_ATTR_REPARSE_POINT) ||
+        (ib->mrec->flags & MFT_RECORD_IS_DIRECTORY) || (ib->flags & FILE_ATTR_REPARSE_POINT)) {
+        saved = EINVAL;
+        goto done;
+    }
+    aa = ntfs_attr_open(ia, AT_DATA, AT_UNNAMED, 0);
+    ab = ntfs_attr_open(ib, AT_DATA, AT_UNNAMED, 0);
+    if (!aa || !ab || aa->data_size < 0 || ab->data_size < 0) {
+        saved = errno ? errno : EIO;
+        goto done;
+    }
+    if ((uint64_t)aa->data_size > limit || (uint64_t)ab->data_size > limit) {
+        saved = EFBIG;
+        goto done;
+    }
+    if (aa->data_size != ab->data_size) {
+        *equal = 0;
+        rc = 0;
+        goto done;
+    }
+    if (aa->data_size == 0) {
+        *equal = 1;
+        rc = 0;
+        goto done;
+    }
+    const size_t chunk = 65536;
+    ba = malloc(chunk);
+    bb = malloc(chunk);
+    if (!ba || !bb) {
+        saved = ENOMEM;
+        goto done;
+    }
+    int eq = 1;
+    for (s64 pos = 0; pos < aa->data_size;) {
+        s64 want = aa->data_size - pos < (s64)chunk ? aa->data_size - pos : (s64)chunk;
+        errno = 0;
+        if (ntfs_attr_pread(aa, pos, want, ba) != want) {
+            saved = errno ? errno : EIO;
+            goto done;
+        }
+        errno = 0;
+        if (ntfs_attr_pread(ab, pos, want, bb) != want) {
+            saved = errno ? errno : EIO;
+            goto done;
+        }
+        if (memcmp(ba, bb, (size_t)want) != 0) {
+            eq = 0;
+            break;
+        }
+        pos += want;
+    }
+    *equal = eq;
+    rc = 0;
+done:
+    free(ba);
+    free(bb);
+    if (aa)
+        ntfs_attr_close(aa);
+    if (ab)
+        ntfs_attr_close(ab);
+    if (ia && ntfs_inode_close(ia) && !rc) {
+        rc = -1;
+        saved = errno ? errno : EIO;
+    }
+    if (ib && ntfs_inode_close(ib) && !rc) {
+        rc = -1;
+        saved = errno ? errno : EIO;
+    }
+    if (wt_umount_windows(v) && !rc) {
+        rc = -1;
+        saved = errno ? errno : EIO;
+    }
+    if (rc)
+        errno = saved ? saved : EIO;
+    return rc;
 }
 
 struct sxs_visit {
@@ -1355,9 +1709,11 @@ static ntfs_inode *projection_dir(ntfs_volume *v, const char *path, int create) 
         }
     }
     if (!cur) {
+        errno = 0;
         cur = ntfs_inode_open(v, FILE_root);
         if (!cur) {
-            errno = EINVAL;
+            if (!errno)
+                errno = EIO;
             return NULL;
         }
     }
@@ -1400,7 +1756,13 @@ static ntfs_inode *projection_dir(ntfs_volume *v, const char *path, int create) 
             errno = saved;
             return NULL;
         }
-        if (!(next->mrec->flags & MFT_RECORD_IS_DIRECTORY) || (next->flags & FILE_ATTR_REPARSE_POINT)) {
+        if (!(next->mrec->flags & MFT_RECORD_IS_DIRECTORY)) {
+            ntfs_inode_close(next);
+            ntfs_inode_close(cur);
+            errno = ENOTDIR;
+            return NULL;
+        }
+        if (next->flags & FILE_ATTR_REPARSE_POINT) {
             ntfs_inode_close(next);
             goto invalid;
         }
@@ -3498,7 +3860,7 @@ int wt_replace_appx_state(const char *path, const void *before, size_t old_size,
 int wt_replace_working_copy(const char *path, const void *before, size_t old_size, const void *after,
                             size_t new_size) {
     if (wt_readonly() || !path || *path != '/' || strstr(path, "/../") || !before || !after || !old_size ||
-        !new_size || old_size > 64U << 20 || new_size > 64U << 20) {
+        !new_size || old_size > 1U << 30 || new_size > 1U << 30) {
         errno = EINVAL;
         return -1;
     }
@@ -3529,12 +3891,16 @@ int wt_store_metadata(const char *dir, const char *name, const void *data, size_
     // An empty file only as an AppX package's custom data (DISM
     // /Set-ProvisionedAppxDataFile copies an empty file as it is).
     const int appx_metadata = !strncmp(dir ? dir : "", "/Program Files/WindowsApps/", 27);
+    const int large_package_dir = dir && (!strcmp(dir, "/Windows/servicing/MumX") ||
+                                          !strncmp(dir, "/Windows/System32/DriverStore/", 30) ||
+                                          !strcmp(dir, "/Windows/System32/drivers") ||
+                                          !strcmp(dir, "/Windows/System32"));
     if (wt_readonly() || !dir || !name || !*name || strchr(name, '/') || strchr(name, '\\') ||
         (!data && size) || (!size && !component_delta && !appx_metadata) || security_size > 65536 ||
         (security_size && !security) ||
-        size > (component_delta                              ? ((512U << 20) + 65536)
-                : strcmp(dir, "/Windows/servicing/MumX") ? (64U << 20)
-                                                         : (1U << 30))) {
+        size > (component_delta     ? ((512U << 20) + 65536)
+                : large_package_dir ? (1U << 30)
+                                    : (64U << 20))) {
         errno = EINVAL;
         return -1;
     }

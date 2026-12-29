@@ -2755,6 +2755,7 @@ Json::Value op_inspect(Disk &d, int fd, const std::string &path, bool resize) {
                 q["hibernated"] = v.hibernated;
                 q["journal_open"] = v.journal_open;
                 q["needs_check"] = v.needs_check;
+                if (v.probe_failed) issue("filesystem_damaged", index);
                 if (v.hibernated) issue("ntfs_hibernated", index);
                 if (v.journal_open) issue("ntfs_journal_open", index);
                 if (v.needs_check) issue("filesystem_needs_check", index);
@@ -3080,9 +3081,13 @@ void need_closed_ntfs(const std::string &fs, const NtfsDescription &v) {
     if (fs != "ntfs")
         throw UserError("disk_layout_unsupported", path + ": expected an NTFS file system, found " + fs,
                         {{"path", path}, {"expected", "ntfs"}, {"found", fs}});
-    if (!v.refused.empty())
-        throw UserError(v.hibernated ? "ntfs_hibernated" : "ntfs_journal_open",
-                        std::string(v.hibernated ? "ntfs_hibernated: " : "ntfs_journal_open: ") + v.refused, {{"path", path}});
+    if (!v.refused.empty()) {
+        const char *code = v.probe_failed ? "ntfs_probe_failed"
+                         : v.journal_open ? "ntfs_journal_open"
+                         : v.hibernated   ? "ntfs_hibernated"
+                                          : "ntfs_journal_open";
+        throw UserError(code, std::string(code) + ": " + v.refused, {{"path", path}});
+    }
 }
 Json::Value volume_info(Disk &d) {
     const auto probe = probe_fs(d, 0, d.size, false);

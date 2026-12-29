@@ -1839,11 +1839,55 @@ Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, 
             out["bound"].append(device.name);
         out["update_in_windows"] = Json::arrayValue;
     };
+    const S repository = "/Windows/System32/DriverStore/FileRepository";
     std::optional<S> present; // the published name of the package when it is in the store
     for (HiveEdit *h : {&system, drivers}) {
         const S there = db + "\\DriverPackages\\" + package;
         if (!h || !h->has_key(there))
             continue;
+        // Verify that the existing DriverStore package files match the incoming package
+        // byte-for-byte (same INF hash with different .sys/.cat payload must not be
+        // silently treated as present).
+        const S pkg_dir = repository + "/" + package;
+        if (!image.has_directory(pkg_dir)) {
+            throw UserError("driver_conflict",
+                            "driver package " + package + " is registered in the driver store but its files are missing",
+                            {{"name", inf_name}, {"driver_store_name", package}, {"reason", "package directory missing"}});
+        }
+        std::map<S, std::vector<S>> listed_dirs;
+        for (const auto &[leaf, expected] : data) {
+            const auto in = folders.find(leaf);
+            const S target_dir = pkg_dir + (in == folders.end() ? "" : "/" + in->second);
+            const S rel = (in == folders.end() ? "" : in->second + "/") + leaf;
+            if (!image.has_directory(target_dir)) {
+                throw UserError("driver_conflict",
+                                "driver package " + package + " is already in the driver store with different content "
+                                "(missing file " + rel + ")",
+                                {{"name", inf_name}, {"driver_store_name", package}, {"file", rel},
+                                 {"reason", "existing package content differs (missing file)"}});
+            }
+            auto [it, inserted] = listed_dirs.try_emplace(target_dir);
+            if (inserted)
+                it->second = image.list_files(target_dir);
+            const S folded_leaf = inf_fold(leaf);
+            const auto found = std::find_if(it->second.begin(), it->second.end(),
+                                            [&](const S &n) { return inf_fold(n) == folded_leaf; });
+            if (found == it->second.end()) {
+                throw UserError("driver_conflict",
+                                "driver package " + package + " is already in the driver store with different content "
+                                "(missing file " + rel + ")",
+                                {{"name", inf_name}, {"driver_store_name", package}, {"file", rel},
+                                 {"reason", "existing package content differs (missing file)"}});
+            }
+            // Compare the existing file (size-first streaming on disk) without swallowing I/O errors as driver_conflict.
+            if (!image.file_equals(target_dir, *found, expected)) {
+                throw UserError("driver_conflict",
+                                "driver package " + package + " is already in the driver store with different content "
+                                "(file " + rel + " differs)",
+                                {{"name", inf_name}, {"driver_store_name", package}, {"file", rel},
+                                 {"reason", "existing package content differs"}});
+            }
+        }
         const auto name = h->read(there, "");
         const auto describe = [&] {
             Json::Value out;
@@ -1855,8 +1899,11 @@ Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, 
             return out;
         };
         if (force && extension.empty() && name) { // an earlier version that is still there, chosen again
-            if (boot.empty())
-                return describe();
+            if (boot.empty()) {
+                auto out = describe();
+                out["changed"] = !marked.empty();
+                return out;
+            }
             present = reg_text(*name);
             if (h == drivers) { // configured, it belongs to SYSTEM
                 h->delete_tree(there);
@@ -1876,9 +1923,9 @@ Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, 
         h->set(there, "ExtensionId", {3, extension});
         auto out = describe();
         out["repaired"].append("ExtensionId");
+        out["changed"] = true;
         return out;
     }
-    const S repository = "/Windows/System32/DriverStore/FileRepository";
     const bool store_files = !image.has_directory(repository + "/" + package);
     need(store_files || present, "package directory already exists: " + package);
 
@@ -2244,6 +2291,7 @@ struct ServicingDiskVolume final : DriverStoreVolume {
     explicit ServicingDiskVolume(ServicingDisk &d) : disk(d) {}
     bool has_directory(const std::string &dir) const override { return disk.has_directory(dir); }
     std::vector<std::string> list_files(const std::string &dir) const override { return disk.list_files(dir); }
+    std::vector<std::string> list_subdirs(const std::string &dir) const override { return disk.list_files(dir, true); }
     std::vector<uint8_t> directory_security(const std::string &dir) const override {
         return disk.directory_security(dir);
     }
@@ -2259,7 +2307,10 @@ struct ServicingDiskVolume final : DriverStoreVolume {
         disk.replace_file(dir, file, data, security);
     }
     std::vector<uint8_t> read_file(const std::string &dir, const std::string &file) const override {
-        return disk.read(dir + "/" + file, 64U << 20);
+        return disk.read(dir + "/" + file, 1ULL << 30);
+    }
+    bool file_equals(const std::string &dir, const std::string &file, std::span<const uint8_t> expected) const override {
+        return disk.file_equals(dir + "/" + file, expected, 1ULL << 30);
     }
 };
 } // namespace
@@ -2610,26 +2661,58 @@ RemovedDriver remove_driver_registration(HiveEdit &system, HiveEdit &software, H
     return {published, package, service_images};
 }
 
+bool driver_store_package_has_file(const DriverStoreVolume &image, const std::string &package,
+                                   const std::string &rel_file) {
+    std::vector<S> parts;
+    size_t start = 0;
+    while (start < rel_file.size()) {
+        const size_t sep = rel_file.find_first_of("\\/", start);
+        S seg = (sep == S::npos) ? rel_file.substr(start) : rel_file.substr(start, sep - start);
+        if (!seg.empty()) {
+            if (seg == "." || seg == "..")
+                return false;
+            parts.push_back(std::move(seg));
+        }
+        if (sep == S::npos)
+            break;
+        start = sep + 1;
+    }
+    if (parts.empty())
+        return false;
+    S cur = "/Windows/System32/DriverStore/FileRepository/" + package;
+    if (!image.has_directory(cur))
+        return false;
+    for (size_t i = 0; i + 1 < parts.size(); ++i) {
+        const auto subdirs = image.list_subdirs(cur);
+        const auto it = std::find_if(subdirs.begin(), subdirs.end(),
+                                     [&](const S &d) { return fold_equal(d, parts[i]); });
+        if (it == subdirs.end())
+            return false;
+        cur += "/" + *it;
+        if (!image.has_directory(cur))
+            return false;
+    }
+    const auto files = image.list_files(cur);
+    return std::any_of(files.begin(), files.end(), [&](const S &f) { return fold_equal(f, parts.back()); });
+}
+
 #ifndef WINTOOL_DRIVER_STORE_CORE_ONLY
 Json::Value remove_driver_package(ServicingDisk &image, HiveEdit &system, HiveEdit &software, HiveEdit *drivers,
                                   const std::string &name) {
     Json::Value out;
+    ServicingDiskVolume volume(image);
     const auto in_store = [&](const S &package, const S &file) {
-        const S dir = "/Windows/System32/DriverStore/FileRepository/" + package;
-        if (!image.has_directory(dir))
-            return false;
-        const auto files = image.list_files(dir);
-        return std::any_of(files.begin(), files.end(), [&](const S &f) { return fold_equal(f, file); });
+        return driver_store_package_has_file(volume, package, file);
     };
     const auto [published, package, service_images] =
         remove_driver_registration(system, software, drivers, name, in_store, out);
-    give_stored_drivers(ServicingDiskVolume(image), system, software, drivers, out);
+    give_stored_drivers(volume, system, software, drivers, out);
 
     out["system_drivers_removed"] = Json::Value(Json::arrayValue);
     if (!service_images.empty()) {
         const S repo = "/Windows/System32/DriverStore/FileRepository/" + package;
-        const S drivers = "/Windows/System32/drivers";
-        const auto installed = image.list_files(drivers);
+        const S drivers_dir = "/Windows/System32/drivers";
+        const auto installed = image.list_files(drivers_dir);
         std::vector<S> in_repo; // paths below the package's folder
         std::function<void(const S &, int)> walk = [&](const S &below, int depth) {
             need(depth < 8, "driver package directory too deep: " + repo + below);
@@ -2649,7 +2732,7 @@ Json::Value remove_driver_package(ServicingDisk &image, HiveEdit &system, HiveEd
         for (const auto &leaf : service_images) {
             const S mine = find(in_repo, leaf), there = find(installed, leaf);
             if (mine.empty() || there.empty() ||
-                image.read(repo + "/" + mine, 64U << 20) != image.read(drivers + "/" + there, 64U << 20))
+                !image.files_equal(repo + "/" + mine, drivers_dir + "/" + there, 1ULL << 30))
                 continue;
             image.remove_driver_binary(there);
             out["system_drivers_removed"].append(there);

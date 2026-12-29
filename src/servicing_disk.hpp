@@ -174,6 +174,8 @@ class ServicingDisk {
     void read_dir_files(const std::string &dir, const std::string &suffix, size_t limit,
                         const std::function<void(std::string_view, std::span<const uint8_t>)> &visit) const;
     bool has_directory(const std::string &dir) const;
+    bool file_equals(const std::string &path, std::span<const uint8_t> expected, size_t limit = 1ULL << 30) const;
+    bool files_equal(const std::string &path_a, const std::string &path_b, size_t limit = 1ULL << 30) const;
     // Regular file names (or with `directories`, subdirectory names) in a
     // \Windows directory (read-only).
     std::vector<std::string> list_files(const std::string &dir, bool directories = false) const;

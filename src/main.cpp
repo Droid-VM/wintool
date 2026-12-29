@@ -1328,8 +1328,10 @@ NtfsDescription describe_slice_ntfs(Disk &disk, uint64_t start_bytes, uint64_t s
         throw std::system_error(errno, std::generic_category(), opened_disk_path() + ": cannot read the NTFS file system");
     NtfsDescription out;
     out.label = v.label;
-    out.hibernated = v.state == WT_NTFS_HIBERNATED;
-    out.journal_open = v.state == WT_NTFS_JOURNAL_OPEN;
+    out.probe_failed = (v.state & WT_NTFS_UNKNOWN) != 0;
+    out.hibernated = (v.state & WT_NTFS_HIBERNATED) != 0;
+    out.journal_open = (v.state & WT_NTFS_JOURNAL_OPEN) != 0 ||
+                       ((v.state & WT_NTFS_CACHED_LFS2) != 0 && !out.hibernated);
     if (const char *why = wt_ntfs_refused_write_reason(v.state))
         out.refused = why;
     out.needs_check = v.needs_check != 0;
@@ -2174,7 +2176,34 @@ std::vector<ServicingDisk::TreeFile> ServicingDisk::walk_files(const std::string
 }
 bool ServicingDisk::has_directory(const std::string &dir) const {
     TargetScope scope(impl->layout, true);
-    return !wt_check_csi_dir(dir.c_str(), false, false);
+    errno = 0;
+    if (!wt_check_csi_dir(dir.c_str(), false, false))
+        return true;
+    if (errno == ENOENT || errno == ENOTDIR)
+        return false;
+    throw std::system_error(errno ? errno : EIO, std::generic_category(),
+                            "cannot check offline directory " + dir);
+}
+bool ServicingDisk::file_equals(const std::string &path, std::span<const uint8_t> expected, size_t limit) const {
+    if (!path.starts_with("/Windows/") || path.find_first_of(":\\") != path.npos)
+        throw std::runtime_error("invalid offline Windows path: " + path);
+    TargetScope scope(impl->layout, true);
+    int equal = 0;
+    if (wt_ntfs_file_equals(path.c_str(), expected.data(), expected.size(), limit, &equal))
+        throw std::system_error(errno ? errno : EIO, std::generic_category(), "compare offline file " + path);
+    return equal != 0;
+}
+bool ServicingDisk::files_equal(const std::string &path_a, const std::string &path_b, size_t limit) const {
+    if (!path_a.starts_with("/Windows/") || path_a.find_first_of(":\\") != path_a.npos)
+        throw std::runtime_error("invalid offline Windows path: " + path_a);
+    if (!path_b.starts_with("/Windows/") || path_b.find_first_of(":\\") != path_b.npos)
+        throw std::runtime_error("invalid offline Windows path: " + path_b);
+    TargetScope scope(impl->layout, true);
+    int equal = 0;
+    if (wt_ntfs_files_equal(path_a.c_str(), path_b.c_str(), limit, &equal))
+        throw std::system_error(errno ? errno : EIO, std::generic_category(),
+                                "compare offline files " + path_a + " and " + path_b);
+    return equal != 0;
 }
 std::vector<uint8_t> ServicingDisk::directory_security(const std::string &dir) const {
     // /PerfLogs is the one top-level system-drive directory an inbox component
@@ -3055,7 +3084,7 @@ void ServicingDisk::replace_file(const std::string &dir, const std::string &file
     Bytes live;
     {
         TargetScope scope(impl->layout, true);
-        live = file_from_windows(path.c_str());
+        live = file_from_windows(path.c_str(), 1ULL << 30);
     }
     if (std::ranges::equal(live, data))
         return;
@@ -3553,7 +3582,7 @@ std::vector<uint8_t> ServicingDisk::read(const std::string &path, size_t limit) 
     if (!path.starts_with("/Windows/") && !impl->paths)
         (void)destination("$(runtime.windows)", "amd64");
     if ((!path.starts_with("/Windows/") && (!impl->paths || !impl->paths->permits(path))) ||
-        path.find_first_of(":\\") != path.npos || limit > (256U << 20))
+        path.find_first_of(":\\") != path.npos || limit > (1ULL << 30))
         throw std::runtime_error("invalid offline Windows read: " + path);
     for (const auto &p : fs::path(path))
         if (p == "." || p == "..")
@@ -5470,7 +5499,24 @@ BootDiagNtfsState boot_diag_probe_ntfs_state(const std::string &disk) {
     }
     return st;
 }
-BootDiagClearDirtyResult boot_diag_clear_ntfs_dirty(const std::string &disk, bool discard_journal) {
+static std::string ntfs_state_label(int state) {
+    if (state & WT_NTFS_UNKNOWN)
+        return "unknown";
+    const bool hib = (state & WT_NTFS_HIBERNATED) != 0;
+    const bool jrn = (state & WT_NTFS_JOURNAL_OPEN) != 0;
+    const bool lfs2 = (state & WT_NTFS_CACHED_LFS2) != 0;
+    if (hib && jrn)
+        return "hibernated_journal_open";
+    if (jrn)
+        return "journal_open";
+    if (hib)
+        return "hibernated";
+    if (lfs2)
+        return "journal_open";
+    return "clean";
+}
+BootDiagClearDirtyResult boot_diag_clear_ntfs_dirty(const std::string &disk, bool discard_hibernation,
+                                                    bool discard_journal) {
     int f = open(disk.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK);
     if (f < 0)
         throw std::system_error(errno, std::generic_category(), "open disk for writing");
@@ -5485,8 +5531,53 @@ BootDiagClearDirtyResult boot_diag_clear_ntfs_dirty(const std::string &disk, boo
     int journal_reset = 0;
     {
         TargetScope scope(l, false);
-        if (wt_ntfs_clear_dirty(&prev_state, &hiber_removed, &journal_reset, discard_journal ? 1 : 0) != 0)
+        if (wt_ntfs_clear_dirty_opts(&prev_state, &hiber_removed, &journal_reset,
+                                     discard_hibernation ? 1 : 0, discard_journal ? 1 : 0) != 0) {
+            if (prev_state & WT_NTFS_UNKNOWN) {
+                throw UserError("ntfs_probe_failed",
+                                "cannot verify NTFS $LogFile / hibernation state on " + disk +
+                                    "; refusing to modify the volume",
+                                {{"path", disk}, {"previous_state", "unknown"}});
+            }
+            const bool hib = (prev_state & WT_NTFS_HIBERNATED) != 0;
+            const bool has_jrn = (prev_state & WT_NTFS_JOURNAL_OPEN) != 0;
+            const bool needs_jrn = has_jrn || ((prev_state & WT_NTFS_CACHED_LFS2) != 0 && !hib);
+            if (hib && !discard_hibernation) {
+                if (has_jrn) {
+                    throw UserError(
+                        "ntfs_journal_open",
+                        "Windows on " + disk +
+                            " is hibernated and its NTFS journal ($LogFile) has not been replayed; refusing to modify "
+                            "the volume without discarding both hibernation and the journal",
+                        {{"path", disk},
+                         {"previous_state", ntfs_state_label(prev_state)},
+                         {"hibernated", true},
+                         {"journal_open", true},
+                         {"reason", discard_journal ? "hibernation_not_discarded" : "journal_not_replayed"}});
+                }
+                throw UserError(
+                    "ntfs_hibernated",
+                    "Windows on " + disk + " is hibernated (hiberfil.sys is active); refusing to modify the volume "
+                                           "without discarding hibernation",
+                    {{"path", disk},
+                     {"previous_state", ntfs_state_label(prev_state)},
+                     {"hibernated", true},
+                     {"journal_open", false},
+                     {"reason", "hibernation_not_discarded"}});
+            }
+            if (needs_jrn && !discard_journal) {
+                throw UserError(
+                    "ntfs_journal_open",
+                    "NTFS journal ($LogFile) on " + disk +
+                        " has not been replayed; refusing to discard it without --discard-journal",
+                    {{"path", disk},
+                     {"previous_state", ntfs_state_label(prev_state)},
+                     {"hibernated", hib},
+                     {"journal_open", true},
+                     {"reason", "journal_not_replayed"}});
+            }
             throw std::system_error(errno ? errno : EIO, std::generic_category(), "clear NTFS dirty state");
+        }
     }
     d->sync();
     return {prev_state, hiber_removed != 0, journal_reset != 0};
@@ -5849,7 +5940,7 @@ static int usage(bool requested = false) {
            "  image remove-sipolicy DISK [--no-testsigning]\n"
            "                                        safely remove SiPolicy.p7b + ssde and restore testsigning\n"
            "  image diagnose-boot DISK              offline Windows boot & BSOD diagnostics (JSON)\n"
-           "  image repair-boot DISK [--dry-run] [--apply] [--discard-hibernation] [--allow-testsigning]\n"
+           "  image repair-boot DISK [--dry-run] [--apply] [--discard-hibernation] [--discard-journal] [--allow-testsigning]\n"
            "                                        offline one-click boot repair (default: --dry-run)\n"
            "  image add-certificate DISK CERT STORE [STORE ...]\n"
            "                                        certutil -addstore for LocalMachine ROOT, CA,\n"
@@ -5997,8 +6088,9 @@ static int usage(bool requested = false) {
            "  fs mkdir DISK PART PATH [--parents]   create directory\n"
            "  fs rm DISK PART PATH [--recursive]    remove file or directory\n"
            "  fs mv DISK PART SRC DST               rename or move entry within partition\n"
-           "  fs clear-dirty DISK PART [--discard-journal]\n"
-           "                                        clear hibernation or (only with --discard-journal)\n"
+           "  fs clear-dirty DISK PART [--discard-journal] [--no-discard-hibernation]\n"
+           "                                        clear hibernation (unless --no-discard-hibernation) or (only with\n"
+           "                                        --discard-journal) reset an un-replayed NTFS $LogFile\n"
            "                                        discard an un-replayed NTFS $LogFile journal\n"
            "  PART: windows (or ntfs) | efi (or esp)\n"
            "\n"
@@ -6597,21 +6689,66 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
     }
     if (op == "clear-dirty") {
         bool discard_journal = false;
+        bool no_discard_hibernation = false;
         for (size_t i = 3; i < args.size(); ++i) {
             if (args[i] == "--discard-journal") {
                 if (discard_journal)
                     argument_repeated(args[i]);
                 discard_journal = true;
+            } else if (args[i] == "--no-discard-hibernation") {
+                if (no_discard_hibernation)
+                    argument_repeated(args[i]);
+                no_discard_hibernation = true;
             } else {
                 argument_unknown(args[i]);
             }
         }
+        const bool discard_hibernation = !no_discard_hibernation;
         int prev_state = WT_NTFS_CLOSED;
         int hiber_removed = 0;
         int journal_reset = 0;
         if (backend == FsBackend::ntfs) {
-            if (wt_ntfs_clear_dirty(&prev_state, &hiber_removed, &journal_reset, discard_journal ? 1 : 0)) {
-                if (prev_state == WT_NTFS_JOURNAL_OPEN && !discard_journal) {
+            if (wt_ntfs_clear_dirty_opts(&prev_state, &hiber_removed, &journal_reset,
+                                         discard_hibernation ? 1 : 0, discard_journal ? 1 : 0)) {
+                if (prev_state & WT_NTFS_UNKNOWN) {
+                    throw UserError(
+                        "ntfs_probe_failed",
+                        "cannot verify NTFS $LogFile / hibernation state on " + disk_path + " (" + part_name +
+                            "); refusing to modify the volume",
+                        {{"path", disk_path},
+                         {"partition", part_name},
+                         {"previous_state", "unknown"}});
+                }
+                const bool hib = (prev_state & WT_NTFS_HIBERNATED) != 0;
+                const bool has_jrn = (prev_state & WT_NTFS_JOURNAL_OPEN) != 0;
+                const bool needs_jrn = has_jrn || ((prev_state & WT_NTFS_CACHED_LFS2) != 0 && !hib);
+                if (hib && !discard_hibernation) {
+                    if (has_jrn) {
+                        throw UserError(
+                            "ntfs_journal_open",
+                            "Windows on " + disk_path + " (" + part_name +
+                                ") is hibernated (hiberfil.sys is active) and its NTFS journal ($LogFile) has not been "
+                                "replayed; refusing to modify the volume because --no-discard-hibernation was set",
+                            {{"path", disk_path},
+                             {"partition", part_name},
+                             {"previous_state", ntfs_state_label(prev_state)},
+                             {"hibernated", true},
+                             {"journal_open", true},
+                             {"reason", discard_journal ? "hibernation_not_discarded" : "journal_not_replayed"}});
+                    }
+                    throw UserError(
+                        "ntfs_hibernated",
+                        "Windows on " + disk_path + " (" + part_name +
+                            ") is hibernated (hiberfil.sys is active); refusing to modify the volume because "
+                            "--no-discard-hibernation was set",
+                        {{"path", disk_path},
+                         {"partition", part_name},
+                         {"previous_state", ntfs_state_label(prev_state)},
+                         {"hibernated", true},
+                         {"journal_open", false},
+                         {"reason", "hibernation_not_discarded"}});
+                }
+                if (needs_jrn && !discard_journal) {
                     throw UserError(
                         "ntfs_journal_open",
                         "NTFS journal ($LogFile) on " + disk_path + " (" + part_name +
@@ -6620,7 +6757,9 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
                             "journal, or re-run with --discard-journal to discard it without replay",
                         {{"path", disk_path},
                          {"partition", part_name},
-                         {"previous_state", "journal_open"},
+                         {"previous_state", ntfs_state_label(prev_state)},
+                         {"hibernated", hib},
+                         {"journal_open", true},
                          {"reason", "journal_not_replayed"}});
                 }
                 throw std::system_error(errno, std::generic_category(), "fs clear-dirty " + part_name);
@@ -6628,9 +6767,7 @@ static int run_fs_command(const std::vector<std::string> &raw_args) {
         }
         Json::Value out(Json::objectValue);
         out["partition"] = part_name;
-        out["previous_state"] = (prev_state == WT_NTFS_HIBERNATED)   ? "hibernated"
-                              : (prev_state == WT_NTFS_JOURNAL_OPEN) ? "journal_open"
-                                                                     : "clean";
+        out["previous_state"] = ntfs_state_label(prev_state);
         out["hiberfil_removed"] = hiber_removed != 0;
         out["journal_reset"] = journal_reset != 0;
         if (journal_reset != 0) {
@@ -7596,11 +7733,15 @@ int main(int argc, char **argv) {
         const auto *user_err = dynamic_cast<const UserError *>(&e);
         const int ntfs_state = user_err ? WT_NTFS_CLOSED : wt_ntfs_refused_write_state();
         const char *ntfs_reason = wt_ntfs_refused_write_reason(ntfs_state);
+        const char *ntfs_code =
+            (ntfs_state & WT_NTFS_UNKNOWN)      ? "ntfs_probe_failed"
+          : (ntfs_state & WT_NTFS_JOURNAL_OPEN) ? "ntfs_journal_open"
+          : (ntfs_state & WT_NTFS_HIBERNATED)   ? "ntfs_hibernated"
+          : (ntfs_state & WT_NTFS_CACHED_LFS2)  ? "ntfs_journal_open"
+                                                : nullptr;
         const std::string final_err =
-            (ntfs_state == WT_NTFS_HIBERNATED && ntfs_reason)
-                ? std::string("ntfs_hibernated: ") + ntfs_reason + " (" + e.what() + ")"
-            : (ntfs_state == WT_NTFS_JOURNAL_OPEN && ntfs_reason)
-                ? std::string("ntfs_journal_open: ") + ntfs_reason + " (" + e.what() + ")"
+            (ntfs_code && ntfs_reason)
+                ? std::string(ntfs_code) + ": " + ntfs_reason + " (" + e.what() + ")"
                 : std::string(e.what());
         const bool worker = argc > 1 && std::string(argv[1]).ends_with("worker");
         const bool stream_error = worker || progress_stream;
@@ -7614,8 +7755,7 @@ int main(int argc, char **argv) {
             const char *known = stop_requested                                   ? "cancelled"
                                 : dynamic_cast<const UupHttpOptInRequired *>(&e) ? "http_opt_in_required"
                                 : uup                                            ? uup->code
-                                : ntfs_state == WT_NTFS_HIBERNATED               ? "ntfs_hibernated"
-                                : ntfs_state == WT_NTFS_JOURNAL_OPEN             ? "ntfs_journal_open"
+                                : ntfs_code                                      ? ntfs_code
                                                                                  : nullptr;
             if (known) {
                 v["error_code"] = known;

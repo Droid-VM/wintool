@@ -6,6 +6,7 @@
 #include "hive_edit.hpp"
 #include "hive_log.hpp"
 #include "registry_action.hpp"
+#include "user_error.hpp"
 
 #ifndef WINTOOL_BOOT_DIAG_CORE_ONLY
 #include "bcd.hpp"
@@ -305,14 +306,20 @@ bool is_storage_driver_package(std::string_view drv_lower, std::string_view pkg_
 }
 
 S ntfs_state_name(int state) {
-    switch (state) {
-    case 1:
+    if (state & kBootDiagNtfsUnknown)
+        return "unknown";
+    const bool hib = (state & kBootDiagNtfsHibernated) != 0;
+    const bool jrn = (state & kBootDiagNtfsJournalOpen) != 0;
+    const bool lfs2 = (state & kBootDiagNtfsCachedLfs2) != 0;
+    if (hib && jrn)
+        return "hibernated_journal_open";
+    if (jrn)
         return "journal_open";
-    case 2:
+    if (hib)
         return "hibernated";
-    default:
-        return "clean";
-    }
+    if (lfs2)
+        return "journal_open";
+    return "clean";
 }
 
 S fallback_loader_path_for_arch(const S &arch) {
@@ -551,22 +558,35 @@ J run_diagnosis_internal(const BootImageAccess &image, InternalDiagState &st) {
     // (d) NTFS journal / hibernation state & raw SYSTEM hive dirty check.
     const auto ntfs = image.ntfs_state();
     st.ntfs_in_use_state = ntfs.in_use_state;
-    st.ntfs_dirty = (ntfs.in_use_state != 0);
-    const bool ntfs_hibernated = (ntfs.in_use_state == 2);
+    const bool ntfs_unknown = (ntfs.in_use_state & kBootDiagNtfsUnknown) != 0;
+    const bool ntfs_hibernated = (ntfs.in_use_state & kBootDiagNtfsHibernated) != 0;
+    const bool ntfs_journal_open =
+        (ntfs.in_use_state & kBootDiagNtfsJournalOpen) != 0 ||
+        ((ntfs.in_use_state & kBootDiagNtfsCachedLfs2) != 0 && !ntfs_hibernated);
+    st.ntfs_dirty = (ntfs.in_use_state != kBootDiagNtfsClosed);
 
     J ntfs_json(Json::objectValue);
     ntfs_json["state"] = ntfs_state_name(ntfs.in_use_state);
     ntfs_json["dirty"] = st.ntfs_dirty;
     ntfs_json["hibernated"] = ntfs_hibernated;
+    ntfs_json["journal_open"] = ntfs_journal_open;
+    ntfs_json["probe_failed"] = ntfs_unknown;
     ntfs_json["hiberfil_present"] = ntfs.hiberfil_present;
     ntfs_json["hiberfil_bytes"] = Json::UInt64(ntfs.hiberfil_bytes);
     ntfs_json["blocks_offline_repair"] = st.ntfs_dirty;
 
-    if (ntfs.in_use_state == 1) {
-        add_issue("ntfs_journal_dirty", "error", "ntfs", "", true,
-                  "Unclean NTFS $LogFile journal blocks offline write/repair");
-    } else if (ntfs.in_use_state == 2) {
-        add_issue("ntfs_hibernated", "error", "ntfs", "", true,
+    if (ntfs_unknown) {
+        add_issue("ntfs_probe_failed", "error", "ntfs", "", false,
+                  "Could not safely inspect NTFS $LogFile / hibernation state; offline NTFS writes are blocked");
+    }
+    if (ntfs_journal_open) {
+        add_issue("ntfs_journal_dirty", "error", "ntfs", "", !ntfs_unknown,
+                  "Unclean NTFS $LogFile journal blocks offline write/repair; "
+                  "discarding it without replay may corrupt filesystem metadata (requires --discard-journal)",
+                  "discard_journal", /*data_loss=*/true, /*lowers_security=*/false);
+    }
+    if (ntfs_hibernated) {
+        add_issue("ntfs_hibernated", "error", "ntfs", "", !ntfs_unknown,
                   "Active Windows hibernation (hiberfil.sys) blocks offline write/repair; "
                   "discarding hibernation loses unsaved session state (requires --discard-hibernation)",
                   "discard_hibernation", /*data_loss=*/true, /*lowers_security=*/false);
@@ -1246,10 +1266,10 @@ class DiskBootImageAccess final : public BootImageAccess {
         return boot_diag_probe_ntfs_state(disk_path);
     }
 
-    BootDiagClearDirtyResult clear_ntfs_dirty(bool discard_journal = false) override {
+    BootDiagClearDirtyResult clear_ntfs_dirty(bool discard_hibernation, bool discard_journal) override {
         require_writable("clear_ntfs_dirty");
         reset_ro_cache();
-        return boot_diag_clear_ntfs_dirty(disk_path, discard_journal);
+        return boot_diag_clear_ntfs_dirty(disk_path, discard_hibernation, discard_journal);
     }
 
     bool has_ntfs_file(const S &path) const override {
@@ -1517,8 +1537,13 @@ Json::Value repair_boot_image(BootImageAccess &image, const RepairBootOptions &o
     J actions(Json::arrayValue);
     J backups(Json::arrayValue);
     bool mutated = false;
-    bool ntfs_still_journal_open = (st.ntfs_in_use_state == 1);
-    bool ntfs_still_hibernated = (st.ntfs_in_use_state == 2);
+    const bool ntfs_unknown = (st.ntfs_in_use_state & kBootDiagNtfsUnknown) != 0;
+    const bool init_hibernated = (st.ntfs_in_use_state & kBootDiagNtfsHibernated) != 0;
+    const bool init_journal_open =
+        (st.ntfs_in_use_state & kBootDiagNtfsJournalOpen) != 0 ||
+        ((st.ntfs_in_use_state & kBootDiagNtfsCachedLfs2) != 0 && !init_hibernated);
+    bool ntfs_still_journal_open = init_journal_open;
+    bool ntfs_still_hibernated = init_hibernated;
     const char *mode_status = apply ? "applied" : "planned";
 
     auto record_backup = [&](const char *target, const char *backup_path, size_t size) {
@@ -1529,72 +1554,116 @@ Json::Value repair_boot_image(BootImageAccess &image, const RepairBootOptions &o
         backups.append(std::move(b));
     };
 
-    // 1. Explicit NTFS journal discard (--discard-journal) vs explicit hibernation discard (--discard-hibernation).
-    if (st.ntfs_in_use_state == 1) {
+    // 1. Explicit NTFS journal discard (--discard-journal) and hibernation discard (--discard-hibernation).
+    //    Both can coexist and MUST be opted into independently; a probe failure fails closed.
+    if (ntfs_unknown) {
         J act(Json::objectValue);
         act["action"] = "clear_ntfs_dirty";
-        act["previous_state"] = "journal_open";
-        act["data_loss"] = true;
-        act["requires_opt_in"] = "discard_journal";
-        if (opts.discard_journal) {
-            if (apply) {
-                const auto res = image.clear_ntfs_dirty(true);
-                mutated = true;
+        act["previous_state"] = "unknown";
+        act["status"] = "blocked_by_ntfs_probe_error";
+        act["detail"] =
+            "Could not safely inspect NTFS $LogFile / hibernation state; refusing to clear dirty state or modify NTFS";
+        actions.append(std::move(act));
+    } else if (init_journal_open || init_hibernated) {
+        // Discarding hibernation while an un-replayed $LogFile is present cannot safely unlock NTFS
+        // without also discarding the journal, so --discard-hibernation alone MUST fail with ntfs_journal_open.
+        if (apply && init_hibernated && init_journal_open && opts.discard_hibernation && !opts.discard_journal) {
+            throw UserError(
+                "ntfs_journal_open",
+                "NTFS volume is hibernated and also has an un-replayed $LogFile journal; "
+                "refusing --discard-hibernation without --discard-journal so un-replayed journal metadata "
+                "is not silently discarded. Boot Windows cleanly to replay the journal, or pass both "
+                "--discard-hibernation and --discard-journal",
+                {{"previous_state", "hibernated_journal_open"},
+                 {"hibernated", true},
+                 {"reason", "journal_not_replayed"}});
+        }
+
+        const bool do_journal = init_journal_open && opts.discard_journal;
+        const bool do_hiber =
+            init_hibernated && opts.discard_hibernation && (!init_journal_open || opts.discard_journal);
+        BootDiagClearDirtyResult clear_res{};
+        if (apply && (do_journal || do_hiber)) {
+            clear_res = image.clear_ntfs_dirty(do_hiber, do_journal);
+            mutated = true;
+            if (do_journal)
                 ntfs_still_journal_open = false;
-                act["status"] = "applied";
-                act["journal_reset"] = res.journal_reset;
-                act["journal_replayed"] = false;
-                act["hiberfil_removed"] = res.hiberfil_removed;
-                act["warning"] =
-                    "NTFS $LogFile journal was discarded without replay; unflushed filesystem metadata may be lost or corrupted";
-                act["detail"] =
-                    "Discarded un-replayed NTFS $LogFile journal without replay (filesystem metadata may be corrupted)";
-            } else {
-                act["status"] = "planned";
-                act["detail"] =
-                    "Would discard un-replayed NTFS $LogFile journal without replay "
-                    "(DATA LOSS: unflushed filesystem metadata may be lost or corrupted)";
-            }
-        } else {
-            act["status"] = "skipped_requires_opt_in";
-            act["suggestion"] = true;
-            act["detail"] =
-                "Unclean NTFS $LogFile journal has not been replayed and was left untouched "
-                "(discarding it without replay may corrupt filesystem metadata); boot Windows cleanly or "
-                "re-run with --apply --discard-journal to discard it";
-        }
-        actions.append(std::move(act));
-    } else if (st.ntfs_in_use_state == 2) {
-        J act(Json::objectValue);
-        act["action"] = "discard_hibernation";
-        act["previous_state"] = "hibernated";
-        act["data_loss"] = true;
-        act["requires_opt_in"] = "discard_hibernation";
-        if (opts.discard_hibernation) {
-            if (apply) {
-                const auto res = image.clear_ntfs_dirty(true);
-                mutated = true;
+            if (do_hiber)
                 ntfs_still_hibernated = false;
-                act["status"] = "applied";
-                act["journal_reset"] = res.journal_reset;
-                act["journal_replayed"] = false;
-                act["hiberfil_removed"] = res.hiberfil_removed;
-                act["detail"] =
-                    "Discarded active Windows hibernation (hiberfil.sys) and reset NTFS journal without replay";
-            } else {
-                act["status"] = "planned";
-                act["detail"] =
-                    "Would discard active Windows hibernation (hiberfil.sys) and reset NTFS journal "
-                    "(DATA LOSS: unsaved Windows session will be lost)";
-            }
-        } else {
-            act["status"] = "skipped_requires_opt_in";
-            act["suggestion"] = true;
-            act["detail"] =
-                "Active Windows hibernation (hiberfil.sys) left untouched; re-run with "
-                "--apply --discard-hibernation to discard unsaved session and unlock NTFS writes";
         }
-        actions.append(std::move(act));
+
+        if (init_journal_open) {
+            J act(Json::objectValue);
+            act["action"] = "clear_ntfs_dirty";
+            act["previous_state"] = ntfs_state_name(st.ntfs_in_use_state);
+            act["data_loss"] = true;
+            act["requires_opt_in"] = "discard_journal";
+            if (opts.discard_journal) {
+                if (apply) {
+                    act["status"] = "applied";
+                    act["journal_reset"] = clear_res.journal_reset;
+                    act["journal_replayed"] = false;
+                    act["hiberfil_removed"] = clear_res.hiberfil_removed;
+                    act["warning"] =
+                        "NTFS $LogFile journal was discarded without replay; unflushed filesystem metadata may be lost or corrupted";
+                    act["detail"] =
+                        "Discarded un-replayed NTFS $LogFile journal without replay (filesystem metadata may be corrupted)";
+                } else {
+                    act["status"] = "planned";
+                    act["detail"] =
+                        "Would discard un-replayed NTFS $LogFile journal without replay "
+                        "(DATA LOSS: unflushed filesystem metadata may be lost or corrupted)";
+                }
+            } else {
+                act["status"] = "skipped_requires_opt_in";
+                act["suggestion"] = true;
+                act["detail"] =
+                    "Unclean NTFS $LogFile journal has not been replayed and was left untouched "
+                    "(discarding it without replay may corrupt filesystem metadata); boot Windows cleanly or "
+                    "re-run with --apply --discard-journal to discard it";
+            }
+            actions.append(std::move(act));
+        }
+
+        if (init_hibernated) {
+            J act(Json::objectValue);
+            act["action"] = "discard_hibernation";
+            act["previous_state"] = ntfs_state_name(st.ntfs_in_use_state);
+            act["data_loss"] = true;
+            act["requires_opt_in"] = "discard_hibernation";
+            if (opts.discard_hibernation) {
+                if (do_hiber) {
+                    if (apply) {
+                        act["status"] = "applied";
+                        act["journal_reset"] = clear_res.journal_reset;
+                        if (clear_res.journal_reset)
+                            act["journal_replayed"] = false;
+                        act["hiberfil_removed"] = clear_res.hiberfil_removed;
+                        act["detail"] = clear_res.journal_reset
+                            ? "Discarded active Windows hibernation (hiberfil.sys) and reset NTFS restart header"
+                            : "Discarded active Windows hibernation (hiberfil.sys)";
+                    } else {
+                        act["status"] = "planned";
+                        act["detail"] =
+                            "Would discard active Windows hibernation (hiberfil.sys) "
+                            "(DATA LOSS: unsaved Windows session will be lost)";
+                    }
+                } else {
+                    act["status"] = "blocked_by_unclean_journal";
+                    act["requires_opt_in"] = "discard_journal";
+                    act["detail"] =
+                        "Cannot discard hibernation while NTFS $LogFile has un-replayed changes; "
+                        "pass --discard-journal as well to discard both";
+                }
+            } else {
+                act["status"] = "skipped_requires_opt_in";
+                act["suggestion"] = true;
+                act["detail"] =
+                    "Active Windows hibernation (hiberfil.sys) left untouched; re-run with "
+                    "--apply --discard-hibernation to discard unsaved session and unlock NTFS writes";
+            }
+            actions.append(std::move(act));
+        }
     }
 
     // 2. Restore ESP bootmgfw.efi (from NTFS backup if missing/corrupt) and fallback loader
@@ -1672,16 +1741,20 @@ Json::Value repair_boot_image(BootImageAccess &image, const RepairBootOptions &o
                 else
                     act["previous_start"] = Json::Value(Json::nullValue);
                 act["new_start"] = Json::UInt64(0);
-                if (apply && ntfs_still_hibernated) {
-                    act["status"] = "blocked_by_hibernation";
+                if (apply && ntfs_unknown) {
+                    act["status"] = "blocked_by_ntfs_probe_error";
                     act["detail"] = "Skipped " + svc_key +
-                                    " Start=0 because NTFS volume is still hibernated "
-                                    "(pass --discard-hibernation to unlock)";
+                                    " Start=0 because NTFS state could not be verified safely";
                 } else if (apply && ntfs_still_journal_open) {
                     act["status"] = "blocked_by_unclean_journal";
                     act["detail"] = "Skipped " + svc_key +
                                     " Start=0 because NTFS journal ($LogFile) has not been replayed "
                                     "(boot Windows cleanly or pass --discard-journal to discard without replay)";
+                } else if (apply && ntfs_still_hibernated) {
+                    act["status"] = "blocked_by_hibernation";
+                    act["detail"] = "Skipped " + svc_key +
+                                    " Start=0 because NTFS volume is still hibernated "
+                                    "(pass --discard-hibernation to unlock)";
                 } else {
                     act["status"] = mode_status;
                     act["detail"] =
@@ -1691,7 +1764,7 @@ Json::Value repair_boot_image(BootImageAccess &image, const RepairBootOptions &o
                 }
                 pending_driver_actions.push_back(std::move(act));
             }
-            if (apply && !ntfs_still_hibernated && !ntfs_still_journal_open && sys.changed()) {
+            if (apply && !ntfs_unknown && !ntfs_still_hibernated && !ntfs_still_journal_open && sys.changed()) {
                 // Fixed-name in-directory backup before overwriting SYSTEM hive.
                 const auto raw_before = image.read_raw_system_hive();
                 const Bytes &backup_bytes = raw_before.has_value() ? *raw_before : *sys_before;

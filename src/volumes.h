@@ -18,8 +18,18 @@ void wt_ntfs_cache_end(void);
 void wt_ntfs_bcache_invalidate(void);
 /* `label` is the UTF-8 volume label; NULL or "" for none. */
 int wt_format_ntfs(const char *label);
-/* Why libntfs-3g would refuse to write to the NTFS volume, from a read-only look at it. */
-enum { WT_NTFS_CLOSED = 0, WT_NTFS_JOURNAL_OPEN = 1, WT_NTFS_HIBERNATED = 2 };
+/* Why libntfs-3g would refuse to write to the NTFS volume, from a read-only look at it.
+ * Bitmask: hibernated and journal-open can coexist and require separate opt-ins.
+ * WT_NTFS_CACHED_LFS2 is a clean $LogFile with a v2.0 restart page (fast startup),
+ * which has no un-replayed journal records of its own.
+ * WT_NTFS_UNKNOWN means the read-only probe failed (fail closed). */
+enum {
+    WT_NTFS_CLOSED       = 0,
+    WT_NTFS_JOURNAL_OPEN = 1 << 0,
+    WT_NTFS_HIBERNATED   = 1 << 1,
+    WT_NTFS_UNKNOWN      = 1 << 2,
+    WT_NTFS_CACHED_LFS2  = 1 << 3,
+};
 int wt_ntfs_in_use(void);
 int wt_ntfs_refused_write_state(void);
 const char *wt_ntfs_refused_write_reason(int state);
@@ -33,6 +43,8 @@ struct wt_ntfs_volume {
 int wt_ntfs_describe(struct wt_ntfs_volume *out);
 int wt_ntfs_set_label(const char *label); /* "" for none */
 int wt_ntfs_mark_root(void);              /* hidden and system, as on every NTFS volume */
+int wt_ntfs_clear_dirty_opts(int *previous_state, int *hiberfil_removed, int *journal_reset,
+                             int discard_hibernation, int discard_journal);
 int wt_ntfs_clear_dirty(int *previous_state, int *hiberfil_removed, int *journal_reset, int discard_journal);
 int wt_ntfs_resize_info(int64_t *used_bytes, int64_t *min_bytes,
                         int *is_dirty, int *is_hibernated,
@@ -138,6 +150,8 @@ int wt_walk_files(const char *path,
                   int (*visit)(const char *rel, uint64_t id, unsigned links, uint64_t size, void *ctx),
                   void *ctx);
 int wt_get_ntfs_file(const char *name, void **data, size_t *size, size_t limit);
+int wt_ntfs_file_equals(const char *name, const void *expected, size_t expected_size, size_t limit, int *equal);
+int wt_ntfs_files_equal(const char *path_a, const char *path_b, size_t limit, int *equal);
 int wt_read_repository_page(const char *name, uint32_t physical, uint32_t minimum_pages, void *data);
 #ifdef __cplusplus
 }
