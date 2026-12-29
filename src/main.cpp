@@ -7781,6 +7781,16 @@ int main(int argc, char **argv) {
             if (known) {
                 v["error_code"] = known;
                 v["details"] = Json::Value(Json::objectValue);
+                if (ntfs_code && known == ntfs_code) {
+                    const bool hib = (ntfs_state & WT_NTFS_HIBERNATED) != 0;
+                    const bool jrn = (ntfs_state & WT_NTFS_JOURNAL_OPEN) != 0 ||
+                                     ((ntfs_state & WT_NTFS_CACHED_LFS2) != 0 && !hib);
+                    v["details"]["previous_state"] = ntfs_state_label(ntfs_state);
+                    if (!(ntfs_state & WT_NTFS_UNKNOWN)) {
+                        v["details"]["hibernated"] = hib;
+                        v["details"]["journal_open"] = jrn;
+                    }
+                }
             }
             if (wt_parts::reinstall()) // is the old Windows still there?
                 v["details"]["touched"] = wt_parts::touched();

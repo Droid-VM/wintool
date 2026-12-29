@@ -419,6 +419,27 @@ def main():
         assert cl_out["journal_reset"] is True and cl_out["hiberfil_removed"] is False, cl_out
         ok("fs", "put", corrupt_log_disk, "part:1", src_file, "/after_corrupt_log.txt", "--overwrite")
 
+        # 8. Direct `fs put` on dirty NTFS volumes must emit structured error_code AND details
+        #    (hibernated / journal_open / previous_state) so callers distinguish BOTH vs single-scope
+        #    on the very first refusal without double-prompting.
+        # 8a. Hibernated only:
+        r_put_h = run("fs", "put", nh_disk, "part:1", src_file, "/blocked_hiber.txt", "--overwrite")
+        assert r_put_h.returncode == 1, (r_put_h.returncode, r_put_h.stdout, r_put_h.stderr)
+        err_put_h = json.loads(r_put_h.stderr.splitlines()[-1])
+        assert err_put_h["error_code"] == "ntfs_hibernated", err_put_h
+        assert err_put_h["details"].get("hibernated") is True, err_put_h
+        assert err_put_h["details"].get("journal_open") is False, err_put_h
+        assert err_put_h["details"].get("previous_state") == "hibernated", err_put_h
+
+        # 8b. Hibernated + un-replayed journal:
+        r_put_hj = run("fs", "put", nhj_disk, "part:1", src_file, "/blocked_both.txt", "--overwrite")
+        assert r_put_hj.returncode == 1, (r_put_hj.returncode, r_put_hj.stdout, r_put_hj.stderr)
+        err_put_hj = json.loads(r_put_hj.stderr.splitlines()[-1])
+        assert err_put_hj["error_code"] == "ntfs_journal_open", err_put_hj
+        assert err_put_hj["details"].get("hibernated") is True, err_put_hj
+        assert err_put_hj["details"].get("journal_open") is True, err_put_hj
+        assert err_put_hj["details"].get("previous_state") == "hibernated_journal_open", err_put_hj
+
     print("fs clear-dirty: ok")
     return 0
 
