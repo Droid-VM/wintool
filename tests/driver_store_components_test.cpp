@@ -1968,6 +1968,238 @@ ServiceBinary = %13%\winvdisks.sys
     std::cout << "PASS: test_set_boot_disk\n";
 }
 
+void test_current_control_set_validation() {
+    const Bytes empty = make_empty_hive();
+    // Missing Select key
+    {
+        HiveEdit sys(empty);
+        CHECK(!try_current_control_set(sys).has_value());
+        bool threw = false;
+        try { (void)current_control_set(sys); } catch (const std::runtime_error &) { threw = true; }
+        CHECK(threw);
+    }
+    // Missing Current value
+    {
+        HiveEdit sys(empty);
+        sys.ensure("Select");
+        CHECK(!try_current_control_set(sys).has_value());
+        bool threw = false;
+        try { (void)current_control_set(sys); } catch (const std::runtime_error &) { threw = true; }
+        CHECK(threw);
+    }
+    // Valid 1, 2, 256, 999
+    for (const auto &[n, expected] : std::vector<std::pair<uint32_t, S>>{
+             {1u, "ControlSet001"}, {2u, "ControlSet002"}, {256u, "ControlSet256"}, {999u, "ControlSet999"}}) {
+        HiveEdit sys(empty);
+        sys.set("Select", "Current", reg_dword(n));
+        CHECK(try_current_control_set(sys) == expected);
+        CHECK(current_control_set(sys) == expected);
+    }
+    // Invalid: 0, 1000, upper-16-bit non-zero 0x00010001, 0xffffffff
+    for (const uint32_t bad : {0u, 1000u, 0x00010001u, 0x00ff0001u, 0xffffffffu}) {
+        HiveEdit sys(empty);
+        sys.set("Select", "Current", reg_dword(bad));
+        CHECK(!try_current_control_set(sys).has_value());
+        bool threw = false;
+        try { (void)current_control_set(sys); } catch (const std::runtime_error &) { threw = true; }
+        CHECK(threw);
+    }
+    // Wrong type / wrong size
+    {
+        HiveEdit sys(empty);
+        sys.set("Select", "Current", reg_string("1"));
+        CHECK(!try_current_control_set(sys).has_value());
+    }
+    {
+        HiveEdit sys(empty);
+        sys.set("Select", "Current", HiveValue{4, {1, 0}});
+        CHECK(!try_current_control_set(sys).has_value());
+    }
+    std::cout << "PASS: test_current_control_set_validation\n";
+}
+
+void test_update_boot_disk_narrow(const fs::path &root) {
+    const fs::path d = root / "boot_disk_narrow";
+    fs::create_directories(d);
+    write_file(d / "winvdisks.cat", "cat");
+    write_file(d / "winvdisks.sys", "MZ");
+    write_file(d / "winvdisks.inf", R"([Version]
+Signature = "$WINDOWS NT$"
+Class = System
+ClassGuid = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider = "Test"
+CatalogFile = winvdisks.cat
+DriverVer = 12/28/2026,1.0.16.0
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = "Disk",,,""
+
+[SourceDisksFiles]
+winvdisks.sys = 1,,
+
+[Manufacturer]
+"Test" = Models,NTARM64
+
+[Models.NTARM64]
+"Virtual Disk Bus" = Inst, ROOT\winvdisks
+
+[Inst.NT]
+CopyFiles = CopySys
+
+[CopySys]
+winvdisks.sys
+
+[Inst.NT.Services]
+AddService = winvdisks, 0x00000002, Svc
+
+[Svc]
+ServiceType = 1
+StartType = 0
+ErrorControl = 1
+LoadOrderGroup = "Boot Bus Extender"
+ServiceBinary = %13%\winvdisks.sys
+)");
+    const Bytes empty = make_empty_hive();
+    const S cs = "ControlSet001\\", dev = cs + "Enum\\ROOT\\winvdisks\\0000", svc = cs + "Services\\winvdisks",
+            boot = svc + "\\Parameters\\Boot", storufs = cs + "Services\\storufs";
+    const BootDisk initial{"{12345678-9abc-def0-1234-56789abcdef0}", "/auxos/disks/a.vhdx", "vhdx", true, false};
+
+    HiveEdit base_sys(empty), base_sw(empty);
+    init_system_hive(base_sys, "ARM64", true);
+    base_sys.ensure(cs + "Enum\\ROOT");
+    base_sys.set(storufs, "Start", reg_dword(0));
+    FakeDriverStoreVolume vol;
+    const auto added = add_driver_package_into(vol, base_sys, base_sw, nullptr, (d / "winvdisks.inf").string());
+    const auto bound_out = set_boot_disk(vol, base_sys, base_sw, nullptr, initial);
+    CHECK(bound_out["changed"].asBool());
+
+    // Add wvdufs marker + stale Disk/FileSystem values so we can verify narrow mode
+    // retires Disk/FileSystem while NOT touching storufs, Enum, SOFTWARE, or Boot SD.
+    base_sys.set(boot, "Disk", reg_string("stale-disk"));
+    base_sys.set(boot, "FileSystem", reg_string("f2fs"));
+    base_sys.ensure("DriverDatabase\\DriverPackages\\wvdufs.inf_arm64_1");
+    const Bytes base_sys_bytes = base_sys.finish();
+    const Bytes base_sw_bytes = base_sw.finish();
+    const Bytes orig_boot_sd = HiveEdit(base_sys_bytes).security(boot);
+    CHECK(!orig_boot_sd.empty());
+
+    // 1. Positive narrow update via set_boot_disk(..., update_only=true)
+    {
+        HiveEdit sys(base_sys_bytes), sw(base_sw_bytes);
+        const BootDisk renamed{"{abcdef01-2345-6789-abcd-ef0123456789}", "/auxos/disks/copy-1.vhdx", "vhdx", false, true};
+        const auto out = set_boot_disk(vol, sys, sw, nullptr, renamed);
+        CHECK(out["changed"].asBool() && out["update_only"].asBool());
+        CHECK(out["device"] == "ROOT\\winvdisks\\0000" && out["driver"] == added["published_name"]);
+        CHECK(out["version"] == "1.0.16.0" && !out["writable"].asBool());
+        CHECK(sw.changed() == 0);
+        const Bytes after_bytes = sys.finish();
+        const HiveEdit after(after_bytes);
+        CHECK(reg_text(*after.read(boot, "Partition")) == renamed.partition);
+        CHECK(reg_text(*after.read(boot, "Path")) == renamed.path);
+        CHECK(reg_text(*after.read(boot, "Format")) == "vhdx");
+        CHECK(decode_dword(after.read(boot, "Writable")) == 0);
+        CHECK(!after.read(boot, "Disk") && !after.read(boot, "FileSystem"));
+        // Security descriptor of Parameters\Boot preserved byte-for-byte
+        CHECK(after.security(boot) == orig_boot_sd);
+        // storufs NOT modified even though wvdufs.inf_* is in DriverPackages
+        CHECK(decode_dword(after.read(storufs, "Start")) == 0);
+        // Re-running with identical values is a no-op
+        HiveEdit idemp(after_bytes);
+        const auto same = update_boot_disk(idemp, renamed);
+        CHECK(!same["changed"].asBool() && idemp.changed() == 0);
+
+        // 1b. Partition/Path-only narrow update (update_format=false, update_writable=false)
+        // preserves existing Format ("raw") and Writable (0) untouched!
+        HiveEdit custom_fmt(after_bytes);
+        custom_fmt.replace(boot, "Format", reg_string("raw"));
+        custom_fmt.replace(boot, "Writable", reg_dword(0));
+        const Bytes custom_bytes = custom_fmt.finish();
+        HiveEdit narrow_pp(custom_bytes);
+        const BootDisk path_only{"{11111111-2222-3333-4444-555555555555}", "/auxos/disks/copy-2.img", "vhdx", true,
+                                 /*update_only=*/true, /*update_format=*/false, /*update_writable=*/false};
+        const auto pp_out = update_boot_disk(narrow_pp, path_only);
+        CHECK(pp_out["changed"].asBool() && pp_out["format"] == "raw" && !pp_out["writable"].asBool());
+        const HiveEdit pp_after(narrow_pp.finish());
+        CHECK(reg_text(*pp_after.read(boot, "Partition")) == path_only.partition);
+        CHECK(reg_text(*pp_after.read(boot, "Path")) == path_only.path);
+        CHECK(reg_text(*pp_after.read(boot, "Format")) == "raw");
+        CHECK(decode_dword(pp_after.read(boot, "Writable")) == 0);
+        CHECK(pp_after.security(boot) == orig_boot_sd);
+    }
+
+    auto expect_narrow_error = [&](const Bytes &hive_bytes, const S &expected_reason) {
+        HiveEdit sys(hive_bytes), sw(base_sw_bytes);
+        const BootDisk upd{"{abcdef01-2345-6789-abcd-ef0123456789}", "/auxos/disks/b.vhdx", "vhdx", true, true};
+        S code, reason;
+        try {
+            (void)set_boot_disk(vol, sys, sw, nullptr, upd);
+        } catch (const UserError &e) {
+            code = e.code;
+            for (const auto &[k, v] : e.details)
+                if (k == "reason")
+                    reason = v.text;
+        }
+        CHECK(code == "boot_disk_not_bound" && reason == expected_reason);
+        CHECK(sys.changed() == 0 && sw.changed() == 0);
+    };
+
+    // 2. Missing ROOT\winvdisks device
+    {
+        HiveEdit sys(base_sys_bytes);
+        sys.delete_tree(cs + "Enum\\ROOT\\winvdisks");
+        expect_narrow_error(sys.finish(), "device_missing");
+    }
+    // 3. Unbound Driver / missing Control\Class key
+    {
+        HiveEdit sys(base_sys_bytes);
+        const S drv = reg_text(*sys.read(dev, "Driver"));
+        sys.delete_tree(cs + "Control\\Class\\" + drv);
+        expect_narrow_error(sys.finish(), "driver_unbound");
+    }
+    // 4. Missing Service value on device
+    {
+        HiveEdit sys(base_sys_bytes);
+        (void)sys.retire_value(dev, "Service", true);
+        expect_narrow_error(sys.finish(), "service_missing");
+    }
+    // 5. Mismatched Service name (even when that other service has Parameters\Boot)
+    {
+        HiveEdit sys(base_sys_bytes);
+        sys.replace(dev, "Service", reg_string("otherdrv"));
+        sys.ensure(cs + "Services\\otherdrv\\Parameters\\Boot");
+        expect_narrow_error(sys.finish(), "service_mismatch");
+    }
+    // 6. Missing Services\winvdisks key
+    {
+        HiveEdit sys(base_sys_bytes);
+        sys.delete_tree(svc);
+        expect_narrow_error(sys.finish(), "service_key_missing");
+    }
+    // 7. Missing Services\winvdisks\Parameters\Boot key
+    {
+        HiveEdit sys(base_sys_bytes);
+        sys.delete_tree(boot);
+        expect_narrow_error(sys.finish(), "boot_key_missing");
+    }
+    // 8. Corrupted Select\Current upper 16 bits (0x00010001) rejected without mutation
+    {
+        HiveEdit sys(base_sys_bytes);
+        sys.replace("Select", "Current", reg_dword(0x00010001u));
+        HiveEdit check_sys(sys.finish());
+        bool threw = false;
+        try {
+            (void)update_boot_disk(check_sys, {"{abcdef01-2345-6789-abcd-ef0123456789}", "/auxos/disks/b.vhdx", "vhdx", true, true});
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        CHECK(threw && check_sys.changed() == 0);
+    }
+    std::cout << "PASS: test_update_boot_disk_narrow\n";
+}
+
 void test_existing_package_read_io_error_not_conflict(const fs::path &tmp) {
     struct IoFailingVolume final : DriverStoreVolume {
         FakeDriverStoreVolume inner;
@@ -2283,6 +2515,8 @@ int main() {
     test_device_properties(tmp);
     test_device_display_names(tmp);
     test_set_boot_disk(tmp);
+    test_current_control_set_validation();
+    test_update_boot_disk_narrow(tmp);
     test_existing_package_read_io_error_not_conflict(tmp);
     test_shared_service_subdir_and_io_error();
     test_remove_driver_preserves_shared_system_driver_binary();

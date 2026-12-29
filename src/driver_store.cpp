@@ -1601,13 +1601,6 @@ std::map<S, uint32_t> take_tags(HiveEdit &system, const S &class_key) {
         }
     return tags;
 }
-S current_control_set(const HiveEdit &system) {
-    const auto current = system.read("Select", "Current");
-    need(current && current->type == 4 && current->bytes.size() == 4, "image has no current control set");
-    char cs[24];
-    snprintf(cs, sizeof cs, "ControlSet%03u", unsigned(current->bytes[0] | current->bytes[1] << 8));
-    return cs;
-}
 // Windows' own INFs, read once each.
 WindowsInf windows_infs(const DriverStoreVolume &image) {
     const auto names = std::make_shared<const std::vector<S>>(image.list_files("/Windows/INF"));
@@ -1703,10 +1696,7 @@ Json::Value add_driver_package_into(DriverStoreVolume &image, HiveEdit &system, 
     };
     const Inf inf = parsed([&] { return Inf(inf_bytes); });
     const auto version = parsed([&] { return driver_inf_version(inf_bytes); });
-    auto current = system.read("Select", "Current");
-    need(current && current->type == 4 && current->bytes.size() == 4, "image has no current control set");
-    char cs[24];
-    snprintf(cs, sizeof cs, "ControlSet%03u", unsigned(current->bytes[0] | current->bytes[1] << 8));
+    const S cs = current_control_set(system);
     const Arch arch = image_arch(system, cs);
 
     const InfModels models = read_models(inf, arch);
@@ -2631,10 +2621,7 @@ RemovedDriver remove_driver_registration(HiveEdit &system, HiveEdit &software, H
     const S package = packages[0];
     const S pkey = db + "\\DriverPackages\\" + package;
     need(store.has_key(pkey), "missing DriverPackages\\" + package);
-    auto current = system.read("Select", "Current");
-    need(current && current->type == 4 && current->bytes.size() == 4, "image has no current control set");
-    char cs[24];
-    snprintf(cs, sizeof cs, "ControlSet%03u", unsigned(current->bytes[0] | current->bytes[1] << 8));
+    const S cs = current_control_set(system);
     out["published_name"] = published;
     out["driver_store_name"] = package;
     out["database"] = staged ? "DRIVERS" : "SYSTEM";
@@ -2874,11 +2861,8 @@ Json::Value add_root_device(HiveEdit &system, const HiveEdit *drivers, const std
                 if (!v.empty())
                     offered.push_back(v);
     need(!offered.empty(), "no driver package in the image offers " + hardware_id + "; add its driver first");
-    auto current = system.read("Select", "Current");
-    need(current && current->type == 4 && current->bytes.size() == 4, "image has no current control set");
-    char cs[24];
-    snprintf(cs, sizeof cs, "ControlSet%03u", unsigned(current->bytes[0] | current->bytes[1] << 8));
-    const S root = S(cs) + "\\Enum\\ROOT", device = root + "\\" + name;
+    const S cs = current_control_set(system);
+    const S root = cs + "\\Enum\\ROOT", device = root + "\\" + name;
     need(system.has_key(root), "image has no " + root);
     // One node per name, as the DroidVM devnode script checks ROOT\<NAME>\*.
     if (system.has_key(device))
@@ -2964,8 +2948,78 @@ std::vector<std::string> replaced_drivers(const HiveEdit &system, const HiveEdit
     }
     return out;
 }
+Json::Value update_boot_disk(HiveEdit &system, const BootDisk &disk) {
+    const S id = "ROOT\\winvdisks";
+    const S cs = current_control_set(system), services = cs + "\\Services\\";
+    const S name = find_root_device(system, id);
+    if (name.empty())
+        throw UserError("boot_disk_not_bound",
+                        "this Windows has no existing " + id + " device; run set-boot-disk without --update-only first",
+                        {{"device", id}, {"reason", "device_missing"}});
+    const S instance = cs + "\\Enum\\" + name;
+    const auto driver = system.read(instance, "Driver");
+    const S cls = driver && (driver->type == 1 || driver->type == 2) ? cs + "\\Control\\Class\\" + reg_text(*driver) : S();
+    const auto inf_path = !cls.empty() && system.has_key(cls) ? system.read(cls, "InfPath") : std::nullopt;
+    if (!inf_path || (inf_path->type != 1 && inf_path->type != 2) || reg_text(*inf_path).empty())
+        throw UserError("boot_disk_not_bound",
+                        "existing " + name + " device is not bound to a driver class; run set-boot-disk without --update-only first",
+                        {{"device", name}, {"reason", "driver_unbound"}});
+    const auto svc_val = system.read(instance, "Service");
+    const S service = svc_val && (svc_val->type == 1 || svc_val->type == 2) ? reg_text(*svc_val) : S();
+    if (service.empty())
+        throw UserError("boot_disk_not_bound",
+                        "existing " + name + " device has no bound service; run set-boot-disk without --update-only first",
+                        {{"device", name}, {"reason", "service_missing"}});
+    if (!fold_equal(service, "winvdisks"))
+        throw UserError("boot_disk_not_bound",
+                        "existing " + name + " device is bound to unexpected service \"" + service + "\" (expected winvdisks)",
+                        {{"device", name}, {"service", service}, {"reason", "service_mismatch"}});
+    if (!system.has_key(services + service))
+        throw UserError("boot_disk_not_bound",
+                        "bound service key " + services + service + " is missing; run set-boot-disk without --update-only first",
+                        {{"device", name}, {"service", service}, {"reason", "service_key_missing"}});
+    const S boot = services + service + "\\Parameters\\Boot";
+    if (!system.has_key(boot))
+        throw UserError("boot_disk_not_bound",
+                        "existing winvdisks binding has no " + boot + " key; run set-boot-disk without --update-only first",
+                        {{"device", name}, {"service", service}, {"reason", "boot_key_missing"}});
+
+    const size_t before_changes = system.changed();
+    const auto put = [&](const S &value, const HiveValue &data) {
+        if (const auto old = system.read(boot, value); !old || *old != data)
+            system.replace(boot, value, data);
+    };
+    put("Partition", reg_string(disk.partition));
+    put("Path", reg_string(disk.path));
+    if (disk.update_format)
+        put("Format", reg_string(disk.format));
+    if (disk.update_writable)
+        put("Writable", reg_dword(disk.writable));
+    // Either would send the driver to another disk than these say.
+    for (const S gone : {"FileSystem", "Disk"})
+        if (system.read(boot, gone))
+            (void)system.retire_value(boot, gone, true);
+
+    const auto final_fmt = system.read(boot, "Format");
+    const auto final_wr = system.read(boot, "Writable");
+    Json::Value out;
+    out["device"] = name;
+    out["driver"] = reg_text(*inf_path);
+    const auto version = system.read(cls, "DriverVersion");
+    out["version"] = version ? reg_text(*version) : S();
+    out["partition"] = disk.partition;
+    out["path"] = disk.path;
+    out["format"] = disk.update_format ? disk.format
+                                       : (final_fmt && (final_fmt->type == 1 || final_fmt->type == 2) ? reg_text(*final_fmt) : S());
+    out["writable"] = disk.update_writable ? disk.writable : (dword_or(final_wr, 1) != 0);
+    out["update_only"] = true;
+    out["changed"] = system.changed() > before_changes;
+    return out;
+}
 Json::Value set_boot_disk(const DriverStoreVolume &image, HiveEdit &system, HiveEdit &software, HiveEdit *drivers,
                           const BootDisk &disk) {
+    if (disk.update_only)
+        return update_boot_disk(system, disk);
     const S id = "ROOT\\winvdisks", ids = "DriverDatabase\\DeviceIds\\" + id;
     if (!system.has_key(ids) || system.values(ids).empty())
         throw UserError("driver_not_found", "this Windows has no driver for " + id + "; add winvdisks first",
@@ -3051,12 +3105,10 @@ S strip_indirect_name(S text) {
 
 std::map<std::string, std::string> read_device_display_names(const HiveEdit &system) {
     std::map<S, S> out;
-    const auto current = system.read("Select", "Current");
-    if (!current || current->type != 4 || current->bytes.size() != 4)
+    const auto cs = try_current_control_set(system);
+    if (!cs)
         return out;
-    char cs[24];
-    snprintf(cs, sizeof cs, "ControlSet%03u", unsigned(current->bytes[0] | current->bytes[1] << 8));
-    each_device(system, cs, [&](const S &name, const S &key) {
+    each_device(system, *cs, [&](const S &name, const S &key) {
         auto read_name = [&](const char *value) -> S {
             const auto v = system.read(key, value);
             if (!v || (v->type != 1 && v->type != 2))

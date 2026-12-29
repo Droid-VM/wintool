@@ -5898,7 +5898,7 @@ static int usage(bool requested = false) {
            "  image remove-driver DISK oemN.inf...  /Remove-Driver\n"
            "  image add-root-device DISK HWID       devcon install: ROOT\\NAME\\0000 for HWID ROOT\\NAME,\n"
            "                                        which PnP binds to a staged driver at first boot\n"
-           "  image set-boot-disk DISK --partition GUID --path PATH [--format vhdx] [--read-only]\n"
+           "  image set-boot-disk DISK --partition GUID --path PATH [--format vhdx] [--read-only|--writable] [--update-only]\n"
            "                                        Windows starts from this disk image on a partition of the\n"
            "                                        machine; winvdisks must have been added (add-driver)\n"
            "  image export-driver DISK DEST [oemN.inf...]\n"

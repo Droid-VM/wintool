@@ -127,11 +127,7 @@ B part(const ZipArchive &zip, const S &name, const S &what) {
     return zip.read(*e);
 }
 S control_set(const HiveEdit &system) {
-    const auto v = system.read("Select", "Current");
-    require(v && v->type == 4 && v->bytes.size() == 4 && v->bytes[0] && !v->bytes[1] && !v->bytes[2] && !v->bytes[3],
-            "SYSTEM hive has no current control set");
-    const S n = std::to_string(v->bytes[0]);
-    return "ControlSet" + S(3 - n.size(), '0') + n;
+    return current_control_set(system);
 }
 S backslashes(S s) {
     std::replace(s.begin(), s.end(), '/', '\\');

@@ -9,6 +9,7 @@
 #include <cctype>
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <map>
@@ -1958,4 +1959,32 @@ std::shared_ptr<const wt_spill::SpillBlob> compact_hive_blob(const wt_spill::Spi
         return HiveCompactor(raw).run_to_blob();
     }
     return HiveCompactor(blob).run_to_blob();
+}
+std::optional<std::string> try_current_control_set(const HiveEdit &system) {
+    if (!system.has_key("Select"))
+        return std::nullopt;
+    const auto current = system.read("Select", "Current");
+    if (!current || current->type != 4 || current->bytes.size() != 4)
+        return std::nullopt;
+    const uint32_t n = uint32_t(current->bytes[0]) | (uint32_t(current->bytes[1]) << 8) |
+                       (uint32_t(current->bytes[2]) << 16) | (uint32_t(current->bytes[3]) << 24);
+    if (n < 1 || n > 999)
+        return std::nullopt;
+    char cs[24];
+    std::snprintf(cs, sizeof cs, "ControlSet%03u", n);
+    return std::string(cs);
+}
+std::string current_control_set(const HiveEdit &system) {
+    if (!system.has_key("Select"))
+        throw std::runtime_error("image has no current control set");
+    const auto current = system.read("Select", "Current");
+    if (!current || current->type != 4 || current->bytes.size() != 4)
+        throw std::runtime_error("image has no current control set");
+    const uint32_t n = uint32_t(current->bytes[0]) | (uint32_t(current->bytes[1]) << 8) |
+                       (uint32_t(current->bytes[2]) << 16) | (uint32_t(current->bytes[3]) << 24);
+    if (n < 1 || n > 999)
+        throw std::runtime_error("invalid current control set");
+    char cs[24];
+    std::snprintf(cs, sizeof cs, "ControlSet%03u", n);
+    return std::string(cs);
 }

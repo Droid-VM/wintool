@@ -96,7 +96,16 @@ struct DriverPresent : UserError {
 struct BootDisk {
     std::string partition, path, format; // the GUID of the partition, and the file from the root of its file system
     bool writable = true;
+    bool update_only = false; // narrow mode: only update existing winvdisks binding's Parameters\Boot
+    bool update_format = true; // in update_only mode, false preserves existing Format
+    bool update_writable = true; // in update_only mode, false preserves existing Writable
 };
+// Narrow update of an existing ROOT\winvdisks binding's Parameters\Boot values only.
+// Fails with UserError("boot_disk_not_bound", ...) without modifying anything if
+// ROOT\winvdisks is missing, unbound, bound to a service other than winvdisks, or
+// lacks Services\winvdisks\Parameters\Boot. Never modifies Enum, Control\Class,
+// storufs, SOFTWARE, or DRIVERS, and preserves the existing security descriptor of Parameters\Boot.
+Json::Value update_boot_disk(HiveEdit &system, const BootDisk &disk);
 Json::Value set_boot_disk(const DriverStoreVolume &image, HiveEdit &system, HiveEdit &software, HiveEdit *drivers,
                           const BootDisk &disk);
 Json::Value set_boot_disk(ServicingDisk &image, HiveEdit &system, HiveEdit &software, HiveEdit *drivers,

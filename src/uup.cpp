@@ -6068,13 +6068,7 @@ bool set_text(HiveEdit &h, const S &key, const S &name, const S &text) {
     return true;
 }
 S control_set(const HiveEdit &system) {
-    auto current = system.read("Select", "Current");
-    require(current && current->type == 4 && current->bytes.size() == 4, "image has no current control set");
-    const unsigned n = current->bytes[0] | current->bytes[1] << 8;
-    require(n >= 1 && n <= 999, "invalid current control set");
-    char cs[24];
-    std::snprintf(cs, sizeof cs, "ControlSet%03u", n);
-    return cs;
+    return current_control_set(system);
 }
 } // namespace
 // Services whose ImagePath names no file, as {service: ImagePath}. An update that
@@ -7066,11 +7060,8 @@ J image_intl(const std::vector<S> &a) {
         auto v = h.read(key, name);
         return v && (v->type == 1 || v->type == 2) ? reg_text(*v) : S{};
     };
-    auto current = system.read("Select", "Current");
-    require(current && current->type == 4 && current->bytes.size() == 4, "missing current control set");
-    char cs[32];
-    snprintf(cs, sizeof cs, "ControlSet%03u", unsigned(current->bytes[0] | current->bytes[1] << 8));
-    const S control = S(cs) + "\\Control";
+    const S cs = current_control_set(system);
+    const S control = cs + "\\Control";
     J out;
     out["default_ui_language_id"] = text(system, control + "\\Nls\\Language", "Default");
     out["install_language_id"] = text(system, control + "\\Nls\\Language", "InstallLanguage");
@@ -7400,13 +7391,7 @@ J image_set_timezone(const std::vector<S> &a) {
             {"DynamicDaylightTimeDisabled", reg_dword(0)}};
         out["time_zone"] = key;
         out["changed"] = edit_offline_hive(a[1], "SYSTEM", [&](HiveEdit &system) {
-            auto current = system.read("Select", "Current");
-            require(current && current->type == 4 && current->bytes.size() == 4, "image has no current control set");
-            const unsigned n = current->bytes[0] | current->bytes[1] << 8;
-            require(n >= 1 && n <= 999, "invalid current control set");
-            char cs[24];
-            std::snprintf(cs, sizeof cs, "ControlSet%03u", n);
-            const S target = S(cs) + "\\Control\\TimeZoneInformation";
+            const S target = current_control_set(system) + "\\Control\\TimeZoneInformation";
             require(system.has_key(target), "image has no TimeZoneInformation");
             bool changed = false;
             for (const auto &[name, value] : values)
@@ -8597,18 +8582,35 @@ J image_add_root_device(const std::vector<S> &a) {
 }
 // Windows starts from a disk image on a partition of the machine, by winvdisks (see driver_store.hpp).
 J image_set_boot_disk(const std::vector<S> &a) {
-    const S usage = "usage: wintool image set-boot-disk DISK --partition GUID --path PATH [--format vhdx] [--read-only]";
+    const S usage = "usage: wintool image set-boot-disk DISK --partition GUID --path PATH [--format vhdx] [--read-only|--writable] [--update-only]";
     require(a.size() >= 2, usage);
-    BootDisk disk{"", "", "vhdx", true};
+    BootDisk disk{"", "", "vhdx", true, false, true, true};
+    bool format_given = false, writable_given = false;
     for (size_t i = 2; i < a.size(); ++i) {
         if (a[i] == "--read-only") {
             disk.writable = false;
+            writable_given = true;
             continue;
         }
+        if (a[i] == "--writable") {
+            disk.writable = true;
+            writable_given = true;
+            continue;
+        }
+        if (a[i] == "--update-only") {
+            disk.update_only = true;
+            continue;
+        }
+        if (a[i] == "--format")
+            format_given = true;
         S &value = a[i] == "--partition" ? disk.partition : a[i] == "--path" ? disk.path : a[i] == "--format" ? disk.format
                    : throw std::runtime_error("unknown option: " + a[i]);
         require(i + 1 < a.size(), usage);
         value = a[++i];
+    }
+    if (disk.update_only) {
+        disk.update_format = format_given;
+        disk.update_writable = writable_given;
     }
     require(!disk.partition.empty() && !disk.path.empty(), usage);
     std::array<uint8_t, 16> guid;
@@ -8623,6 +8625,17 @@ J image_set_boot_disk(const std::vector<S> &a) {
     auto raw = open_writable_disk(fd.n);
     const auto layout = read_layout(*raw);
     ServicingDisk image(layout);
+    if (disk.update_only) {
+        const auto system_before = image.hive("SYSTEM");
+        HiveEdit system(system_before);
+        J out = update_boot_disk(system, disk);
+        if (out["changed"].asBool()) {
+            const auto system_after = system.finish();
+            image.replace_hive("SYSTEM", system_before, system_after);
+            raw->sync();
+        }
+        return out;
+    }
     DriverHives hives(image);
     J out = set_boot_disk(image, hives.system, hives.software, hives.drivers_edit(), disk);
     if (out["changed"].asBool()) {
@@ -10566,16 +10579,14 @@ J image_capability_info(const std::vector<S> &args) {
     // the MUI\UILanguages key whose LCID it is.
     if (language.empty()) {
         HiveEdit system(image.hive("SYSTEM"));
-        auto current = system.read("Select", "Current");
-        if (current && current->type == 4 && current->bytes.size() == 4) {
-            char cs[32];
-            snprintf(cs, sizeof cs, "ControlSet%03u\\Control", unsigned(current->bytes[0] | current->bytes[1] << 8));
+        if (const auto cs_name = try_current_control_set(system)) {
+            const S cs = *cs_name + "\\Control";
             uint32_t lcid = 0;
-            if (auto v = system.read(S(cs) + "\\Nls\\Language", "Default"); v && (v->type == 1 || v->type == 2))
+            if (auto v = system.read(cs + "\\Nls\\Language", "Default"); v && (v->type == 1 || v->type == 2))
                 lcid = uint32_t(strtoul(reg_text(*v).c_str(), nullptr, 16));
-            auto langs = system.children(S(cs) + "\\MUI\\UILanguages");
+            auto langs = system.children(cs + "\\MUI\\UILanguages");
             for (const auto &l : langs)
-                if (auto v = system.read(S(cs) + "\\MUI\\UILanguages\\" + l, "LCID");
+                if (auto v = system.read(cs + "\\MUI\\UILanguages\\" + l, "LCID");
                     v && v->type == 4 && v->bytes.size() == 4 && lcid &&
                     (uint32_t(v->bytes[0]) | uint32_t(v->bytes[1]) << 8) == lcid)
                     language = l;
@@ -11550,13 +11561,7 @@ S resolve_control_set(const HiveEdit &h, const OfflineKey &key) {
     const auto first = key.path.substr(0, key.path.find('\\'));
     if (key.hive != "SYSTEM" || lowercase(first) != "currentcontrolset")
         return key.path;
-    auto current = h.read("Select", "Current");
-    require(current && current->type == 4 && current->bytes.size() == 4, "image has no current control set");
-    const unsigned n = current->bytes[0] | current->bytes[1] << 8;
-    require(n >= 1 && n <= 999, "invalid current control set");
-    char cs[24];
-    std::snprintf(cs, sizeof cs, "ControlSet%03u", n);
-    return S(cs) + key.path.substr(first.size());
+    return current_control_set(h) + key.path.substr(first.size());
 }
 // The path HiveEdit takes for the values of a key, and the name reg.exe gives it.
 S values_path(const S &path) { return path.empty() ? S(HiveEdit::root) : path; }
@@ -12867,15 +12872,8 @@ static J apply_setting_writes(const S &path, const std::vector<SettingWrite> &wr
             continue;
         edit_offline_hive(path, hive, [&](HiveEdit &h) {
             S control;
-            if (S(hive) == "SYSTEM") {
-                auto current = h.read("Select", "Current");
-                require(current && current->type == 4 && current->bytes.size() == 4, "image has no current control set");
-                const unsigned n = current->bytes[0] | current->bytes[1] << 8;
-                require(n >= 1 && n <= 999, "invalid current control set");
-                char cs[24];
-                std::snprintf(cs, sizeof cs, "ControlSet%03u", n);
-                control = cs;
-            }
+            if (S(hive) == "SYSTEM")
+                control = current_control_set(h);
             bool edited = false;
             for (const auto &w : writes) {
                 if (w.hive != hive)
@@ -13345,11 +13343,7 @@ J image_set_edition(const std::vector<S> &a) {
         out["os_product_content_id"] = content_id;
 
         HiveEdit system(image.hive("SYSTEM"));
-        auto cs = system.read("Select", "Current");
-        require(cs && cs->type == 4 && cs->bytes.size() == 4, "image has no current control set");
-        char control[64];
-        std::snprintf(control, sizeof control, "ControlSet%03u\\Control\\ProductOptions",
-                      unsigned(cs->bytes[0] | cs->bytes[1] << 8));
+        const S control = current_control_set(system) + "\\Control\\ProductOptions";
         auto blob = system.read(control, "ProductPolicy");
         require(blob && blob->type == 3, "the image has no ProductPolicy");
         policy = product_policy(blob->bytes, policies, out);
@@ -13380,10 +13374,7 @@ J image_set_edition(const std::vector<S> &a) {
         return changed;
     });
     out["changed"]["SYSTEM"] = edit_offline_hive(a[1], "SYSTEM", [&](HiveEdit &h) {
-        auto cs = h.read("Select", "Current");
-        char control[64];
-        std::snprintf(control, sizeof control, "ControlSet%03u\\Control\\ProductOptions",
-                      unsigned(cs->bytes[0] | cs->bytes[1] << 8));
+        const S control = current_control_set(h) + "\\Control\\ProductOptions";
         bool changed = false;
         for (const auto &[name, value] : std::vector<std::pair<S, HiveValue>>{
                  {"ProductPolicy", HiveValue{3, policy}},

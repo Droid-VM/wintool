@@ -143,3 +143,8 @@ std::vector<uint8_t> reg_utf16(const std::string &s);
 HiveValue reg_dword(uint32_t n);
 std::string reg_text(const HiveValue &value);
 HiveValue reg_string(const std::string &s);
+// Read SYSTEM\Select\Current as a full 4-byte little-endian REG_DWORD in 1..999.
+// Returns std::nullopt when missing, malformed, or outside 1..999.
+std::optional<std::string> try_current_control_set(const HiveEdit &system);
+// Same as try_current_control_set(), throwing std::runtime_error if missing or invalid.
+std::string current_control_set(const HiveEdit &system);
