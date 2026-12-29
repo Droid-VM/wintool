@@ -193,6 +193,11 @@ target_include_directories(ntfs_index_bitmap_test PRIVATE "${N}" "${N}/include" 
 target_link_libraries(ntfs_index_bitmap_test PRIVATE "${N}/libntfs-3g/.libs/libntfs-3g.a")
 add_test(NAME ntfs_index_bitmap COMMAND ntfs_index_bitmap_test)
 set_tests_properties(ntfs_index_bitmap PROPERTIES SKIP_RETURN_CODE 77)
+add_executable(ntfs_hardlink_helper tests/ntfs_hardlink_helper.c)
+add_dependencies(ntfs_hardlink_helper prepare_libs)
+target_compile_definitions(ntfs_hardlink_helper PRIVATE HAVE_CONFIG_H=1)
+target_include_directories(ntfs_hardlink_helper PRIVATE "${N}" "${N}/include" "${N}/include/ntfs-3g")
+target_link_libraries(ntfs_hardlink_helper PRIVATE "${N}/libntfs-3g/.libs/libntfs-3g.a")
 add_executable(ntfs_probe_fault_test tests/ntfs_probe_fault_test.c)
 add_dependencies(ntfs_probe_fault_test prepare_libs)
 target_compile_definitions(ntfs_probe_fault_test PRIVATE HAVE_CONFIG_H=1)
@@ -242,7 +247,9 @@ if(Python3_FOUND)
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/driver_pack_optional_manifest_test.py" "$<TARGET_FILE:wintool>")
   add_test(NAME driver_write_rollback
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/driver_write_rollback_test.py" "$<TARGET_FILE:wintool>")
-  set_tests_properties(driver_pack driver_pack_optional_manifest driver_write_rollback PROPERTIES SKIP_RETURN_CODE 77)
+  add_test(NAME driver_replace_hardlink
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/driver_replace_hardlink_test.py" "$<TARGET_FILE:wintool>" "$<TARGET_FILE:ntfs_hardlink_helper>")
+  set_tests_properties(driver_pack driver_pack_optional_manifest driver_write_rollback driver_replace_hardlink PROPERTIES SKIP_RETURN_CODE 77)
   add_test(NAME uup_api
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/uup_api_test.py" "$<TARGET_FILE:wintool>")
   # Skipped without root.

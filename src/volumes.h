@@ -80,6 +80,8 @@ int wt_replace_appx_state(const char *path, const void *before, size_t old_size,
                           size_t new_size);
 int wt_replace_working_copy(const char *path, const void *before, size_t old_size, const void *after,
                             size_t new_size);
+int wt_replace_hardlinked_file(const char *dir, const char *name, const void *before, size_t old_size,
+                               const void *after, size_t new_size, const void *security, size_t security_size);
 int wt_replace_migration_list(const void *before, size_t old_size, const void *after, size_t new_size);
 int wt_remove_driver_repository(const char *repository);
 int wt_remove_oem_inf(const char *name);

@@ -3866,6 +3866,161 @@ int wt_replace_working_copy(const char *path, const void *before, size_t old_siz
     }
     return wt_replace_checked_file(path, before, old_size, after, new_size);
 }
+// Replace a hardlinked file (link count > 1) without mutating its shared inode:
+// verify the target matches `before`, stage `after` with `security` into a unique
+// sibling temporary file in `dir`, read back and verify it, swap the target name
+// onto the new inode via relink_name(), and unlink the temporary name.
+int wt_replace_hardlinked_file(const char *dir, const char *name, const void *before, size_t old_size,
+                               const void *after, size_t new_size, const void *security, size_t security_size) {
+    if (wt_readonly() || !dir || dir[0] != '/' || strstr(dir, "/../") || !name || !*name || strlen(name) > 255 ||
+        strchr(name, '/') || strchr(name, '\\') || !strcmp(name, ".") || !strcmp(name, "..") || !before || !after ||
+        !old_size || !new_size || old_size > (1U << 30) || new_size > (1U << 30) || security_size > 65536 ||
+        (security_size && !security)) {
+        errno = EINVAL;
+        return -1;
+    }
+    char target_path[1024];
+    int path_len = strcmp(dir, "/") == 0 ? snprintf(target_path, sizeof target_path, "/%s", name)
+                                         : snprintf(target_path, sizeof target_path, "%s/%s", dir, name);
+    if (path_len <= 0 || (size_t)path_len >= sizeof target_path) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    ntfs_volume *v = wt_mount_windows();
+    if (!v)
+        return -1;
+    ntfs_inode *orig = NULL, *parent = NULL, *tmp_ni = NULL;
+    ntfs_attr *a = NULL;
+    ntfschar *tmp_u = NULL;
+    char tmp_name[64] = {0};
+    int tmp_created = 0, relinked = 0, rc = -1, saved = 0;
+    u64 new_mft = 0;
+    char buf[4096];
+
+    orig = ntfs_pathname_to_inode(v, NULL, target_path);
+    if (!orig)
+        goto done;
+    if ((orig->flags & FILE_ATTR_REPARSE_POINT) || (orig->mrec->flags & MFT_RECORD_IS_DIRECTORY)) {
+        errno = EINVAL;
+        goto done;
+    }
+    if (ntfs_dir_link_cnt(orig) <= 1) {
+        errno = EINVAL;
+        goto done;
+    }
+    a = ntfs_attr_open(orig, AT_DATA, AT_UNNAMED, 0);
+    if (!a || a->data_size != (s64)old_size) {
+        errno = ESTALE;
+        goto done;
+    }
+    for (size_t pos = 0; pos < old_size;) {
+        size_t n = old_size - pos < sizeof buf ? old_size - pos : sizeof buf;
+        if (ntfs_attr_pread(a, pos, n, buf) != (s64)n || memcmp(buf, (const char *)before + pos, n)) {
+            errno = ESTALE;
+            goto done;
+        }
+        pos += n;
+    }
+    ntfs_attr_close(a);
+    a = NULL;
+    if (ntfs_inode_close(orig)) {
+        orig = NULL;
+        goto done;
+    }
+    orig = NULL;
+
+    parent = projection_dir(v, dir, 0);
+    if (!parent)
+        goto done;
+    int tmp_len = -1;
+    for (unsigned attempt = 0; attempt < 1000; ++attempt) {
+        snprintf(tmp_name, sizeof tmp_name, ".wt-replace-%08x.tmp", attempt);
+        if (ntfs_inode_lookup_by_mbsname(parent, tmp_name) == (u64)-1) {
+            if (errno != ENOENT)
+                goto done;
+            tmp_len = ntfs_mbstoucs(tmp_name, &tmp_u);
+            break;
+        }
+    }
+    if (tmp_len <= 0 || tmp_len > 255) {
+        errno = tmp_len < 0 ? EEXIST : EINVAL;
+        goto done;
+    }
+    tmp_ni = ntfs_create(parent, parent->security_id, tmp_u, (u8)tmp_len, S_IFREG);
+    if (!tmp_ni)
+        goto done;
+    ntfs_inode_update_mbsname(parent, tmp_name, tmp_ni->mft_no);
+    new_mft = tmp_ni->mft_no;
+    tmp_created = 1;
+
+    if (security_size) {
+        struct SECURITY_CONTEXT ctx = {.vol = v};
+        if (ntfs_set_ntfs_acl(&ctx, tmp_ni, security, security_size, 0))
+            goto done;
+    }
+    a = ntfs_attr_open(tmp_ni, AT_DATA, AT_UNNAMED, 0);
+    if (!a || ntfs_attr_truncate(a, new_size))
+        goto done;
+    for (size_t off = 0; off < new_size;) {
+        s64 n = ntfs_attr_pwrite(a, off, new_size - off, (const char *)after + off);
+        if (n <= 0)
+            goto done;
+        off += (size_t)n;
+    }
+    for (size_t off = 0; off < new_size;) {
+        size_t n = new_size - off < sizeof buf ? new_size - off : sizeof buf;
+        if (ntfs_attr_pread(a, off, n, buf) != (s64)n || memcmp(buf, (const char *)after + off, n)) {
+            errno = EIO;
+            goto done;
+        }
+        off += n;
+    }
+    ntfs_attr_close(a);
+    a = NULL;
+    if (ntfs_inode_close_in_dir(tmp_ni, parent)) {
+        tmp_ni = NULL;
+        goto done;
+    }
+    tmp_ni = NULL;
+    if (ntfs_inode_close(parent)) {
+        parent = NULL;
+        goto done;
+    }
+    parent = NULL;
+    wt_invalidate_name_caches(v);
+
+    int freed = 0;
+    if (relink_name(v, target_path, new_mft, &freed))
+        goto done;
+    relinked = 1;
+    if (delete_repo_entry(v, dir, tmp_name))
+        goto done;
+    tmp_created = 0;
+    rc = 0;
+done:
+    if (rc)
+        saved = errno;
+    if (a)
+        ntfs_attr_close(a);
+    if (orig)
+        (void)ntfs_inode_close(orig);
+    if (tmp_ni && parent)
+        (void)ntfs_inode_close_in_dir(tmp_ni, parent);
+    else if (tmp_ni)
+        (void)ntfs_inode_close(tmp_ni);
+    if (parent)
+        (void)ntfs_inode_close(parent);
+    if (rc && tmp_created && !relinked)
+        (void)delete_repo_entry(v, dir, tmp_name);
+    free(tmp_u);
+    if (wt_umount_windows(v) && !rc) {
+        rc = -1;
+        saved = errno;
+    }
+    if (rc)
+        errno = saved ? saved : EIO;
+    return rc;
+}
 int wt_replace_unattend(const void *before, size_t old_size, const void *after, size_t new_size) {
     if (wt_readonly() || !before || !after || !old_size || !new_size || old_size > 4U << 20 ||
         new_size > 4U << 20) {

@@ -1,0 +1,81 @@
+diff --git a/libntfs-3g/dir.c b/libntfs-3g/dir.c
+index 5cab5c5..7f7ed0b 100644
+--- a/libntfs-3g/dir.c
++++ b/libntfs-3g/dir.c
+@@ -1908,6 +1908,7 @@ int ntfs_delete(ntfs_volume *vol, const char *pathname,
+ 	ntfs_attr_search_ctx *actx = NULL;
+ 	FILE_NAME_ATTR *fn = NULL;
+ 	BOOL looking_for_dos_name = FALSE, looking_for_win32_name = FALSE;
++	BOOL matched_by_dos = FALSE;
+ 	BOOL case_sensitive_match = TRUE;
+ 	int err = 0;
+ #if CACHE_NIDATA_SIZE
+@@ -1961,6 +1962,14 @@ search:
+ 			       case_sensitive_match);
+ 		ntfs_attr_name_free(&s);
+ 	#endif
++		/* Ignore hard links from other directories */
++		if (dir_ni->mft_no != MREF_LE(fn->parent_directory)) {
++			ntfs_log_debug("MFT record numbers don't match "
++				       "(%llu != %llu)\n", 
++				       (long long unsigned)dir_ni->mft_no, 
++				       (long long unsigned)MREF_LE(fn->parent_directory));
++			continue;
++		}
+ 		if (looking_for_dos_name) {
+ 			if (fn->file_name_type == FILE_NAME_DOS)
+ 				break;
+@@ -1968,20 +1977,16 @@ search:
+ 				continue;
+ 		}
+ 		if (looking_for_win32_name) {
+-			if  (fn->file_name_type == FILE_NAME_WIN32)
++			if (fn->file_name_type == FILE_NAME_WIN32
++			    && (matched_by_dos
++				|| ntfs_names_are_equal(fn->file_name,
++					fn->file_name_length, name, name_len,
++					case_sensitive_match ? CASE_SENSITIVE : IGNORE_CASE,
++					ni->vol->upcase, ni->vol->upcase_len)))
+ 				break;
+ 			else
+ 				continue;
+ 		}
+-		
+-		/* Ignore hard links from other directories */
+-		if (dir_ni->mft_no != MREF_LE(fn->parent_directory)) {
+-			ntfs_log_debug("MFT record numbers don't match "
+-				       "(%llu != %llu)\n", 
+-				       (long long unsigned)dir_ni->mft_no, 
+-				       (long long unsigned)MREF_LE(fn->parent_directory));
+-			continue;
+-		}
+ 		if (case_sensitive_match
+ 		    || ((fn->file_name_type == FILE_NAME_POSIX)
+ 			&& NVolCaseSensitive(ni->vol)))
+@@ -1996,12 +2001,25 @@ search:
+ 				ntfs_attr_reinit_search_ctx(actx);
+ 				continue;
+ 			}
+-			if (fn->file_name_type == FILE_NAME_DOS)
++			if (fn->file_name_type == FILE_NAME_DOS) {
+ 				looking_for_dos_name = TRUE;
++				matched_by_dos = TRUE;
++			}
+ 			break;
+ 		}
+ 	}
+ 	if (err) {
++		/*
++		 * A WIN32 hardlink in this directory may not have a paired DOS
++		 * short name in this directory; fall through to remove the
++		 * WIN32 name itself instead of failing with ENOENT.
++		 */
++		if (errno == ENOENT && looking_for_dos_name && !matched_by_dos) {
++			looking_for_dos_name = FALSE;
++			looking_for_win32_name = TRUE;
++			ntfs_attr_reinit_search_ctx(actx);
++			goto search;
++		}
+ 		/*
+ 		 * If case sensitive search failed, then try once again
+ 		 * ignoring case.

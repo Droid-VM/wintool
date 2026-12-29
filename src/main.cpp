@@ -3096,12 +3096,19 @@ void ServicingDisk::store_file(const std::string &dir, const std::string &file, 
 }
 void ServicingDisk::replace_file(const std::string &dir, const std::string &file, std::span<const uint8_t> data,
                                  std::span<const uint8_t> security) {
-    std::string path;
+    if (!template_leaf(file) || security.empty() || data.size() > (1ULL << 30) || !dir.starts_with("/") ||
+        dir.find_first_of(":\\") != dir.npos)
+        throw std::runtime_error("invalid replaced file: " + dir + "/" + file);
+    for (const auto &p : fs::path(dir))
+        if (p == "." || p == "..")
+            throw std::runtime_error("invalid replaced file directory: " + dir);
+    std::string existing_name;
     for (const auto &name : list_files(dir))
         if (strcasecmp(name.c_str(), file.c_str()) == 0)
-            path = dir + "/" + name;
-    if (path.empty())
+            existing_name = name;
+    if (existing_name.empty())
         return store_file(dir, file, data, security);
+    const std::string path = dir + "/" + existing_name;
     Bytes live;
     {
         TargetScope scope(impl->layout, true);
@@ -3110,8 +3117,13 @@ void ServicingDisk::replace_file(const std::string &dir, const std::string &file
     if (std::ranges::equal(live, data))
         return;
     TargetScope scope(impl->layout, false);
-    if (wt_replace_working_copy(path.c_str(), live.data(), live.size(), data.data(), data.size()))
-        throw std::system_error(errno, std::generic_category(), "replace " + path);
+    if (wt_replace_working_copy(path.c_str(), live.data(), live.size(), data.data(), data.size())) {
+        if (errno != EMLINK)
+            throw std::system_error(errno, std::generic_category(), "replace " + path);
+        if (wt_replace_hardlinked_file(dir.c_str(), existing_name.c_str(), live.data(), live.size(), data.data(),
+                                       data.size(), security.data(), security.size()))
+            throw std::system_error(errno, std::generic_category(), "replace hardlinked " + path);
+    }
     readonly = true;
     if (!impl->fast_build && wt_verify_ntfs_file_mem(path.c_str(), data.data(), data.size()))
         throw std::runtime_error("replaced file readback mismatch: " + path);
