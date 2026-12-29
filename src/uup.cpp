@@ -8319,13 +8319,28 @@ J add_driver_infs(const S &disk_path, const std::vector<S> &infs, bool force = f
     const auto apply = [&](ServicingDisk &image, DriverHives &hives) {
         J out;
         out["drivers"] = J(Json::arrayValue);
-        for (const auto &inf : infs)
-            out["drivers"].append(add_driver_package(image, hives.system, hives.software, hives.drivers_edit(), inf, force));
+        out["removed"] = J(Json::arrayValue);
+        size_t added = 0, present = 0;
+        for (const auto &inf : infs) {
+            const S name = fs::path(inf).filename().string();
+            J row;
+            try {
+                row = add_driver_package(image, hives.system, hives.software, hives.drivers_edit(), inf, force);
+                row["status"] = "added";
+                ++added;
+            } catch (const DriverPresent &e) {
+                row["driver_store_name"] = e.package;
+                row["original_file_name"] = name;
+                row["status"] = "present";
+                ++present;
+            }
+            out["drivers"].append(row);
+        }
+        bool changed = added > 0;
         if (!replaces.empty()) {
             std::set<S> given;
             for (const auto &row : out["drivers"])
                 given.insert(lowercase(row["driver_store_name"].asString()));
-            out["removed"] = J(Json::arrayValue);
             for (const auto &rule : replaces) {
                 const S by = out["drivers"][Json::ArrayIndex(rule.inf_index)]["driver_store_name"].asString();
                 for (const auto &old : replaced_drivers(hives.system, hives.drivers_edit(), rule.replaces_inf, by)) {
@@ -8335,21 +8350,26 @@ J add_driver_infs(const S &disk_path, const std::vector<S> &infs, bool force = f
                     row["original_file_name"] = rule.replaces_inf;
                     row["replaced_by"] = rule.folder_id;
                     out["removed"].append(row);
+                    changed = true;
                 }
             }
         }
         J rows = out["drivers"];
-        if (out.isMember("removed"))
-            for (const auto &row : out["removed"])
-                rows.append(row);
+        for (const auto &row : out["removed"])
+            rows.append(row);
         out["device_names"] = driver_device_names(read_device_display_names(hives.system), rows);
+        out["added"] = Json::UInt64(added);
+        out["present"] = Json::UInt64(present);
+        out["changed"] = changed;
         return out;
     };
     {
         Fd ro(disk_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         ServicingDisk trial(ro.n);
         DriverHives hives(trial);
-        (void)apply(trial, hives);
+        J out = apply(trial, hives);
+        if (!out["changed"].asBool())
+            return out;
         hives.check();
     }
     Fd disk(disk_path, O_RDWR | O_CLOEXEC | O_NONBLOCK);

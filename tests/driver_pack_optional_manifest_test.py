@@ -330,6 +330,34 @@ def main():
         fails("driver_pack_invalid", base, "image", "add-driver-pack", base, bad_rep, path=rep_file, reason=None)
         fails("driver_pack_invalid", base, "image", "add-driver", base, bad_rep, "--recurse", path=rep_file, reason=None)
 
+        # 9. add-driver on an image that already has some same-version drivers skips present ones,
+        # installs new ones, still runs windows-drivers-replaces.txt, and reports present on single INF too.
+        partial = path("partial_present.raw")
+        shutil.copyfile(seeded, partial)
+        ok("image", "add-driver", partial, os.path.join(r24_like, "alpha"))
+        out = ok("image", "add-driver", partial, r24_like, "--recurse")
+        assert out["added"] == 1 and out["present"] == 1 and out["changed"] is True, out
+        statuses = {d["original_file_name"].lower(): d["status"] for d in out["drivers"]}
+        assert statuses == {"alpha.inf": "present", "qcpil.inf": "added"}, (statuses, out)
+        assert [(r["original_file_name"], r["replaced_by"]) for r in out["removed"]] == [
+            ("qcpilfilter8750.inf", "qcpil")
+        ], out
+        assert stored_infs(partial) == ["alpha.inf", "foreignfilter.inf", "qcpil.inf"], stored_infs(partial)
+
+        # Second run of the whole folder: everything present, nothing removed, zero disk writes.
+        before = digest(partial)
+        again = ok("image", "add-driver", partial, r24_like, "--recurse")
+        assert again["added"] == 0 and again["present"] == 2 and again["removed"] == [] and again["changed"] is False, again
+        assert digest(partial) == before
+
+        # Single INF already present: returns status=present (exit 0) and writes nothing.
+        one_inf = os.path.join(r24_like, "alpha", "alpha.inf")
+        single_again = ok("image", "add-driver", partial, one_inf)
+        assert single_again["added"] == 0 and single_again["present"] == 1 and single_again["removed"] == [], single_again
+        assert single_again["changed"] is False and single_again["drivers"][0]["status"] == "present", single_again
+        assert digest(partial) == before
+        os.unlink(partial)
+
     print("driver pack optional manifest: ok")
     return 0
 
