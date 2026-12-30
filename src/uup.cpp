@@ -4471,7 +4471,8 @@ SelectedApps select_apps(const std::optional<UupApps> &apps, const S &wanted, co
     std::set<S> families;
     if (wanted == "preinstalled") {
         for (const auto &f : edition_apps)
-            if (apps->find(f)) // an edition also names apps of other architectures
+            if (const auto *app = apps->find(f); app && !app->framework)
+                // an edition may also list frameworks (22H2/23H2 VCLibs.140.00) or other architectures
                 families.insert(f);
         if (families.empty())
             throw UserError("update_has_no_apps", "the update " + build + " names no preinstalled apps for this edition",
