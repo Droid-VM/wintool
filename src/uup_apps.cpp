@@ -221,7 +221,8 @@ UupAppChoice UupApps::choose(const UupApp &app, const S &language) const {
         }
     }
     // Clipchamp lists only its bundle, which then holds every package itself.
-    const bool whole = !main && out.packages.size() == 1 && resources.empty() && !app.framework;
+    const bool whole = !main && app.packages.size() == 1 && out.packages.size() == 1 && resources.empty() &&
+                       !app.framework;
     require(main || whole, app.family + " has no package for " + arch);
     if (main)
         out.packages.push_back(main);
