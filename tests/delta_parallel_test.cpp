@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "crc32.hpp"
 #include "delta.hpp"
+#include "delta_pe.hpp"
 #include "mem_budget.hpp"
 #include "spill_store.hpp"
 #include <openssl/evp.h>
@@ -305,6 +306,143 @@ int main(int argc, char **argv) {
         CHECK(caught);
         const Bytes dcs_after = psfx::pack_dcs(payload);
         CHECK(psfx::unpack_dcs(dcs_after) == payload);
+    }
+
+    // 5. ARM64EC PA31 prepare_pe maps RIP-relative operands targeting IAT and delay-load IAT
+    //    (26H1 KB5143578 mscoree.dll 28000.3365).
+    {
+        auto wr = [](Bytes &b, size_t off, uint64_t v, unsigned n) {
+            for (unsigned i = 0; i < n; ++i)
+                b[off + i] = uint8_t(v >> (8 * i));
+        };
+        auto rd32 = [](const Bytes &b, size_t off) -> uint32_t {
+            return uint32_t(b[off]) | (uint32_t(b[off + 1]) << 8) | (uint32_t(b[off + 2]) << 16) |
+                   (uint32_t(b[off + 3]) << 24);
+        };
+        constexpr uint64_t image_base = 0x180000000ULL;
+        Bytes pe(0x1000, 0);
+        // DOS + PE32+ headers (machine = 0x8664, 3 sections: .text, .rdata, .pdata)
+        pe[0] = 'M';
+        pe[1] = 'Z';
+        wr(pe, 0x3c, 0x80, 4);
+        pe[0x80] = 'P';
+        pe[0x81] = 'E';
+        wr(pe, 0x84, 0x8664, 2); // AMD64 / ARM64EC
+        wr(pe, 0x86, 3, 2);      // NumberOfSections
+        wr(pe, 0x94, 0xf0, 2);   // SizeOfOptionalHeader
+        const size_t opt = 0x98;
+        wr(pe, opt + 0, 0x20b, 2);         // PE32+
+        wr(pe, opt + 24, image_base, 8);   // ImageBase
+        wr(pe, opt + 32, 0x1000, 4);       // SectionAlignment
+        wr(pe, opt + 36, 0x200, 4);        // FileAlignment
+        wr(pe, opt + 56, 0x4000, 4);       // SizeOfImage
+        wr(pe, opt + 60, 0x400, 4);        // SizeOfHeaders
+        wr(pe, opt + 108, 16, 4);          // NumberOfRvaAndSizes
+        const size_t dirs = opt + 112;
+        wr(pe, dirs + 3 * 8, 0x3000, 4);   // EXCEPTION (.pdata)
+        wr(pe, dirs + 3 * 8 + 4, 12, 4);
+        wr(pe, dirs + 10 * 8, 0x2100, 4);  // LOAD_CONFIG
+        wr(pe, dirs + 10 * 8 + 4, 0x140, 4);
+        wr(pe, dirs + 12 * 8, 0x2000, 4);  // IAT (0x2000..0x2040)
+        wr(pe, dirs + 12 * 8 + 4, 0x40, 4);
+        wr(pe, dirs + 13 * 8, 0x2260, 4);  // DELAY_IMP descriptor at 0x2260, delay IAT at 0x2280
+        wr(pe, dirs + 13 * 8 + 4, 0x20, 4);
+
+        auto add_sec = [&](size_t idx, const char *name, uint32_t va, uint32_t ro, uint32_t sz, uint32_t fl) {
+            size_t h = opt + 0xf0 + idx * 40;
+            std::memcpy(pe.data() + h, name, std::strlen(name));
+            wr(pe, h + 8, sz, 4);
+            wr(pe, h + 12, va, 4);
+            wr(pe, h + 16, sz, 4);
+            wr(pe, h + 20, ro, 4);
+            wr(pe, h + 36, fl, 4);
+        };
+        add_sec(0, ".text", 0x1000, 0x400, 0x200, 0x60000020U);
+        add_sec(1, ".rdata", 0x2000, 0x600, 0x600, 0x40000040U);
+        add_sec(2, ".pdata", 0x3000, 0xc00, 0x200, 0x40000040U);
+
+        // .text (off 0x400, rva 0x1000): two indirect RIP-relative calls targeting IAT & delay-load IAT
+        // 0x1000: ff 15 fa 0f 00 00   call [rip+0x0ffa]  (# 0x2000, IAT)
+        // 0x1006: ff 15 74 12 00 00   call [rip+0x1274]  (# 0x2280, delay IAT)
+        // 0x100c: c3                  ret
+        pe[0x400] = 0xff;
+        pe[0x401] = 0x15;
+        wr(pe, 0x402, 0x2000U - 0x1006U, 4);
+        pe[0x406] = 0xff;
+        pe[0x407] = 0x15;
+        wr(pe, 0x408, 0x2280U - 0x100cU, 4);
+        pe[0x40c] = 0xc3;
+
+        // .rdata (off 0x600, rva 0x2000):
+        // LOAD_CONFIG at 0x2100 (off 0x700): Size=0x140, CHPEMetadataPointer at +0xc8 -> rva 0x2240
+        wr(pe, 0x700, 0x140, 4);
+        wr(pe, 0x7c8, image_base + 0x2240, 8);
+        // CHPE metadata at 0x2240 (off 0x840): ver=2, codemap=0x2250, count=1 -> [0x1000|2, len=0x100]
+        wr(pe, 0x840, 2, 4);
+        wr(pe, 0x844, 0x2250, 4);
+        wr(pe, 0x848, 1, 4);
+        wr(pe, 0x850, 0x1000U | 2U, 4);
+        wr(pe, 0x854, 0x100U, 4);
+        // Delay-load descriptor at 0x2260 (off 0x860): DllNameRVA=0x2290, IAT=0x2280
+        wr(pe, 0x864, 0x2290, 4);
+        wr(pe, 0x86c, 0x2280, 4);
+        wr(pe, 0x880, 1, 8); // non-zero delay IAT slot at 0x2280
+        // UNWIND_INFO at 0x2300 (off 0x900): version 1, flags 0, 0 codes
+        pe[0x900] = 1;
+        // .pdata (off 0xc00, rva 0x3000): RUNTIME_FUNCTION [0x1000, 0x1010, 0x2300]
+        wr(pe, 0xc00, 0x1000, 4);
+        wr(pe, 0xc04, 0x1010, 4);
+        wr(pe, 0xc08, 0x2300, 4);
+
+        // Encode PA31 prepare_pe instructions: base, gp=0, ts=0, to=empty, cli=none,
+        // changes={(0x1000, -0x40), (0x2000, 0)}, cli_map=none.
+        BitWriter bw;
+        bw.put_bits(image_base, 64);
+        bw.put_bits(0, 32); // gp
+        bw.put_bits(0, 32); // timestamp
+        bw.put_bits(0, 1);  // to: empty
+        bw.put_bits(0, 1);  // cli: absent
+        bw.put_bits(1, 1);  // changes: present
+        auto write_uniform_int_tree = [&]() {
+            bw.put_bits(4, 8);   // p=4 (symbols 0..3 len 7 -> code 124..127)
+            bw.put_bits(0, 8);   // m=0
+            bw.put_bits(248, 8); // run=248 (symbols 4..251 len 8 -> code 0..247)
+            for (int i = 0; i < 4; ++i)
+                bw.put_bits(6, 4); // len = 6 + 1 = 7
+            bw.put_bits(7, 4);     // fallback = 7 + 1 = 8
+        };
+        auto write_int = [&](int64_t val) {
+            uint64_t mag = val < 0 ? uint64_t(~val) : uint64_t(val);
+            unsigned slot = 0, extra_bits = 0;
+            uint64_t extra = 0;
+            if (mag < 4) {
+                slot = unsigned(mag);
+            } else {
+                unsigned bit = 63 - unsigned(__builtin_clzll(mag));
+                extra_bits = bit - 1;
+                slot = 2 * (extra_bits + 1) + unsigned((mag >> extra_bits) & 1U);
+                extra = mag & ((1ULL << extra_bits) - 1);
+            }
+            unsigned sym = val < 0 ? 126U + slot : slot;
+            unsigned code = sym < 4 ? (124U + sym) : (sym - 4U);
+            unsigned len = sym < 4 ? 7U : 8U;
+            for (int b = int(len) - 1; b >= 0; --b)
+                bw.put_bits((code >> b) & 1U, 1);
+            if (extra_bits)
+                bw.put_bits(extra, extra_bits);
+        };
+        write_uniform_int_tree(); // lt
+        write_uniform_int_tree(); // dt
+        bw.put_number(2);         // 2 rifts: (0x1000, -0x40), (0x2000, 0)
+        write_int(0x1000);
+        write_int(-0x40);
+        write_int(0x1000); // delta_left = +0x1000 -> left = 0x2000
+        write_int(+0x40);  // delta_d = +0x40 -> d = 0
+        bw.put_bits(0, 1); // cli_map: absent
+
+        const auto prep = psfx::detail::prepare_pe(pe, bw.finish(), 32, 0x1866263eULL, pe.size());
+        CHECK(rd32(prep.bytes, 0x402) == (0x2000U - 0x1006U) + 0x40U);
+        CHECK(rd32(prep.bytes, 0x408) == (0x2280U - 0x100cU) + 0x40U);
     }
 
     psfx::set_delta_max_threads_override(0);

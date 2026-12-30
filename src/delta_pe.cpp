@@ -677,8 +677,8 @@ struct PE {
     // (mscoree 9278, DirectML, Windows.AI.MachineLearning, onnxruntime_x64 9444):
     // inside the x64 functions, every RIP-relative operand and every E8 call
     // displacement follows the RVA map. ARM64 code is left alone.
-    // skip_imports: ARM64EC images keep operands that address an import slot.
-    void x64_code(const OffsetMap &m, bool skip_imports) {
+    // arm64ec: ARM64EC images also scan E8 calls in AMD64 code outside .pdata functions.
+    void x64_code(const OffsetMap &m, bool arm64ec) {
         // The source's x64 functions, read before .pdata itself is mapped below.
         std::vector<std::pair<uint32_t, uint32_t>> functions;
         if (uint32_t va = get(dirs + 24, 4), size = get(dirs + 28, 4); va && size && size % 12 == 0) {
@@ -725,28 +725,11 @@ struct PE {
                 if (auto v = get(at + i, 4))
                     put(at + i, 4, m.map(v));
         }
-        // In an ARM64EC image, import slots (the IAT and each delay-load IAT) are left to the import
-        // transform: an operand addressing one keeps its displacement. A plain AMD64 image maps them
-        // like any other target (azureattestmanager_x64 9278, checked against ApplyDeltaB).
-        std::vector<std::pair<uint32_t, uint32_t>> iats;
-        if (uint32_t va = get(dirs + 96, 4), size = get(dirs + 100, 4); va && size)
-            iats.push_back({va, va + size});
-        if (uint32_t va = get(dirs + 104, 4), size = get(dirs + 108, 4); va && size) {
-            auto [d, n] = extent(va);
-            for (size_t i = 0; i + 32 <= std::min<size_t>(n, size); i += 32) {
-                uint32_t iat = get(d + i + 12, 4);
-                if (!get(d + i + 4, 4) || !iat)
-                    break;
-                auto [q, left] = extent(iat);
-                uint32_t slots = 0;
-                while ((slots + 1) * 8 <= left && slots < 65536 && get(q + slots * 8, 8))
-                    ++slots;
-                iats.push_back({iat, iat + slots * 8});
-            }
-        }
         // Each function is decoded instruction by instruction; every RIP-relative
         // operand follows the map, whatever the instruction and wherever its target
-        // lies in the image (uninitialized data included). Code outside the functions
+        // lies in the image (uninitialized data, IAT, and delay-load IAT included:
+        // plain AMD64 azureattestmanager_x64 9278 and ARM64EC mscoree.dll 28000.3365
+        // both map IAT/delay-IAT operands the same way). Code outside the functions
         // (leaf code without unwind data) is left alone.
         // Nor does an operand inside a data directory span as MSDelta reads it
         // (directory_spans) follow the map. That matters for the certificate table:
@@ -813,10 +796,7 @@ struct PE {
                     uint32_t next = lo + uint32_t(p - at + insn.length);
                     int32_t old = std::bit_cast<int32_t>(uint32_t(get(p + insn.rip_disp, 4)));
                     uint32_t target = next + uint32_t(old);
-                    if ((!skip_imports || std::none_of(iats.begin(), iats.end(), [&](const auto &r) {
-                            return target >= r.first && target < r.second;
-                        })))
-                        put(p + insn.rip_disp, 4, uint32_t(m.map(target) - m.map(next)));
+                    put(p + insn.rip_disp, 4, uint32_t(m.map(target) - m.map(next)));
                 }
                 p += insn.length;
             }
@@ -826,7 +806,7 @@ struct PE {
         // without unwind data alone: dwmcore.dll 26100.10248 has a jmp short (EB E8)
         // between functions whose E8 ApplyDeltaB does not touch.
         for (auto &s : sections) {
-            if (!skip_imports || !(s.flags & 0x20000000U))
+            if (!arm64ec || !(s.flags & 0x20000000U))
                 continue;
             auto len = std::min<uint64_t>(s.size, get(s.header + 8, 4));
             if (len <= 5)
