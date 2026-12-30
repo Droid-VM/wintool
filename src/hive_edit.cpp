@@ -590,9 +590,75 @@ void HiveEdit::set_security(const std::string &path, std::span<const uint8_t> sd
             size_t size = d[off + 2] | d[off + 3] << 8;
             return size >= 8 && off + size <= d.size() ? d.subspan(off, size) : std::span<const uint8_t>{};
         };
+        auto owner_sid = [](std::span<const uint8_t> d) -> std::span<const uint8_t> {
+            if (d.size() < 20 || d[0] != 1)
+                return {};
+            const size_t off = size_t(d[4]) | size_t(d[5]) << 8 | size_t(d[6]) << 16 | size_t(d[7]) << 24;
+            if (!off || off + 8 > d.size() || d[off] != 1)
+                return {};
+            const size_t len = 8 + 4u * d[off + 1];
+            return off + len <= d.size() ? d.subspan(off, len) : std::span<const uint8_t>{};
+        };
         auto kept = dacl(original);
+        auto matches_kept_dacl = [&](std::span<const uint8_t> dec) -> bool {
+            if (std::ranges::equal(dec, kept))
+                return true;
+            // A CREATOR OWNER (S-1-3-0) inheriting ACE without INHERIT_ONLY is
+            // expanded by Windows RtlNewSecurityObject into an effective ACE
+            // for the key's owner plus an inherit-only CO ACE (e.g. 26H1
+            // Microsoft\WBEM\Scripting).
+            auto owner = owner_sid(original);
+            if (owner.empty() || dec.size() < 8 || kept.size() < 8)
+                return false;
+            static constexpr uint8_t kCreatorOwner[12] = {1, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0};
+            std::vector<uint8_t> expanded(dec.begin(), dec.begin() + 8);
+            const uint16_t count = uint16_t(dec[4] | (dec[5] << 8));
+            uint32_t out_count = 0;
+            size_t pos = 8;
+            bool changed = false;
+            for (uint16_t i = 0; i < count; ++i) {
+                if (pos + 4 > dec.size())
+                    return false;
+                const uint8_t type = dec[pos], flags = dec[pos + 1];
+                const uint16_t asize = uint16_t(dec[pos + 2] | (dec[pos + 3] << 8));
+                if (asize < 8 || pos + asize > dec.size())
+                    return false;
+                const auto ace = dec.subspan(pos, asize);
+                pos += asize;
+                if ((type == 0 || type == 1) && (flags & 0x03) && !(flags & 0x08) &&
+                    asize == 8 + sizeof(kCreatorOwner) &&
+                    std::equal(kCreatorOwner, kCreatorOwner + sizeof(kCreatorOwner), ace.begin() + 8)) {
+                    const size_t eff_size = 8 + owner.size();
+                    if (eff_size > 0xffff || expanded.size() + eff_size + asize > 0xffff || out_count + 2 > 0xffff)
+                        return false;
+                    expanded.push_back(type);
+                    expanded.push_back(0);
+                    expanded.push_back(uint8_t(eff_size & 0xff));
+                    expanded.push_back(uint8_t(eff_size >> 8));
+                    expanded.insert(expanded.end(), ace.begin() + 4, ace.begin() + 8);
+                    expanded.insert(expanded.end(), owner.begin(), owner.end());
+                    const size_t io_at = expanded.size();
+                    expanded.insert(expanded.end(), ace.begin(), ace.end());
+                    expanded[io_at + 1] = uint8_t(flags | 0x08);
+                    out_count += 2;
+                    changed = true;
+                } else {
+                    if (expanded.size() + asize > 0xffff || out_count + 1 > 0xffff)
+                        return false;
+                    expanded.insert(expanded.end(), ace.begin(), ace.end());
+                    ++out_count;
+                }
+            }
+            if (!changed || pos != dec.size())
+                return false;
+            expanded[2] = uint8_t(expanded.size() & 0xff);
+            expanded[3] = uint8_t(expanded.size() >> 8);
+            expanded[4] = uint8_t(out_count & 0xff);
+            expanded[5] = uint8_t(out_count >> 8);
+            return std::ranges::equal(expanded, kept);
+        };
         if (kept.empty() || std::none_of(declared.begin(), declared.end(), [&](const auto &d) {
-                return std::ranges::equal(dacl(d), kept) && ((d[3] ^ original[3]) & 0x10) == 0;
+                return matches_kept_dacl(dacl(d)) && ((d[3] ^ original[3]) & 0x10) == 0;
             })) {
             auto hex = [](std::span<const uint8_t> b) {
                 std::string s;

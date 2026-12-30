@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Regression test for compacted hives. Windows "recovers" a hive, losing data, when
 // a value of more than 16344 bytes is not split into segments behind a "db" cell.
+#include "file_security.hpp"
 #include "hive_edit.hpp"
 #include "mem_budget.hpp"
 #include "spill_store.hpp"
@@ -238,6 +239,41 @@ int main() {
         // Streaming detach extra estimate is strictly smaller than flat extra for 100+ MiB hives.
         CHECK(wt_mem::hive_compact_extra_mib(128U << 20, true, true) <
               wt_mem::hive_compact_extra_mib(128U << 20, true, false));
+    }
+    // Conflicting registry security in a transaction keeps the existing key's SD
+    // when one declaration matches it after Windows RtlNewSecurityObject CREATOR OWNER
+    // expansion (26H1 Microsoft\WBEM\Scripting), and rejects genuine mismatches.
+    {
+        HiveEdit init{std::span<const uint8_t>(make_hive(5, {}))};
+        const auto seed = file_security_descriptor("O:SYG:SYD:P");
+        const auto kept =
+            registry_security_descriptor("O:SYG:SYD:P(A;OICI;KR;;;BU)(A;OICI;KA;;;BA)(A;OICI;KA;;;SY)"
+                                         "(A;;KA;;;SY)(A;OICIIO;KA;;;CO)",
+                                         seed);
+        init.set_security("Microsoft\\WBEM\\Scripting", kept);
+        const auto base = init.finish();
+
+        HiveEdit ok_tx{std::span<const uint8_t>(base)};
+        const auto dec1 = registry_security_descriptor(
+            "D:P(A;CI;KA;;;BA)(A;CI;KA;;;SY)(A;CI;KA;;;CO)(A;CI;0x3003f;;;LS)(A;CI;KR;;;BU)", kept);
+        const auto dec2 = registry_security_descriptor(
+            "D:P(A;OICI;KR;;;BU)(A;OICI;KA;;;BA)(A;OICI;KA;;;SY)(A;OICI;KA;;;CO)", kept);
+        CHECK(!same_file_security(dec2, kept));
+        ok_tx.set_security("Microsoft\\WBEM\\Scripting", dec1);
+        ok_tx.set_security("Microsoft\\WBEM\\Scripting", dec2);
+        CHECK(same_file_security(ok_tx.security("Microsoft\\WBEM\\Scripting"), kept));
+
+        HiveEdit bad_tx{std::span<const uint8_t>(base)};
+        const auto dec_bad =
+            registry_security_descriptor("D:P(A;OICI;KA;;;BA)(A;OICI;KA;;;SY)(A;OICI;KA;;;CO)", kept);
+        bad_tx.set_security("Microsoft\\WBEM\\Scripting", dec1);
+        bool threw = false;
+        try {
+            bad_tx.set_security("Microsoft\\WBEM\\Scripting", dec_bad);
+        } catch (const std::runtime_error &e) {
+            threw = std::string(e.what()).find("conflicting registry security in transaction") != std::string::npos;
+        }
+        CHECK(threw);
     }
     std::cout << "hive_compact: OK\n";
     return 0;
