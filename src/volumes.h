@@ -145,6 +145,7 @@ int wt_check_mutable_template(const char *source, const char *working);
 // Enumerate actual NTFS boot resources, rejecting links and names FAT cannot represent.
 int wt_visit_boot_dir(const char *path, int (*visit)(const char *, int, void *), void *ctx);
 int wt_visit_entries(const char *path, int dirs, int (*visit)(const char *, void *), void *ctx);
+int wt_visit_entries_wof(const char *path, int dirs, int include_wof, int (*visit)(const char *, void *), void *ctx);
 // Every regular file under an NTFS directory (read-only): its path below the
 // directory ("/a/b"), MFT record number, long-name link count and unnamed
 // $DATA size. Reparse points and other entry types fail the walk.

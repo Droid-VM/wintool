@@ -2281,6 +2281,9 @@ struct ServicingDiskVolume final : DriverStoreVolume {
     explicit ServicingDiskVolume(ServicingDisk &d) : disk(d) {}
     bool has_directory(const std::string &dir) const override { return disk.has_directory(dir); }
     std::vector<std::string> list_files(const std::string &dir) const override { return disk.list_files(dir); }
+    std::vector<std::string> list_files_including_wof(const std::string &dir) const override {
+        return disk.list_files(dir, false, true);
+    }
     std::vector<std::string> list_subdirs(const std::string &dir) const override { return disk.list_files(dir, true); }
     std::vector<uint8_t> directory_security(const std::string &dir) const override {
         return disk.directory_security(dir);
@@ -2789,7 +2792,7 @@ bool driver_store_package_has_file(const DriverStoreVolume &image, const std::st
         if (!image.has_directory(cur))
             return false;
     }
-    const auto files = image.list_files(cur);
+    const auto files = image.list_files_including_wof(cur);
     return std::any_of(files.begin(), files.end(), [&](const S &f) { return fold_equal(f, parts.back()); });
 }
 
@@ -2811,11 +2814,11 @@ Json::Value remove_driver_package(ServicingDisk &image, HiveEdit &system, HiveEd
     if (!service_images.empty()) {
         const S repo = "/Windows/System32/DriverStore/FileRepository/" + package;
         const S drivers_dir = "/Windows/System32/drivers";
-        const auto installed = image.list_files(drivers_dir);
+        const auto installed = image.list_files(drivers_dir, false, true);
         std::vector<S> in_repo; // paths below the package's folder
         std::function<void(const S &, int)> walk = [&](const S &below, int depth) {
             need(depth < 8, "driver package directory too deep: " + repo + below);
-            for (const auto &n : image.list_files(repo + below))
+            for (const auto &n : image.list_files(repo + below, false, true))
                 in_repo.push_back((below + "/" + n).substr(1));
             for (const auto &n : image.list_files(repo + below, true))
                 if (n != "." && n != "..")

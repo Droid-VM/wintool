@@ -2136,7 +2136,7 @@ bool ServicingDisk::empty_system_mui_cache() const {
     return !wt_visit_boot_dir("/Windows/rescache",only_merged,&count) && count==1 &&
            !wt_visit_boot_dir("/Windows/rescache/_merged",reject,nullptr);
 }
-std::vector<std::string> ServicingDisk::list_files(const std::string &dir, bool directories) const {
+std::vector<std::string> ServicingDisk::list_files(const std::string &dir, bool directories, bool include_wof) const {
     if (!dir.starts_with("/Windows/") || dir.find_first_of(":\\") != dir.npos)
         throw std::runtime_error("invalid offline Windows directory");
     for (const auto &part : fs::path(dir))
@@ -2151,7 +2151,7 @@ std::vector<std::string> ServicingDisk::list_files(const std::string &dir, bool 
         out.emplace_back(name);
         return 0;
     };
-    if (wt_visit_entries(dir.c_str(), directories ? 1 : 0, collect, &names))
+    if (wt_visit_entries_wof(dir.c_str(), directories ? 1 : 0, include_wof ? 1 : 0, collect, &names))
         throw std::runtime_error("cannot list offline directory " + dir);
     return names;
 }

@@ -180,8 +180,11 @@ class ServicingDisk {
     bool file_equals(const std::string &path, std::span<const uint8_t> expected, size_t limit = 1ULL << 30) const;
     bool files_equal(const std::string &path_a, const std::string &path_b, size_t limit = 1ULL << 30) const;
     // Regular file names (or with `directories`, subdirectory names) in a
-    // \Windows directory (read-only).
-    std::vector<std::string> list_files(const std::string &dir, bool directories = false) const;
+    // \Windows directory (read-only). When `include_wof` is true (and
+    // `directories` is false), CompactOS/WOF-compressed regular files are
+    // included alongside plain regular files.
+    std::vector<std::string> list_files(const std::string &dir, bool directories = false,
+                                        bool include_wof = false) const;
     // Every regular file under a \Windows directory tree (read-only): path below
     // it, NTFS file id, link count without DOS aliases and unnamed data size.
     struct TreeFile {

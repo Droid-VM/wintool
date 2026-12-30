@@ -16,6 +16,9 @@ struct DriverStoreVolume {
     virtual ~DriverStoreVolume() = default;
     virtual bool has_directory(const std::string &dir) const = 0;
     virtual std::vector<std::string> list_files(const std::string &dir) const = 0;
+    virtual std::vector<std::string> list_files_including_wof(const std::string &dir) const {
+        return list_files(dir);
+    }
     virtual std::vector<uint8_t> directory_security(const std::string &dir) const = 0;
     virtual void directory(const std::string &dir, std::span<const uint8_t> security) = 0;
     virtual void store_file(const std::string &dir, const std::string &file, std::span<const uint8_t> data,

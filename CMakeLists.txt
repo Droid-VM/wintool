@@ -256,7 +256,9 @@ if(Python3_FOUND)
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/driver_write_rollback_test.py" "$<TARGET_FILE:wintool>")
   add_test(NAME driver_replace_hardlink
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/driver_replace_hardlink_test.py" "$<TARGET_FILE:wintool>" "$<TARGET_FILE:ntfs_hardlink_helper>")
-  set_tests_properties(driver_pack driver_pack_optional_manifest driver_write_rollback driver_replace_hardlink PROPERTIES SKIP_RETURN_CODE 77)
+  add_test(NAME driver_remove_wof
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/driver_remove_wof_test.py" "$<TARGET_FILE:wintool>" "$<TARGET_FILE:ntfs_hardlink_helper>")
+  set_tests_properties(driver_pack driver_pack_optional_manifest driver_write_rollback driver_replace_hardlink driver_remove_wof PROPERTIES SKIP_RETURN_CODE 77)
   add_test(NAME uup_api
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/uup_api_test.py" "$<TARGET_FILE:wintool>")
   # Skipped without root.

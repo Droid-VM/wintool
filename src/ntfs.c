@@ -944,6 +944,104 @@ done:
     return rc;
 }
 
+// CompactOS / WOF-compressed regular files (IO_REPARSE_TAG_WOF) carry
+// FILE_ATTR_REPARSE_POINT, so libntfs-3g's ntfs_readdir reports them as
+// NTFS_DT_REPARSE instead of NTFS_DT_REG. Only a non-directory inode with a
+// well-formed AT_REPARSE_POINT whose tag is strictly IO_REPARSE_TAG_WOF may
+// be treated as a WOF regular file; junctions, symlinks, and other reparse
+// types remain rejected.
+static int wt_inode_is_wof_regular_file(ntfs_inode *ni) {
+    if (!ni || (ni->mrec->flags & MFT_RECORD_IS_DIRECTORY) || !(ni->flags & FILE_ATTR_REPARSE_POINT))
+        return 0;
+    int saved = errno;
+    int ok = 0;
+    ntfs_attr *na = ntfs_attr_open(ni, AT_REPARSE_POINT, AT_UNNAMED, 0);
+    if (na) {
+        REPARSE_POINT hdr;
+        if (na->data_size >= (s64)sizeof hdr &&
+            ntfs_attr_pread(na, 0, (s64)sizeof hdr, &hdr) == (s64)sizeof hdr &&
+            hdr.reparse_tag == IO_REPARSE_TAG_WOF &&
+            (s64)sizeof hdr + (s64)le16_to_cpu(hdr.reparse_data_length) == na->data_size)
+            ok = 1;
+        ntfs_attr_close(na);
+    }
+    errno = saved;
+    return ok;
+}
+
+static int wt_is_wof_regular_file(ntfs_volume *v, u64 dir_mft_no, MFT_REF ref) {
+    if (!v || MREF(ref) < FILE_first_user || MREF(ref) == dir_mft_no)
+        return 0;
+    int saved = errno;
+    ntfs_inode *ni = ntfs_inode_open(v, ref);
+    if (!ni) {
+        errno = saved;
+        return 0;
+    }
+    int ok = wt_inode_is_wof_regular_file(ni);
+    ntfs_inode_close(ni);
+    errno = saved;
+    return ok;
+}
+
+static int wt_attrs_equal(ntfs_attr *aa, ntfs_attr *ab, size_t limit, int *equal) {
+    *equal = 0;
+    if (!aa || !ab || aa->data_size < 0 || ab->data_size < 0) {
+        errno = EIO;
+        return -1;
+    }
+    if ((uint64_t)aa->data_size > limit || (uint64_t)ab->data_size > limit) {
+        errno = EFBIG;
+        return -1;
+    }
+    if (aa->data_size != ab->data_size) {
+        *equal = 0;
+        return 0;
+    }
+    if (aa->data_size == 0) {
+        *equal = 1;
+        return 0;
+    }
+    const size_t chunk = 65536;
+    unsigned char *ba = malloc(chunk);
+    unsigned char *bb = malloc(chunk);
+    if (!ba || !bb) {
+        free(ba);
+        free(bb);
+        errno = ENOMEM;
+        return -1;
+    }
+    int eq = 1, rc = 0, saved = 0;
+    for (s64 pos = 0; pos < aa->data_size;) {
+        s64 want = aa->data_size - pos < (s64)chunk ? aa->data_size - pos : (s64)chunk;
+        errno = 0;
+        if (ntfs_attr_pread(aa, pos, want, ba) != want) {
+            saved = errno ? errno : EIO;
+            rc = -1;
+            break;
+        }
+        errno = 0;
+        if (ntfs_attr_pread(ab, pos, want, bb) != want) {
+            saved = errno ? errno : EIO;
+            rc = -1;
+            break;
+        }
+        if (memcmp(ba, bb, (size_t)want) != 0) {
+            eq = 0;
+            break;
+        }
+        pos += want;
+    }
+    free(ba);
+    free(bb);
+    if (rc) {
+        errno = saved ? saved : EIO;
+        return -1;
+    }
+    *equal = eq;
+    return 0;
+}
+
 int wt_ntfs_files_equal(const char *path_a, const char *path_b, size_t limit, int *equal) {
     if (!path_a || !path_b || !equal) {
         errno = EINVAL;
@@ -955,8 +1053,8 @@ int wt_ntfs_files_equal(const char *path_a, const char *path_b, size_t limit, in
         return -1;
     int rc = -1, saved = 0;
     ntfs_inode *ia = NULL, *ib = NULL;
-    ntfs_attr *aa = NULL, *ab = NULL;
-    unsigned char *ba = NULL, *bb = NULL;
+    ntfs_attr *aa = NULL, *ab = NULL, *ra = NULL, *rb = NULL, *wa = NULL, *wb = NULL;
+    ntfschar *wof_name = NULL;
     ia = wt_open_path(v, path_a);
     if (!ia) {
         saved = errno ? errno : ENOENT;
@@ -967,9 +1065,33 @@ int wt_ntfs_files_equal(const char *path_a, const char *path_b, size_t limit, in
         saved = errno ? errno : ENOENT;
         goto done;
     }
-    if ((ia->mrec->flags & MFT_RECORD_IS_DIRECTORY) || (ia->flags & FILE_ATTR_REPARSE_POINT) ||
-        (ib->mrec->flags & MFT_RECORD_IS_DIRECTORY) || (ib->flags & FILE_ATTR_REPARSE_POINT)) {
+    if ((ia->mrec->flags & MFT_RECORD_IS_DIRECTORY) || (ib->mrec->flags & MFT_RECORD_IS_DIRECTORY)) {
         saved = EINVAL;
+        goto done;
+    }
+    int wof_a = 0, wof_b = 0;
+    if (ia->flags & FILE_ATTR_REPARSE_POINT) {
+        if (!wt_inode_is_wof_regular_file(ia)) {
+            saved = EINVAL;
+            goto done;
+        }
+        wof_a = 1;
+    }
+    if (ib->flags & FILE_ATTR_REPARSE_POINT) {
+        if (!wt_inode_is_wof_regular_file(ib)) {
+            saved = EINVAL;
+            goto done;
+        }
+        wof_b = 1;
+    }
+    if (ia->mft_no == ib->mft_no) {
+        *equal = 1;
+        rc = 0;
+        goto done;
+    }
+    if (wof_a != wof_b) {
+        *equal = 0;
+        rc = 0;
         goto done;
     }
     aa = ntfs_attr_open(ia, AT_DATA, AT_UNNAMED, 0);
@@ -978,51 +1100,63 @@ int wt_ntfs_files_equal(const char *path_a, const char *path_b, size_t limit, in
         saved = errno ? errno : EIO;
         goto done;
     }
-    if ((uint64_t)aa->data_size > limit || (uint64_t)ab->data_size > limit) {
-        saved = EFBIG;
-        goto done;
-    }
-    if (aa->data_size != ab->data_size) {
-        *equal = 0;
-        rc = 0;
-        goto done;
-    }
-    if (aa->data_size == 0) {
-        *equal = 1;
-        rc = 0;
-        goto done;
-    }
-    const size_t chunk = 65536;
-    ba = malloc(chunk);
-    bb = malloc(chunk);
-    if (!ba || !bb) {
-        saved = ENOMEM;
-        goto done;
-    }
-    int eq = 1;
-    for (s64 pos = 0; pos < aa->data_size;) {
-        s64 want = aa->data_size - pos < (s64)chunk ? aa->data_size - pos : (s64)chunk;
-        errno = 0;
-        if (ntfs_attr_pread(aa, pos, want, ba) != want) {
+    if (wof_a) {
+        if ((uint64_t)aa->data_size > limit || (uint64_t)ab->data_size > limit) {
+            saved = EFBIG;
+            goto done;
+        }
+        if (aa->data_size != ab->data_size) {
+            *equal = 0;
+            rc = 0;
+            goto done;
+        }
+        ra = ntfs_attr_open(ia, AT_REPARSE_POINT, AT_UNNAMED, 0);
+        rb = ntfs_attr_open(ib, AT_REPARSE_POINT, AT_UNNAMED, 0);
+        int eq = 0;
+        if (!ra || !rb || wt_attrs_equal(ra, rb, limit, &eq)) {
             saved = errno ? errno : EIO;
             goto done;
         }
-        errno = 0;
-        if (ntfs_attr_pread(ab, pos, want, bb) != want) {
+        if (!eq) {
+            *equal = 0;
+            rc = 0;
+            goto done;
+        }
+        int wlen = ntfs_mbstoucs("WofCompressedData", &wof_name);
+        if (wlen <= 0 || !wof_name) {
+            saved = errno ? errno : ENOMEM;
+            goto done;
+        }
+        wa = ntfs_attr_open(ia, AT_DATA, wof_name, (u32)wlen);
+        wb = ntfs_attr_open(ib, AT_DATA, wof_name, (u32)wlen);
+        if (!wa && !wb && aa->data_size == 0) {
+            *equal = 1;
+            rc = 0;
+            goto done;
+        }
+        if (!wa || !wb || wt_attrs_equal(wa, wb, limit, &eq)) {
             saved = errno ? errno : EIO;
             goto done;
         }
-        if (memcmp(ba, bb, (size_t)want) != 0) {
-            eq = 0;
-            break;
-        }
-        pos += want;
+        *equal = eq;
+        rc = 0;
+        goto done;
     }
-    *equal = eq;
+    if (wt_attrs_equal(aa, ab, limit, equal)) {
+        saved = errno ? errno : EIO;
+        goto done;
+    }
     rc = 0;
 done:
-    free(ba);
-    free(bb);
+    free(wof_name);
+    if (wa)
+        ntfs_attr_close(wa);
+    if (wb)
+        ntfs_attr_close(wb);
+    if (ra)
+        ntfs_attr_close(ra);
+    if (rb)
+        ntfs_attr_close(rb);
     if (aa)
         ntfs_attr_close(aa);
     if (ab)
@@ -1045,7 +1179,10 @@ done:
 }
 
 struct sxs_visit {
+    ntfs_volume *vol;
+    u64 dir_mft_no;
     unsigned type;
+    int include_wof;
     int (*visit)(const char *, void *);
     void *ctx;
 };
@@ -1053,9 +1190,12 @@ struct sxs_visit {
 static int visit_sxs_dir(void *opaque, const ntfschar *name, const int len, const int name_type,
                          const s64 pos, const MFT_REF ref, const unsigned type) {
     (void)pos;
-    (void)ref;
-    if (type != ((struct sxs_visit *)opaque)->type || name_type == FILE_NAME_DOS || len <= 0 ||
-        len > 255)
+    struct sxs_visit *v = opaque;
+    unsigned entry_type = type;
+    if (v->include_wof && v->type == NTFS_DT_REG && entry_type == NTFS_DT_REPARSE &&
+        wt_is_wof_regular_file(v->vol, v->dir_mft_no, ref))
+        entry_type = NTFS_DT_REG;
+    if (entry_type != v->type || name_type == FILE_NAME_DOS || len <= 0 || len > 255)
         return 0;
     char label[256];
     for (int i = 0; i < len; ++i) {
@@ -1065,16 +1205,15 @@ static int visit_sxs_dir(void *opaque, const ntfschar *name, const int len, cons
         label[i] = (char)c;
     }
     label[len] = 0;
-    struct sxs_visit *v = opaque;
     return v->visit(label, v->ctx);
 }
-int wt_visit_entries(const char *path, int dirs, int (*visit)(const char *, void *), void *ctx) {
+int wt_visit_entries_wof(const char *path, int dirs, int include_wof, int (*visit)(const char *, void *), void *ctx) {
     ntfs_volume *v = wt_mount_windows();
     if (!v)
         return -1;
     ntfs_inode *d = ntfs_pathname_to_inode(v, NULL, path);
     s64 pos = 0;
-    struct sxs_visit callback = {dirs ? NTFS_DT_DIR : NTFS_DT_REG, visit, ctx};
+    struct sxs_visit callback = {v, d ? d->mft_no : 0, dirs ? NTFS_DT_DIR : NTFS_DT_REG, include_wof, visit, ctx};
     int rc = d ? ntfs_readdir(d, &pos, &callback, visit_sxs_dir) : -1;
     if (d && ntfs_inode_close(d))
         rc = -1;
@@ -1082,10 +1221,34 @@ int wt_visit_entries(const char *path, int dirs, int (*visit)(const char *, void
         rc = -1;
     return rc;
 }
+int wt_visit_entries(const char *path, int dirs, int (*visit)(const char *, void *), void *ctx) {
+    return wt_visit_entries_wof(path, dirs, 0, visit, ctx);
+}
+
+struct tree_plan {
+    char **path;
+    size_t count, cap;
+};
+static int plan_push(struct tree_plan *p, const char *path) {
+    if (p->count == p->cap) {
+        size_t cap = p->cap ? p->cap * 2 : 256;
+        char **grown = realloc(p->path, cap * sizeof *grown);
+        if (!grown)
+            return -1;
+        p->path = grown;
+        p->cap = cap;
+    }
+    if (!(p->path[p->count] = strdup(path)))
+        return -1;
+    ++p->count;
+    return 0;
+}
 
 // The entries of a superseded DriverStore package or component folder, which
 // is removed with all it holds. Its files can be hardlinks: only these names go.
 struct repo_names {
+    ntfs_volume *vol;
+    u64 dir_mft_no;
     struct {
         char *name;
         unsigned type;
@@ -1096,7 +1259,6 @@ struct repo_names {
 static int collect_repo_entry(void *opaque, const ntfschar *name, const int len, const int name_type,
                               const s64 pos, const MFT_REF ref, const unsigned type) {
     (void)pos;
-    (void)ref;
     struct repo_names *l = opaque;
     if (name_type == FILE_NAME_DOS)
         return 0;
@@ -1110,7 +1272,10 @@ static int collect_repo_entry(void *opaque, const ntfschar *name, const int len,
         free(label);
         return 0;
     }
-    if (type != NTFS_DT_DIR && type != NTFS_DT_REG) {
+    unsigned entry_type = type;
+    if (entry_type == NTFS_DT_REPARSE && wt_is_wof_regular_file(l->vol, l->dir_mft_no, ref))
+        entry_type = NTFS_DT_REG;
+    if (entry_type != NTFS_DT_DIR && entry_type != NTFS_DT_REG) {
         free(label);
         l->error = EINVAL;
         return -1;
@@ -1127,7 +1292,7 @@ static int collect_repo_entry(void *opaque, const ntfschar *name, const int len,
         l->capacity = capacity;
     }
     l->entry[l->count].name = label;
-    l->entry[l->count++].type = type;
+    l->entry[l->count++].type = entry_type;
     return 0;
 }
 static int delete_repo_entry(ntfs_volume *v, const char *dir, const char *name) {
@@ -1152,16 +1317,27 @@ static int delete_repo_entry(ntfs_volume *v, const char *dir, const char *name) 
     free(u);
     return rc;
 }
-static int remove_repo_tree(ntfs_volume *v, const char *path, int depth) {
-    if (depth > 16) {
+// Validate and plan the whole repository tree post-order before deleting any
+// entry so an unexpected reparse point inside a subdirectory deletes nothing.
+static int plan_repo_tree(ntfs_volume *v, const char *path, int depth, struct tree_plan *p) {
+    if (depth > 16 || p->count > 200000) {
         errno = ELOOP;
         return -1;
     }
-    struct repo_names l = {0};
     ntfs_inode *d = ntfs_pathname_to_inode(v, NULL, path);
+    if (!d)
+        return -1;
+    if (!(d->mrec->flags & MFT_RECORD_IS_DIRECTORY) || (d->flags & FILE_ATTR_REPARSE_POINT)) {
+        ntfs_inode_close(d);
+        errno = EINVAL;
+        return -1;
+    }
+    struct repo_names l = {0};
+    l.vol = v;
+    l.dir_mft_no = d->mft_no;
     s64 pos = 0;
-    int rc = d ? ntfs_readdir(d, &pos, &l, collect_repo_entry) : -1, saved = errno;
-    if (d && ntfs_inode_close(d) && !rc) {
+    int rc = ntfs_readdir(d, &pos, &l, collect_repo_entry), saved = errno;
+    if (ntfs_inode_close(d) && !rc) {
         rc = -1;
         saved = errno;
     }
@@ -1172,14 +1348,17 @@ static int remove_repo_tree(ntfs_volume *v, const char *path, int depth) {
     char child[1024];
     for (int i = 0; !rc && i < l.count; ++i) {
         if (snprintf(child, sizeof child, "%s/%s", path, l.entry[i].name) >= (int)sizeof child) {
-            errno = ENAMETOOLONG;
+            saved = ENAMETOOLONG;
             rc = -1;
-        } else if (l.entry[i].type == NTFS_DT_DIR)
-            rc = remove_repo_tree(v, child, depth + 1);
-        else
-            rc = delete_repo_entry(v, path, l.entry[i].name);
-        if (rc)
-            saved = errno;
+        } else if (l.entry[i].type == NTFS_DT_DIR) {
+            rc = plan_repo_tree(v, child, depth + 1, p);
+            if (rc)
+                saved = errno;
+        } else {
+            rc = plan_push(p, child);
+            if (rc)
+                saved = errno;
+        }
     }
     for (int i = 0; i < l.count; ++i)
         free(l.entry[i].name);
@@ -1188,14 +1367,35 @@ static int remove_repo_tree(ntfs_volume *v, const char *path, int depth) {
         errno = saved ? saved : EIO;
         return -1;
     }
-    const char *slash = strrchr(path, '/');
-    if (!slash || slash == path || (size_t)(slash - path) >= sizeof child) {
-        errno = EINVAL;
+    return plan_push(p, path);
+}
+static int remove_repo_tree(ntfs_volume *v, const char *path, int depth) {
+    struct tree_plan plan = {0};
+    int rc = plan_repo_tree(v, path, depth, &plan), saved = errno;
+    char dir[1024];
+    for (size_t i = 0; !rc && i < plan.count; ++i) {
+        const char *slash = strrchr(plan.path[i], '/');
+        if (!slash || slash == plan.path[i] || (size_t)(slash - plan.path[i]) >= sizeof dir) {
+            saved = EINVAL;
+            rc = -1;
+            break;
+        }
+        size_t len = (size_t)(slash - plan.path[i]);
+        memcpy(dir, plan.path[i], len);
+        dir[len] = 0;
+        if (delete_repo_entry(v, dir, slash + 1)) {
+            saved = errno;
+            rc = -1;
+        }
+    }
+    for (size_t i = 0; i < plan.count; ++i)
+        free(plan.path[i]);
+    free(plan.path);
+    if (rc) {
+        errno = saved ? saved : EIO;
         return -1;
     }
-    memcpy(child, path, (size_t)(slash - path));
-    child[slash - path] = 0;
-    return delete_repo_entry(v, child, slash + 1);
+    return 0;
 }
 // Delete Windows\INF\oemN.inf (and its .PNF, if any) of a removed driver package.
 int wt_remove_oem_inf(const char *name) {
@@ -1436,12 +1636,23 @@ int wt_remove_appx_custom_data(const char *package) {
         errno = saved;
     return rc;
 }
+static const char *find_inf_tag(const char *repo) {
+    if (!repo)
+        return NULL;
+    for (const char *p = repo; p[0] && p[1] && p[2] && p[3] && p[4]; ++p) {
+        if (p[0] == '.' && (p[1] == 'i' || p[1] == 'I') && (p[2] == 'n' || p[2] == 'N') &&
+            (p[3] == 'f' || p[3] == 'F') && p[4] == '_')
+            return p;
+    }
+    return NULL;
+}
 int wt_remove_driver_repository(const char *repo) {
     size_t n = repo ? strlen(repo) : 0;
-    const char *inf = repo ? strstr(repo, ".inf_") : NULL, *tail = repo ? strrchr(repo, '_') : NULL;
-    if (wt_readonly() || !n || n > 200 || !inf || inf == repo || !tail || tail < inf + 4 ||
-        strlen(tail + 1) != 16 || strspn(tail + 1, "0123456789abcdef") != 16 ||
-        strspn(repo, "abcdefghijklmnopqrstuvwxyz0123456789._-") != n) {
+    const char *inf = find_inf_tag(repo), *tail = repo ? strrchr(repo, '_') : NULL;
+    if (wt_readonly() || !n || n > 200 || repo[0] == '.' || strstr(repo, "..") || !inf || inf == repo ||
+        !tail || tail < inf + 6 || strlen(tail + 1) != 16 ||
+        strspn(tail + 1, "0123456789abcdefABCDEF") != 16 ||
+        strspn(repo, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-") != n) {
         errno = EINVAL;
         return -1;
     }
@@ -1462,6 +1673,8 @@ int wt_remove_driver_repository(const char *repo) {
 // whole tree is listed and checked first (ASCII names, regular files and plain
 // directories only), so an unexpected entry deletes nothing.
 struct tree_names {
+    ntfs_volume *vol;
+    u64 dir_mft_no;
     char (*name)[256];
     unsigned *type;
     size_t count, cap;
@@ -1470,7 +1683,6 @@ struct tree_names {
 static int collect_tree_entry(void *opaque, const ntfschar *name, const int len, const int name_type,
                               const s64 pos, const MFT_REF ref, const unsigned type) {
     (void)pos;
-    (void)ref;
     struct tree_names *l = opaque;
     if (name_type == FILE_NAME_DOS)
         return 0;
@@ -1490,7 +1702,10 @@ static int collect_tree_entry(void *opaque, const ntfschar *name, const int len,
     label[len] = 0;
     if (!strcmp(label, ".") || !strcmp(label, ".."))
         return 0;
-    if (type != NTFS_DT_DIR && type != NTFS_DT_REG) {
+    unsigned entry_type = type;
+    if (entry_type == NTFS_DT_REPARSE && wt_is_wof_regular_file(l->vol, l->dir_mft_no, ref))
+        entry_type = NTFS_DT_REG;
+    if (entry_type != NTFS_DT_DIR && entry_type != NTFS_DT_REG) {
         l->invalid = 1;
         return -1;
     }
@@ -1507,25 +1722,7 @@ static int collect_tree_entry(void *opaque, const ntfschar *name, const int len,
         l->cap = cap;
     }
     memcpy(l->name[l->count], label, (size_t)len + 1);
-    l->type[l->count++] = type;
-    return 0;
-}
-struct tree_plan {
-    char **path;
-    size_t count, cap;
-};
-static int plan_push(struct tree_plan *p, const char *path) {
-    if (p->count == p->cap) {
-        size_t cap = p->cap ? p->cap * 2 : 256;
-        char **grown = realloc(p->path, cap * sizeof *grown);
-        if (!grown)
-            return -1;
-        p->path = grown;
-        p->cap = cap;
-    }
-    if (!(p->path[p->count] = strdup(path)))
-        return -1;
-    ++p->count;
+    l->type[l->count++] = entry_type;
     return 0;
 }
 // Post-order: every entry before the directory that holds it.
@@ -1543,27 +1740,40 @@ static int plan_tree(ntfs_volume *v, const char *path, int depth, struct tree_pl
         return -1;
     }
     struct tree_names l = {0};
+    l.vol = v;
+    l.dir_mft_no = d->mft_no;
     s64 pos = 0;
-    int rc = ntfs_readdir(d, &pos, &l, collect_tree_entry);
-    if (ntfs_inode_close(d))
+    int rc = ntfs_readdir(d, &pos, &l, collect_tree_entry), saved = errno;
+    if (ntfs_inode_close(d) && !rc) {
         rc = -1;
-    if (!rc && l.invalid) {
-        errno = EINVAL;
+        saved = errno;
+    }
+    if (l.invalid) {
         rc = -1;
+        saved = EINVAL;
     }
     char child[4096];
     for (size_t i = 0; !rc && i < l.count; ++i) {
         if (snprintf(child, sizeof child, "%s/%s", path, l.name[i]) >= (int)sizeof child) {
-            errno = ENAMETOOLONG;
+            saved = ENAMETOOLONG;
             rc = -1;
-        } else if (l.type[i] == NTFS_DT_DIR)
+        } else if (l.type[i] == NTFS_DT_DIR) {
             rc = plan_tree(v, child, depth + 1, p);
-        else
+            if (rc)
+                saved = errno;
+        } else {
             rc = plan_push(p, child);
+            if (rc)
+                saved = errno;
+        }
     }
     free(l.name);
     free(l.type);
-    return rc ? -1 : plan_push(p, path);
+    if (rc) {
+        errno = saved ? saved : EIO;
+        return -1;
+    }
+    return plan_push(p, path);
 }
 int wt_remove_appx_dir(const char *name) {
     size_t n = name ? strlen(name) : 0;
