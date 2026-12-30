@@ -15,7 +15,8 @@ void need(bool ok) {
 // 26100.10248 in KB5143899 rebinds its amd64 Generalize entry, checked against
 // DISM on Windows).
 bool known_arch(const S &arch) {
-    return arch == "arm64" || arch == "arm64.x86" || arch == "x86" || arch == "amd64" || arch == "wow64";
+    return arch == "arm64" || arch == "arm64.x86" || arch == "arm64.arm" || arch == "x86" || arch == "arm" ||
+           arch == "amd64" || arch == "wow64";
 }
 bool is(xmlNode *n, const char *key) {
     return n && !n->ns && xmlStrEqual(n->name, BAD_CAST key);
@@ -339,6 +340,57 @@ void rebind_sysprep_hooks(ServicingDisk &disk, const CsiIdentity &old, const Csi
             disk.replace_sysprep(name, before, next);
     }
 }
+void update_sysprep_hooks(ServicingDisk &disk, const CsiIdentity &old, const CsiIdentity &updated,
+                          const std::map<S, SysprepHook> &prior, const std::map<S, SysprepHook> &hooks) {
+    // A module provider whose hosting DLL moved while keeping its stage, order,
+    // and entry points (WindowsUpdateClient-Core: wuauserv.dll -> wuaueng.dll).
+    need(!hooks.empty() && prior.size() == hooks.size());
+    for (const auto &[stage, expected] : hooks) {
+        auto pit = prior.find(stage);
+        need(pit != prior.end() && pit->second.order == expected.order &&
+             pit->second.modules.size() == expected.modules.size());
+        for (size_t i = 0; i < expected.modules.size(); ++i)
+            need(pit->second.modules[i].validate == expected.modules[i].validate &&
+                 pit->second.modules[i].method == expected.modules[i].method &&
+                 pit->second.modules[i].mode == expected.modules[i].mode);
+        need(stage == "generalize" || stage == "cleanup" || stage == "specialize" || stage == "respecialize");
+        S name = stage == "generalize"     ? "Generalize"
+                 : stage == "cleanup"      ? "Cleanup"
+                 : stage == "respecialize" ? "Respecialize"
+                                           : "Specialize";
+        auto before = disk.read("/Windows/System32/Sysprep/ActionFiles/" + name + ".xml", 4U << 20);
+        auto rebound = rebind_sysprep_action(before, old, updated, pit->second);
+        auto doc = action_document(rebound);
+        bool updated_op = false;
+        for (auto op = xmlFirstElementChild(xmlDocGetRootElement(doc.get())); op; op = xmlNextElementSibling(op)) {
+            if (!is(op, "imaging"))
+                continue;
+            auto id = only(op, "assemblyIdentity");
+            if (prop(id, "name") != updated.name || prop(id, "processorArchitecture") != updated.arch)
+                continue;
+            need(!updated_op);
+            auto order = only(op, "sysprepOrder");
+            size_t i = 0;
+            for (auto item = xmlFirstElementChild(op); item; item = xmlNextElementSibling(item)) {
+                if (item == id || item == order)
+                    continue;
+                const auto &m = expected.modules.at(i++);
+                need(xmlSetProp(item, BAD_CAST "moduleName", BAD_CAST m.module.c_str()) != nullptr);
+            }
+            need(i == expected.modules.size());
+            updated_op = true;
+        }
+        need(updated_op);
+        xmlChar *raw = nullptr;
+        int len = 0;
+        xmlDocDumpMemory(doc.get(), &raw, &len);
+        std::unique_ptr<xmlChar, decltype(xmlFree)> hold(raw, xmlFree);
+        need(raw && len > 0 && len <= 4 << 20);
+        std::vector<uint8_t> next(raw, raw + len);
+        if (next != before)
+            disk.replace_sysprep(name, before, next);
+    }
+}
 std::vector<uint8_t> add_sysprep_registry(std::span<const uint8_t> before, const CsiIdentity &id,
                                           const SysprepRegistryActions &declaration) {
     // A provider the predecessor did not declare (CMISetup 9278, Setup-Component
@@ -394,7 +446,8 @@ std::vector<uint8_t> add_sysprep_registry(std::span<const uint8_t> before, const
 void add_sysprep_hooks(ServicingDisk &disk, const CsiIdentity &id, const std::map<S, SysprepHook> &hooks) {
     // Module providers the predecessor did not declare (UpdateOrchestratorCore
     // 9278: usosvc.dll GeneralizeForImaging): one imaging entry appended per stage.
-    need(id.arch == "arm64" || id.arch == "arm64.x86" || id.arch == "amd64" || id.arch == "wow64");
+    need(id.arch == "arm64" || id.arch == "arm64.x86" || id.arch == "arm64.arm" || id.arch == "amd64" ||
+         id.arch == "wow64");
     for (const auto &[stage, expected] : hooks) {
         need((stage == "generalize" || stage == "cleanup" || stage == "specialize" || stage == "respecialize") &&
              !expected.modules.empty() && expected.modules.size() <= 3 && !expected.order.empty());

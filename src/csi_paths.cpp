@@ -14,14 +14,18 @@ void need(bool v, const S &why) {
     if (!v)
         throw std::runtime_error(why);
 }
-bool wow_view(const S &arch) {
+enum class ArchView { native, x86_wow, arm_wow };
+ArchView arch_view(const S &arch) {
     // wow64_ components (e.g. the x86 .NET ClickOnce shim) live in the x86 view.
     if (arch == "x86" || arch == "arm64.x86" || arch == "wow64")
-        return true;
+        return ArchView::x86_wow;
+    // Pre-24H2 ARM64 Windows images also host 32-bit ARM components in SysArm32.
+    if (arch == "arm64.arm" || arch == "arm")
+        return ArchView::arm_wow;
     // An msil (managed, architecture-neutral) component resolves in the native view.
     need(arch == "arm64" || arch == "amd64" || arch == "neutral" || arch == "msil",
          "unsupported CSI architecture: " + arch);
-    return false;
+    return ArchView::native;
 }
 void validate(const S &path) {
     need(!path.empty() && path[0] == '/' && path.size() <= 2048, "invalid guest path");
@@ -79,6 +83,12 @@ CsiPaths CsiPaths::canonical() {
     // The WOW drivers directory holds x86 driver resources (the reference 1742
     // image: SysWOW64\drivers\en-US\ndiscap.sys.mui, SysWOW64\drivers\afunix.sys).
     out.wow["runtime.drivers"] = "/Windows/SysWOW64/drivers";
+    out.arm_wow = out.native;
+    out.arm_wow["runtime.system32"] = "/Windows/SysArm32";
+    out.arm_wow["runtime.wbem"] = "/Windows/SysArm32/wbem";
+    out.arm_wow["runtime.drivers"] = "/Windows/SysArm32/drivers";
+    out.arm_wow["runtime.programfiles"] = "/Program Files (Arm)";
+    out.arm_wow["runtime.commonfiles"] = "/Program Files (Arm)/Common Files";
     return out;
 }
 CsiPaths CsiPaths::installed(const HiveEdit &h) {
@@ -124,14 +134,16 @@ CsiPaths CsiPaths::installed(const HiveEdit &h) {
         else
             view[macro] = std::move(path);
     };
-    for (auto [label, native, x86] :
-         {std::tuple{"runtime.programfiles", "ProgramFilesDir", "ProgramFilesDir (x86)"},
-          std::tuple{"runtime.commonfiles", "CommonFilesDir", "CommonFilesDir (x86)"}}) {
+    for (auto [label, native, x86, arm] :
+         {std::tuple{"runtime.programfiles", "ProgramFilesDir", "ProgramFilesDir (x86)", "ProgramFilesDir (Arm)"},
+          std::tuple{"runtime.commonfiles", "CommonFilesDir", "CommonFilesDir (x86)", "CommonFilesDir (Arm)"}}) {
         record(out.native, label, value(cv, native));
         record(out.wow, label, value(cv, x86));
+        if (auto v = value(cv, arm); !v.empty())
+            record(out.arm_wow, label, v);
     }
-    // The explicit x86 locations are the same in both views.
-    for (auto *view : {&out.native, &out.wow}) {
+    // The explicit x86 locations are the same in every view.
+    for (auto *view : {&out.native, &out.wow, &out.arm_wow}) {
         record(*view, "runtime.programfilesx86", value(cv, "ProgramFilesDir (x86)"));
         record(*view, "runtime.commonfilesx86", value(cv, "CommonFilesDir (x86)"));
     }
@@ -152,7 +164,7 @@ CsiPaths CsiPaths::installed(const HiveEdit &h) {
     auto startup = value(cv + "\\Explorer\\User Shell Folders", "Common Startup");
     if (startup.empty())
         startup = value(cv + "\\Explorer\\Shell Folders", "Common Startup");
-    for (auto *view : {&out.native, &out.wow}) {
+    for (auto *view : {&out.native, &out.wow, &out.arm_wow}) {
         record(*view, "runtime.startup", startup);
         record(*view, "runtime.programdata", pd);
         record(*view, "runtime.userprofile", value(profile, "Default"));
@@ -164,7 +176,7 @@ CsiPaths CsiPaths::installed(const HiveEdit &h) {
 }
 bool CsiPaths::permits(const S &path) const {
     validate(path);
-    for (const auto *view : {&native, &wow})
+    for (const auto *view : {&native, &wow, &arm_wow})
         for (const auto &[_, root] : *view)
             if (below(fold(path), fold(root)))
                 return true;
@@ -176,7 +188,8 @@ S CsiPaths::destination(const S &raw, const S &arch) const {
     auto end = path.find(')');
     need(path.starts_with("$(") && end != S::npos && (end + 1 == path.size() || path[end + 1] == '/'),
          "unsupported component macro: " + raw);
-    const auto &roots = wow_view(arch) ? wow : native;
+    const auto view = arch_view(arch);
+    const auto &roots = view == ArchView::arm_wow ? arm_wow : (view == ArchView::x86_wow ? wow : native);
     auto macro = fold(path.substr(2, end - 2));
     S root;
     if (macro != "runtime.bootdrive") {
@@ -184,7 +197,8 @@ S CsiPaths::destination(const S &raw, const S &arch) const {
         need(found != roots.end(), "unsupported or unconfigured CSI path: " + raw);
         root = found->second;
         if (macro == "runtime.drivers")
-            need(arch == "arm64" || arch == "amd64" || wow_view(arch), "unsupported driver architecture");
+            need(arch == "arm64" || arch == "amd64" || view != ArchView::native,
+                 "unsupported driver architecture");
     }
     auto dest = root + path.substr(end + 1);
     if (dest.ends_with('/'))
@@ -202,7 +216,8 @@ S CsiPaths::destination(const S &raw, const S &arch) const {
     return dest;
 }
 std::map<S, S> CsiPaths::registry_macros(const S &arch) const {
-    auto result = wow_view(arch) ? wow : native;
+    const auto view = arch_view(arch);
+    auto result = view == ArchView::arm_wow ? arm_wow : (view == ArchView::x86_wow ? wow : native);
     for (auto &[_, path] : result) {
         std::replace(path.begin(), path.end(), '/', '\\');
         path = drive + path;

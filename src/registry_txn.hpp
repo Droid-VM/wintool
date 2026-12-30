@@ -213,7 +213,7 @@ class RegistryTransaction {
     void refresh_timezone_names(std::span<const uint8_t> mui);
     bool needs_event_module(const std::string &component, const std::string &filename) const;
     void verify_event_module(const std::string &component, const std::string &filename,
-                             std::span<const uint8_t> image);
+                             std::span<const uint8_t> image, bool external_check = false);
     void project_efi_transport(const std::string &component, const std::string &name,
                                std::span<const uint8_t> image);
     void verify_bindings(const CbsComponent &component, bool install,

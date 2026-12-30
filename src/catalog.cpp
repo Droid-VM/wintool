@@ -249,7 +249,7 @@ size_t verify_pe_catalog_pages(View raw, View file, bool require_pages,
     // An AMD64 image signed by an ARM64 package (the x64 build of a mixed
     // assembly, grouppolicy.interop 7019) hashes like any PE32+ image.
     bool wide = (machine == 0xaa64 || machine == 0x8664) && magic == 0x20b;
-    need(le(nt, 4) == 0x4550 && (wide || (machine == 0x14c && magic == 0x10b)));
+    need(le(nt, 4) == 0x4550 && (wide || ((machine == 0x14c || machine == 0x1c4) && magic == 0x10b)));
     size_t sections = le(nt + 6, 2), hdr = le(opt + 60, 4), optional = le(nt + 20, 2);
     size_t directories = opt + (wide ? 112 : 96);
     size_t checksum = opt + 64, security = directories + 4 * 8;

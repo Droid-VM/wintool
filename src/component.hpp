@@ -171,7 +171,7 @@ struct CbsComponent {
     std::vector<EventProvider> event_providers;
     std::vector<PerfProvider> performance;
     std::vector<WinsockTransport> transports;
-    std::optional<WinsockNamespace> namespace_service;
+    std::vector<WinsockNamespace> namespace_services;
     std::optional<WinsockApp> winsock_application;
     std::vector<ServiceEntry> services;
     std::vector<ServiceGroup> service_groups;
@@ -345,6 +345,7 @@ bool manifest_declares_override(std::span<const uint8_t> manifest, const Registr
 bool manifest_declares_file(std::span<const uint8_t> manifest, const std::string &name);
 // A manifest's Sysprep registry-action provider, as read_sysprep_registry reads it.
 std::optional<SysprepRegistryActions> declared_sysprep_registry(std::span<const uint8_t> manifest);
+std::map<std::string, SysprepHook> declared_sysprep_hooks(std::span<const uint8_t> manifest);
 std::optional<RegistryEntry> declared_registry_value(std::span<const uint8_t> manifest, const std::string &key,
                                                     const std::string &name);
 std::unordered_map<std::string, std::optional<RegistryEntry>>
@@ -467,6 +468,7 @@ struct WcmMetadata {
     std::set<std::string> access;                 // definitions the settings name
 };
 std::optional<WcmMetadata> wcm_compiled_metadata(std::span<const uint8_t> manifest);
+bool manifest_has_configuration(std::span<const uint8_t> manifest);
 bool same_efi_transport_action(std::span<const uint8_t> manifest, const CsiIdentity &expected,
                                const std::set<std::string> &files);
 std::set<std::string> efi_transport_files(std::span<const uint8_t> manifest, const CsiIdentity &expected);

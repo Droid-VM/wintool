@@ -165,3 +165,145 @@ std::string PackageCabinet::root_package() const {
     need(!found.empty(), "package cabinet has no <identity>.mum equal to update.mum");
     return found;
 }
+
+struct CabinetMetadata::Impl {
+    struct MemberEntry {
+        uint32_t name_off = 0;
+        uint16_t name_len = 0;
+        uint64_t offset = 0;
+        uint32_t length = 0;
+    };
+    wt_spill::SpillFile spill;
+    std::string name_arena;
+    std::vector<MemberEntry> members;
+
+    std::string_view entry_name(const MemberEntry &e) const noexcept {
+        return std::string_view(name_arena.data() + e.name_off, e.name_len);
+    }
+    const MemberEntry *find_member(std::string_view key) const noexcept {
+        auto it = std::lower_bound(members.begin(), members.end(), key,
+                                   [&](const MemberEntry &e, std::string_view k) { return entry_name(e) < k; });
+        if (it == members.end() || entry_name(*it) != key)
+            return nullptr;
+        return &*it;
+    }
+
+    Impl(int fd, std::shared_ptr<wt_spill::SpillFile> *express_cix_out) {
+        Cabinet cab(fd);
+        need(cab.count() && cab.count() <= 65536, "unsupported number of CBS metadata cabinet members");
+        members.reserve(cab.count());
+        uint64_t total = 0;
+        constexpr uint64_t kMaxTotal = 2ULL << 30;
+        constexpr uint32_t kMaxCix = 256U << 20;
+        constexpr uint32_t kMaxMember = 64U << 20;
+        bool seen_cix = false;
+        for (size_t i = 0; i < cab.count(); ++i) {
+            std::string name = key_name(cab.name(i));
+            const uint32_t size = cab.length(i);
+            need(!name.empty() && name.size() <= 512 && name.find('/') == std::string::npos &&
+                     name != "." && name != "..",
+                 "invalid CBS metadata cabinet member name");
+            total += size;
+            need(total <= kMaxTotal, "CBS metadata cabinet exceeds 2 GiB");
+            if (name == "express.psf.cix.xml") {
+                need(!seen_cix && size > 0 && size <= kMaxCix, "invalid express.psf.cix.xml in LCU cabinet");
+                seen_cix = true;
+                if (express_cix_out) {
+                    need(!*express_cix_out, "duplicate express.psf.cix.xml in LCU cabinet");
+                    auto cix = std::make_shared<wt_spill::SpillFile>();
+                    uint64_t got = 0;
+                    cab.stream(i, [&](std::span<const uint8_t> s) {
+                        need(got + s.size() <= size, "LCU cabinet CIX overruns its length");
+                        (void)cix->append(s);
+                        got += s.size();
+                    });
+                    need(got == size, "short LCU cabinet CIX member");
+                    cix->finalize_chunks();
+                    *express_cix_out = std::move(cix);
+                }
+                continue;
+            }
+            need(size <= kMaxMember && name_arena.size() <= UINT32_MAX - name.size(),
+                 "oversized CBS metadata cabinet member: " + name);
+            const uint64_t off = spill.size();
+            uint64_t got = 0;
+            cab.stream(i, [&](std::span<const uint8_t> s) {
+                need(got + s.size() <= size, "CBS metadata cabinet member overruns its length");
+                (void)spill.append(s);
+                got += s.size();
+            });
+            need(got == size, "short CBS metadata cabinet member: " + name);
+            MemberEntry ent;
+            ent.name_off = uint32_t(name_arena.size());
+            ent.name_len = uint16_t(name.size());
+            ent.offset = off;
+            ent.length = size;
+            name_arena.append(name);
+            members.push_back(ent);
+        }
+        spill.finalize_chunks();
+        std::sort(members.begin(), members.end(),
+                  [&](const MemberEntry &a, const MemberEntry &b) { return entry_name(a) < entry_name(b); });
+        for (size_t i = 1; i < members.size(); ++i)
+            need(entry_name(members[i - 1]) != entry_name(members[i]),
+                 "duplicate CBS metadata cabinet member");
+        members.shrink_to_fit();
+        name_arena.shrink_to_fit();
+        wt_spill::log_rss("after_meta_cab_load");
+    }
+};
+
+CabinetMetadata::CabinetMetadata(int fd, std::shared_ptr<wt_spill::SpillFile> *express_cix_out)
+    : impl(std::make_unique<Impl>(fd, express_cix_out)) {}
+CabinetMetadata::~CabinetMetadata() = default;
+void CabinetMetadata::release_all() const {
+    PackageMetadata::release_all();
+    impl->spill.reset();
+    impl->members.clear();
+    impl->members.shrink_to_fit();
+    impl->name_arena.clear();
+    impl->name_arena.shrink_to_fit();
+}
+bool CabinetMetadata::contains(const std::string &name) const {
+    return impl->find_member(key_name(name)) != nullptr;
+}
+std::optional<uint64_t> CabinetMetadata::member_size(const std::string &name) const {
+    const auto *b = impl->find_member(key_name(name));
+    if (!b)
+        return std::nullopt;
+    return uint64_t(b->length);
+}
+std::vector<uint8_t> CabinetMetadata::read(const std::string &name, size_t limit) const {
+    const auto *b = impl->find_member(key_name(name));
+    need(b && b->length > 0 && b->length <= limit, "missing or oversized CBS metadata: " + name);
+    std::vector<uint8_t> out(b->length);
+    impl->spill.pread_exact(b->offset, out.data(), b->length);
+    return out;
+}
+std::string CabinetMetadata::exact_manifest(const std::string &prefix) const {
+    std::string key = key_name(prefix), match;
+    auto it = std::lower_bound(impl->members.begin(), impl->members.end(), std::string_view(key),
+                               [&](const Impl::MemberEntry &e, std::string_view k) {
+                                   return impl->entry_name(e) < k;
+                               });
+    for (; it != impl->members.end(); ++it) {
+        auto n = impl->entry_name(*it);
+        if (!n.starts_with(key))
+            break;
+        if (!n.ends_with(".manifest") || n.size() != key.size() + 16 + 9)
+            continue;
+        need(match.empty(), "ambiguous WinSxS manifest identity");
+        match.assign(n.data(), n.size() - 9);
+    }
+    return match;
+}
+std::vector<std::string> CabinetMetadata::names(const std::string &suffix) const {
+    auto wanted = key_name(suffix);
+    std::vector<std::string> out;
+    for (const auto &e : impl->members) {
+        auto n = impl->entry_name(e);
+        if (n.ends_with(wanted))
+            out.emplace_back(n);
+    }
+    return out;
+}

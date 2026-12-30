@@ -1498,7 +1498,11 @@ static const SxsListing &sxs_listing() {
         cache.names.emplace(sxs_fold(created[cache.consumed]), created[cache.consumed]);
     return cache.names;
 }
-static Bytes current_store_basis(const std::string &label, std::span<const uint8_t> hash) {
+struct StoreBasisQuery {
+    std::string file;
+    std::vector<std::string> matches;
+};
+static StoreBasisQuery collect_store_basis_matches(const std::string &label) {
     auto slash = label.find('/');
     auto identity = label.substr(0, slash), file = label.substr(slash + 3);
     auto tail = identity.rfind('_');
@@ -1545,6 +1549,11 @@ static Bytes current_store_basis(const std::string &label, std::span<const uint8
             break;
     if (query.error)
         std::rethrow_exception(query.error);
+    return {std::move(file), std::move(query.matches)};
+}
+static Bytes current_store_basis(const std::string &label, std::span<const uint8_t> hash) {
+    auto query = collect_store_basis_matches(label);
+    const auto &file = query.file;
     // Check newest component versions first (e.g. .1742 before .1 RTM) to avoid
     // reading & hashing stale RTM files on chained cumulative updates.
     std::reverse(query.matches.begin(), query.matches.end());
@@ -1816,6 +1825,115 @@ Bytes ServicingDisk::basis(const std::string &label, std::span<const uint8_t> ha
     }
     return current_store_basis(label, hash);
 }
+std::optional<Bytes> ServicingDisk::first_store_basis(const std::string &label) const {
+    TargetScope scope(impl->layout, true);
+    auto query = collect_store_basis_matches(label);
+    for (const auto &candidate : query.matches) {
+        auto path = "/Windows/WinSxS/" + candidate + "/" + query.file;
+        void *ptr = nullptr;
+        size_t n = 0;
+        if (wt_get_ntfs_file(path.c_str(), &ptr, &n, psfx::max_file)) {
+            free(ptr);
+            continue;
+        }
+        std::unique_ptr<void, decltype(&free)> mem(ptr, free);
+        std::span<const uint8_t> bytes(static_cast<const uint8_t *>(ptr), n);
+        if (psfx::is_dcs(bytes))
+            return psfx::unpack_dcs(bytes);
+        return Bytes(bytes.begin(), bytes.end());
+    }
+    return std::nullopt;
+}
+bool ServicingDisk::visit_store_bases(const std::string &label,
+                                      const std::function<bool(Bytes &&)> &try_basis) const {
+    TargetScope scope(impl->layout, true);
+    auto query = collect_store_basis_matches(label);
+    const auto &file = query.file;
+    size_t scanned = 0;
+    auto read_candidate = [&](const std::string &path, Bytes &out) -> bool {
+        void *ptr = nullptr;
+        size_t n = 0;
+        if (wt_get_ntfs_file(path.c_str(), &ptr, &n, psfx::max_file)) {
+            free(ptr);
+            return false;
+        }
+        std::unique_ptr<void, decltype(&free)> mem(ptr, free);
+        if (n > (512U << 20) - scanned)
+            throw std::runtime_error("basis search exceeded byte limit");
+        scanned += n;
+        std::span<const uint8_t> bytes(static_cast<const uint8_t *>(ptr), n);
+        if (psfx::is_dcs(bytes))
+            out = psfx::unpack_dcs(bytes);
+        else
+            out.assign(bytes.begin(), bytes.end());
+        return true;
+    };
+    for (const auto &candidate : query.matches) {
+        Bytes bytes;
+        if (read_candidate("/Windows/WinSxS/" + candidate + "/" + file, bytes) &&
+            try_basis(std::move(bytes)))
+            return true;
+    }
+    for (const auto &candidate : query.matches) {
+        auto parent = "/Windows/WinSxS/" + candidate + "/";
+        auto slash = file.rfind('/');
+        if (slash != file.npos)
+            parent += file.substr(0, slash + 1);
+        struct Siblings {
+            std::vector<std::string> names;
+            std::exception_ptr error;
+        } siblings;
+        auto collect = +[](const char *n, void *ctx) {
+            auto &s = *static_cast<Siblings *>(ctx);
+            try {
+                if (s.names.size() >= 1024)
+                    throw std::runtime_error("too many basis siblings");
+                s.names.emplace_back(n);
+                return 0;
+            } catch (...) {
+                s.error = std::current_exception();
+                return -1;
+            }
+        };
+        auto status =
+            wt_visit_entries(parent.substr(0, parent.size() - 1).c_str(), 0, collect, &siblings);
+        if (siblings.error)
+            std::rethrow_exception(siblings.error);
+        if (status)
+            continue;
+        const auto leaf = slash == file.npos ? file : file.substr(slash + 1);
+        for (const auto &n : siblings.names) {
+            Bytes bytes;
+            if (n != leaf && read_candidate(parent + n, bytes) && try_basis(std::move(bytes)))
+                return true;
+        }
+    }
+    for (const auto &candidate : query.matches) {
+        auto dir = "/Windows/WinSxS/" + candidate + "/";
+        void *ptr = nullptr;
+        size_t n = 0;
+        if (wt_get_ntfs_file((dir + "r/" + file).c_str(), &ptr, &n, psfx::max_file + 65536)) {
+            free(ptr);
+            continue;
+        }
+        std::unique_ptr<void, decltype(&free)> mem(ptr, free);
+        if (n > (512U << 20) - scanned)
+            throw std::runtime_error("reverse basis search exceeded byte limit");
+        scanned += n;
+        std::span<const uint8_t> rev(static_cast<const uint8_t *>(ptr), n);
+        try {
+            auto installed = file_from_windows((dir + file).c_str(), psfx::max_file);
+            if (psfx::is_dcs(installed))
+                installed = psfx::unpack_dcs(installed);
+            auto recovered = psfx::restore_reverse(installed, rev);
+            if (try_basis(std::move(recovered)))
+                return true;
+        } catch (const std::exception &) {
+            continue;
+        }
+    }
+    return false;
+}
 // Only the architecture subdirectory named in a dual-mode driver manifest
 // can enter this path. Keep ordinary WinSxS member APIs leaf-only otherwise.
 static std::pair<std::string, std::string> store_member(const std::string &component,
@@ -1908,8 +2026,9 @@ bool ServicingDisk::driver_projection(const std::string &component, const std::s
     // destinations (spool\drivers\w32x86\3). amd64_dual_<inf> uses
     // spool\drivers\x64\3 (x64 8037 ntprint.inf: its Amd64\ members link WinSxS
     // and the repository alone, before and after DISM installs KB5143899).
-    const bool x86 = component.starts_with("x86_dual_"), amd64 = component.starts_with("amd64_dual_");
-    const std::string arch = x86 ? "x86" : amd64 ? "amd64" : "arm64";
+    const bool x86 = component.starts_with("x86_dual_"), amd64 = component.starts_with("amd64_dual_"),
+               arm = component.starts_with("arm_dual_");
+    const std::string arch = x86 ? "x86" : amd64 ? "amd64" : arm ? "arm" : "arm64";
     const std::string dual = arch + "_dual_";
     if (!component.starts_with(dual) || component.find(".inf_31bf3856ad364e35_") == component.npos)
         throw std::runtime_error("invalid nested driver projection");
@@ -1917,7 +2036,7 @@ bool ServicingDisk::driver_projection(const std::string &component, const std::s
     const auto prefix = component.substr(dual.size(), inf_end - dual.size()) + "_" + arch + "_";
     const auto system32 = destination("$(runtime.system32)\\", arch),
                spool = destination(std::string("$(runtime.system32)\\spool\\drivers\\") +
-                                       (x86 ? "w32x86" : amd64 ? "x64" : "arm64") + "\\3\\",
+                                       (x86 ? "w32x86" : amd64 ? "x64" : arm ? "arm" : "arm64") + "\\3\\",
                                    arch);
     if (!repository.starts_with(prefix) || repository.size() != prefix.size() + 16 ||
         repository.find_first_not_of("0123456789abcdef", prefix.size()) != repository.npos ||
@@ -2513,7 +2632,7 @@ void ServicingDisk::directory(const std::string &dir, std::span<const uint8_t> s
     TargetScope scope(impl->layout, !owned);
     bool resolved = owned ? !wt_make_csi_dir(dir.c_str(), security.data(), security.size(), uncompressed,
                                              attributes)
-                          : !wt_check_csi_dir(dir.c_str(), uncompressed, attributes);
+                          : !wt_check_csi_dir(dir.c_str(), false, 0);
     // CSI creates a declared directory it does not own when it is missing,
     // with the security inherited from its parent; it never takes ownership.
     if (!resolved && !owned && errno == ENOENT && security.empty()) {
@@ -3026,11 +3145,16 @@ bool ServicingDisk::member_projects_to(const std::string &component, const std::
             locale.find_first_not_of(
                 "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-") == locale.npos;
     }
-    // An x64 image's own components are amd64_ (driverclasses-core 9818: its INFs).
+    // An x64 image's own components are amd64_ (driverclasses-core 9818: its INFs);
+    // WOW print drivers (x86_dual_ntprint.inf, arm_dual_ntprint.inf) also register in INF.
     const bool native = component.starts_with("arm64_") || component.starts_with("amd64_");
-    const bool inf = destination == "/Windows/INF" && native && file.ends_with(".inf");
+    const bool inf = destination == "/Windows/INF" &&
+                     (native || component.starts_with("x86_") || component.starts_with("arm_")) &&
+                     file.ends_with(".inf");
     bool perf_inf = false;
-    if (native && destination.starts_with("/Windows/INF/")) {
+    if ((native || component.starts_with("arm64.x86_") || component.starts_with("arm64.arm_") ||
+         component.starts_with("wow64_")) &&
+        destination.starts_with("/Windows/INF/")) {
         auto sub = destination.substr(sizeof("/Windows/INF/") - 1);
         if (file.ends_with(".ini") && sub.ends_with("/0000"))
             sub.resize(sub.size() - 5);
@@ -3040,10 +3164,13 @@ bool ServicingDisk::member_projects_to(const std::string &component, const std::
         std::erase(sub, ' ');
         perf_inf = !ends && simple(sub) && (file.ends_with(".ini") || file.ends_with(".h") || file.ends_with(".hxx"));
     }
-    const bool wow = (component.starts_with("arm64.x86_") || component.starts_with("x86_") ||
-                      component.starts_with("wow64_")) &&
-                     (destination == "/Windows/SysWOW64" ||
-                      (destination == "/Windows/SysWOW64/wbem" && file.ends_with(".mof")));
+    const bool wow = ((component.starts_with("arm64.x86_") || component.starts_with("x86_") ||
+                       component.starts_with("wow64_")) &&
+                      (destination == "/Windows/SysWOW64" ||
+                       (destination == "/Windows/SysWOW64/wbem" && file.ends_with(".mof")))) ||
+                     ((component.starts_with("arm64.arm_") || component.starts_with("arm_")) &&
+                      (destination == "/Windows/SysArm32" ||
+                       (destination == "/Windows/SysArm32/wbem" && file.ends_with(".mof"))));
     // Windows Defender's task programs live in Program Files (MpCmdRun.exe,
     // KB5143899's Package03) or ProgramData (SenseTask.exe, Windows-SenseClient-Task).
     const char *native_arch = component.starts_with("amd64_") ? "amd64" : "arm64";
@@ -3057,7 +3184,8 @@ bool ServicingDisk::member_projects_to(const std::string &component, const std::
     if (!simple(component) || !simple(file) ||
         (destination != "/Windows/System32" && destination != "/Windows/System32/drivers" &&
          !localized && !inf && !wow && !perf_inf && !defender))
-        throw std::runtime_error("invalid external component file reference");
+        throw std::runtime_error("invalid external component file reference: " + component + "/" + file + " -> " +
+                                 destination);
     TargetScope scope(impl->layout, true);
     return !wt_same_ntfs_inode(("/Windows/WinSxS/" + component + "/" + file).c_str(),
                                (destination + "/" + file).c_str());
@@ -3190,10 +3318,11 @@ void ServicingDisk::check_mutable_template(const std::string &component, const s
                                           const std::string &working_dir, const std::string &working_name) const {
     const auto [subdir, leaf] = store_member(component, file);
     if (!template_leaf(component) || component.find(' ') != component.npos ||
-        !(component.starts_with("arm64_") || component.starts_with("arm64.x86_") || component.starts_with("msil_") ||
+        !(component.starts_with("arm64_") || component.starts_with("arm64.x86_") || component.starts_with("arm64.arm_") ||
+          component.starts_with("msil_") ||
           component.starts_with("amd64_") || // a language pack's Perflib counter templates
           component.starts_with("wow64_") || // and its WOW64 PowerShell resources
-          component.starts_with("x86_")) || // a pure x86 template (vulkan-1.dll in SysWOW64)
+          component.starts_with("x86_") || component.starts_with("arm_")) || // a pure x86/arm template
         !template_leaf(leaf) || (!working_name.empty() && !template_leaf(working_name)) ||
         sd.empty() || !working_dir.starts_with("/") || working_dir.find_first_of(":\\") != working_dir.npos)
         throw std::runtime_error("invalid writable system template");
@@ -4378,11 +4507,16 @@ void ServicingDisk::put(const std::string &component, const std::string &member,
         uint8_t actual[65536];
         int n = wt_file_descriptor(a.c_str(), actual, sizeof(actual));
         bool ok = n >= 0 && same_file_security(std::span<const uint8_t>(actual, size_t(n)), security);
-        if (!ok && existing && n >= 20 && security.size() >= 20 &&
-            !(security[3] & 0x10) && !(security[3] & 0x04) && (actual[3] & 0x04)) {
-            std::vector<uint8_t> norm(actual, actual + n);
-            norm[3] &= uint8_t(~0x04);
-            ok = same_file_security(norm, security);
+        if (!ok && existing && n >= 20 && security.size() >= 20) {
+            // Windows DISM/NTFS sets SE_DACL_AUTO_INHERITED (0x04) and/or
+            // SE_SACL_AUTO_INHERITED (0x08) on existing base-image files even
+            // when the manifest SDDL omits "AI" (e.g. .NET 4.8.1 System.Web.dll).
+            const uint8_t extra_ai = uint8_t((actual[3] & ~security[3]) & 0x0c);
+            if (extra_ai) {
+                std::vector<uint8_t> norm(actual, actual + n);
+                norm[3] &= uint8_t(~extra_ai);
+                ok = same_file_security(norm, security);
+            }
         }
         if (!ok) {
             auto hex = [](std::span<const uint8_t> v) {
@@ -4506,12 +4640,21 @@ void ServicingDisk::put_blob(const std::string &component, const std::string &me
         if (EVP_DigestFinal_ex(ctx.get(), digest.data(), &n) != 1 || n != digest.size())
             throw std::runtime_error("cannot index a verified projection");
     }
-    auto verify_security = [&] {
+    auto verify_security = [&](bool existing = false) {
         if (security.empty())
             return;
         uint8_t actual[65536];
         int n = wt_file_descriptor(a.c_str(), actual, sizeof(actual));
-        if (n < 0 || !same_file_security(std::span<const uint8_t>(actual, size_t(n)), security))
+        bool ok = n >= 0 && same_file_security(std::span<const uint8_t>(actual, size_t(n)), security);
+        if (!ok && existing && n >= 20 && security.size() >= 20) {
+            const uint8_t extra_ai = uint8_t((actual[3] & ~security[3]) & 0x0c);
+            if (extra_ai) {
+                std::vector<uint8_t> norm(actual, actual + n);
+                norm[3] &= uint8_t(~extra_ai);
+                ok = same_file_security(norm, security);
+            }
+        }
+        if (!ok)
             throw std::runtime_error("component file security readback mismatch: " + a + " -> " + b);
     };
     auto *bctx = const_cast<wt_spill::SpillBlob *>(&blob);
@@ -4525,7 +4668,7 @@ void ServicingDisk::put_blob(const std::string &component, const std::string &me
         if (!wt_same_ntfs_inode(a.c_str(), b.c_str())) {
             if (wt_verify_ntfs_file_cb(a.c_str(), wt_spill::SpillBlob::read_cb, bctx, blob.size()))
                 throw std::runtime_error("conflicting file in existing component: " + a);
-            verify_security();
+            verify_security(true);
             impl->staged.try_emplace(digest, a);
             return;
         }

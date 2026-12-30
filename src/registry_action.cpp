@@ -166,7 +166,7 @@ std::optional<RegistryTarget> user_template_key(const S &path) {
     if (!(low.starts_with("control panel\\") || low.starts_with("software\\") ||
           low.starts_with("appevents\\")) ||
         sub.empty() || sub.size() > 1024 || sub.ends_with('\\') || sub.find("\\\\") != S::npos ||
-        low.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789 _-.\\{}") != S::npos)
+        low.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789 _-.\\{}*") != S::npos)
         return {};
     return RegistryTarget{user ? "USER_TEMPLATE" : "DEFAULT", std::move(sub)};
 }
@@ -221,11 +221,15 @@ RegistryTarget machine_key(const S &input, unsigned current) {
 }
 RegistryTarget machine_key_view(const S &path, unsigned control, const S &arch) {
     auto result = machine_key(path, control);
-    if (arch == "arm64" || arch == "amd64" || arch == "neutral")
+    if (arch == "arm64" || arch == "amd64" || arch == "neutral" || arch == "msil")
         return result;
-    // arm64.x86 components run in the x86 guest view on ARM64. Keep that
-    // architecture in the CSI identity, but use Win32's registry rules here.
-    need(arch == "x86" || arch == "arm64.x86" || arch == "wow64", "unsupported component registry view");
+    // arm64.x86 components run in the x86 guest view on ARM64 (Wow6432Node),
+    // and pre-24H2 arm64.arm components run in the 32-bit ARM guest view
+    // (WowAA32Node). Keep the architecture in the CSI identity, and apply the
+    // matching Win32 WOW64 registry redirection rules here.
+    const bool arm32 = arch == "arm64.arm" || arch == "arm";
+    need(arch == "x86" || arch == "arm64.x86" || arch == "wow64" || arm32,
+         "unsupported component registry view");
     if (result.hive != "SOFTWARE")
         return result;
     auto key = lower(result.key);
@@ -233,20 +237,31 @@ RegistryTarget machine_key_view(const S &path, unsigned control, const S &arch) 
         return key == prefix ||
                (key.size() > prefix.size() && key.starts_with(prefix) && key[prefix.size()] == '\\');
     };
-    // An x86 manifest may name the 32-bit view itself (explorerframe:
-    // HKCR\Wow6432Node\CLSID\{...}). The redirector does not nest it again: the
-    // base image has Classes\Wow6432Node\CLSID\{ceff45ee-...} and no
-    // Classes\Wow6432Node\Wow6432Node.
-    if (under("wow6432node") || under("classes\\wow6432node"))
-        return result;
-    // Microsoft documented win32/WinProg64/shared-registry-keys: HKCR is
-    // shared except these COM subtrees. WowAA32Node is not input.
-    need(!under("wowaa32node") && !under("classes\\wowaa32node"), "explicit nested WOW64 registry view");
+    const char *wow_node = arm32 ? "WowAA32Node" : "Wow6432Node";
+    if (arm32) {
+        // An arm64.arm manifest may explicitly name either 32-bit view (e.g.
+        // explorerframe shares HKCR\Wow6432Node\CLSID\{ceff45ee-...} with x86).
+        // CSI leaves explicit WowAA32Node / Wow6432Node paths unnested.
+        if (under("wowaa32node") || under("classes\\wowaa32node") ||
+            under("wow6432node") || under("classes\\wow6432node"))
+            return result;
+    } else {
+        // An x86 manifest may name the 32-bit view itself (explorerframe:
+        // HKCR\Wow6432Node\CLSID\{...}). The redirector does not nest it again: the
+        // base image has Classes\Wow6432Node\CLSID\{ceff45ee-...} and no
+        // Classes\Wow6432Node\Wow6432Node.
+        if (under("wow6432node") || under("classes\\wow6432node"))
+            return result;
+        // Microsoft documented win32/WinProg64/shared-registry-keys: HKCR is
+        // shared except these COM subtrees. WowAA32Node is not input for x86.
+        need(!under("wowaa32node") && !under("classes\\wowaa32node"),
+             "explicit nested WOW64 registry view");
+    }
     if (under("classes")) {
         for (auto p : {"classes\\clsid", "classes\\directshow", "classes\\interface",
                        "classes\\media type", "classes\\mediafoundation"})
             if (under(p)) {
-                result.key.insert(7, "\\Wow6432Node");
+                result.key.insert(7, S("\\") + wow_node);
                 break;
             }
         return result;
@@ -303,7 +318,7 @@ RegistryTarget machine_key_view(const S &path, unsigned control, const S &arch) 
     for (auto p : shared)
         if (under(p))
             return result;
-    result.key = "Wow6432Node\\" + result.key;
+    result.key = S(wow_node) + "\\" + result.key;
     return result;
 }
 S registry_value_name(const S &name, const std::map<S, S> &runtime) { return expand(name, runtime); }

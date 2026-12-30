@@ -955,28 +955,15 @@ struct PE {
                 need(type == 3 || type == 10 || (type == 7 && get(nt + 4, 2) == 0x1c4),
                      "unsupported PE relocation type");
                 if (type == 7) {
-                    // IMAGE_REL_BASED_THUMB_MOV32: a Thumb-2 MOVW/MOVT pair holds the low and
-                    // high halves of the VA in their imm16 fields (imm4:i:imm3:imm8).
+                    // IMAGE_REL_BASED_THUMB_MOV32: MSDelta's generic relocation pass emits
+                    // type nibble 0 in the normalized .reloc table; only MOVW/MOVT pairs
+                    // inside .pdata function spans are rewritten by the ARM32 code pass
+                    // (leaf import/delay-load thunks and out-of-.pdata stubs stay untouched).
                     auto rva7 = uint32_t(page + (w & 4095));
                     auto at = offset(rva7, 8);
-                    auto imm16 = [&](size_t p, uint32_t opcode) {
-                        uint32_t hw1 = uint32_t(get(p, 2)), hw2 = uint32_t(get(p + 2, 2));
-                        need((hw1 & 0xfbf0) == opcode && !(hw2 & 0x8000), "unrecognized Thumb MOV32 relocation");
-                        return (hw1 & 0xf) << 12 | ((hw1 >> 10) & 1) << 11 | ((hw2 >> 12) & 7) << 8 | (hw2 & 0xff);
-                    };
-                    auto set16 = [&](size_t p, uint32_t v) {
-                        uint32_t hw1 = uint32_t(get(p, 2)), hw2 = uint32_t(get(p + 2, 2));
-                        hw1 = (hw1 & ~0x040fU) | (v >> 12) | ((v >> 11) & 1) << 10;
-                        hw2 = (hw2 & ~0x70ffU) | ((v >> 8) & 7) << 12 | (v & 0xff);
-                        put(p, 2, hw1);
-                        put(p + 2, 2, hw2);
-                    };
                     mark(at, 8, 3);
-                    uint32_t value = (imm16(at + 4, 0xf2c0) << 16 | imm16(at, 0xf240)) - uint32_t(oldbase);
-                    auto mapped = uint32_t(newbase + uint64_t(m.map(std::bit_cast<int64_t>(uint64_t(value)))));
-                    set16(at, mapped & 0xffff);
-                    set16(at + 4, mapped >> 16);
-                    entries.emplace_back(uint32_t(m.map(rva7)), type);
+                    thumb_mov32_rvas.insert(rva7);
+                    entries.emplace_back(uint32_t(m.map(rva7)), 0U);
                     continue;
                 }
                 auto rva = uint32_t(page + (w & 4095));
@@ -1178,9 +1165,11 @@ struct PE {
         for (uint32_t i = 0; i < len; i += 8) {
             uint32_t start = get(pos + i, 4), unwind = get(pos + i + 4, 4);
             uint32_t units = (unwind & 3) ? (unwind >> 2) & 0x7ff : get(offset(unwind, 4), 4) & 0x3ffff;
-            // MSDelta's disassembly span uses halfwords (not the OS's full function size).
+            // MSDelta's disassembly span uses halfwords (not the OS's full function size),
+            // including chained (.pdata flag 3) records whose low bits are an RVA; large
+            // ARM64 drivers (e.g. 21H2 dxgkrnl.sys with 10k+ chained records) exceed 5x.
             visited += 2 * units;
-            need(visited <= uint64_t(b.size()) * 4, "excessive ARM64 unwind spans");
+            need(visited <= uint64_t(b.size()) * 16, "excessive ARM64 unwind spans");
             const auto span = 2 * units;
             auto referred = unwind & ~3U;
             bool chained = (unwind & 3) == 3 && referred >= va && referred - va < len &&
@@ -1193,6 +1182,157 @@ struct PE {
             if (span >= 4)
                 arm_function(start, chained && room && span > room ? 1 : offset(start, span), span, m);
             put(pos + i, 4, m.map(start));
+        }
+    }
+    void arm32_function(uint32_t start, size_t p, size_t length, const OffsetMap &m) {
+        if (length < 2)
+            return;
+        need(p <= b.size() && length <= b.size() - p, "ARM32 normalization span exceeds file");
+        uint8_t *raw = b.data();
+        auto rd16 = [raw](size_t off) noexcept -> uint16_t {
+            uint16_t v;
+            memcpy(&v, raw + off, 2);
+            return v;
+        };
+        auto wr16 = [raw](size_t off, uint16_t v) noexcept { memcpy(raw + off, &v, 2); };
+        const auto &runs = m.entries();
+        const size_t nruns = runs.size();
+        size_t pc_idx = 0;
+        int64_t pc_lo = INT64_MAX, pc_hi = INT64_MIN, pc_d = 0;
+        if (nruns) {
+            auto it = std::upper_bound(runs.begin(), runs.end(), int64_t(start),
+                                       [](int64_t x, const std::pair<int64_t, int64_t> &e) { return x < e.first; });
+            if (it != runs.begin()) {
+                pc_idx = size_t(std::prev(it) - runs.begin());
+                pc_lo = runs[pc_idx].first;
+                pc_hi = (pc_idx + 1 < nruns) ? runs[pc_idx + 1].first : INT64_MAX;
+                pc_d = runs[pc_idx].second;
+            }
+        }
+        auto map_pc = [&](int64_t q) -> int64_t {
+            if (!nruns)
+                return q;
+            if (q >= pc_lo && q < pc_hi)
+                return plus(q, pc_d);
+            if (pc_idx + 1 < nruns && runs[pc_idx + 1].first <= q &&
+                (pc_idx + 2 == nruns || q < runs[pc_idx + 2].first)) {
+                ++pc_idx;
+                pc_lo = runs[pc_idx].first;
+                pc_hi = (pc_idx + 1 < nruns) ? runs[pc_idx + 1].first : INT64_MAX;
+                pc_d = runs[pc_idx].second;
+                return plus(q, pc_d);
+            }
+            auto it = std::upper_bound(runs.begin(), runs.end(), q,
+                                       [](int64_t x, const std::pair<int64_t, int64_t> &e) { return x < e.first; });
+            if (it != runs.begin()) {
+                pc_idx = size_t(std::prev(it) - runs.begin());
+                pc_lo = runs[pc_idx].first;
+                pc_hi = (pc_idx + 1 < nruns) ? runs[pc_idx + 1].first : INT64_MAX;
+                pc_d = runs[pc_idx].second;
+                return plus(q, pc_d);
+            }
+            return plus(q, runs.back().second);
+        };
+        auto map_any = [&](int64_t q) -> int64_t {
+            if (!nruns)
+                return q;
+            if (q >= pc_lo && q < pc_hi)
+                return plus(q, pc_d);
+            return m.map(q);
+        };
+        const uint64_t image_size = get(opt + 56, 4);
+        const bool no_hints = hint.span_empty(p, length);
+        for (size_t i = 0; i + 2 <= length;) {
+            auto at = p + i;
+            if (!no_hints && (hint.get(at) & 3)) {
+                i += 2;
+                continue;
+            }
+            uint32_t pc = start + uint32_t(i);
+            uint16_t hw1 = rd16(at);
+            const bool thumb32 = (hw1 & 0xe000) == 0xe000 && (hw1 & 0x1800) != 0;
+            if (!thumb32 || i + 4 > length) {
+                i += 2;
+                continue;
+            }
+            i += 4;
+            if (!no_hints && ((hint.get(at + 1) | hint.get(at + 2) | hint.get(at + 3)) & 2))
+                continue;
+            uint16_t hw2 = rd16(at + 2);
+            if ((hw1 & 0xf800) == 0xf000 && (hw2 & 0xf800) == 0xf800) {
+                // MSDelta's ARM32 normalizer matches only the 22-bit Thumb BL encoding
+                // (J1=1, J2=1, +-4 MiB range; long >4 MiB Thumb-2 BLs in e.g. 12 MiB
+                // Windows.UI.Xaml.dll are left untouched). Guard against TBB/TBH
+                // jump-table data bytes whose decoded target falls outside the image.
+                const uint32_t s = (hw1 >> 10) & 1U;
+                const uint32_t j1 = (hw2 >> 13) & 1U;
+                const uint32_t j2 = (hw2 >> 11) & 1U;
+                const uint32_t i1 = (~(j1 ^ s)) & 1U;
+                const uint32_t i2 = (~(j2 ^ s)) & 1U;
+                const uint32_t imm24 = (s << 23) | (i1 << 22) | (i2 << 21) |
+                                       (uint32_t(hw1 & 0x3ffU) << 11) | uint32_t(hw2 & 0x7ffU);
+                const int64_t target = int64_t(pc) + 4 + 2 * signed_bits(imm24, 24);
+                if (target >= 0 && uint64_t(target) < image_size) {
+                    const uint32_t v = uint32_t((map_any(target) - map_pc(int64_t(pc) + 4)) >> 1);
+                    const uint32_t ns = (v >> 23) & 1U;
+                    const uint32_t nj1 = (~(((v >> 22) & 1U) ^ ns)) & 1U;
+                    const uint32_t nj2 = (~(((v >> 21) & 1U) ^ ns)) & 1U;
+                    wr16(at, uint16_t((hw1 & ~0x07ffU) | (ns << 10) | ((v >> 11) & 0x3ffU)));
+                    wr16(at + 2, uint16_t((hw2 & ~0x2fffU) | (nj1 << 13) | (nj2 << 11) | (v & 0x7ffU)));
+                }
+            }
+        }
+    }
+    std::set<uint32_t> thumb_mov32_rvas;
+    void arm32_unwind(const OffsetMap &m, uint64_t oldbase, uint64_t newbase) {
+        uint32_t va = get(dirs + 24, 4), len = get(dirs + 28, 4);
+        if (!len)
+            return;
+        need(!(len % 8), "invalid ARM32 exception table");
+        size_t pos = offset(va, len);
+        uint64_t visited = 0;
+        auto is_mov = [&](size_t p, uint32_t opcode) {
+            uint32_t hw1 = uint32_t(get(p, 2)), hw2 = uint32_t(get(p + 2, 2));
+            return (hw1 & 0xfbf0) == opcode && !(hw2 & 0x8000);
+        };
+        auto imm16 = [&](size_t p) {
+            uint32_t hw1 = uint32_t(get(p, 2)), hw2 = uint32_t(get(p + 2, 2));
+            return (hw1 & 0xf) << 12 | ((hw1 >> 10) & 1) << 11 | ((hw2 >> 12) & 7) << 8 | (hw2 & 0xff);
+        };
+        auto set16 = [&](size_t p, uint32_t v) {
+            uint32_t hw1 = uint32_t(get(p, 2)), hw2 = uint32_t(get(p + 2, 2));
+            hw1 = (hw1 & ~0x040fU) | (v >> 12) | ((v >> 11) & 1) << 10;
+            hw2 = (hw2 & ~0x70ffU) | ((v >> 8) & 7) << 12 | (v & 0xff);
+            put(p, 2, hw1);
+            put(p + 2, 2, hw2);
+        };
+        for (uint32_t i = 0; i < len; i += 8) {
+            uint32_t begin = get(pos + i, 4), unwind = get(pos + i + 4, 4);
+            uint32_t start = begin & ~1U;
+            uint32_t units = (unwind & 3) ? (unwind >> 2) & 0x7ff : get(offset(unwind, 4), 4) & 0x3ffff;
+            const auto span = 2 * units;
+            visited += span;
+            need(visited <= uint64_t(b.size()) * 16, "excessive ARM32 unwind spans");
+            if (span >= 2) {
+                const size_t fn_off = offset(start, span);
+                if (!thumb_mov32_rvas.empty() && span >= 8) {
+                    const uint64_t fn_end = uint64_t(start) + span - 8;
+                    for (auto it = thumb_mov32_rvas.lower_bound(start);
+                         it != thumb_mov32_rvas.end() && *it <= fn_end;) {
+                        const size_t at = fn_off + (*it - start);
+                        if (is_mov(at, 0xf240) && is_mov(at + 4, 0xf2c0)) {
+                            uint32_t value = (imm16(at + 4) << 16 | imm16(at)) - uint32_t(oldbase);
+                            auto mapped =
+                                uint32_t(newbase + uint64_t(m.map(std::bit_cast<int64_t>(uint64_t(value)))));
+                            set16(at, mapped & 0xffff);
+                            set16(at + 4, mapped >> 16);
+                        }
+                        it = thumb_mov32_rvas.erase(it);
+                    }
+                }
+                arm32_function(start, fn_off, span, m);
+            }
+            put(pos + i, 4, uint32_t(m.map(begin)));
         }
     }
     void resources(const OffsetMap &map) {
@@ -1325,10 +1465,10 @@ static PreparedPE prepare_pe_impl(PE &pe, View pre, uint64_t type, uint64_t flag
     // (sendtoonenotefilter.dll 9457, unchanged from its basis: ApplyDeltaB on Windows
     // returns the basis bytes) needs no ARM_DISASM or ARM_PDATA rewriting. The PE
     // tables still take their transforms; the target digest decides.
-    const bool identity_arm32 = type == 64 && !pe.wide && pe.get(pe.nt + 4, 2) == 0x1c4 &&
-                                std::all_of(changes.entries().begin(), changes.entries().end(),
-                                            [](const auto &r) { return r.second == 0; });
-    const bool native_tables = arm || x86 || identity_x64 || arm64ec || plain_x64 || identity_arm32;
+    const bool arm32 = type == 64 && !pe.wide && pe.get(pe.nt + 4, 2) == 0x1c4;
+    const bool identity_arm32 = arm32 && std::all_of(changes.entries().begin(), changes.entries().end(),
+                                                     [](const auto &r) { return r.second == 0; });
+    const bool native_tables = arm || arm32 || x86 || identity_x64 || arm64ec || plain_x64;
     OffsetMap from;
     from.add(0, 0);
     for (auto &s : pe.sections) {
@@ -1423,7 +1563,7 @@ static PreparedPE prepare_pe_impl(PE &pe, View pre, uint64_t type, uint64_t flag
         const auto cli_flags = pe.get(header + 16, 4);
         metadata_only = !has_code && !pe.get(pe.opt + 16, 4) && !(cli_flags & 0x10) &&
                         !pe.get(header + 20, 4) && !pe.get(header + 64, 8);
-        il_only = (x86 || arm) && ((cli_flags & 0x11) == 1 || metadata_only);
+        il_only = (x86 || arm || arm32) && ((cli_flags & 0x11) == 1 || metadata_only);
         if (il_only) {
             // An IL-only image may carry the native mscoree import thunk.
             // The PE import/relocation passes handle it; only E8 calls take an
@@ -1435,7 +1575,7 @@ static PreparedPE prepare_pe_impl(PE &pe, View pre, uint64_t type, uint64_t flag
             // A mixed-mode ARM64 or x86 image (iediagcmd.exe, napcrypt.dll): native code takes the
             // architecture transforms, IL bodies the CLR ones. The target digest
             // checks the result.
-            need(arm || x86 || arm64ec || plain_x64 || identity_x64,
+            need(arm || arm32 || x86 || arm64ec || plain_x64 || identity_x64,
                  "mixed native/managed image of an unsupported architecture");
         cli->normalize_tables(
             pe.b, pe.offset(md, size), size, changes,
@@ -1464,6 +1604,8 @@ static PreparedPE prepare_pe_impl(PE &pe, View pre, uint64_t type, uint64_t flag
         pe.relocations(changes, pe.get(pe.opt + (pe.wide ? 24 : 28), pe.wide ? 8 : 4), base);
     if (arm && !il_only)
         pe.arm_unwind(changes);
+    if (arm32 && (!identity_arm32 || pe.get(pe.opt + 28, 4) != base) && !il_only)
+        pe.arm32_unwind(changes, pe.get(pe.opt + 28, 4), base);
     // An IL-only i386 image still takes MSDelta's x86 CALL and JMP/Jcc rel32
     // transforms. The IL code, metadata, managed resources and strong-name
     // signature are data; method EH sections are not (iisclient.dll 1591 has

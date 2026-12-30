@@ -224,19 +224,22 @@ void verify_event_ids(View file, uint32_t lcid, const std::set<uint32_t> &ids) {
 static void verify_native_arm64_image(View file, bool dll) {
     need(word(file, 0) == 0x5a4d);
     const size_t nt = dword(file, 60);
-    const bool amd64 = word(file, nt + 4) == 0x8664; // an x64 image's own programs
-    need(dword(file, nt) == 0x4550 && (word(file, nt + 4) == 0xaa64 || amd64) && word(file, nt + 6) &&
+    const auto machine = word(file, nt + 4);
+    const bool amd64 = machine == 0x8664;        // an x64 image's own programs
+    const bool pe32 = !dll && machine == 0x14c;  // AnyCPU managed executable (21H2 tzsync.exe)
+    need(dword(file, nt) == 0x4550 && (machine == 0xaa64 || amd64 || pe32) && word(file, nt + 6) &&
          word(file, nt + 6) <= 96 && (word(file, nt + 22) & 0x2002) == (dll ? 0x2002 : 0x0002));
     auto opt = slice(file, nt + 24, word(file, nt + 20));
-    auto count = dword(opt, 108);
-    need(word(opt, 0) == 0x20b && opt.size() >= 112 && count <= (opt.size() - 112) / 8);
-    // A task program may be a managed ARM64 executable (tzsync.exe 1591).
-    need(!dll || count <= 14 || (!dword(opt, 112 + 14 * 8) && !dword(opt, 116 + 14 * 8)));
-    // A managed executable has no native entry point: the loader starts it
-    // through its CLR header.
-    const bool managed = count > 14 && dword(opt, 112 + 14 * 8) && dword(opt, 116 + 14 * 8);
+    const size_t dd_off = pe32 ? 96 : 112;
+    auto count = dword(opt, dd_off - 4);
+    need(word(opt, 0) == (pe32 ? 0x10bU : 0x20bU) && opt.size() >= dd_off && count <= (opt.size() - dd_off) / 8);
+    // A task program may be a managed ARM64 or AnyCPU executable (tzsync.exe).
+    need(!dll || count <= 14 || (!dword(opt, dd_off + 14 * 8) && !dword(opt, dd_off + 14 * 8 + 4)));
+    // A managed executable starts through its CLR header (PE32+ has ep=0; PE32 AnyCPU has _CorExeMain stub).
+    const bool managed = count > 14 && dword(opt, dd_off + 14 * 8) && dword(opt, dd_off + 14 * 8 + 4);
+    need(!pe32 || managed);
     if (!dll && managed)
-        need(!dword(opt, 16) && (word(opt, 68) == 2 || word(opt, 68) == 3));
+        need((pe32 || !dword(opt, 16)) && (word(opt, 68) == 2 || word(opt, 68) == 3));
     else if (!dll) {
         const auto entry = dword(opt, 16);
         const auto sections = slice(file, nt + 24 + opt.size(), 40 * word(file, nt + 6));
@@ -263,8 +266,10 @@ void verify_setup_exports(View file, const std::set<S> &wanted, bool wow_x86) {
     need(!wanted.empty() && wanted.size() <= 128 && word(file, 0) == 0x5a4d);
     size_t nt = dword(file, 60);
     // A native module is ARM64 or AMD64 (cmcleanup.dll, CmCleanup's handler on x64).
+    // WOW modules on ARM64 can be x86 (0x14c) or ARM32 Thumb-2 (0x1c4, e.g. 21H2 mssrch.dll).
     need(dword(file, nt) == 0x4550 &&
-         (wow_x86 ? word(file, nt + 4) == 0x14cU : (word(file, nt + 4) == 0xaa64U || word(file, nt + 4) == 0x8664U)));
+         (wow_x86 ? (word(file, nt + 4) == 0x14cU || word(file, nt + 4) == 0x1c4U)
+                  : (word(file, nt + 4) == 0xaa64U || word(file, nt + 4) == 0x8664U)));
     auto count = word(file, nt + 6), opt_size = word(file, nt + 20);
     need(count && count <= 96);
     auto opt = slice(file, nt + 24, opt_size);

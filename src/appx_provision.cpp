@@ -497,6 +497,7 @@ J AppxProvisioner::Impl::add(const AppxSource &source) {
             software.delete_tree(store + "\\Deprovisioned\\" + k);
     const S top_path = apps_path + top + (bundle ? "\\AppxMetadata\\AppxBundleManifest.xml" : "\\AppxManifest.xml");
     register_package(store + "\\Applications\\" + top, top_path, dependencies);
+    software.set(store + "\\Applications\\" + top, "Regions", HiveValue{1, reg_utf16("all")});
     software.set(store + "\\Applications\\" + top, "RequiresAllUserStoreRefresh", HiveValue{4, {1, 0, 0, 0}});
     const S staged = store + "\\Staged\\" + family + "\\", from = bundle ? " ProvisionSourceIsBundle=\"true\"" : "";
     if (bundle) {

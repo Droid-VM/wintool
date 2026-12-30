@@ -4,7 +4,7 @@
 
 class HiveEdit;
 class CsiPaths {
-    std::map<std::string, std::string> native, wow;
+    std::map<std::string, std::string> native, wow, arm_wow;
     std::string drive;
 
   public:

@@ -106,9 +106,15 @@ bool resource_label(xmlNode *n, const char *field, uint32_t id, std::map<uint32_
     if (id == UINT32_MAX)
         return true;
     auto text = attr(n, field);
-    if (!id || id > UINT16_MAX || text.empty() || text.size() > 32767 || texts.size() > 32768)
+    if (!id || text.empty() || text.size() > 32767 || texts.size() > 32768)
         return false;
-    auto [it, fresh] = texts.emplace(id, text);
+    // Windows RC truncates STRINGTABLE IDs to 16 bits (e.g. 21H2 LSA's
+    // nameID="571120" compiles into RT_STRING 46832 = 571120 & 0xFFFF while
+    // CounterBlock keeps the full 32-bit value).
+    const uint32_t res_id = id & 0xFFFFu;
+    if (!res_id)
+        return false;
+    auto [it, fresh] = texts.emplace(res_id, text);
     return fresh || it->second == text;
 }
 // implicit: schema 1.0 assigns name/description resource IDs in declaration

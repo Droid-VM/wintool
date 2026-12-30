@@ -261,10 +261,56 @@ bool read_http_reservation(xmlNode *n, FirewallRegistration &out) {
     out.authenticated_execute_url = url;
     return true;
 }
+namespace {
+S firewall_schema_prefix(const HiveEdit &sys, const S &control) {
+    const S policy = control + "\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\FirewallRules";
+    const S defaults = control + "\\Services\\SharedAccess\\Defaults\\FirewallPolicy\\FirewallRules";
+    for (const auto &key : {policy, defaults}) {
+        if (!sys.has_key(key))
+            continue;
+        S found;
+        for (const auto &name : sys.values(key)) {
+            auto v = sys.read(key, name);
+            if (!v || v->type != 1 || v->bytes.size() < 14 || (v->bytes.size() % 2))
+                continue;
+            // Read ASCII prefix up to first '|' (e.g. "v2.31|" or "v2.33|").
+            S p;
+            for (size_t i = 0; i + 2 <= v->bytes.size() && p.size() < 12; i += 2) {
+                if (v->bytes[i + 1] != 0 || v->bytes[i] == 0)
+                    break;
+                p += char(v->bytes[i]);
+                if (p.back() == '|')
+                    break;
+            }
+            if (p.size() >= 6 && p.starts_with("v2.") && p.back() == '|') {
+                bool digits = true;
+                for (size_t i = 3; i + 1 < p.size(); ++i)
+                    if (p[i] < '0' || p[i] > '9')
+                        digits = false;
+                if (digits) {
+                    if (found.empty())
+                        found = p;
+                    else if (found != p)
+                        throw std::runtime_error("mixed firewall rule schema versions in hive: " + found + " vs " + p);
+                }
+            }
+        }
+        if (!found.empty())
+            return found;
+    }
+    return "v2.33|";
+}
+S with_firewall_version(const S &encoded, const S &prefix) {
+    if (encoded.starts_with("v2.33|") && prefix != "v2.33|")
+        return prefix + encoded.substr(6);
+    return encoded;
+}
+} // namespace
 void verify_firewall_registration(const HiveEdit &sys, const S &control, const FirewallRegistration &r) {
     const auto base = control + "\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\FirewallRules";
+    const auto prefix = firewall_schema_prefix(sys, control);
     for (const auto &[id, expected] : r.rules)
-        if (sys.read(base, id) != reg_string(expected))
+        if (sys.read(base, id) != reg_string(with_firewall_version(expected, prefix)))
             throw std::runtime_error("installed firewall policy differs from signed declaration: " + id);
     if (!r.authenticated_execute_url.empty()) {
         // Self-relative SD: one allow ACE granting GENERIC_EXECUTE only to
@@ -285,7 +331,9 @@ void register_declared_firewall_rules(HiveEdit &sys, const S &control, const Fir
         throw std::runtime_error("excessive firewall rules in one component");
     const S policy = control + "\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\FirewallRules";
     const S defaults = control + "\\Services\\SharedAccess\\Defaults\\FirewallPolicy\\FirewallRules";
-    for (const auto &[id, encoded] : r.rules) {
+    const auto prefix = firewall_schema_prefix(sys, control);
+    for (const auto &[id, raw_encoded] : r.rules) {
+        const auto encoded = with_firewall_version(raw_encoded, prefix);
         const auto &name = r.names.at(id);
         for (const auto &key : {policy, defaults}) {
             if (!sys.has_key(key))
@@ -311,9 +359,10 @@ void update_disabled_firewall_rules(HiveEdit &sys, const S &control, const Firew
             throw std::runtime_error("firewall rule changed from its signed predecessor: " + id);
     }
     verify_firewall_registration(sys, control, prior);
+    const auto prefix = firewall_schema_prefix(sys, control);
     const S defaults = control + "\\Services\\SharedAccess\\Defaults\\FirewallPolicy\\FirewallRules";
     for (const auto &[id, encoded] : prior.rules)
-        if (sys.read(defaults, id) != reg_string(encoded))
+        if (sys.read(defaults, id) != reg_string(with_firewall_version(encoded, prefix)))
             throw std::runtime_error("default firewall policy differs from signed declaration: " + id);
     const S policy = control + "\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\FirewallRules";
     // A disabled rule the update drops (RemoteDesktop 7705: RemoteDesktop-In-TCP-WS)
@@ -327,7 +376,7 @@ void update_disabled_firewall_rules(HiveEdit &sys, const S &control, const Firew
                 if (!sys.retire_value(key, prior.names.at(id), true))
                     throw std::runtime_error("removed firewall rule is not registered: " + id);
     size_t added = 0;
-    for (const auto &[id, encoded] : updated.rules) {
+    for (const auto &[id, raw_encoded] : updated.rules) {
         if (prior.rules.contains(id))
             continue;
         // An enabled one too: Edge-WebView 10248 (KB5143899) adds
@@ -335,6 +384,7 @@ void update_disabled_firewall_rules(HiveEdit &sys, const S &control, const Firew
         // has it so in the policy and the defaults.
         if (++added > 64)
             throw std::runtime_error("excessive new firewall rules: " + id);
+        const auto encoded = with_firewall_version(raw_encoded, prefix);
         const auto &name = updated.names.at(id);
         for (const auto &key : {policy, defaults}) {
             if (!sys.has_key(key) || sys.read(key, name))

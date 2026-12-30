@@ -188,6 +188,20 @@ bool rollup_size_metadata(xmlNode *n) {
     auto [p, ec] = std::from_chars(value.data(), value.data() + value.size(), size);
     return ec == std::errc{} && p == value.data() + value.size() && size > 0;
 }
+bool ekb_size_metadata(xmlNode *n) {
+    if (!is(n, "packageExtended") || !attributes(n, {"completelyOfflineCapable", "packageSize"}))
+        return false;
+    auto cap = attr(n, "completelyOfflineCapable");
+    if (cap != "undetermined" && cap != "no")
+        return false;
+    for (auto c = n->children; c; c = c->next)
+        if (!xmlIsBlankNode(c))
+            return false;
+    auto value = attr(n, "packageSize");
+    uint64_t size = 0;
+    auto [p, ec] = std::from_chars(value.data(), value.data() + value.size(), size);
+    return ec == std::errc{} && p == value.data() + value.size() && size > 0;
+}
 // A Feature on Demand root's <packageExtended packageSize=/>: the download
 // size Windows Update shows. It carries no servicing state.
 bool feature_size_metadata(xmlNode *n) {
@@ -1175,6 +1189,66 @@ class FixedEditionFeatures {
             }
         return true;
     }
+    // True when `policy` (<applicable disposition="detect">) contains a
+    // single-parent <detectUpdate><parent name="P"/></detectUpdate> that no
+    // installed <parent> of `old` declares. Since stable_controls() already
+    // proved `old` and `m` share the exact same parent families and every
+    // installed parent is stable, the conjunction is provably false on both
+    // predecessor and target, so CBS leaves the update's hidden child absent (0).
+    bool unsatisfied_detect_guard(const Mum &old, xmlNode *policy) {
+        if (attr(policy, "disposition") != "detect")
+            return false;
+        auto parents = children(old.pkg, "parent");
+        if (parents.empty() || parents.size() > 16)
+            return false;
+        std::vector<const Mum *> installed_parents;
+        for (auto p : parents) {
+            auto a = children(p, "assemblyIdentity");
+            if (xmlChildElementCount(p) != 1 || a.size() != 1)
+                return false;
+            auto pid = id(a[0]);
+            const auto want = version(pid.ver);
+            for (const auto &[k, st] : packages) {
+                auto at = k.rfind('~');
+                if (!installed_state(st) || at == k.npos || lower(k.substr(0, at)) != pid.family)
+                    continue;
+                auto have = version(k.substr(at + 1));
+                if (lower(k) != pid.str() &&
+                    !(parents.size() > 1 && have[0] == want[0] && have[1] == want[1] &&
+                      have[2] == want[2] && have > want))
+                    continue;
+                auto &base = previous[k];
+                if (!base) {
+                    need(previous.size() <= 256, "excessive applicable parents");
+                    auto path = "/Windows/servicing/Packages/" + k;
+                    auto mum = read(path + ".mum"), cat = read(path + ".cat");
+                    charge(mum.size() + cat.size());
+                    (void)verify_cbs_package_metadata(k, mum, cat);
+                    base = std::make_unique<Mum>(std::move(mum));
+                }
+                installed_parents.push_back(base.get());
+            }
+        }
+        if (installed_parents.empty())
+            return false;
+        for (auto g : children(policy, "detectUpdate")) {
+            auto refs = children(g, "parent");
+            if (xmlChildElementCount(g) != 1 || refs.size() != 1)
+                continue;
+            auto want_name = attr(refs[0], "name");
+            if (want_name.empty())
+                continue;
+            bool declared = false;
+            for (const Mum *pm : installed_parents)
+                if (named_update(*pm, want_name)) {
+                    declared = true;
+                    break;
+                }
+            if (!declared)
+                return true;
+        }
+        return false;
+    }
     // Preserve only an unchanged selectable declaration with an explicit
     // stored effect. A staged owner claim is per parent/child; a CSI mark is
     // per package/update/deployment. Other owners cannot cast this vote.
@@ -1262,6 +1336,7 @@ class FixedEditionFeatures {
             if (v[0] != w[0] || v[1] != w[1] || v[2] != w[2] || v > w)
                 return {};
             uint32_t vote = 0;
+            bool absent = false;
             if (is(node, "package")) {
                 for (auto op : {node, found->second})
                     if (!attributes(op, {"contained", "integrate"}) ||
@@ -1278,12 +1353,27 @@ class FixedEditionFeatures {
                 if (!single_edge(*old) || !single_edge(m))
                     return {};
                 auto edges = owners.find(src.str());
-                if (edges == owners.end())
-                    return {};
-                auto mark = edges->second.find(old->identity.str());
-                if (mark == edges->second.end() || (mark->second >> 16) != 3)
-                    return {};
-                vote = mark->second & 0xffff;
+                if (edges == owners.end()) {
+                    bool any_present = false;
+                    for (const auto &[pk, pst] : packages) {
+                        auto at = pk.rfind('~');
+                        if (at != pk.npos && lower(pk.substr(0, at)) == src.family && pst != 0) {
+                            any_present = true;
+                            break;
+                        }
+                    }
+                    if (!any_present && !predicates.empty() &&
+                        unsatisfied_detect_guard(*old, predicates.front())) {
+                        vote = 0;
+                        absent = true;
+                    } else
+                        return {};
+                } else {
+                    auto mark = edges->second.find(old->identity.str());
+                    if (mark == edges->second.end() || (mark->second >> 16) != 3)
+                        return {};
+                    vote = mark->second & 0xffff;
+                }
             } else {
                 auto previous = assembly(a), next = assembly(b);
                 if (previous.scope != next.scope || previous.type != next.type ||
@@ -1317,7 +1407,7 @@ class FixedEditionFeatures {
             }
             if (installed_state(vote))
                 vote = 112;
-            if ((vote != 64 && vote != 112) || (result && *result != vote))
+            if ((!absent && vote != 64 && vote != 112) || (result && *result != vote))
                 return {};
             result = vote;
         }
@@ -1418,6 +1508,23 @@ class FixedEditionFeatures {
             return false;
         auto infos = children(previous, "customInformation");
         return infos.size() == 1 && same_declaration(infos[0], ci, 0, true);
+    }
+    bool historical_capability(const Mum &m, xmlNode *u, xmlNode *cap) {
+        if (edition.empty())
+            return false;
+        auto ids = children(cap, "capabilityIdentity");
+        if (!attributes(cap, {}) || xmlChildElementCount(cap) != 1 || ids.size() != 1 ||
+            !attributes(ids[0], {"name", "language", "version"}) || attr(ids[0], "name").empty() ||
+            xmlChildElementCount(ids[0]))
+            return false;
+        auto old = predecessor(m);
+        if (!old)
+            return false;
+        auto previous = named_update(*old, attr(u, "name"));
+        if (!previous)
+            return false;
+        auto caps = children(previous, "capability");
+        return caps.size() == 1 && same_declaration(caps[0], cap);
     }
     bool unchanged_alias(const Mum &m, xmlNode *update) {
         if (xmlChildElementCount(update) != 1)
@@ -1714,7 +1821,7 @@ Json::Value content_graph(PackageMetadata &meta, const Versions &inventory, cons
                 // capability, display strings, servicing stack installer, PSFX
                 // package metadata, and advisory download size.
                 if (feature_root &&
-                    (localized_strings(n) || feature_size_metadata(n) || rollup_size_metadata(n)))
+                    (localized_strings(n) || feature_size_metadata(n) || ekb_size_metadata(n)))
                     continue;
                 if (feature_root && is(n, "customInformation") && !xmlChildElementCount(n) &&
                     attributes(n, {"Version", "PackageFormat", "PSFXVersion", "PSFXDeltaFormat",
@@ -2522,6 +2629,10 @@ Json::Value payload_graph(PackageMetadata &meta, const Versions &inventory, cons
                         retained["unchanged_server_feature_description"].insert(key);
                         continue;
                     }
+                    if (is(x, "capability") && edition_features.historical_capability(m, n, x)) {
+                        retained["unchanged_feature_capability"].insert(key + " / " + attr(n, "name"));
+                        continue;
+                    }
                     // A language package may add the Server Manager description of
                     // its neutral package's feature as an update of its own with
                     // nothing else (Telnet-Client zh-CN 7309, TelnetClient): it
@@ -2659,13 +2770,16 @@ Json::Value payload_graph(PackageMetadata &meta, const Versions &inventory, cons
                         // value 255: Recall 1591 -> 9457) keeps following it.
                         if (ds.size() == 1 && xmlChildElementCount(x) == 1 &&
                             (attr(ds[0], "default") == "false" || attr(ds[0], "default") == "true") &&
-                            attr(x, "disposition") == "staged" &&
+                            (attr(x, "disposition") == "staged" ||
+                             (attr(x, "disposition") == "absent" && attr(ds[0], "default") == "false")) &&
                             attributes(x, {"disposition"}) && attributes(ds[0], {"default"}) &&
                             !xmlChildElementCount(ds[0]) &&
                             (!inventory.contains(m.identity.family) || recorded_default(m, attr(n, "name"))) &&
                             !attr(n, "name").empty()) {
                             feature = attr(n, "name");
-                            fixed_state = attr(ds[0], "default") == "true" ? 112 : 64;
+                            fixed_state = attr(ds[0], "default") == "true" ? 112
+                                          : attr(x, "disposition") == "absent" ? 0
+                                                                               : 64;
                             default_installed = *fixed_state == 112;
                             retained["new_feature_default"].insert(key + " / " + feature);
                             continue;
@@ -2846,13 +2960,17 @@ Json::Value payload_graph(PackageMetadata &meta, const Versions &inventory, cons
                             continue;
                         }
                     }
+                    const bool active_detect_split =
+                        staged_applicable && detect_parent && !inventory.contains(i.family) &&
+                        meta.contains(exact + ".mum");
                     const size_t expected_children =
                         (no_merge ? 1U : 0U) +
                         (fixed_required || default_installed ? 1U : 0U) +
-                        (ekb_enabled ? children(n, "applicable").size() : 0U) +
-                        (ekb_enabled ? children(n, "package").size() : 1U);
+                        ((ekb_enabled || active_detect_split) ? children(n, "applicable").size() : 0U) +
+                        ((ekb_enabled || active_detect_split) ? children(n, "package").size() : 1U);
                     const bool required_split =
-                        mode == "hidden" && (feature.empty() || default_installed || ekb_enabled) &&
+                        mode == "hidden" &&
+                        (feature.empty() || default_installed || ekb_enabled || active_detect_split) &&
                         xmlChildElementCount(n) == expected_children &&
                         (same_state(m.identity, false, 112) || introduced.contains(key) || ekb_enabled);
                     upgrades.edge(i.str(), m.identity, mode,
@@ -2884,40 +3002,91 @@ Json::Value payload_graph(PackageMetadata &meta, const Versions &inventory, cons
     // remain blockers. Never use this optimistic set to qualify a package.
     Ids inapplicable, satellites;
     if (!waiting.empty()) {
-        Versions possible = planned;
-        possible[rollup.family].emplace_back(version(rollup.ver), 112);
-        // Planning reached a fixpoint: only the planned packages and the ones
-        // still waiting can be installed by this LCU. A MUM that no root reached
-        // (Foundation-Package 9457 on a client whose Foundation stays at .1)
-        // cannot satisfy a parent, so it does not keep a package ambiguous.
-        for (const auto &[name, waiting_mum] : waiting) {
-            auto pos = name.rfind('~');
-            possible[name.substr(0, pos)].emplace_back(version(name.substr(pos + 1)), 112);
-        }
         auto reachable = potential_roots ? possible_families(meta, *potential_roots) : Ids{};
-        for (auto &[key, m] : waiting) {
-            // A parent declared with disposition="staged" stages its package
-            // when it does not apply (NetFx2-OC ja-JP, whose neutral NetFx2-OC
-            // package a client does not carry).
-            auto parents_staged = [&] {
-                auto all = children(m->pkg, "parent");
-                if (all.empty())
+        // A parent declared with disposition="staged" stages its package
+        // when it does not apply (NetFx2-OC ja-JP, whose neutral NetFx2-OC
+        // package a client does not carry).
+        auto parents_staged = [](const Mum &m) {
+            auto all = children(m.pkg, "parent");
+            if (all.empty())
+                return false;
+            for (auto p : all)
+                if (attr(p, "disposition") != "staged")
                     return false;
-                for (auto p : all)
-                    if (attr(p, "disposition") != "staged")
-                        return false;
-                return true;
-            };
-            if (new_roots && !inventory.contains(m->identity.family) && parents_staged() &&
-                nested_parents(m->pkg, inventory, possible) != Match::installed) {
+            return true;
+        };
+        auto build_possible = [&] {
+            Versions p = planned;
+            p[rollup.family].emplace_back(version(rollup.ver), 112);
+            // Planning reached a fixpoint: only the planned packages and the ones
+            // still waiting (not yet proved inapplicable) can be installed by this
+            // LCU. A MUM that no root reached (Foundation-Package 9457 on a client
+            // whose Foundation stays at .1) cannot satisfy a parent, so it does
+            // not keep a package ambiguous.
+            for (const auto &[name, waiting_mum] : waiting) {
+                if (inapplicable.contains(name))
+                    continue;
+                auto pos = name.rfind('~');
+                p[name.substr(0, pos)].emplace_back(version(name.substr(pos + 1)), 112);
+            }
+            return p;
+        };
+        auto staged_only = [&](const S &family) {
+            auto f = inventory.find(family);
+            if (f == inventory.end() || f->second.empty())
+                return false;
+            return std::all_of(f->second.begin(), f->second.end(),
+                               [](const auto &e) { return e.second != 0 && !installed_state(e.second); });
+        };
+        auto parents_not_installed = [&](xmlNode *pkg, const Versions &possible) {
+            if (nested_parents(pkg, inventory, possible) == Match::installed)
+                return false;
+            for (auto p : children(pkg, "parent"))
+                for (auto ref : children(p, "assemblyIdentity")) {
+                    auto fam = id(ref).family;
+                    for (const auto *facts : {&inventory, &possible})
+                        if (auto f = facts->find(fam); f != facts->end())
+                            for (const auto &[v, st] : f->second)
+                                if (installed_state(st))
+                                    return false;
+                }
+            return true;
+        };
+        // Prune provably inapplicable waiting packages to a fixpoint so a
+        // dependent in `waiting` (e.g. a language pack whose neutral parent is
+        // also in `waiting` and absent) sees its parent gone, while genuine
+        // cycles remain in `possible` and fail closed.
+        for (;;) {
+            Versions possible = build_possible();
+            bool pruned = false;
+            for (auto &[key, m] : waiting) {
+                if (inapplicable.contains(key))
+                    continue;
+                if (((new_roots && !inventory.contains(m->identity.family)) || staged_only(m->identity.family)) &&
+                    parents_staged(*m))
+                    continue;
+                if (potential_roots && absent_satellite(*m, inventory, reachable)) {
+                    satellites.insert(key);
+                    inapplicable.insert(key);
+                    pruned = true;
+                } else if (!same_state(m->identity, false, 112) &&
+                           nested_parents(m->pkg, inventory, possible) == Match::absent) {
+                    inapplicable.insert(key);
+                    pruned = true;
+                }
+            }
+            if (!pruned)
+                break;
+        }
+        Versions possible = build_possible();
+        for (auto &[key, m] : waiting) {
+            if (inapplicable.contains(key))
+                continue;
+            if (((new_roots && !inventory.contains(m->identity.family)) || staged_only(m->identity.family)) &&
+                parents_staged(*m) && parents_not_installed(m->pkg, possible)) {
                 staged_roots.insert(key);
                 retained["staged_parent_disposition"].insert(key);
-            } else if (potential_roots && absent_satellite(*m, inventory, reachable)) {
-                satellites.insert(key);
-                inapplicable.insert(key);
-            } else if (!same_state(m->identity, false, 112) &&
-                       nested_parents(m->pkg, inventory, possible) == Match::absent)
-                inapplicable.insert(key);
+            }
             // A language pack's package whose neutral package is only staged
             // (Hyper-V, MSMQ, Containers on a client) is staged with it.
             else if (new_roots && !inventory.contains(m->identity.family) && [&] {
@@ -3489,7 +3658,7 @@ StackPlan select_stack_packages(PackageMetadata &stack, const CbsPackages &insta
          "servicing stack has no applicable edition");
     StackPlan plan{root.identity.str(), expected, {}, {}};
     std::set<S> seen, leaves;
-    auto edges = [](Mum &m) {
+    auto edges = [](Mum &m, bool allow_components, bool *has_components = nullptr) {
         std::vector<std::pair<S, S>> result;
         for (auto n = m.pkg->children; n; n = n->next) {
             if (n->type != XML_ELEMENT_NODE)
@@ -3503,14 +3672,21 @@ StackPlan select_stack_packages(PackageMetadata &stack, const CbsPackages &insta
                 continue;
             }
             need(is(n, "update") && xmlChildElementCount(n) == 1, "unsupported SSU package operation");
+            if (allow_components && !children(n, "component").empty()) {
+                (void)id(one(one(n, "component"), "assemblyIdentity"));
+                if (has_components)
+                    *has_components = true;
+                continue;
+            }
             auto child = one(n, "package");
             need(attr(child, "integrate") == "hidden", "unsupported SSU integration mode");
             result.emplace_back(id(one(child, "assemblyIdentity")).str(), attr(n, "name"));
         }
-        need(!result.empty() && result.size() <= 4096, "invalid SSU package edge count");
+        need((!result.empty() || (has_components && *has_components)) && result.size() <= 4096,
+             "invalid SSU package edge count");
         return result;
     };
-    for (auto &[name, _] : edges(root)) {
+    for (auto &[name, _] : edges(root, false)) {
         need(seen.insert(name).second, "duplicate SSU wrapper");
         auto wrapper = read_mum(name, name);
         auto match = nested_parents(wrapper.pkg, inv, {}, true);
@@ -3519,7 +3695,8 @@ StackPlan select_stack_packages(PackageMetadata &stack, const CbsPackages &insta
         need(match == Match::installed, "unresolved SSU wrapper applicability");
         plan.wrappers.push_back(name);
         plan.contents[plan.root].push_back(name);
-        for (auto &[leaf, __] : edges(wrapper)) {
+        bool wrapper_has_components = false;
+        for (auto &[leaf, __] : edges(wrapper, true, &wrapper_has_components)) {
             plan.contents[name].push_back(leaf);
             if (!leaves.insert(leaf).second)
                 continue;
@@ -3527,6 +3704,8 @@ StackPlan select_stack_packages(PackageMetadata &stack, const CbsPackages &insta
             need(children(m.pkg, "parent").empty(), "additional SSU payload applicability required");
             plan.payloads.push_back(leaf);
         }
+        if (wrapper_has_components && leaves.insert(name).second)
+            plan.payloads.push_back(name);
     }
     need(!plan.payloads.empty() && !plan.wrappers.empty(), "no applicable SSU payload package");
     return plan;

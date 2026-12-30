@@ -2104,6 +2104,35 @@ struct LcuSource {
           }()),
           owned(std::make_unique<UpdateMetadata>(f, parts.metadata, parts.mumx)),
           metadata(*owned) {}
+    LcuSource(int meta_fd, uint64_t meta_size, bool meta_is_cab,
+              int psf_fd, uint64_t psf_size, std::vector<uint8_t> dict)
+        : fd(psf_fd), dictionary(std::move(dict)),
+          express{meta_is_cab ? nullptr : read_express_index_spill(meta_fd, 0, meta_size), 0, psf_size},
+          index([&]() -> std::optional<PatchIndex> {
+              if (meta_is_cab)
+                  return std::nullopt;
+              auto idx = build_patch_index(express, {}, true);
+              idx.spill.finalize_chunks();
+              express.index_spill.reset();
+              wt_spill::trim_heap();
+              wt_spill::log_rss("after_PatchIndex");
+              return idx;
+          }()),
+          owned(meta_is_cab
+                    ? std::unique_ptr<PackageMetadata>(std::make_unique<CabinetMetadata>(meta_fd, &express.index_spill))
+                    : std::unique_ptr<PackageMetadata>(std::make_unique<UpdateMetadata>(meta_fd, UpdateRange{0, meta_size}, UpdateRange{}))),
+          metadata(*owned) {
+        if (meta_is_cab) {
+            require(express.index_spill && express.index_spill->size() > 0,
+                    "LCU cabinet lacks express.psf.cix.xml");
+            auto idx = build_patch_index(express, {}, true);
+            idx.spill.finalize_chunks();
+            index.emplace(std::move(idx));
+            express.index_spill.reset();
+            wt_spill::trim_heap();
+            wt_spill::log_rss("after_PatchIndex");
+        }
+    }
     LcuSource(std::unique_ptr<PackageMetadata> whole, std::vector<uint8_t> dict)
         : dictionary(std::move(dict)), owned(std::move(whole)), metadata(*owned), cabinet(owned.get()) {}
 };
@@ -2117,9 +2146,12 @@ struct RestoredLcuFile {
     bool has_sidecar() const noexcept { return sidecar_size() > 0; }
 };
 using BasisReader = std::function<std::vector<uint8_t>(const S &, std::span<const uint8_t>)>;
+using BasisVisitor =
+    std::function<bool(const S &, const std::function<bool(std::vector<uint8_t> &&)> &)>;
 RestoredLcuFile restore_lcu_file(LcuSource &source, const BasisReader &basis,
                                  const PatchIndex &ranges, const S &component,
-                                 const S &name, const ComponentFile &file) {
+                                 const S &name, const ComponentFile &file,
+                                 const BasisVisitor *visit_bases = nullptr) {
     if (source.cabinet) {
         // A complete package cabinet (or the store) holds each file whole under its store name.
         std::vector<uint8_t> data;
@@ -2165,6 +2197,44 @@ RestoredLcuFile restore_lcu_file(LcuSource &source, const BasisReader &basis,
                     data = psfx::apply_delta({}, delta, true, &verified_sha);
                     has_verified_sha = true;
                     sidecar = std::move(delta);
+                } else if (psfx::is_pa30_psfx(delta) && visit_bases) {
+                    S last_err;
+                    bool matched = (*visit_bases)(label, [&](std::vector<uint8_t> &&cand) -> bool {
+                        try {
+                            std::vector<uint8_t> try_sidecar;
+                            std::array<uint8_t, 32> try_target_sha{};
+                            std::array<uint8_t, 32> try_basis_sha{};
+                            bool used = false;
+                            auto try_data = psfx::apply_from_store(
+                                delta,
+                                [&](auto) -> std::vector<uint8_t> {
+                                    require(!used, "unexpected duplicate PA30 basis request");
+                                    used = true;
+                                    return std::move(cand);
+                                },
+                                &try_sidecar, &try_target_sha, &try_basis_sha);
+                            if (file.digest.size() == 32 &&
+                                std::memcmp(try_target_sha.data(), file.digest.data(), 32) != 0) {
+                                last_err = "PA30 target SHA-256 differs from owning CBS manifest";
+                                return false;
+                            }
+                            data = std::move(try_data);
+                            sidecar = std::move(try_sidecar);
+                            verified_sha = try_target_sha;
+                            has_verified_sha = true;
+                            if (file.digest.size() == 32 &&
+                                std::memcmp(try_basis_sha.data(), file.digest.data(), 32) == 0) {
+                                kind = 4;
+                                sidecar.clear();
+                            }
+                            return true;
+                        } catch (const std::exception &e) {
+                            last_err = e.what();
+                            return false;
+                        }
+                    });
+                    require(matched, "no WinSxS basis matched PA30 forward delta " + label +
+                                         (last_err.empty() ? S{} : ": " + last_err));
                 } else {
                     std::vector<uint8_t> basis_hash;
                     data = psfx::apply_from_store_move(
@@ -2217,6 +2287,7 @@ class RestorePipeline {
         bool dcs_backup = false;
         // Pre-fetched on main thread for async worker (zero ntfs-3g access in workers).
         unsigned pre_kind = 99;
+        bool pre_pa30 = false;
         std::vector<uint8_t> pre_delta;
         std::vector<uint8_t> pre_basis;
         std::array<uint8_t, 32> pre_basis_hash{};
@@ -2342,6 +2413,11 @@ class RestorePipeline {
                 std::lock_guard guard(disk);
                 return trial.basis(label, hash);
             };
+            const BasisVisitor locked_visit = [&](const S &label,
+                                                  const std::function<bool(std::vector<uint8_t> &&)> &cb) {
+                std::lock_guard guard(disk);
+                return trial.visit_store_bases(label, cb);
+            };
             std::vector<size_t> order(count);
             for (size_t k = 0; k < count; ++k)
                 order[k] = from + k;
@@ -2351,7 +2427,8 @@ class RestorePipeline {
                 psfx::ScopedOuterParallel outer_guard(count > 1 && threads > 1);
                 const size_t i = order[off];
                 try {
-                    auto r = restore_lcu_file(source, locked, ranges, *items[i].component, *items[i].name, *items[i].file);
+                    auto r = restore_lcu_file(source, locked, ranges, *items[i].component, *items[i].name,
+                                              *items[i].file, &locked_visit);
                     post_process_item(items[i], r);
                     items[i].result = std::move(r);
                 } catch (...) {
@@ -2419,8 +2496,50 @@ class RestorePipeline {
                         real_basis_bytes += bsz;
                         it.pre_basis = std::move(b);
                         it.pre_basis_hash = *bh;
+                        it.pre_pa30 = false;
                         it.pre_delta = std::move(delta);
                         it.pre_kind = 2;
+                    } else if (psfx::is_pa30_psfx(delta)) {
+                        if (auto mb = trial.first_store_basis(label); mb.has_value()) {
+                            auto b = std::move(*mb);
+                            const uint64_t bsz = b.size();
+                            if (i > from && (bsz > item_cap || real_basis_bytes + bsz > batch_cap)) {
+                                end = i;
+                                break;
+                            }
+                            if (i == from && bsz > (16ULL << 20)) {
+                                if (is_prefetch)
+                                    return;
+                                end = from + 1;
+                                if (wt_spill::current_rss_mib() + (bsz >> 20) * 2 + 64 >= 475) {
+                                    b.clear();
+                                    b.shrink_to_fit();
+                                    delta.clear();
+                                    delta.shrink_to_fit();
+                                    wt_spill::reclaim_caches();
+                                    psfx::clear_dcs_cache();
+                                    if (!trial.fast_build())
+                                        trial.flush_catalogs();
+                                    trial.trim_live_hives(160U << 20);
+                                    wt_spill::trim_heap_deep();
+                                    if (wt_spill::current_rss_mib() + (bsz >> 20) * 2 + 64 >= 475) {
+                                        wt_spill::reclaim_hives();
+                                        trial.flush_hives_and_clear(false);
+                                        wt_spill::trim_heap_deep();
+                                    }
+                                    delta = express_bytes(source.fd, source.express, entry);
+                                    mb = trial.first_store_basis(label);
+                                    if (!mb.has_value())
+                                        continue;
+                                    b = std::move(*mb);
+                                }
+                            }
+                            real_basis_bytes += bsz;
+                            it.pre_basis = std::move(b);
+                            it.pre_pa30 = true;
+                            it.pre_delta = std::move(delta);
+                            it.pre_kind = 2;
+                        }
                     }
                 } else if (kind == 3) {
                     auto b = trial.basis(*it.component + "/f/" + *it.name, it.file->digest);
@@ -2472,13 +2591,20 @@ class RestorePipeline {
                 } else if (it.pre_kind == 2) {
                     std::vector<uint8_t> sidecar;
                     std::array<uint8_t, 32> verified_sha{};
+                    std::array<uint8_t, 32> basis_sha{};
                     std::vector<uint8_t> pre_b = std::move(it.pre_basis);
                     const auto pre_h = it.pre_basis_hash;
+                    const bool is_pa30 = it.pre_pa30;
                     bool used_pre = false;
                     auto data = psfx::apply_from_store_move(
                         std::move(it.pre_delta),
                         [&](auto hash) -> std::vector<uint8_t> {
-                            if (hash.size() == 32 && std::memcmp(hash.data(), pre_h.data(), 32) == 0) {
+                            if (is_pa30) {
+                                if (!used_pre) {
+                                    used_pre = true;
+                                    return std::move(pre_b);
+                                }
+                            } else if (hash.size() == 32 && std::memcmp(hash.data(), pre_h.data(), 32) == 0) {
                                 if (!used_pre) {
                                     used_pre = true;
                                     return std::move(pre_b);
@@ -2486,10 +2612,11 @@ class RestorePipeline {
                             }
                             throw std::runtime_error("unexpected re-read basis in async worker");
                         },
-                        &sidecar, &verified_sha);
+                        &sidecar, &verified_sha, is_pa30 ? &basis_sha : nullptr);
                     unsigned kind = 2;
+                    const auto &effective_basis_sha = is_pa30 ? basis_sha : pre_h;
                     if (it.file->digest.size() == 32 &&
-                        std::memcmp(pre_h.data(), it.file->digest.data(), 32) == 0) {
+                        std::memcmp(effective_basis_sha.data(), it.file->digest.data(), 32) == 0) {
                         kind = 4;
                         sidecar.clear();
                     }
@@ -2527,7 +2654,7 @@ class RestorePipeline {
     void add(const S &component, const S &name, const ComponentFile &file, bool fusion = false,
              bool dcs_backup = false) {
         position.emplace(&file, items.size());
-        items.push_back({&component, &name, &file, fusion, dcs_backup, 99, {}, {}, {}, {}});
+        items.push_back({&component, &name, &file, fusion, dcs_backup, 99, false, {}, {}, {}, {}});
     }
     // Kick off batch 0 asynchronously BEFORE reg_apply + meta_cat so all worker
     // cores decode PA31/PE/reverse/DCS concurrently with main-thread hive & NTFS work.
@@ -2572,9 +2699,13 @@ class RestorePipeline {
             items[i].result.reset();
             return out;
         }
+        const BasisVisitor visit = [&](const S &label,
+                                       const std::function<bool(std::vector<uint8_t> &&)> &cb) {
+            return trial.visit_store_bases(label, cb);
+        };
         return restore_lcu_file(
             source, [&](const S &label, std::span<const uint8_t> hash) { return trial.basis(label, hash); },
-            ranges, *items[i].component, *items[i].name, *items[i].file);
+            ranges, *items[i].component, *items[i].name, *items[i].file, &visit);
     }
 };
 struct LeafProf {
@@ -3074,17 +3205,26 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
                     }
                 }
             }
-            // An x86 driver staged for x86 clients lives only in the DriverStore
-            // (ntprint.inf_x86_...\\I386) and WinSxS, never in a live directory.
+            const bool nested = name.find('/') != S::npos;
+            const bool nested_live = !nested || nested_driver_files.at(c.identity).at(name);
+            // An x86/arm driver staged for WOW clients lives only in the DriverStore
+            // (ntprint.inf_x86_...\I386 or ntprint.inf_arm_...\arm) and WinSxS, never in a live directory.
             S dest;
             try {
-                if (!file.destination.empty() && active.contains(c.identity) &&
-                    !(c.assembly.arch == "x86" && !c.driver_inf.empty()))
-                    dest = trial.destination(file.destination, c.assembly.arch);
+                if (!file.destination.empty() && active.contains(c.identity) && nested_live &&
+                    !((c.assembly.arch == "x86" || c.assembly.arch == "arm") && !c.driver_inf.empty())) {
+                    S raw_dest = file.destination;
+                    if (lowercase(raw_dest) == "$(runtime.system32)\\spool\\drivers\\%ws\\3\\") {
+                        const S spool_arch = c.assembly.arch == "arm64" ? "arm64"
+                                             : c.assembly.arch == "amd64" ? "x64"
+                                             : c.assembly.arch == "arm" ? "arm" : "w32x86";
+                        raw_dest = "$(runtime.system32)\\spool\\drivers\\" + spool_arch + "\\3\\";
+                    }
+                    dest = trial.destination(raw_dest, c.assembly.arch);
+                }
             } catch (const std::runtime_error &e) {
                 throw std::runtime_error(S(e.what()) + " [" + c.identity + "/" + file.name + "]");
             }
-            const bool nested = name.find('/') != S::npos;
             // An INF-staged driver keeps its flat files in its repository, as a
             // declared driver's destination would; nested ones are aliased below.
             if (c.inf_staged_driver && active.contains(c.identity)) {
@@ -3099,7 +3239,7 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
             // destination directory).
             const S leaf = !file.live_name.empty() ? file.live_name
                            : nested ? file.name.substr(file.name.rfind('\\') + 1) : file.name;
-            if (nested && !nested_driver_files.at(c.identity).at(name))
+            if (!nested_live)
                 dest.clear(); // The driver is staged in FileRepository, not in a live spooler.
             if (!dest.empty() && !nested && x86_holds(c, name, file, dest))
                 dest.clear();
@@ -3251,11 +3391,16 @@ J apply_leaf(LcuSource &source, const S &owner, ServicingDisk &trial, std::map<S
             }
             if (!c.driver_inf.empty() && active.contains(c.identity)) {
                 auto repository = "/Windows/System32/DriverStore/FileRepository/" + c.driver_repository;
-                // The x86 INF stays in its repository: /Windows/INF holds the native one.
-                auto alias = file.inf_file && c.assembly.arch != "x86" ? S("/Windows/INF") : repository;
+                // The x86/arm WOW INF stays in its repository: /Windows/INF holds the native one.
+                auto alias = file.inf_file && c.assembly.arch != "x86" && c.assembly.arch != "arm"
+                                 ? S("/Windows/INF")
+                                 : repository;
                 if (nested)
                     // x64 8037's repositories nest Amd64 (11 of 12; one amd64).
-                    alias += c.assembly.arch == "x86" ? "/I386" : c.assembly.arch == "amd64" ? "/Amd64" : "/arm64";
+                    alias += c.assembly.arch == "x86"     ? "/I386"
+                             : c.assembly.arch == "amd64" ? "/Amd64"
+                             : c.assembly.arch == "arm"   ? "/arm"
+                                                          : "/arm64";
                 if (lowercase(alias) != lowercase(dest)) {
                     require(projected.insert(lowercase(alias + "/" + leaf)).second,
                             "conflicting inbox driver projection");
@@ -3432,7 +3577,8 @@ J apply_package(LcuSource &source, const S &owner, ServicingDisk &trial, std::ma
         require(std::count(name.begin(), name.end(), '~') == 4, "invalid CBS package identity");
         auto start = name.find('~', name.find('~') + 1) + 1;
         auto arch = lowercase(name.substr(start, name.find('~', start) - start));
-        require(arch == native || arch == native + ".x86", "CBS package architecture mismatch");
+        require(arch == native || arch == native + ".x86" || arch == native + ".arm",
+                "CBS package architecture mismatch");
     };
     check_target(owner);
     const bool install = intent == CbsIntent::install;
@@ -3660,7 +3806,15 @@ J desktop_servicing_plan(Cabinet &aggregate, const S &arch, const S &base, const
     plan["architecture"] = arch;
     plan["steps"] = J(Json::arrayValue);
     std::map<S, J> by_target;
+    std::map<S, J> loose_by_target;
+    struct LooseSsu {
+        std::array<uint64_t, 4> ver{};
+        S version;
+        J member;
+    };
+    std::map<S, LooseSsu> loose_ssu_by_from;
     std::map<std::array<uint64_t, 3>, J> ekbs_by_build;
+    std::map<std::array<uint64_t, 3>, J> legacy_ekbs_by_from;
     auto split_ver = [](const S &v) -> std::optional<std::array<uint64_t, 4>> {
         std::array<uint64_t, 4> out{};
         size_t at = 0;
@@ -3717,8 +3871,11 @@ J desktop_servicing_plan(Cabinet &aggregate, const S &arch, const S &base, const
                 continue;
             auto ekb_from = attr(root, "OSVersion"), ekb_min = attr(root, "TargetOSVersion"),
                  ekb_target = attr(root, "EKBTargetVersion");
-            auto from_v = split_ver(ekb_from), target_v = split_ver(ekb_target);
-            if (!from_v || !target_v || (*from_v)[2] == (*target_v)[2])
+            auto from_v = split_ver(ekb_from);
+            if (!from_v)
+                continue;
+            auto target_v = ekb_target.empty() ? std::nullopt : split_ver(ekb_target);
+            if (!ekb_target.empty() && (!target_v || (*from_v)[2] == (*target_v)[2]))
                 continue;
             S cab_name, cab_sha;
             uint64_t cab_size = 0;
@@ -3750,11 +3907,162 @@ J desktop_servicing_plan(Cabinet &aggregate, const S &arch, const S &base, const
             ekb["from"] = ekb_from;
             if (!ekb_min.empty())
                 ekb["target_os_version"] = ekb_min;
-            ekb["ekb_target_version"] = ekb_target;
+            if (!ekb_target.empty())
+                ekb["ekb_target_version"] = ekb_target;
             ekb["cab"] = cab_name;
             ekb["sha256"] = cab_sha;
             ekb["bytes"] = Json::UInt64(cab_size);
-            ekbs_by_build[{(*target_v)[0], (*target_v)[1], (*target_v)[2]}] = std::move(ekb);
+            if (target_v)
+                ekbs_by_build[{(*target_v)[0], (*target_v)[1], (*target_v)[2]}] = std::move(ekb);
+            else
+                legacy_ekbs_by_from[{(*from_v)[0], (*from_v)[1], (*from_v)[2]}] = std::move(ekb);
+            continue;
+        }
+        constexpr std::string_view loose_lcu_prefix = "lcucompdb_kb", xml_cab_suffix = ".xml.cab";
+        if (key.starts_with(loose_lcu_prefix) && key.ends_with(xml_cab_suffix)) {
+            auto digits = key.substr(loose_lcu_prefix.size(),
+                                     key.size() - loose_lcu_prefix.size() - xml_cab_suffix.size());
+            if (digits.empty() || digits.size() > 10 || digits.find_first_not_of("0123456789") != S::npos)
+                continue;
+            S kb = "KB" + digits;
+            auto nested = aggregate.member(filename, 8U << 20);
+            inspected += nested.size();
+            require(inspected <= 32U << 20, "servicing metadata exceeds budget");
+            Cabinet cab(nested);
+            S xml_name;
+            for (size_t j = 0; j < cab.count(); ++j) {
+                if (lowercase(cab.name(j)) == lowercase("LCUCompDB_" + kb + ".xml")) {
+                    xml_name = cab.name(j);
+                    break;
+                }
+            }
+            if (xml_name.empty())
+                continue;
+            auto db = nested_xml(cab, xml_name);
+            auto root = xmlDocGetRootElement(db.get());
+            if (!compatible(root) || attr(root, "Type") != "BuildUpdate")
+                continue;
+            auto feature = child(child(root, "Features"), "Feature");
+            if (!feature || attr(feature, "Type") != "CumulativeUpdate" ||
+                attr(feature, "FeatureID") != "CumulativeUpdate_" + kb)
+                continue;
+            auto input = attr(root, "OSVersion"), output = attr(root, "TargetOSVersion");
+            if (input.empty() || output.empty() || input == output)
+                continue;
+            J meta_item, psf_item;
+            bool bad = false;
+            visit(child(root, "Packages"), "PayloadItem", [&](xmlNode *n) {
+                if (!attr(n, "AltSourceName").empty())
+                    return;
+                auto ptype = attr(n, "PayloadType");
+                auto ppath = attr(n, "Path");
+                auto plower = lowercase(ppath);
+                auto sha = sha256_b64(attr(n, "PayloadHash"));
+                auto size = number(attr(n, "PayloadSize"));
+                if (!digest_id(sha) || !keys.count(sha)) {
+                    bad = true;
+                    return;
+                }
+                const auto &f = files[keys.at(sha)];
+                if (lowercase(f["name"].asString()) != plower || !size || size != f["size"].asUInt64()) {
+                    bad = true;
+                    return;
+                }
+                if (ptype == "ExpressCab" && (plower.ends_with(".wim") || plower.ends_with(".cab"))) {
+                    if (!meta_item.isNull())
+                        bad = true;
+                    meta_item["name"] = ppath;
+                    meta_item["sha256"] = sha;
+                    meta_item["bytes"] = Json::UInt64(size);
+                    meta_item["format"] = plower.ends_with(".cab") ? "cab" : "wim";
+                } else if (ptype == "ExpressPSF" && plower.ends_with(".psf")) {
+                    if (!psf_item.isNull())
+                        bad = true;
+                    psf_item["name"] = ppath;
+                    psf_item["sha256"] = sha;
+                    psf_item["bytes"] = Json::UInt64(size);
+                } else {
+                    bad = true;
+                }
+            });
+            if (bad || meta_item.isNull() || psf_item.isNull())
+                continue;
+            J step;
+            step["kb"] = kb;
+            step["from"] = input;
+            step["to"] = output;
+            step["layout"] = "express";
+            step["metadata"] = meta_item;
+            step["psf"] = psf_item;
+            step["bytes"] = Json::UInt64(meta_item["bytes"].asUInt64() + psf_item["bytes"].asUInt64());
+            if (loose_by_target.size() < 64)
+                loose_by_target.emplace(output, std::move(step));
+            continue;
+        }
+        constexpr std::string_view loose_ssu_prefix = "ssucompdb_kb";
+        if (key.starts_with(loose_ssu_prefix) && key.ends_with(xml_cab_suffix)) {
+            auto digits = key.substr(loose_ssu_prefix.size(),
+                                     key.size() - loose_ssu_prefix.size() - xml_cab_suffix.size());
+            if (digits.empty() || digits.size() > 10 || digits.find_first_not_of("0123456789") != S::npos)
+                continue;
+            S kb = "KB" + digits;
+            auto nested = aggregate.member(filename, 4U << 20);
+            inspected += nested.size();
+            require(inspected <= 32U << 20, "servicing metadata exceeds budget");
+            Cabinet cab(nested);
+            S xml_name;
+            for (size_t j = 0; j < cab.count(); ++j) {
+                if (lowercase(cab.name(j)) == lowercase("SSUCompDB_" + kb + ".xml")) {
+                    xml_name = cab.name(j);
+                    break;
+                }
+            }
+            if (xml_name.empty())
+                continue;
+            auto db = nested_xml(cab, xml_name);
+            auto root = xmlDocGetRootElement(db.get());
+            if (!compatible(root) || attr(root, "Type") != "BuildUpdate")
+                continue;
+            auto feature = child(child(root, "Features"), "Feature");
+            if (!feature || attr(feature, "Type") != "ServicingStackUpdate")
+                continue;
+            auto input = attr(root, "OSVersion"), output = attr(root, "TargetOSVersion");
+            auto out_v = split_ver(output);
+            if (input.empty() || !out_v)
+                continue;
+            J member;
+            bool bad = false;
+            visit(child(root, "Packages"), "PayloadItem", [&](xmlNode *n) {
+                if (!attr(n, "AltSourceName").empty())
+                    return;
+                auto ptype = attr(n, "PayloadType");
+                auto ppath = attr(n, "Path");
+                auto plower = lowercase(ppath);
+                if (ptype != "Canonical" || !plower.ends_with(".cab"))
+                    return;
+                auto sha = sha256_b64(attr(n, "PayloadHash"));
+                auto size = number(attr(n, "PayloadSize"));
+                if (!digest_id(sha) || !keys.count(sha)) {
+                    bad = true;
+                    return;
+                }
+                const auto &f = files[keys.at(sha)];
+                if (lowercase(f["name"].asString()) != plower || !size || size != f["size"].asUInt64()) {
+                    bad = true;
+                    return;
+                }
+                if (!member.isNull())
+                    bad = true;
+                member["name"] = ppath;
+                member["type"] = ptype;
+                member["sha256"] = sha;
+                member["bytes"] = Json::UInt64(size);
+            });
+            if (bad || member.isNull())
+                continue;
+            auto it = loose_ssu_by_from.find(input);
+            if (it == loose_ssu_by_from.end() || *out_v > it->second.ver)
+                loose_ssu_by_from[input] = LooseSsu{*out_v, output, std::move(member)};
             continue;
         }
         constexpr std::string_view prefix = "outer.aggregatedmetadata_kb", suffix = ".cab";
@@ -3850,6 +4158,17 @@ J desktop_servicing_plan(Cabinet &aggregate, const S &arch, const S &base, const
         require(by_target.size() < 64 && by_target.emplace(output, std::move(step)).second,
                 "ambiguous LCU target");
     }
+    for (auto &[target_ver, step] : loose_by_target) {
+        if (by_target.contains(target_ver))
+            continue;
+        if (auto sit = loose_ssu_by_from.find(step["from"].asString()); sit != loose_ssu_by_from.end()) {
+            step["stack_version"] = sit->second.version;
+            step["servicing_stack"].append(sit->second.member);
+            step["bytes"] = Json::UInt64(step["bytes"].asUInt64() + sit->second.member["bytes"].asUInt64());
+        }
+        if (by_target.size() < 64)
+            by_target.emplace(target_ver, std::move(step));
+    }
     S chain_base = base, chain_target = target;
     J matched_ekb;
     bool already_enabled = false;
@@ -3866,6 +4185,30 @@ J desktop_servicing_plan(Cabinet &aggregate, const S &arch, const S &base, const
                 } else if ((*bv)[2] == (*tv)[2]) {
                     chain_base = prefix_str + std::to_string((*bv)[3]);
                     chain_target = prefix_str + std::to_string((*tv)[3]);
+                    already_enabled = true;
+                }
+            }
+        } else if ((*bv)[0] == (*tv)[0] && (*bv)[1] == (*tv)[1] && (*tv)[2] > (*bv)[2]) {
+            auto leg_it = legacy_ekbs_by_from.find({(*bv)[0], (*bv)[1], (*bv)[2]});
+            if (leg_it != legacy_ekbs_by_from.end()) {
+                auto prefix_str = std::to_string((*bv)[0]) + "." + std::to_string((*bv)[1]) + "." +
+                                  std::to_string((*bv)[2]) + ".";
+                S cand_target = prefix_str + std::to_string((*tv)[3]);
+                if (by_target.contains(cand_target)) {
+                    chain_target = cand_target;
+                    matched_ekb = leg_it->second;
+                }
+            }
+        } else if ((*bv)[0] == (*tv)[0] && (*bv)[1] == (*tv)[1] && (*bv)[2] == (*tv)[2] &&
+                   legacy_ekbs_by_from.size() == 1) {
+            const auto &[fb, ekb] = *legacy_ekbs_by_from.begin();
+            if (fb[0] == (*tv)[0] && fb[1] == (*tv)[1] && fb[2] < (*tv)[2]) {
+                auto prefix_str = std::to_string(fb[0]) + "." + std::to_string(fb[1]) + "." +
+                                  std::to_string(fb[2]) + ".";
+                S cand_target = prefix_str + std::to_string((*tv)[3]);
+                if (by_target.contains(cand_target)) {
+                    chain_base = prefix_str + std::to_string((*bv)[3]);
+                    chain_target = cand_target;
                     already_enabled = true;
                 }
             }
@@ -4156,6 +4499,9 @@ SelectedApps select_apps(const std::optional<UupApps> &apps, const S &wanted, co
         try {
             choice = apps->choose(app, language);
         } catch (const std::exception &e) {
+            if (wanted == "preinstalled" &&
+                std::string_view(e.what()).find(" has no package for ") != std::string_view::npos)
+                continue; // an edition also names apps of other architectures, as in list_apps()
             app_failed(app.family, e.what());
         }
         SelectedApps::Item item{app.family, app.license, choice.stub, {}, {}};
@@ -4166,6 +4512,9 @@ SelectedApps select_apps(const std::optional<UupApps> &apps, const S &wanted, co
                 item.frameworks.push_back(add(*p));
         out.items.push_back(std::move(item));
     }
+    if (wanted == "preinstalled" && out.items.empty())
+        throw UserError("update_has_no_apps", "the update " + build + " names no preinstalled apps for this edition",
+                        {{"build", build}});
     return out;
 }
 struct MappedFile {
@@ -4330,8 +4679,19 @@ void verify_rollup_readback(const J &proof, uint32_t state, bool earlier,
             "checkpoint metadata differs from the signed input: " + root);
     (void)verify_cbs_package_metadata(root, mum, cat);
 }
-J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, const S &edition,
-                     const S &language, UupProgress progress, CbsPackages &required) {
+struct CheckpointBundle {
+    int msu_fd = -1;
+    int meta_fd = -1;
+    uint64_t meta_bytes = 0;
+    bool meta_is_cab = false;
+    int psf_fd = -1;
+    uint64_t psf_bytes = 0;
+    int ssu_fd = -1;
+    uint64_t ssu_bytes = 0;
+    bool is_loose() const noexcept { return msu_fd < 0; }
+};
+J install_checkpoint(const CheckpointBundle &bundle, const J &step, ServicingDisk &disk, const S &arch,
+                     const S &edition, const S &language, UupProgress progress, CbsPackages &required) {
     auto kb = step["kb"].asString(), target = step["to"].asString();
     CbsPackages installed;
     CbsFeatures features;
@@ -4352,10 +4712,21 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
     J receipt;
     if (!step["servicing_stack"].empty()) {
         auto t_ssu0 = prof_now();
-        auto range = locate_msu(fd).stack;
-        require(step["servicing_stack"].size() == 1 &&
-                    range.length == step["servicing_stack"][0]["bytes"].asUInt64(),
-                "unexpected servicing stack extent");
+        int ssu_fd = -1;
+        UpdateRange range{};
+        if (bundle.is_loose()) {
+            require(bundle.ssu_fd >= 0 && step["servicing_stack"].size() == 1 &&
+                        bundle.ssu_bytes == step["servicing_stack"][0]["bytes"].asUInt64(),
+                    "unexpected loose servicing stack extent");
+            ssu_fd = bundle.ssu_fd;
+            range = {0, bundle.ssu_bytes};
+        } else {
+            range = locate_msu(bundle.msu_fd).stack;
+            require(step["servicing_stack"].size() == 1 &&
+                        range.length == step["servicing_stack"][0]["bytes"].asUInt64(),
+                    "unexpected servicing stack extent");
+            ssu_fd = bundle.msu_fd;
+        }
         {
             HiveCache stack_hives;
             stack_hives.live_edits = true;
@@ -4365,7 +4736,7 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
                 ~DetachStack() { d.use_hive_cache(nullptr); }
             } detach_stack{disk};
             {
-                StackContents stack(fd, range, step["servicing_stack"][0]["sha256"].asString());
+                StackContents stack(ssu_fd, range, step["servicing_stack"][0]["sha256"].asString());
                 auto plan = select_stack_packages(stack, installed, arch, step["stack_version"].asString());
                 receipt["stack"] = stage_stack(disk, stack, plan, progress, true);
             }
@@ -4392,7 +4763,12 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
     progress("resolve_cbs_transaction", 0, 0);
     auto tp0 = prof_now();
     wt_spill::log_rss("before_LcuSource");
-    LcuSource source(fd);
+    std::unique_ptr<LcuSource> source_ptr =
+        bundle.is_loose()
+            ? std::make_unique<LcuSource>(bundle.meta_fd, bundle.meta_bytes, bundle.meta_is_cab,
+                                          bundle.psf_fd, bundle.psf_bytes, installed_manifest_dictionary(disk))
+            : std::make_unique<LcuSource>(bundle.msu_fd);
+    LcuSource &source = *source_ptr;
     auto tp1 = prof_now();
     if (prof)
         fprintf(stderr, "[prof] LcuSource=%lldms\n", (long long)prof_ms(tp0, tp1));
@@ -4451,7 +4827,7 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
         // a .cat only where a package has its own; ServicingDisk reads through.
         require(source.parts.mumx.length <= (1U << 30), "oversized MumX container");
         auto container = disk.store_mumx_container_fd(
-            root, fd, source.parts.mumx.offset, source.parts.mumx.length,
+            root, bundle.msu_fd, source.parts.mumx.offset, source.parts.mumx.length,
             source.owned ? source.owned->mumx_shared() : nullptr);
         wt_spill::trim_heap();
         RegistryTransaction reg(disk);
@@ -4718,6 +5094,12 @@ J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, 
     receipt["wrappers"] = Json::UInt64(wrappers.size());
     return receipt;
 }
+J install_checkpoint(int fd, const J &step, ServicingDisk &disk, const S &arch, const S &edition,
+                     const S &language, UupProgress progress, CbsPackages &required) {
+    CheckpointBundle bundle;
+    bundle.msu_fd = fd;
+    return install_checkpoint(bundle, step, disk, arch, edition, language, progress, required);
+}
 J build_uup(const std::vector<S> &args, UupProgress progress) {
     ComposeOptions o(args);
     if (wt_parts::reinstall()) {
@@ -4913,7 +5295,27 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
         }
     }
     J required_servicing;
-    std::vector<std::unique_ptr<Fd>> update_bundles;
+    struct AcquiredStep {
+        std::unique_ptr<Fd> msu, meta, psf, ssu;
+        uint64_t meta_bytes = 0, psf_bytes = 0, ssu_bytes = 0, total_bytes = 0;
+        bool meta_is_cab = false;
+        CheckpointBundle bundle() const {
+            CheckpointBundle b;
+            if (msu) {
+                b.msu_fd = msu->n;
+            } else {
+                b.meta_fd = meta ? meta->n : -1;
+                b.meta_bytes = meta_bytes;
+                b.meta_is_cab = meta_is_cab;
+                b.psf_fd = psf ? psf->n : -1;
+                b.psf_bytes = psf_bytes;
+                b.ssu_fd = ssu ? ssu->n : -1;
+                b.ssu_bytes = ssu_bytes;
+            }
+            return b;
+        }
+    };
+    std::vector<AcquiredStep> update_bundles;
     std::unique_ptr<Fd> enablement_bundle;
     std::unique_ptr<StackContents> checkpoint_stack;
     std::optional<DownloadBatch> batch_opt;
@@ -4944,23 +5346,36 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
                 // Later edges require the post-checkpoint inventory, not this snapshot.
                 if (!plan["steps"].empty()) {
                     auto &first = plan["steps"][0];
-                    auto hash = first["sha256"].asString();
+                    const bool loose = first["layout"].asString() == "express";
+                    auto hash = loose ? first["metadata"]["sha256"].asString() : first["sha256"].asString();
                     if (cached_file(dir.n, hash)) {
                         auto id = keys.at(hash);
                         auto package = acquire(std::span<const S>(&id, 1));
                         progress("resolve_cbs_parents", 0, 0);
-                        auto parts = locate_msu(package->n);
-                        UpdateMetadata metadata(package->n, parts.metadata, parts.mumx);
+                        std::unique_ptr<PackageMetadata> metadata_ptr;
+                        if (loose) {
+                            const bool is_cab = first["metadata"]["format"].asString() == "cab";
+                            if (is_cab)
+                                metadata_ptr = std::make_unique<CabinetMetadata>(package->n);
+                            else
+                                metadata_ptr = std::make_unique<UpdateMetadata>(
+                                    package->n, UpdateRange{0, first["metadata"]["bytes"].asUInt64()},
+                                    UpdateRange{});
+                        } else {
+                            auto parts = locate_msu(package->n);
+                            metadata_ptr =
+                                std::make_unique<UpdateMetadata>(package->n, parts.metadata, parts.mumx);
+                        }
                         {
                             const size_t cbs_budget = wt_mem::select_cbs_chunk_cache_budget(
                                 wt_mem::mem_available_mib(), wt_spill::current_rss_mib());
-                            PackageMetadata::ScopedChunkCacheBudget cbs_cache_scope(metadata, cbs_budget);
+                            PackageMetadata::ScopedChunkCacheBudget cbs_cache_scope(*metadata_ptr, cbs_budget);
                             first["parent_selection"] = select_cbs_roots(
-                                metadata, package_states, first["kb"].asString(), first["to"].asString(),
+                                *metadata_ptr, package_states, first["kb"].asString(), first["to"].asString(),
                                 arch, features, owners,
                                 [&](const S &p) { return read_disk_basis(disk->n, p); }, o.edition);
                         }
-                        metadata.clear_cache();
+                        metadata_ptr->clear_cache();
                     }
                 }
             }
@@ -4979,13 +5394,33 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
                                                        ". No complete native checkpoint chain in this "
                                                        "lock. Use the full catalog or --base-only.");
         auto requirements = db.payload;
-        std::vector<S> pending;
-        for (const auto &step : plan["steps"]) {
-            auto hash = step["sha256"].asString();
+        struct PendingStep {
+            bool loose = false;
+            S msu_key, ssu_key, meta_key, psf_key;
+        };
+        std::vector<PendingStep> pending_steps;
+        std::vector<S> pending_keys;
+        auto require_key = [&](const S &hash, const char *what) -> S {
             auto it = keys.find(hash);
-            require(it != keys.end(), "missing locked checkpoint MSU");
+            require(it != keys.end(), what);
             requirements.emplace(hash, files[it->second]["size"].asUInt64());
-            pending.push_back(it->second);
+            pending_keys.push_back(it->second);
+            return it->second;
+        };
+        for (const auto &step : plan["steps"]) {
+            PendingStep ps;
+            ps.loose = step["layout"].asString() == "express";
+            if (ps.loose) {
+                if (!step["servicing_stack"].empty())
+                    ps.ssu_key = require_key(step["servicing_stack"][0]["sha256"].asString(),
+                                             "missing locked servicing stack CAB");
+                ps.meta_key =
+                    require_key(step["metadata"]["sha256"].asString(), "missing locked LCU metadata package");
+                ps.psf_key = require_key(step["psf"]["sha256"].asString(), "missing locked LCU PSF payload");
+            } else {
+                ps.msu_key = require_key(step["sha256"].asString(), "missing locked checkpoint MSU");
+            }
+            pending_steps.push_back(std::move(ps));
         }
         S ekb_key;
         if (plan.isMember("enablement") && plan["enablement"].isObject()) {
@@ -5002,7 +5437,7 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
         std::vector<S> all_keys;
         if (!ekb_key.empty())
             all_keys.push_back(ekb_key);
-        all_keys.insert(all_keys.end(), pending.begin(), pending.end());
+        all_keys.insert(all_keys.end(), pending_keys.begin(), pending_keys.end());
         {
             std::vector<S> canonical_keys;
             for (auto &[h, size] : db.payload) {
@@ -5021,30 +5456,69 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
             enablement_bundle = acquire(std::span<const S>(all_keys).subspan(all_pos), &shared_batch);
             ++all_pos;
         }
-        for (size_t i = 0; i < pending.size(); ++i) {
+        for (size_t i = 0; i < pending_steps.size(); ++i) {
             auto &step = plan["steps"][Json::ArrayIndex(i)];
-            auto msu = acquire(std::span<const S>(all_keys).subspan(all_pos + i), &shared_batch);
-            try {
-                if (!step["servicing_stack"].empty()) {
-                    progress("preflight_servicing_stack", 0, 0);
-                    auto r = locate_msu(msu->n).stack;
-                    require(step["servicing_stack"].size() == 1 &&
-                                r.length == step["servicing_stack"][0]["bytes"].asUInt64(),
-                            "servicing stack layout mismatch");
-                    auto hash = step["servicing_stack"][0]["sha256"].asString();
-                    size_t n;
-                    if (i == 0) {
-                        checkpoint_stack = std::make_unique<StackContents>(msu->n, r, hash);
-                        n = checkpoint_stack->count();
-                    } else
-                        n = verify_stack(msu->n, r, hash);
-                    progress("preflight_servicing_stack", n, n);
+            const auto &ps = pending_steps[i];
+            AcquiredStep acq;
+            if (ps.loose) {
+                if (!ps.ssu_key.empty()) {
+                    acq.ssu = acquire(std::span<const S>(all_keys).subspan(all_pos), &shared_batch);
+                    ++all_pos;
+                    acq.ssu_bytes = step["servicing_stack"][0]["bytes"].asUInt64();
                 }
-            } catch (const std::exception &e) {
-                throw UupBuildError("needs_servicing",
-                                    step["kb"].asString() + " servicing stack preflight: " + e.what());
+                acq.meta = acquire(std::span<const S>(all_keys).subspan(all_pos), &shared_batch);
+                ++all_pos;
+                acq.meta_bytes = step["metadata"]["bytes"].asUInt64();
+                acq.meta_is_cab = step["metadata"]["format"].asString() == "cab";
+                acq.psf = acquire(std::span<const S>(all_keys).subspan(all_pos), &shared_batch);
+                ++all_pos;
+                acq.psf_bytes = step["psf"]["bytes"].asUInt64();
+                acq.total_bytes = acq.ssu_bytes + acq.meta_bytes + acq.psf_bytes;
+                try {
+                    if (acq.ssu) {
+                        progress("preflight_servicing_stack", 0, 0);
+                        UpdateRange r{0, acq.ssu_bytes};
+                        auto hash = step["servicing_stack"][0]["sha256"].asString();
+                        size_t n;
+                        if (i == 0) {
+                            checkpoint_stack = std::make_unique<StackContents>(acq.ssu->n, r, hash);
+                            n = checkpoint_stack->count();
+                        } else
+                            n = verify_stack(acq.ssu->n, r, hash);
+                        progress("preflight_servicing_stack", n, n);
+                    }
+                } catch (const std::exception &e) {
+                    throw UupBuildError("needs_servicing",
+                                        step["kb"].asString() + " servicing stack preflight: " + e.what());
+                }
+            } else {
+                acq.msu = acquire(std::span<const S>(all_keys).subspan(all_pos), &shared_batch);
+                ++all_pos;
+                struct stat st{};
+                require(!fstat(acq.msu->n, &st) && st.st_size > 0, "cannot read the update package");
+                acq.total_bytes = uint64_t(st.st_size);
+                try {
+                    if (!step["servicing_stack"].empty()) {
+                        progress("preflight_servicing_stack", 0, 0);
+                        auto r = locate_msu(acq.msu->n).stack;
+                        require(step["servicing_stack"].size() == 1 &&
+                                    r.length == step["servicing_stack"][0]["bytes"].asUInt64(),
+                                "servicing stack layout mismatch");
+                        auto hash = step["servicing_stack"][0]["sha256"].asString();
+                        size_t n;
+                        if (i == 0) {
+                            checkpoint_stack = std::make_unique<StackContents>(acq.msu->n, r, hash);
+                            n = checkpoint_stack->count();
+                        } else
+                            n = verify_stack(acq.msu->n, r, hash);
+                        progress("preflight_servicing_stack", n, n);
+                    }
+                } catch (const std::exception &e) {
+                    throw UupBuildError("needs_servicing",
+                                        step["kb"].asString() + " servicing stack preflight: " + e.what());
+                }
             }
-            update_bundles.push_back(std::move(msu));
+            update_bundles.push_back(std::move(acq));
         }
         required_servicing = std::move(plan);
         batch_opt = std::move(shared_batch);
@@ -5242,15 +5716,13 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
                 return installed_steps;
             }
             for (Json::ArrayIndex i = 0; i < steps.size(); ++i) {
-                struct stat package{};
-                require(!fstat(update_bundles.at(i)->n, &package), "cannot read the update package");
-                require_update_space(disk, uint64_t(package.st_size), false);
+                require_update_space(disk, update_bundles.at(i).total_bytes, false);
                 try {
                     J ekb_receipt;
                     if (steps[i].isMember("enablement"))
                         ekb_receipt = apply_enablement(disk, steps[i]["enablement"]);
                     required.clear();
-                    auto step_receipt = install_checkpoint(update_bundles.at(i)->n, steps[i], disk, arch,
+                    auto step_receipt = install_checkpoint(update_bundles.at(i).bundle(), steps[i], disk, arch,
                                                            o.edition, o.language, progress, required);
                     if (!ekb_receipt.isNull())
                         step_receipt["enablement"] = std::move(ekb_receipt);
@@ -5291,11 +5763,8 @@ J build_uup(const std::vector<S> &args, UupProgress progress) {
             }
         };
         // As require_update_space() asks before each step; what one leaves is less.
-        for (size_t i = 0; i < update_bundles.size(); ++i) {
-            struct stat package{};
-            require(!fstat(update_bundles[i]->n, &package), "cannot read the update package");
-            servicing.space += uint64_t(package.st_size) / 2 * (i + 1 == update_bundles.size() ? 5 : 3);
-        }
+        for (size_t i = 0; i < update_bundles.size(); ++i)
+            servicing.space += update_bundles[i].total_bytes / 2 * (i + 1 == update_bundles.size() ? 5 : 3);
         report["image_version"] = "10.0." + build;
         report["scope"] = "native_offline_servicing";
         return write_uup_disk(image->handle(), index, o.output, o.size_mib, o.sector_size,
@@ -9468,7 +9937,7 @@ static S uninstall_blocker(const CbsComponent &c, bool superseded = false) {
             return "service " + s.name;
     if (!c.performance.empty())
         return "performance providers";
-    if (!c.transports.empty() || c.namespace_service || c.winsock_application || !c.network_protocols.empty() ||
+    if (!c.transports.empty() || !c.namespace_services.empty() || c.winsock_application || !c.network_protocols.empty() ||
         !c.network_filters.empty())
         return "network registrations";
     if (c.wcm || c.opaque_wcm || (!superseded && (!c.mof_entries.empty() || !c.registered_mofs.empty())))

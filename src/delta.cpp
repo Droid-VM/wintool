@@ -227,12 +227,14 @@ Bytes bspatch_stream(SrcByte &&src_byte, size_t src_size, View patch, size_t siz
 Bytes decode(View source, View delta, bool baseless, bool envelope,
              const BasisResolver *resolver = nullptr, Bytes *reversal = nullptr,
              Bytes *owned_delta = nullptr,
-             std::array<uint8_t, 32> *verified_target_sha = nullptr) {
+             std::array<uint8_t, 32> *verified_target_sha = nullptr,
+             std::array<uint8_t, 32> *verified_basis_sha = nullptr) {
     need(source.size() <= max_file && delta.size() <= max_file, "delta exceeds resource limit");
     const View whole = delta; // for WINTOOL_PA31_INPUTS
     auto prefix = take(delta, 12);
     const bool pa31 = !std::memcmp(prefix.data(), "PA31", 4);
-    need(pa31 || (envelope && !std::memcmp(prefix.data(), "PA30", 4)), "unsupported delta signature");
+    const bool pa30 = !std::memcmp(prefix.data(), "PA30", 4);
+    need(pa31 || pa30, "unsupported delta signature");
     Bits outer(delta);
     std::optional<Bits> extended;
     if (pa31)
@@ -253,12 +255,21 @@ Bytes decode(View source, View delta, bool baseless, bool envelope,
     // They have the transforms of PA31's types 16 and 32 otherwise.
     const bool older_pe = !pa31 && envelope && !baseless &&
                           ((type == 2 && raw_flags == 0x6e1fe) || (type == 8 && raw_flags == 0x6e63e));
-    const bool older_raw = !pa31 && envelope && type == 1 && raw_flags == 0x60000;
-    const bool framework = older_pe || older_raw;
+    // Pre-24H2 PA30 SSU and LCU PSF forward deltas (e.g. 22000/22621/22631 ARM64)
+    // use the same CLI4 PE preprocessing profiles as PA31 types 16/32/64/128
+    // without PA31's 0x18000000 bits.
+    const bool pa30_cli4_pe =
+        !pa31 && !baseless &&
+        ((type == 16 && (raw_flags == 0x006621fe || raw_flags == 0x086621fe)) ||
+         (type == 32 && (raw_flags == 0x0066263e || raw_flags == 0x0866263e)) ||
+         (type == 64 && (raw_flags == 0x007e203e || raw_flags == 0x087e203e)) ||
+         (type == 128 && (raw_flags == 0x01e6203e || raw_flags == 0x09e6203e)));
+    const bool older_raw = !pa31 && type == 1 && raw_flags == 0x60000;
+    const bool framework = older_pe || pa30_cli4_pe || older_raw;
     const bool raw =
         bare || older_raw || (type == 1 && raw_flags == (pa31 ? 0x18060000ULL : 0x08060000ULL));
     const bool resource_pe =
-        older_pe || (pa31 && !baseless &&
+        older_pe || pa30_cli4_pe || (pa31 && !baseless &&
         ((type == 16 && raw_flags == 0x186621fe) || (type == 32 && raw_flags == 0x1866263e) ||
          (type == 64 && raw_flags == 0x187e203e) || (type == 128 && raw_flags == 0x19e6203e)));
     if ((types & 0x100) || !(raw || resource_pe)) {
@@ -298,13 +309,32 @@ Bytes decode(View source, View delta, bool baseless, bool envelope,
                 if (wt_spill::current_rss_mib() + (size >> 20) + 64 >= 460)
                     wt_spill::reclaim_hives();
             }
+            source_hash_copy.assign(source_hash.begin(), source_hash.end());
             if (resolver) {
-                source_hash_copy.assign(source_hash.begin(), source_hash.end());
                 resolved = (*resolver)(source_hash);
                 need(resolved.size() <= max_file, "basis exceeds resource limit");
                 source = resolved;
             }
             verify(source, source_hash, "PA31 basis SHA-256 mismatch");
+        }
+    } else if (!baseless) {
+        if (resolver) {
+            if (size > (32U << 20)) {
+                wt_spill::reclaim_caches();
+                if (wt_spill::current_rss_mib() + (size >> 20) + 64 >= 460)
+                    wt_spill::reclaim_hives();
+            }
+            resolved = (*resolver)({});
+            need(resolved.size() <= max_file, "basis exceeds resource limit");
+            source = resolved;
+        }
+        if (reversal || verified_basis_sha) {
+            std::array<uint8_t, 32> bh{};
+            unsigned len = 0;
+            need(EVP_Digest(source.data(), source.size(), bh.data(), &len, EVP_sha256(), nullptr) == 1 &&
+                     len == 32,
+                 "cannot hash PA30 basis");
+            source_hash_copy.assign(bh.begin(), bh.end());
         }
     }
     const View basis = source;
@@ -333,7 +363,7 @@ Bytes decode(View source, View delta, bool baseless, bool envelope,
         }
     }
     const bool reread_basis_for_reversal =
-        large_file && reversal && resolver && !source_hash_copy.empty() && size > (48U << 20);
+        pa31 && large_file && reversal && resolver && !source_hash_copy.empty() && size > (48U << 20);
     std::shared_ptr<const wt_spill::SpillBlob> basis_spill;
     // Only pre-spill basis before PE preprocessing (which mutates `resolved`
     // in place). For giant files (>48 MiB, e.g. Defender mpasbase.vdm 127 MiB)
@@ -518,13 +548,28 @@ Bytes decode(View source, View delta, bool baseless, bool envelope,
     }
     if (!target_hash_copy.empty()) {
         verify(result, target_hash_copy, "PA31 target SHA-256 mismatch");
-        if (verified_target_sha && target_hash_copy.size() == 32)
-            std::copy_n(target_hash_copy.begin(), 32, verified_target_sha->begin());
     }
+    std::array<uint8_t, 32> computed_target_sha{};
+    bool have_target_sha = false;
+    if (target_hash_copy.size() == 32) {
+        std::copy_n(target_hash_copy.begin(), 32, computed_target_sha.begin());
+        have_target_sha = true;
+    } else if (verified_target_sha || reversal) {
+        unsigned len = 0;
+        need(EVP_Digest(result.data(), result.size(), computed_target_sha.data(), &len, EVP_sha256(), nullptr) == 1 &&
+                 len == 32,
+             "cannot hash delta target");
+        have_target_sha = true;
+    }
+    if (verified_target_sha && have_target_sha)
+        *verified_target_sha = computed_target_sha;
+    if (verified_basis_sha && source_hash_copy.size() == 32)
+        std::copy_n(source_hash_copy.begin(), 32, verified_basis_sha->begin());
     for (const auto &path : large_inputs)
         remove(path.c_str());
     if (reversal) {
-        View known_inst = target_hash_copy.size() == 32 ? View(target_hash_copy) : View{};
+        const uint64_t rev_flags = pa31 ? flags : (flags | 0x18000000ULL);
+        View known_inst = have_target_sha ? View(computed_target_sha) : View{};
         View known_base = source_hash_copy.size() == 32 ? View(source_hash_copy) : View{};
         if (reread_basis_for_reversal) {
             Bytes fresh_basis = (*resolver)(source_hash_copy);
@@ -534,14 +579,14 @@ Bytes decode(View source, View delta, bool baseless, bool envelope,
                 fresh_basis.clear();
                 fresh_basis.shrink_to_fit();
                 wt_spill::trim_heap_deep();
-                *reversal = make_reverse_blob(result, *fresh_blob, types, type, flags, known_inst, known_base);
+                *reversal = make_reverse_blob(result, *fresh_blob, types, type, rev_flags, known_inst, known_base);
             } else {
-                *reversal = make_reverse(result, fresh_basis, types, type, flags, known_inst, known_base);
+                *reversal = make_reverse(result, fresh_basis, types, type, rev_flags, known_inst, known_base);
             }
         } else if (basis_spill)
-            *reversal = make_reverse_blob(result, *basis_spill, types, type, flags, known_inst, known_base);
+            *reversal = make_reverse_blob(result, *basis_spill, types, type, rev_flags, known_inst, known_base);
         else
-            *reversal = make_reverse(result, basis, types, type, flags, known_inst, known_base);
+            *reversal = make_reverse(result, basis, types, type, rev_flags, known_inst, known_base);
     }
     return result;
 }
@@ -583,6 +628,9 @@ std::optional<std::array<uint8_t, 32>> pa31_basis_hash(View delta) {
         return std::nullopt;
     }
 }
+bool is_pa30_psfx(View delta) {
+    return delta.size() >= 16 && delta.size() <= max_file && std::memcmp(delta.data() + 4, "PA30", 4) == 0;
+}
 std::shared_ptr<const wt_spill::SpillBlob> apply_baseless_delta_to_blob(const wt_spill::SpillBlob &delta_blob) {
     need(delta_blob.size() >= 16 && delta_blob.size() <= max_file, "delta exceeds resource limit");
     uint8_t crc_bytes[4];
@@ -599,10 +647,14 @@ std::shared_ptr<const wt_spill::SpillBlob> apply_baseless_delta_to_blob(const wt
         }
     }
     need(crc == expected_crc, "PSFX delta CRC mismatch");
-    // Read header window (CRC already checked; PA31 prefix starts at offset 4).
+    // Read header window (CRC already checked; PA30/PA31 prefix starts at offset 4).
     const size_t head_len = std::min<size_t>(delta_blob.size() - 4, 4096);
     Bytes head(head_len);
     delta_blob.pread_exact(4, head.data(), head_len);
+    if (head.size() >= 13 && !std::memcmp(head.data(), "PA30", 4)) {
+        auto full = apply_delta({}, delta_blob.read_all(), true);
+        return std::make_shared<wt_spill::SpillBlob>(full, "wt-n-out");
+    }
     need(head.size() >= 13 && !std::memcmp(head.data(), "PA31", 4), "unsupported delta signature");
     const size_t outer_total_bytes = delta_blob.size() - 16;
     const uint64_t outer_end = uint64_t(outer_total_bytes) * 8ULL - (head[12] & 7U);
@@ -820,14 +872,18 @@ std::vector<uint8_t> apply_raw_delta(View source, View delta) {
     return decode(source, delta, false, true); // PA30 as well
 }
 std::vector<uint8_t> apply_from_store(View delta, const BasisResolver &resolve, Bytes *reversal,
-                                      std::array<uint8_t, 32> *verified_target_sha) {
-    return decode({}, checked_patch(delta), false, false, &resolve, reversal, nullptr, verified_target_sha);
+                                      std::array<uint8_t, 32> *verified_target_sha,
+                                      std::array<uint8_t, 32> *verified_basis_sha) {
+    return decode({}, checked_patch(delta), false, false, &resolve, reversal, nullptr, verified_target_sha,
+                  verified_basis_sha);
 }
 std::vector<uint8_t> apply_from_store_move(std::vector<uint8_t> &&delta, const BasisResolver &resolve,
                                            Bytes *reversal,
-                                           std::array<uint8_t, 32> *verified_target_sha) {
+                                           std::array<uint8_t, 32> *verified_target_sha,
+                                           std::array<uint8_t, 32> *verified_basis_sha) {
     Bytes owned = std::move(delta);
-    return decode({}, checked_patch(owned), false, false, &resolve, reversal, &owned, verified_target_sha);
+    return decode({}, checked_patch(owned), false, false, &resolve, reversal, &owned, verified_target_sha,
+                  verified_basis_sha);
 }
 bool is_dcs(View file) {
     return file.size() >= 12 && le(file.first(4)) == 0x01534344;

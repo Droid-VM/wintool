@@ -398,7 +398,7 @@ struct RegistryTransaction::Impl {
     S native_arch(const S &arch) {
         if (arch == "amd64" || arch == "arm64")
             return arch;
-        if (arch == "arm64.x86")
+        if (arch == "arm64.x86" || arch == "arm64.arm")
             return "arm64";
         select_control();
         char cs[24];
@@ -580,11 +580,24 @@ void update_start_menu_shortcut(ServicingDisk &disk, const ShortcutChange &ch) {
         return;
     const S ini_rel = folder.empty() ? S("desktop.ini") : folder + "/desktop.ini";
     const auto ini = disk.read(base + ini_rel, 1U << 20);
-    need(ini.size() >= 2 && ini[0] == 0xff && ini[1] == 0xfe && ini.size() % 2 == 0, "unsupported desktop.ini encoding");
+    const bool utf16 = ini.size() >= 2 && ini[0] == 0xff && ini[1] == 0xfe;
     S body;
-    for (size_t i = 2; i < ini.size(); i += 2) {
-        need(!ini[i + 1] && ini[i], "unsupported desktop.ini text");
-        body += char(ini[i]);
+    if (utf16) {
+        need(ini.size() % 2 == 0, "unsupported desktop.ini encoding");
+        for (size_t i = 2; i < ini.size(); i += 2) {
+            need(!ini[i + 1] && ini[i], "unsupported desktop.ini text");
+            body += char(ini[i]);
+        }
+    } else {
+        need(!ini.empty() &&
+                 !(ini.size() >= 2 && ((ini[0] == 0xfe && ini[1] == 0xff) ||
+                                       (ini.size() >= 3 && ini[0] == 0xef && ini[1] == 0xbb && ini[2] == 0xbf))),
+             "unsupported desktop.ini encoding");
+        for (uint8_t b : ini) {
+            need(b == '\t' || b == '\r' || b == '\n' || (b >= 0x20 && b < 0x7f),
+                 "unsupported desktop.ini text");
+            body += char(b);
+        }
     }
     auto localized = [&](const S &display) {
         S path;
@@ -614,10 +627,15 @@ void update_start_menu_shortcut(ServicingDisk &disk, const ShortcutChange &ch) {
     need(value.starts_with("@") && folded(value).ends_with(folded("\\" + leaf + ",-" + std::to_string(old_id))),
          ("desktop.ini entry differs from its signed declaration: " + name).c_str());
     body.replace(found + key.size(), value.size(), localized(new_display));
-    Bytes out{0xff, 0xfe};
-    for (char c : body) {
-        out.push_back(uint8_t(c));
-        out.push_back(0);
+    Bytes out;
+    if (utf16) {
+        out = {0xff, 0xfe};
+        for (char c : body) {
+            out.push_back(uint8_t(c));
+            out.push_back(0);
+        }
+    } else {
+        out.assign(body.begin(), body.end());
     }
     disk.replace_start_menu(ini_rel, ini, out);
 }
@@ -813,7 +831,8 @@ void RegistryTransaction::require_driver_upgrade(const CbsComponent &d) {
 std::map<S, bool> RegistryTransaction::prepare_nested_driver(const CbsComponent &c,
                                                              std::span<const uint8_t> dictionary) {
     need(!c.driver_inf.empty() && !c.driver_repository.empty() && !c.boot_recovery &&
-             (c.assembly.arch == "arm64" || c.assembly.arch == "amd64" || c.assembly.arch == "x86") &&
+             (c.assembly.arch == "arm64" || c.assembly.arch == "amd64" || c.assembly.arch == "x86" ||
+              c.assembly.arch == "arm") &&
              c.assembly.type == "dualModeDriver",
          "unrecognized nested driver deployment");
     auto old = c.assembly;
@@ -841,7 +860,12 @@ std::map<S, bool> RegistryTransaction::prepare_nested_driver(const CbsComponent 
             old_repo = name;
         }
     // x64 8037's repositories nest Amd64 (11 of 12; one amd64).
-    const S nest = c.assembly.arch == "arm64" ? "arm64" : c.assembly.arch == "amd64" ? "Amd64" : "I386";
+    const S nest = c.assembly.arch == "arm64" ? "arm64"
+                   : c.assembly.arch == "amd64" ? "Amd64"
+                   : c.assembly.arch == "arm" ? "arm" : "I386";
+    const S spool_arch = c.assembly.arch == "arm64" ? "arm64"
+                         : c.assembly.arch == "amd64" ? "x64"
+                         : c.assembly.arch == "arm" ? "arm" : "w32x86";
     need(old_repo.starts_with(prefix) && old_repo.size() == prefix.size() + 16 &&
              old_repo.find_first_not_of("0123456789abcdef", prefix.size()) == S::npos,
          "invalid predecessor driver repository");
@@ -868,9 +892,12 @@ std::map<S, bool> RegistryTransaction::prepare_nested_driver(const CbsComponent 
         if (!(flags == 1 || flags == 0x101 || flags == 0x201) ||
             !manifest_projects_file(xml, stem, folded(f.name), folded(f.destination), bytes, c.assembly.arch))
             throw std::runtime_error("nested printer member differs from its registered predecessor: " + relative);
+        S resolved_dest = f.destination;
+        if (folded(resolved_dest) == "$(runtime.system32)\\spool\\drivers\\%ws\\3\\")
+            resolved_dest = "$(runtime.system32)\\spool\\drivers\\" + spool_arch + "\\3\\";
         projections.emplace(relative,
                             disk.driver_projection(stem, f.name, old_repo,
-                                                   disk.destination(f.destination, c.assembly.arch)));
+                                                   disk.destination(resolved_dest, c.assembly.arch)));
     }
     // These implicit directories are part of the package, not spooler setup.
     // Use the existing same-family subdirectory as the security template.
@@ -923,7 +950,9 @@ void RegistryTransaction::stage_inf_driver(const CbsComponent &d, std::span<cons
     std::set<S> names;
     for (const auto &n : edit.values(old_key))
         names.insert(folded(n));
-    need(names == std::set<S>{"", "provider", "signerscore", "filesize", "statusflags", "version"} &&
+    const bool has_status = names.contains("statusflags");
+    need((names == std::set<S>{"", "provider", "signerscore", "filesize", "statusflags", "version"} ||
+          names == std::set<S>{"", "provider", "signerscore", "filesize", "version"}) &&
              edit.children(old_key).empty() && !edit.has_key(key),
          "unexpected INF-staged predecessor package");
     // FileSize is the sum of the package files; the offline store has no PNF.
@@ -932,8 +961,10 @@ void RegistryTransaction::stage_inf_driver(const CbsComponent &d, std::span<cons
         size[i] = uint8_t(file_bytes >> (8 * i));
     edit.ensure(key);
     edit.set_security(key, edit.security(old_key));
-    for (const auto *n : {"", "Provider", "SignerScore", "StatusFlags"})
+    for (const auto *n : {"", "Provider", "SignerScore"})
         edit.set(key, n, *edit.read(old_key, n));
+    if (has_status)
+        edit.set(key, "StatusFlags", *edit.read(old_key, "StatusFlags"));
     edit.set(key, "Version", HiveValue{3, std::move(next)});
     edit.set(key, "FileSize", HiveValue{11, std::move(size)});
     // The INF's registration names the new package, which replaces the old
@@ -963,7 +994,7 @@ void RegistryTransaction::verify_driver(const CbsComponent &d) const {
     auto &edit = impl->state(impl->driver_hive(d.driver_inf)).edit;
     const S inf_key = "DriverDatabase\\DriverInfFiles\\" + d.driver_inf;
     const auto active = folded(ascii_sz(edit.read(inf_key, "Active")));
-    if (d.assembly.arch == "x86" && native_driver_package(active, d.driver_inf)) {
+    if ((d.assembly.arch == "x86" || d.assembly.arch == "arm") && native_driver_package(active, d.driver_inf)) {
         // Staged for x86 clients: listed, while the native package stays active.
         auto list = edit.read(inf_key, "");
         bool listed = false;
@@ -1430,7 +1461,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
     bool native_follows = false; // a newer native build registers the shared declarations
     Bytes native_manifest;
     if (!c.native_contracts.empty()) {
-        need(c.assembly.arch == "arm64.x86" || c.assembly.arch == "x86" || c.assembly.arch == "wow64",
+        need(c.assembly.arch == "arm64.x86" || c.assembly.arch == "arm64.arm" || c.assembly.arch == "x86" ||
+                 c.assembly.arch == "arm" || c.assembly.arch == "wow64",
              "shared native declaration on unknown architecture");
         native_peer = c.assembly;
         native_peer.arch = impl->native_arch(c.assembly.arch);
@@ -1612,7 +1644,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
     std::map<S, std::pair<S, S>> publisher_changes;
     auto registered_module = [&](const S &name, const S &dest, bool wow) {
         const auto &inventory = impl->state("COMPONENTS").edit;
-        need(!wow || ((c.assembly.arch == "arm64.x86" || c.assembly.arch == "wow64") && dest == "$(runtime.system32)\\"),
+        need(!wow || ((c.assembly.arch == "arm64.x86" || c.assembly.arch == "arm64.arm" ||
+                       c.assembly.arch == "wow64") && dest == "$(runtime.system32)\\"),
              "invalid WOW setup launcher destination");
         // On an x64 image the native owner is amd64 (appid-event 7309: srpapi.dll).
         const S arch = wow ? c.assembly.arch : impl->native_arch(c.assembly.arch);
@@ -1620,7 +1653,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                  dest == "$(runtime.system32)\\oobe\\" || dest == "$(runtime.drivers)\\" ||
                  dest == "$(runtime.system32)\\drivers\\umdf\\",
              "unsupported registered module destination");
-        const S dir = wow                                      ? "/Windows/SysWOW64"
+        const S dir = wow                                      ? (c.assembly.arch == "arm64.arm" ? "/Windows/SysArm32"
+                                                                                                  : "/Windows/SysWOW64")
                       : dest == "$(runtime.system32)\\setup\\" ? "/Windows/System32/setup"
                       : dest == "$(runtime.system32)\\oobe\\"  ? "/Windows/System32/oobe"
                       : dest == "$(runtime.system32)\\drivers\\umdf\\" ? "/Windows/System32/drivers/UMDF"
@@ -1630,8 +1664,9 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         S owner;
         for (auto &stem : owners) {
             stem = folded(stem);
-            // A WOW module may belong to a pure x86 component (x86_...spp-client's slc.dll).
-            if (!(stem.starts_with(arch + "_") || (wow && stem.starts_with("x86_"))) ||
+            // A WOW module may belong to a pure x86/arm component (x86_...spp-client's slc.dll).
+            const S pure_wow = c.assembly.arch == "arm64.arm" ? "arm_" : "x86_";
+            if (!(stem.starts_with(arch + "_") || (wow && stem.starts_with(pure_wow))) ||
                 !impl->disk.member_projects_to(stem, name, dir))
                 continue;
             need(owner.empty(), "ambiguous installed external resource projection");
@@ -1683,7 +1718,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 // service is already registered with that image path by the
                 // installed predecessor; nothing binds or changes.
                 if (S(e.what()).starts_with("external resource has no installed native projection") &&
-                    (c.assembly.arch == "arm64.x86" || c.assembly.arch == "wow64") && dest == "$(runtime.drivers)\\" &&
+                    (c.assembly.arch == "arm64.x86" || c.assembly.arch == "arm64.arm" ||
+                     c.assembly.arch == "wow64") && dest == "$(runtime.drivers)\\" &&
                     impl->previous_winners.contains(c.identity) && [&] {
                         try {
                             (void)impl->disk.read("/Windows/System32/drivers/" + name, 128U << 20);
@@ -1704,6 +1740,51 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                                folded(reg_text(*image)) == folded(s.command);
                     });
                     if (registered)
+                        continue;
+                }
+                // A WOW component may carry a channel-less event publisher whose
+                // native System32 binary was never shipped (21H2 SNMP evntagnt
+                // arm64.arm names %systemroot%\system32\evntagnt.exe while only
+                // SysArm32\evntagnt.dll exists). If the unchanged publisher is
+                // already registered in WINEVT and nothing else needs this binary,
+                // keep verifying its registry entry without requiring a PE file.
+                if (S(e.what()).starts_with("external resource has no installed native projection") &&
+                    (c.assembly.arch == "arm64.x86" || c.assembly.arch == "arm64.arm" ||
+                     c.assembly.arch == "wow64") &&
+                    dest == "$(runtime.system32)\\" && impl->previous_winners.contains(c.identity) &&
+                    c.inherited_xml.contains("instrumentation") && !c.external_setup_exports.contains(name) &&
+                    !(c.winsock_application && folded(c.winsock_application->executable) == folded(name)) &&
+                    std::ranges::none_of(c.performance, [&](const auto &pf) {
+                        auto slash = pf.module.rfind('\\');
+                        return folded(slash == S::npos ? pf.module : pf.module.substr(slash + 1)) == folded(name);
+                    }) &&
+                    std::ranges::none_of(c.tasks, [&](const auto &tk) { return folded(tk.module) == folded(name); }) &&
+                    [&] {
+                        try {
+                            (void)impl->disk.read("/Windows/System32/" + name, 128U << 20);
+                            return false;
+                        } catch (const std::runtime_error &) {
+                            return true;
+                        }
+                    }()) {
+                    const auto &sw = impl->state("SOFTWARE").edit;
+                    bool matched = false, valid = true;
+                    for (const auto &p : c.event_providers) {
+                        auto slash = p.module.rfind('\\');
+                        if (folded(slash == S::npos ? p.module : p.module.substr(slash + 1)) != folded(name))
+                            continue;
+                        matched = true;
+                        const S pub = "Microsoft\\Windows\\CurrentVersion\\WINEVT\\Publishers\\" + p.guid;
+                        auto res = sw.read(pub, "ResourceFileName"), msg = sw.read(pub, "MessageFileName");
+                        if (!p.channels.empty() || !p.control_guid.empty() || !p.inherited_message_refs.empty() ||
+                            p.check_template || !res || res->type != 2 ||
+                            folded(reg_text(*res)) != folded(p.module) || !msg || msg->type != 2 ||
+                            folded(reg_text(*msg)) != folded(p.message_module.empty() ? p.module : p.message_module)) {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    if (matched && valid)
                         continue;
                 }
                 // A new module another native component of this package writes
@@ -1739,7 +1820,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         if (!install && !external.contains(name))
             continue;
         const auto &dest = c.external_modules.at(name);
-        const bool wow_arch = c.assembly.arch == "arm64.x86" || c.assembly.arch == "wow64";
+        const bool wow_arch =
+            c.assembly.arch == "arm64.x86" || c.assembly.arch == "arm64.arm" || c.assembly.arch == "wow64";
         need(((c.assembly.arch == "arm64" || c.assembly.arch == "amd64") &&
               (dest == "$(runtime.system32)\\setup\\" ||
                (dest == "$(runtime.system32)\\" &&
@@ -1911,7 +1993,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         // build (PCRPF 9278: its task, beside Setup's migration rules) registers
         // nothing itself; the native component does.
         const bool wow_shared_only =
-            (c.assembly.arch == "arm64.x86" || c.assembly.arch == "wow64" || c.assembly.arch == "x86") &&
+            (c.assembly.arch == "arm64.x86" || c.assembly.arch == "arm64.arm" ||
+             c.assembly.arch == "wow64" || c.assembly.arch == "x86" || c.assembly.arch == "arm") &&
             !c.native_contracts.empty() &&
             std::all_of(c.inherited_xml.begin(), c.inherited_xml.end(),
                         [&](const auto &x) { return c.native_contracts.contains(x.first); }) &&
@@ -1923,7 +2006,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         // A new component whose only installer is its WCM configuration (and
         // Setup's upgrade migration rules): its schema family is compiled below.
         const bool wcm_only =
-            install && (c.wcm || c.opaque_wcm) && !c.inherited_xml.empty() &&
+            install && (c.wcm || c.opaque_wcm) && (c.wcm || !c.inherited_xml.empty()) &&
             std::ranges::all_of(c.inherited_xml, [](const auto &x) { return x.first == "configuration"; }) &&
             c.event_providers.empty() && !c.language_pack && c.resource_aliases.empty() && !c.os_loader_group &&
             !c.inherited_directories && c.tasks.empty() && !c.mui_cache && c.classic_counter_inis.empty() &&
@@ -2046,9 +2129,34 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             c.classic_counter_inis.empty() && c.retained_counter_inis.empty() &&
             c.profile_actions.empty() && c.retained_profile_keys.empty() &&
             c.firewall.rules.empty() && c.firewall.authenticated_execute_url.empty() && !deferred;
+        // A new component whose only installer is a Sysprep registry-action
+        // provider (IntegratedServicesPolicy-DeviceRegion 5983, new in 23H2):
+        // append its entry to ActionFiles\<Stage>.xml directly.
+        const bool sysprep_registry_only =
+            install && c.sysprep_registry && !c.sysprep_registry->rows.empty() &&
+            c.sysprep_registry->groups.empty() && !c.sysprep_registry->files && c.sysprep_hooks.empty() &&
+            c.inherited_xml.size() == 1 && c.inherited_xml.contains("imaging") && !c.language_pack &&
+            c.resource_aliases.empty() && !c.os_loader_group && !c.inherited_directories && c.tasks.empty() &&
+            !c.mui_cache && c.classic_counter_inis.empty() && c.retained_counter_inis.empty() &&
+            c.profile_actions.empty() && c.retained_profile_keys.empty() && c.firewall.rules.empty() &&
+            c.firewall.authenticated_execute_url.empty() && !deferred;
+        if (sysprep_registry_only) {
+            const auto &stage = c.sysprep_registry->stage;
+            auto before = impl->disk.read("/Windows/System32/Sysprep/ActionFiles/" + stage + ".xml", 4U << 20);
+            auto updated = add_sysprep_registry(before, c.assembly, *c.sysprep_registry);
+            impl->disk.replace_sysprep(stage, before, updated);
+        }
+        const bool upgrade_ai_only =
+            install && c.inherited_xml.size() == 1 &&
+            (c.inherited_xml.contains("UpgradeAI") || c.inherited_xml.contains("UpgradeAINi")) &&
+            !c.language_pack && c.resource_aliases.empty() && !c.os_loader_group &&
+            !c.inherited_directories && c.tasks.empty() && !c.mui_cache &&
+            c.classic_counter_inis.empty() && c.retained_counter_inis.empty() &&
+            c.profile_actions.empty() && c.retained_profile_keys.empty() &&
+            c.firewall.rules.empty() && c.firewall.authenticated_execute_url.empty() && !deferred;
         return !install || policy_only || aliases_only || directories_only || migration_only || firewall_only ||
                wow_shared_only || events_only || wcm_only || mof_only || mui_cache_only || counter_text_only ||
-               feature_only;
+               feature_only || sysprep_registry_only || upgrade_ai_only;
     }();
     // A new component whose only inherited declaration is its OS Loader category
     // membership (BootEnvironment-DVD-EFISys 7019, new in KB5129195): the category
@@ -2183,6 +2291,27 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 auto live = impl->disk.read(path, 16U << 20);
                 if (base64_sha256(live) != *before)
                     throw std::runtime_error("live MOF differs from its signed predecessor: " + leaf);
+                // A changed WOW source (e.g. arm64.arm wmic cli.mof): CSI compiles
+                // only native System32 sources unless the WOW path is explicitly
+                // listed in Autorecover MOFs.
+                if (c.assembly.arch == "arm64.x86" || c.assembly.arch == "arm64.arm" ||
+                    c.assembly.arch == "wow64") {
+                    const auto &sw = impl->state("SOFTWARE").edit;
+                    const S cim = "Microsoft\\WBEM\\CIMOM";
+                    const S wow_dir = c.assembly.arch == "arm64.arm" ? "sysarm32\\wbem\\" : "syswow64\\wbem\\";
+                    auto names_wow = [&](const std::optional<HiveValue> &l) {
+                        if (!l)
+                            return false;
+                        S text;
+                        for (size_t i = 0; i + 1 < l->bytes.size(); i += 2)
+                            text += char(l->bytes[i] >= 'A' && l->bytes[i] <= 'Z' ? l->bytes[i] + 32 : l->bytes[i]);
+                        return text.find(wow_dir + folded(leaf)) != S::npos;
+                    };
+                    if (!names_wow(sw.read(cim, "Autorecover MOFs")) &&
+                        !names_wow(sw.read("Wow6432Node\\" + cim, "Autorecover MOFs")) &&
+                        !names_wow(sw.read("WowAA32Node\\" + cim, "Autorecover MOFs")))
+                        continue;
+                }
                 // Its DeleteInstance pragmas are part of that contract too (PolicMan.mof
                 // 8457 only gains a final newline; it keeps eleven).
                 auto prior = wmi::parse_mof(live);
@@ -2476,7 +2605,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             if (incoming.size() >= 4 && !memcmp(incoming.data(), "DCM\1", 4))
                 incoming = decode_manifest(dictionary, incoming);
             auto maps = impl->disk.wmi_mappings();
-            std::vector<std::pair<size_t, Bytes>> retained; // retained sources, by autorecover position
+            std::vector<std::tuple<size_t, S, Bytes>> retained; // retained sources, by autorecover position
             auto autorecover_position = [&](const S &mof) {
                 // The list may hold empty items; split the UTF-16 text on NULs.
                 size_t index = 0;
@@ -2516,7 +2645,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                     auto wow_list = sw.read("Wow6432Node\\" + cim, "Autorecover MOFs");
                     never_compiled = !listed(*list) && !(wow_list && listed(*wow_list));
                 }
-                auto bytes = impl->disk.read(dir_path + "/" + mof, 1U << 20);
+                auto bytes = impl->disk.read(dir_path + "/" + mof, 4U << 20);
                 const bool registered = impl->disk.member_projects_to(stem, mof, dir_path) &&
                                         manifest_projects_file(xml, stem, mof, macro, bytes, c.assembly.arch);
                 if (registered && (c.assembly.arch == "arm64" || c.assembly.arch == "amd64") &&
@@ -2537,7 +2666,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 // native sources: the autorecover lists name System32 paths alone
                 // (the WOW list is empty in the base). With no SysWOW64 entry the
                 // WOW copy was never compiled, so it needs no recompilation.
-                if (registered && (c.assembly.arch == "arm64.x86" || c.assembly.arch == "wow64") &&
+                if (registered && (c.assembly.arch == "arm64.x86" || c.assembly.arch == "arm64.arm" ||
+                                   c.assembly.arch == "wow64") &&
                     !manifest_projects_file(incoming, c.identity, mof, macro, bytes, c.assembly.arch) &&
                     manifest_wbem_digest(incoming, mof, macro)) {
                     auto names_wow = [&](const std::optional<HiveValue> &l) {
@@ -2546,7 +2676,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                         S text;
                         for (size_t i = 0; i + 1 < l->bytes.size(); i += 2)
                             text += char(l->bytes[i] >= 'A' && l->bytes[i] <= 'Z' ? l->bytes[i] + 32 : l->bytes[i]);
-                        return text.find("syswow64\\wbem\\" + folded(mof)) != S::npos;
+                        const S wow_dir = c.assembly.arch == "arm64.arm" ? "sysarm32\\wbem\\" : "syswow64\\wbem\\";
+                        return text.find(wow_dir + folded(mof)) != S::npos;
                     };
                     if (!names_wow(list) && !names_wow(sw.read("Wow6432Node\\" + cim, "Autorecover MOFs")))
                         continue;
@@ -2566,7 +2697,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                     const auto native = native_peer.store_name();
                     const auto native_dir = impl->disk.destination(macro, native_peer.arch);
                     need(impl->disk.member_projects_to(native, mof, native_dir) &&
-                             impl->disk.read(native_dir + "/" + mof, 1U << 20) == bytes &&
+                             impl->disk.read(native_dir + "/" + mof, 4U << 20) == bytes &&
                              manifest_projects_file(native_manifest, native, mof, macro, bytes),
                          "WOW and registered native WMI inputs differ");
                 }
@@ -2614,7 +2745,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                         // update changed the repository (887 after KB5043080):
                         // byte identity with the canonical image no longer holds,
                         // so the full compiler proves retention semantically.
-                        retained.emplace_back(autorecover_position(mof), bytes);
+                        retained.emplace_back(autorecover_position(mof), mof, bytes);
                     }
                 } else if (!never_compiled)
                     try {
@@ -2622,18 +2753,27 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                     } catch (const std::runtime_error &) {
                         // The narrow ETW checker rejects some valid syntax; the
                         // full compiler proves the same retention semantically.
-                        retained.emplace_back(autorecover_position(mof), bytes);
+                        retained.emplace_back(autorecover_position(mof), mof, bytes);
                     }
             }
             // Verified together, in the order Windows compiled them.
-            std::ranges::sort(retained, {}, [](const auto &r) { return r.first; });
+            std::ranges::sort(retained, {}, [](const auto &r) { return std::get<0>(r); });
             std::vector<std::span<const uint8_t>> sources;
-            for (const auto &[_, b] : retained)
+            for (const auto &[_, __, b] : retained)
                 sources.push_back(b);
             if (!sources.empty()) {
-                auto batch = parse_retained_mof_batch(sources);
-                if (!batch.empty())
-                    impl->retained_mof_batches.push_back(std::move(batch));
+                try {
+                    auto batch = parse_retained_mof_batch(sources);
+                    if (!batch.empty())
+                        impl->retained_mof_batches.push_back(std::move(batch));
+                } catch (const std::runtime_error &) {
+                    // Unchanged MOFs using syntax outside the ETW/class compiler
+                    // (e.g. WMIC cli.mof / cliegaliases.mof embedded instances)
+                    // are proven retained when their signed bytes and the WMI
+                    // repository both still match the canonical image.
+                    for (const auto &[_, leaf, b] : retained)
+                        impl->disk.prove_wmi_retention(leaf, b);
+                }
             }
         }
         // Staging runs no firewall installer: changed rules of a staged
@@ -2663,9 +2803,12 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             need(dll != c.files.end(), "native MVID placeholder has no System32 DLL");
             const auto &leaf = dll->first;
             auto bytes = impl->disk.read("/Windows/WinSxS/" + stem + "/" + leaf, 128U << 20);
-            const bool wow = c.assembly.arch == "arm64.x86" || c.assembly.arch == "wow64";
-            need((!install ||
-                  impl->disk.member_projects_to(stem, leaf, wow ? "/Windows/SysWOW64" : "/Windows/System32")) &&
+            const bool wow = c.assembly.arch == "arm64.x86" || c.assembly.arch == "arm64.arm" ||
+                             c.assembly.arch == "wow64";
+            const char *sysdir = c.assembly.arch == "arm64.arm"
+                                     ? "/Windows/SysArm32"
+                                     : (wow ? "/Windows/SysWOW64" : "/Windows/System32");
+            need((!install || impl->disk.member_projects_to(stem, leaf, sysdir)) &&
                      manifest_projects_file(xml, stem, leaf, "$(runtime.system32)\\", bytes, c.assembly.arch),
                  "native MVID placeholder has no signed predecessor DLL");
             if (!wow)
@@ -2789,7 +2932,8 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                         continue; // a service-hosted (AppID) handler, retained unchanged
                     // A WOW copy's task runs the native program; the native winner's
                     // declaration (same_native_contracts) owns and verifies it.
-                    if ((c.assembly.arch == "arm64.x86" || c.assembly.arch == "wow64") && c.native_contracts.contains("taskScheduler"))
+                    if ((c.assembly.arch == "arm64.x86" || c.assembly.arch == "arm64.arm" ||
+                         c.assembly.arch == "wow64") && c.native_contracts.contains("taskScheduler"))
                         continue;
                     auto owned = c.files.find(module);
                     auto check_module = [&](const Bytes &image) {
@@ -2999,18 +3143,26 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         if (!c.resource_aliases.empty() && c.driver_inf.empty())
             need(same_resource_aliases(xml, old, c), "new or changed localized resource family alias");
         if (c.mui_cache) {
-            need(same_cached_mui_resources(xml, old, *c.mui_cache),
-                 "changed MUI cache policy");
             if (install)
                 require_clean_mui_cache(c.assembly.arch);
+            else
+                need(same_cached_mui_resources(xml, old, *c.mui_cache),
+                     "changed MUI cache policy");
         }
         // A changed directory declaration needs no inherited contract: the
         // projection amends each existing directory with its new descriptor and
         // creates a missing one only from a complete descriptor (CodeIntegrity
         // 9444 adds CIPolicies\Reserved). A staged component's directories are
         // created when it is enabled (IIS WebEngine 9457 secures inetpub\temp).
+        // A component that gains its first structured WCM configuration
+        // (Devices-Lights-WinRT in 23H2 adding DefaultLightingProvider) has no
+        // inherited_xml["configuration"] entry; detect the absent predecessor
+        // configuration here so its schema family is compiled from scratch.
+        if (install && c.wcm && !manifest_has_configuration(xml))
+            impl->new_wcm_families.insert(c.identity);
         bool new_sysprep = false;
         std::optional<SysprepRegistryActions> prior_sysprep; // a changed registry-action provider
+        std::map<S, SysprepHook> prior_sysprep_hooks;
         if (!c.inherited_xml.empty() && !same_inherited_xml(xml, old, c)) {
             auto current = c.stored_manifest;
             if (current.size() >= 4 && !memcmp(current.data(), "DCM\1", 4))
@@ -3043,6 +3195,27 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                     differences.erase(it);
                 else
                     prior_sysprep.reset();
+            }
+            // A Sysprep module provider whose hosting DLL moved while keeping
+            // stage, order, and entry points (WindowsUpdateClient-Core 6060:
+            // wuauserv.dll -> wuaueng.dll).
+            if (auto it = std::find(differences.begin(), differences.end(), "imaging");
+                install && it != differences.end() && !c.sysprep_hooks.empty() && !c.sysprep_registry) {
+                auto hooks = declared_sysprep_hooks(xml);
+                bool compat = hooks.size() == c.sysprep_hooks.size();
+                for (const auto &[stage, h] : c.sysprep_hooks) {
+                    auto p = hooks.find(stage);
+                    compat = compat && p != hooks.end() && p->second.order == h.order &&
+                             p->second.modules.size() == h.modules.size();
+                    for (size_t i = 0; compat && i < h.modules.size(); ++i)
+                        compat = p->second.modules[i].validate == h.modules[i].validate &&
+                                 p->second.modules[i].method == h.modules[i].method &&
+                                 p->second.modules[i].mode == h.modules[i].mode;
+                }
+                if (compat) {
+                    prior_sysprep_hooks = std::move(hooks);
+                    differences.erase(it);
+                }
             }
             // URL reservations the update drops (RemoteConnectionManager 9444:
             // http://+:3387/rdp/, with its RemoteDesktop-In-TCP-WS rule). Each must
@@ -3165,6 +3338,36 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 impl->retired_registry_values[c.identity] = std::move(update.removed_values);
                 impl->previous_registry_values[c.identity] = std::move(update.previous_values);
             };
+            // A trustInfo change restricted to a legacy-form service ACL
+            // (LpaSvc-ServerCfg 9711) and/or modelled registry key security
+            // descriptors (DNS-Client-MinWin 28000.2206/.3779 adding D:P on
+            // ZTDNS, possibly alongside a service setting change in
+            // memberships) is applied directly by the service/registry
+            // projections.
+            if (install && !registry_changed &&
+                std::ranges::find(differences, S("trustInfo")) != differences.end()) {
+                std::set<S> legacy, reg_sds;
+                for (const auto &svc : c.services)
+                    if (svc.verify_legacy_acl)
+                        legacy.insert(folded(svc.descriptor));
+                for (const auto &a : c.registry)
+                    if (!a.security.empty() && !a.retain_offline_dacl && !a.retain_local_admin_acl)
+                        reg_sds.insert(folded(a.security));
+                if (!legacy.empty() && trust_only_changes_definitions(xml, old, current, c.assembly, legacy)) {
+                    impl->legacy_acl_updates.insert(c.identity);
+                    std::erase(differences, S("trustInfo"));
+                } else if (!reg_sds.empty() &&
+                           trust_only_changes_definitions(xml, old, current, c.assembly, reg_sds)) {
+                    std::erase(differences, S("trustInfo"));
+                } else if (!legacy.empty() && !reg_sds.empty()) {
+                    std::set<S> combined = legacy;
+                    combined.insert(reg_sds.begin(), reg_sds.end());
+                    if (trust_only_changes_definitions(xml, old, current, c.assembly, combined)) {
+                        impl->legacy_acl_updates.insert(c.identity);
+                        std::erase(differences, S("trustInfo"));
+                    }
+                }
+            }
             if (differences.empty()) {
                 // Only a new Sysprep provider (registered below) or shared native
                 // declarations.
@@ -3211,28 +3414,6 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                 // Operational channel; WebAuthN adds passkey channels) is
                 // registered anew below and checked against the compiled
                 // template of its module (write_event_publisher).
-            } else if (install && differences == std::vector<S>{"trustInfo"} && [&] {
-                           std::set<S> legacy;
-                           for (const auto &svc : c.services)
-                               if (svc.verify_legacy_acl)
-                                   legacy.insert(folded(svc.descriptor));
-                           return !legacy.empty() && trust_only_changes_definitions(xml, old, current, c.assembly, legacy);
-                       }()) {
-                // Only a legacy-form service ACL changed (LpaSvc-ServerCfg 9711
-                // grants its service SID DC instead of LocalService): the x64
-                // 26100.9974 reference stores the new declaration.
-                impl->legacy_acl_updates.insert(c.identity);
-            } else if (install && differences == std::vector<S>{"trustInfo"} && [&] {
-                           std::set<S> reg_sds;
-                           for (const auto &a : c.registry)
-                               if (!a.security.empty() && !a.retain_offline_dacl && !a.retain_local_admin_acl)
-                                   reg_sds.insert(folded(a.security));
-                           return !reg_sds.empty() &&
-                                  trust_only_changes_definitions(xml, old, current, c.assembly, reg_sds);
-                       }()) {
-                // Only a registry key security descriptor changed (e.g.
-                // DNS-Client-MinWin 28000.2206 adds D:P on ZTDNS);
-                // apply_registry applies the updated SDDL via edit.set_security().
             } else if (differences == std::vector<S>{"localization"} &&
                        only_unreferenced_strings_added(xml, current, old, c)) {
                 // Only localized strings that nothing references were added
@@ -3295,7 +3476,9 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
         // instead refer to a staged resource with no SOFTWARE winner.
         if (!c.sysprep_hooks.empty() && install)
             new_sysprep ? add_sysprep_hooks(impl->disk, c.assembly, c.sysprep_hooks)
-                        : rebind_sysprep_hooks(impl->disk, old, c.assembly, c.sysprep_hooks);
+            : !prior_sysprep_hooks.empty()
+                ? update_sysprep_hooks(impl->disk, old, c.assembly, prior_sysprep_hooks, c.sysprep_hooks)
+                : rebind_sysprep_hooks(impl->disk, old, c.assembly, c.sysprep_hooks);
         if (c.sysprep_registry && install) {
             const auto &stage = c.sysprep_registry->stage;
             auto before = impl->disk.read("/Windows/System32/Sysprep/ActionFiles/" + stage + ".xml", 4U << 20);
@@ -3350,7 +3533,13 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             auto member = c.files.find(leaf);
             need(member != c.files.end() &&
                      folded(member->second.destination) == "$(runtime.system32)\\" &&
-                     (!install || impl->disk.member_projects_to(stem,leaf,c.assembly.arch=="arm64.x86"||c.assembly.arch=="wow64"?"/Windows/SysWOW64":"/Windows/System32")),
+                     (!install || impl->disk.member_projects_to(
+                                      stem, leaf,
+                                      c.assembly.arch == "arm64.arm"
+                                          ? "/Windows/SysArm32"
+                                          : (c.assembly.arch == "arm64.x86" || c.assembly.arch == "wow64"
+                                                 ? "/Windows/SysWOW64"
+                                                 : "/Windows/System32"))),
                  "inherited event message needs the previous native resource projection");
             auto image = impl->disk.read("/Windows/WinSxS/" + stem + "/" + leaf, 128U << 20);
             need(manifest_projects_file(xml, stem, leaf, "$(runtime.system32)\\",image,c.assembly.arch),
@@ -3411,6 +3600,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                         // is tolerated.
                         if (install ||
                             (c.assembly.arch != "x86" && c.assembly.arch != "arm64.x86" &&
+                             c.assembly.arch != "arm64.arm" && c.assembly.arch != "arm" &&
                              c.assembly.arch != "wow64" && !c.driver_inf.empty()) ||
                             !S(e.what()).starts_with("staged localization dependency missing"))
                             throw;
@@ -3627,11 +3817,21 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             if (manifest.size() >= 4 && !memcmp(manifest.data(), "DCM\1", 4))
                 manifest = decode_manifest(dictionary, manifest);
             auto existing = registered_perf_declarations(manifest);
-            need(existing.size() == c.performance.size(), "changed performance provider set");
+            for (const auto &old_p : existing)
+                need(std::any_of(c.performance.begin(), c.performance.end(),
+                                 [&](const auto &v) { return v.guid == old_p.guid; }),
+                     "changed performance provider set");
             for (const auto &p : c.performance) {
                 auto prior = std::find_if(existing.begin(), existing.end(),
                                           [&](const auto &v) { return v.guid == p.guid; });
-                need(prior != existing.end(), "new performance provider requires registration");
+                if (prior == existing.end()) {
+                    // An updated component gaining a new performance counter provider
+                    // (21H2 LDAP-Client 3147 adding LdapPerformanceCounters): register
+                    // it with a fresh range after Last Counter, as for a new component.
+                    register_strings(p);
+                    impl->perf_expansions.push_back({PerfProvider{}, p});
+                    continue;
+                }
                 if (prior->declaration == p.declaration) {
                     verify_perf_provider(sw, p, true);
                     continue;
@@ -3663,15 +3863,15 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
             for (const auto &p : c.performance)
                 verify_perf_provider(sw, p, false);
     }
-    if (!c.transports.empty() || c.namespace_service || c.winsock_application) {
+    if (!c.transports.empty() || !c.namespace_services.empty() || c.winsock_application) {
         impl->select_control();
         char cs[24];
         std::snprintf(cs, sizeof cs, "ControlSet%03u", impl->control);
         const auto &h = impl->state("SYSTEM").edit;
         for (auto &t : c.transports)
             verify_winsock(h, cs, t, install);
-        if (c.namespace_service)
-            verify_namespace(h, cs, *c.namespace_service, install);
+        for (const auto &ns : c.namespace_services)
+            verify_namespace(h, cs, ns, install);
         if (c.winsock_application) {
             impl->read_runtime(c.native_contracts.contains("WinsockAppPermittedLspCategories")
                                    ? "arm64"
@@ -3924,7 +4124,7 @@ void RegistryTransaction::verify_bindings(const CbsComponent &c, bool install,
                      "two components wait for one event module");
                 continue;
             }
-            verify_event_module(c.identity, file, image);
+            verify_event_module(c.identity, file, image, true);
         } catch (const std::runtime_error &e) {
             throw std::runtime_error("external event module " + file + ": " + e.what());
         }
@@ -4252,12 +4452,39 @@ bool RegistryTransaction::needs_event_module(const S &component, const S &filena
            impl->pending_templates.contains({component, leaf});
 }
 void RegistryTransaction::verify_event_module(const S &component, const S &filename,
-                                              std::span<const uint8_t> file) {
-    if (component.starts_with("arm64_") || component.starts_with("amd64_"))
+                                              std::span<const uint8_t> file, bool external_check) {
+    if (!external_check && (component.starts_with("arm64_") || component.starts_with("amd64_")))
         if (auto d = impl->deferred_external_modules.find(folded(filename)); d != impl->deferred_external_modules.end()) {
             const auto owner = d->second;
             impl->deferred_external_modules.erase(d);
-            verify_event_module(owner, filename, file);
+            try {
+                verify_event_module(owner, filename, file, true);
+            } catch (const std::runtime_error &e) {
+                // Same rule as commit-time deferred external modules: when
+                // another component names this module for a provider whose GUID
+                // does not appear in its WEVT_TEMPLATE and no channel ID or
+                // message binding waits on the template, Windows registers the
+                // signed declaration without reading a template from the module.
+                auto pending = impl->pending_templates.find({owner, folded(filename)});
+                bool absent = pending != impl->pending_templates.end();
+                if (absent) {
+                    EventTemplateIndex templ;
+                    try {
+                        templ = event_template_index(file);
+                    } catch (const std::runtime_error &) {
+                    }
+                    for (const auto &[guid, _] : pending->second)
+                        absent = absent && !impl->pending_publishers.contains({owner, guid}) &&
+                                 !impl->prior_event_messages.contains({owner, guid}) &&
+                                 std::none_of(templ.begin(), templ.end(),
+                                              [&](const auto &t) { return t.second.contains(guid); });
+                }
+                if (!absent)
+                    throw std::runtime_error("external event module " + filename + " (" + owner + "): " + e.what());
+                for (const auto &[guid, _] : pending->second)
+                    impl->pending_messages.erase({owner, guid});
+                impl->pending_templates.erase(pending);
+            }
         }
     auto perf = impl->pending_perf_texts.find({component, folded(filename)});
     if (perf != impl->pending_perf_texts.end()) {
@@ -4268,7 +4495,7 @@ void RegistryTransaction::verify_event_module(const S &component, const S &filen
         impl->pending_perf_texts.erase(perf);
     }
     // A provider of another component names this native module.
-    if (component.starts_with("arm64_") || component.starts_with("amd64_"))
+    if (!external_check && (component.starts_with("arm64_") || component.starts_with("amd64_")))
         if (auto foreign = impl->pending_perf_texts.find({"*", folded(filename)});
             foreign != impl->pending_perf_texts.end()) {
             if (has_string_table(file))
@@ -4278,7 +4505,8 @@ void RegistryTransaction::verify_event_module(const S &component, const S &filen
     auto setup = impl->setup_exports.find({component, folded(filename)});
     if (setup != impl->setup_exports.end()) {
         verify_setup_exports(file, setup->second,
-                             component.starts_with("arm64.x86_") || component.starts_with("wow64_"));
+                             component.starts_with("arm64.x86_") || component.starts_with("arm64.arm_") ||
+                                 component.starts_with("wow64_"));
         impl->setup_exports.erase(setup);
     }
     auto it = impl->pending_templates.find({component, folded(filename)});
@@ -5355,6 +5583,8 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 std::vector<S> arches{request.arch};
                 if (request.arch == "arm64.x86" || request.arch == "wow64")
                     arches.push_back("x86");
+                else if (request.arch == "arm64.arm")
+                    arches.push_back("arm");
                 for (const auto &arch : arches)
                 for (const auto &name : names)
                 for (const auto &scope : scopes) {
@@ -5465,14 +5695,15 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
             const bool existed = sys.has_key(key);
             const auto previous_type = sys.read(key, "Type");
             if (svc.type & 0x40) {
-                const auto account = sys.read(key, "ObjectName");
-                need(existed && previous_type == reg_dword(svc.type) &&
-                         (svc.account.empty() ? !account : account == reg_string(svc.account)) &&
-                         c.inherited_xml.contains("memberships") &&
-                         // UdkUserSvc carries UserServiceFlags=3 in the base and the
-                         // reference; the manifest does not declare it, so it stays.
-                         (!sys.read(key, "UserServiceFlags") || sys.read(key, "UserServiceFlags")->type == 4),
-                     "unsupported existing per-user service template");
+                if (existed) {
+                    const auto account = sys.read(key, "ObjectName");
+                    need(previous_type == reg_dword(svc.type) &&
+                             (svc.account.empty() ? !account : account == reg_string(svc.account)) &&
+                             // UdkUserSvc carries UserServiceFlags=3 in the base and the
+                             // reference; the manifest does not declare it, so it stays.
+                             (!sys.read(key, "UserServiceFlags") || sys.read(key, "UserServiceFlags")->type == 4),
+                         "unsupported existing per-user service template");
+                }
                 auto prefix = folded(svc.name) + "_";
                 for (const auto &name : sys.children(S(control)+"\\Services"))
                     need(!folded(name).starts_with(prefix), "per-user service instance needs rebinding");
@@ -5776,9 +6007,15 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 sys.set(key, "ImagePath", {2, reg_utf16(svc.command)});
             if (!svc.account.empty())
                 sys.set(key, "ObjectName", reg_string(svc.account));
-            else
-                need((driver || (svc.type & 0x40)) && !sys.read(key, "ObjectName"),
+            else {
+                auto obj = sys.read(key, "ObjectName");
+                const bool driver_object =
+                    driver && obj && obj->type == 1 &&
+                    (folded(reg_text(*obj)) == "\\driver\\" + folded(svc.name) ||
+                     folded(reg_text(*obj)) == "\\filesystem\\" + folded(svc.name));
+                need((driver || (svc.type & 0x40)) && (!obj || driver_object),
                      "unexpected account on driver or per-user service template");
+            }
             if (!svc.display.empty())
                 sys.set(key, "DisplayName", reg_string(svc.display));
             else
@@ -6005,7 +6242,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
         const auto &id = c.assembly;
         need(id.type.empty() && id.type_name.empty() && !id.language.empty() && !id.scope.empty(),
              "unsupported WCM assembly identity");
-        const S wcm_arch = id.arch == "arm64.x86" ? "x86" : id.arch;
+        const S wcm_arch = id.arch == "arm64.x86" ? "x86" : id.arch == "arm64.arm" ? "arm" : id.arch;
         const S pre = "wcm://" + id.name + "?version=",
                 post = "&language=" + id.language + "&processorArchitecture=" + wcm_arch +
                        "&publicKeyToken=" + id.token + "&versionScope=" + id.scope + "&scope=allUsers";
@@ -6131,12 +6368,51 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
     // model gives it, the identity values, and every trustInfo security
     // definition (none without trustInfo). An online x64 26100 store holds
     // exactly this for all three families.
-    if ((c.wcm || c.opaque_wcm) && impl->new_wcm_families.contains(c.identity)) {
+    bool new_wcm = (c.wcm || c.opaque_wcm) && impl->new_wcm_families.contains(c.identity);
+    if (!new_wcm && c.wcm) {
+        // A component with a structured WCM configuration (not opaque_wcm) has
+        // no inherited_xml["configuration"] entry, so verify_bindings may not
+        // inspect its predecessor. When no schema family is registered yet,
+        // compile it from scratch if it is new or its verified predecessor had
+        // no <configuration> (e.g. 23H2 Devices-Lights-WinRT adding Dynamic
+        // Lighting).
+        auto &schema = impl->state("SCHEMA").edit;
+        const auto &id = c.assembly;
+        if (id.type.empty() && id.type_name.empty() && !id.language.empty() && !id.scope.empty()) {
+            const S wcm_arch = id.arch == "arm64.x86" ? "x86" : id.arch == "arm64.arm" ? "arm" : id.arch;
+            const S pre = "wcm://" + id.name + "?version=",
+                    post = "&language=" + id.language + "&processorArchitecture=" + wcm_arch +
+                           "&publicKeyToken=" + id.token + "&versionScope=" + id.scope + "&scope=allUsers";
+            const bool registered = std::ranges::any_of(schema.children(""), [&](const S &k) {
+                return k.size() > pre.size() + post.size() && folded(k).starts_with(folded(pre)) &&
+                       folded(k).ends_with(folded(post));
+            });
+            if (!registered) {
+                auto prior = impl->previous_winners.find(c.identity);
+                if (prior == impl->previous_winners.end())
+                    new_wcm = true;
+                else {
+                    auto old = id;
+                    old.version = prior->second;
+                    const auto stem = old.store_name();
+                    verify_registered_components(impl->state("COMPONENTS").edit,
+                                                 [&](const S &p) { return impl->disk.read(p, 256U << 20); },
+                                                 {stem}, dictionary);
+                    auto raw = impl->disk.read("/Windows/WinSxS/Manifests/" + stem + ".manifest", 32U << 20);
+                    if (raw.size() >= 4 && !memcmp(raw.data(), "DCM\1", 4))
+                        raw = decode_manifest(dictionary, raw);
+                    if (!manifest_has_configuration(raw))
+                        new_wcm = true;
+                }
+            }
+        }
+    }
+    if (new_wcm) {
         auto &schema = impl->state("SCHEMA").edit;
         const auto &id = c.assembly;
         need(id.type.empty() && id.type_name.empty() && !id.language.empty() && !id.scope.empty(),
              "unsupported WCM assembly identity");
-        const S wcm_arch = id.arch == "arm64.x86" ? "x86" : id.arch;
+        const S wcm_arch = id.arch == "arm64.x86" ? "x86" : id.arch == "arm64.arm" ? "arm" : id.arch;
         const S pre = "wcm://" + id.name + "?version=",
                 post = "&language=" + id.language + "&processorArchitecture=" + wcm_arch +
                        "&publicKeyToken=" + id.token + "&versionScope=" + id.scope + "&scope=allUsers";
@@ -6175,7 +6451,7 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
         const auto &id = c.assembly;
         need(id.type.empty() && id.type_name.empty() && !id.language.empty() && !id.scope.empty(),
              "unsupported WCM assembly identity");
-        const S wcm_arch = id.arch == "arm64.x86" ? "x86" : id.arch;
+        const S wcm_arch = id.arch == "arm64.x86" ? "x86" : id.arch == "arm64.arm" ? "arm" : id.arch;
         const S pre = "wcm://" + id.name + "?version=",
                 post = "&language=" + id.language + "&processorArchitecture=" + wcm_arch +
                        "&publicKeyToken=" + id.token + "&versionScope=" + id.scope + "&scope=allUsers";
@@ -6560,7 +6836,8 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
     };
     std::optional<CarriedSelection> carried;
     if (!c.driver_inf.empty() && !c.driver_repository.empty() && !retained_configuration &&
-        (c.assembly.arch == "arm64" || c.assembly.arch == "amd64" || c.assembly.arch == "x86")) {
+        (c.assembly.arch == "arm64" || c.assembly.arch == "amd64" || c.assembly.arch == "x86" ||
+         c.assembly.arch == "arm")) {
         auto &drv = impl->state(driver_db).edit;
         const S inf_key = "DriverDatabase\\DriverInfFiles\\" + c.driver_inf,
                 prefix = c.driver_inf + "_" + c.assembly.arch + "_";
@@ -6870,7 +7147,8 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
         }
     const auto foreign = foreign_driver_keys(c, dictionary);
     need(c.assembly.arch == "arm64" || c.assembly.arch == "amd64" || c.assembly.arch == "x86" ||
-             c.assembly.arch == "arm64.x86" || c.assembly.arch == "wow64" || c.assembly.arch == "neutral",
+             c.assembly.arch == "arm64.x86" || c.assembly.arch == "arm64.arm" || c.assembly.arch == "arm" ||
+             c.assembly.arch == "wow64" || c.assembly.arch == "neutral" || c.assembly.arch == "msil",
          "registry view needs WOW64 redirection");
     // Values this version no longer declares in a kept key go. A key another
     // family also declares keeps them: CSI removes a value only with its last
@@ -7227,7 +7505,12 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 // absent (Device Metadata\PreventNetworkSearch in the reference),
                 // or over the predecessor's fixed value while the machine still
                 // holds that one (UCPD FeatureV2).
-                const S path = folded(a.name) + "\\" + folded(v.name);
+                auto norm_key = [](S k) {
+                    if (k.size() > 1 && k.back() == '\\')
+                        k.pop_back();
+                    return k;
+                };
+                const S path = norm_key(folded(a.name)) + "\\" + folded(v.name);
                 if (auto fresh = impl->new_registry_defaults.find(c.identity);
                     fresh != impl->new_registry_defaults.end() && fresh->second.contains(path)) {
                     bool unconfigured = !installed;
@@ -7255,11 +7538,25 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                     if (name == "owners" && value.type == 7) {
                         // The INF joins the service's owners, last (usbstor.inf
                         // after v_mscdsc.inf in the reference); the others stay.
+                        // If every declared owner is already present (e.g.
+                        // pl050kbd.inf + pl050mou.inf sharing pl050prt in the
+                        // same transaction), preserve the existing order.
                         std::vector<S> declared;
                         for (const auto &item : registry_multi_items(value)) {
                             auto owner = reg_text({1, item});
                             declared.push_back(folded(owner) == c.driver_inf ? spelling : owner);
                         }
+                        if (service_existed)
+                            if (auto old = edit.read(target.key, stored); old && old->type == 7) {
+                                auto existing = registry_multi_items(*old);
+                                bool all_present = std::all_of(declared.begin(), declared.end(), [&](const S &d) {
+                                    return std::any_of(existing.begin(), existing.end(), [&](const auto &item) {
+                                        return folded(reg_text({1, item})) == folded(d);
+                                    });
+                                });
+                                if (all_present)
+                                    continue;
+                            }
                         HiveValue merged{7, {}};
                         auto add = [&](const S &owner) {
                             auto text = reg_utf16(owner);
@@ -7280,6 +7577,27 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                         merged.bytes.resize(merged.bytes.size() + 2);
                         edit.set(target.key, stored, merged);
                         continue;
+                    }
+                    // A multi-owner driver service (pl050kbd.inf + pl050mou.inf
+                    // sharing pl050prt) may already carry @<other_owner>.inf,...
+                    // in DisplayName/Description; keep the existing co-owner's
+                    // string when the suffix matches.
+                    if (service_existed && (name == "displayname" || name == "description") &&
+                        installed && installed->type == 1 && value.type == 1) {
+                        const S cur = reg_text(*installed), next = reg_text(value);
+                        auto c1 = cur.find(','), c2 = next.find(',');
+                        if (cur.starts_with("@") && next.starts_with("@") && c1 != S::npos && c2 != S::npos &&
+                            cur.substr(c1) == next.substr(c2)) {
+                            const S cur_inf = folded(cur.substr(1, c1 - 1));
+                            if (cur_inf != c.driver_inf)
+                                if (auto owners = edit.read(target.key, "Owners"); owners && owners->type == 7) {
+                                    auto items = registry_multi_items(*owners);
+                                    if (std::any_of(items.begin(), items.end(), [&](const auto &item) {
+                                            return folded(reg_text({1, item})) == cur_inf;
+                                        }))
+                                        continue;
+                                }
+                        }
                     }
                     static const std::map<S, uint32_t> noclobber = {
                         {"displayname", 0x8},  {"start", 0x10},           {"errorcontrol", 0x20},
@@ -7323,11 +7641,11 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                         claims.push_back(c.driver_inf);
                     continue;
                 }
-                // An x86 print driver staged for x86 clients joins the INF's
+                // An x86/arm print driver staged for WOW clients joins the INF's
                 // package list; the INF stays active as the native driver and
                 // keeps no Configurations of its own (ntprint.inf in the base
                 // and the reference).
-                if (c.assembly.arch == "x86" && target.hive == driver_db &&
+                if ((c.assembly.arch == "x86" || c.assembly.arch == "arm") && target.hive == driver_db &&
                     folded(target.key) == "driverdatabase\\driverinffiles\\" + c.driver_inf &&
                     (folded(v.name) == "active" || folded(v.name) == "configurations"))
                     if (auto active = edit.read(target.key, "Active");
@@ -7339,6 +7657,29 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                     (path.starts_with("microsoft\\windows\\currentversion\\setup\\pnplockdownfiles\\") ||
                      path.starts_with("microsoft\\windows\\currentversion\\setup\\pnpresources\\registry\\hkcr\\"))) {
                     continue;
+                }
+                // A multi-owner PnpLockdownFiles entry (pl050kbd.inf + pl050mou.inf
+                // sharing pl050prt.sys) keeps its existing Source when that Source
+                // belongs to another co-owner INF in Owners.
+                if (target.hive == "SOFTWARE" && folded(v.name) == "source" &&
+                    path.starts_with("microsoft\\windows\\currentversion\\setup\\pnplockdownfiles\\")) {
+                    if (auto cur_src = edit.read(target.key, stored);
+                        cur_src && (cur_src->type == 1 || cur_src->type == 2)) {
+                        const S src_low = folded(reg_text(*cur_src));
+                        if (auto owners = edit.read(target.key, "Owners"); owners && owners->type == 7) {
+                            bool other_owner_src = false;
+                            for (const auto &item : registry_multi_items(*owners)) {
+                                const S own = folded(reg_text({1, item}));
+                                if (own != c.driver_inf &&
+                                    src_low.find("\\filerepository\\" + own + "_") != S::npos) {
+                                    other_owner_src = true;
+                                    break;
+                                }
+                            }
+                            if (other_owner_src)
+                                continue;
+                        }
+                    }
                 }
                 const auto declared_value = value; // before merging the installed list
                 if (value.type == 7 &&
@@ -7438,7 +7779,8 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                 // (prepend): each names one provider that must already be listed.
                 // The x86 build repeats it (SYSTEM has no WOW view; Spooler-NetworkClient x86),
                 // on arm64 and amd64 (KB5143899's Package02 10248) alike.
-                need((c.assembly.arch == "arm64" || c.assembly.arch == "arm64.x86" || c.assembly.arch == "amd64" ||
+                need((c.assembly.arch == "arm64" || c.assembly.arch == "arm64.x86" ||
+                      c.assembly.arch == "arm64.arm" || c.assembly.arch == "arm" || c.assembly.arch == "amd64" ||
                       c.assembly.arch == "wow64" || c.assembly.arch == "x86") &&
                          (v.hint.empty() || v.hint == "prepend") &&
                          !v.value.empty() && v.value.find('"') == S::npos &&
@@ -7524,16 +7866,43 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                     bool unconfigured = !old || *old == value;
                     if (!unconfigured)
                         if (auto prev = impl->previous_registry_values.find(c.identity);
-                            prev != impl->previous_registry_values.end())
-                            if (auto was = prev->second.find(folded(a.name) + "\\" + folded(v.name));
+                            prev != impl->previous_registry_values.end()) {
+                            S norm_a = folded(a.name);
+                            if (norm_a.size() > 1 && norm_a.back() == '\\')
+                                norm_a.pop_back();
+                            if (auto was = prev->second.find(norm_a + "\\" + folded(v.name));
                                 was != prev->second.end())
                                 unconfigured = *old == registry_data(was->second, impl->runtime);
+                        }
                     if (!unconfigured)
                         if (auto was = lookup_predecessor_value(a.name, v.name))
                             unconfigured = *old == registry_data(*was, impl->runtime);
                     need(value.type == registry_override_type(policy.type).value() && unconfigured,
                          "configured override differs from signed registry default");
                 }
+            if (target.hive == "SOFTWARE" && stored.empty() && value.type == 1 &&
+                folded(target.key) ==
+                    "microsoft\\windows\\currentversion\\setup\\windowsfeatures\\windowsmediaversion") {
+                // Native and WOW mediaplayer-core share this key and may carry
+                // different servicing revisions (21H2 3260: arm64 .3079 vs x86 .2600).
+                // Keep the higher 4-part version regardless of apply order.
+                if (auto existing = edit.read(target.key, stored); existing && existing->type == 1) {
+                    auto try_ver = [](const S &s) -> std::optional<std::array<unsigned, 4>> {
+                        try {
+                            return parse_version(s, 4);
+                        } catch (const std::runtime_error &) {
+                            return {};
+                        }
+                    };
+                    auto cur_v = try_ver(reg_text(*existing)), new_v = try_ver(reg_text(value));
+                    if (cur_v && new_v && std::equal(cur_v->begin(), cur_v->begin() + 3, new_v->begin())) {
+                        if (*cur_v >= *new_v)
+                            continue;
+                        edit.replace(target.key, stored, value);
+                        continue;
+                    }
+                }
+            }
             edit.set(target.key, stored, value);
         }
     }
@@ -7702,12 +8071,32 @@ void RegistryTransaction::apply(const CbsComponent &c, std::span<const uint8_t> 
                     if (own && next_own) {
                         if (own->first == next_own->first && own->second < next_own->second)
                             family = own->first;
-                        else if ((own->first.starts_with("Microsoft.WindowsAppRuntime.CBS.") ||
-                                  own->first.starts_with("Microsoft.WindowsAppRuntime.CBS_")) &&
-                                 (next_own->first.starts_with("Microsoft.WindowsAppRuntime.CBS.") ||
-                                  next_own->first.starts_with("Microsoft.WindowsAppRuntime.CBS_")) &&
-                                 own->first.substr(own->first.find("_*_")) ==
-                                     next_own->first.substr(next_own->first.find("_*_")))
+                        else if (own->second < next_own->second) {
+                            // Bundle-to-package inbox app migration (22H2/23H2
+                            // MicrosoftWindows.Client.Core/CBS: _neutral_neutral_<pub>
+                            // -> _arm64__<pub> or _x64__<pub>) keeps the same package
+                            // family (<name>_<publisherId>) and advances the version.
+                            auto pfn = [](const S &fam) -> std::optional<std::pair<S, S>> {
+                                auto mid = fam.find("_*_");
+                                auto pub = fam.rfind('_');
+                                if (mid == S::npos || pub == S::npos || pub <= mid + 3)
+                                    return {};
+                                return std::pair{fam.substr(0, mid) + "_" + fam.substr(pub + 1),
+                                                 fam.substr(mid + 3, pub - (mid + 3))};
+                            };
+                            auto old_pfn = pfn(own->first), next_pfn = pfn(next_own->first);
+                            if (old_pfn && next_pfn && old_pfn->first == next_pfn->first &&
+                                old_pfn->second == "neutral_neutral" &&
+                                (next_pfn->second == "arm64_" || next_pfn->second == "x64_"))
+                                family = next_own->first;
+                        }
+                        if (!family &&
+                            (own->first.starts_with("Microsoft.WindowsAppRuntime.CBS.") ||
+                             own->first.starts_with("Microsoft.WindowsAppRuntime.CBS_")) &&
+                            (next_own->first.starts_with("Microsoft.WindowsAppRuntime.CBS.") ||
+                             next_own->first.starts_with("Microsoft.WindowsAppRuntime.CBS_")) &&
+                            own->first.substr(own->first.find("_*_")) ==
+                                next_own->first.substr(next_own->first.find("_*_")))
                             family = next_own->first;
                     }
                 }
@@ -8329,14 +8718,36 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
         auto text = id.app_id();
         auto registered = edit.read(key, "CatalogThumbprint");
         const bool shared = entry != bundled.end() && registered && ascii_sz(registered) != thumb;
-        if (catalogless) {
+        const bool external_catalogless = !catalogless && entry == bundled.end() && !registered;
+        auto same_appid = [](const std::optional<HiveValue> &v, const S &want) {
+            if (!v || v->type != 3 || v->bytes.size() != want.size())
+                return false;
+            for (size_t i = 0; i < want.size(); ++i) {
+                auto a = v->bytes[i], b = uint8_t(want[i]);
+                if (a >= 'A' && a <= 'Z') a = uint8_t(a + 32);
+                if (b >= 'A' && b <= 'Z') b = uint8_t(b + 32);
+                if (a != b)
+                    return false;
+            }
+            return true;
+        };
+        if (catalogless || external_catalogless) {
             need(!registered, "catalog thumbprint in a catalogless CSI store");
             if (entry == bundled.end()) {
                 auto present = external.find(root);
                 need(present != external.end() && declared.store_name() == root &&
-                         edit.read(key, "appid") == HiveValue{3, {text.begin(), text.end()}} &&
+                         same_appid(edit.read(key, "appid"), text) &&
                          edit.read(components + "\\" + present->second, binding) == forward,
                      "referenced deployment identity does not match the existing store");
+                std::array<uint8_t, 32> member{};
+                bool have_member = false;
+                if (external_catalogless) {
+                    auto digest = edit.read(components + "\\" + present->second, "S256H");
+                    need(digest && digest->type == 3 && digest->bytes.size() == 32,
+                         "missing manifest hash for catalogless external deployment");
+                    std::copy(digest->bytes.begin(), digest->bytes.end(), member.begin());
+                    have_member = true;
+                }
                 bool witnessed = false;
                 unsigned checked = 0;
                 for (auto &source : edit.values(key)) {
@@ -8353,6 +8764,8 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
                         auto cat = impl->disk.read("/Windows/servicing/Packages/" + mark->package + ".cat",
                                                    64U << 20);
                         (void)verify_cbs_package_metadata(mark->package, mum, cat);
+                        if (have_member && !catalog_contains_subject(cat, member))
+                            continue;
                         witnessed = true;
                         break;
                     } catch (const std::runtime_error &) {
@@ -8369,7 +8782,7 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
             // owners. Verify the original binding before extending it.
             auto present = external.find(root);
             need((present != external.end() || shared) && declared.store_name() == root &&
-                     edit.read(key, "appid") == HiveValue{3, {text.begin(), text.end()}},
+                     same_appid(edit.read(key, "appid"), text),
                  "referenced deployment identity does not match the existing store");
             if (shared) {
                 const auto &driver = *entry->second;
@@ -8386,10 +8799,11 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
                                      std::to_string(revision[1]);
                     auto &sw = impl->state("SOFTWARE").edit;
                     auto inf = driver.files.find(driver.driver_inf);
+                    const bool wow_driver = driver.assembly.arch == "x86" || driver.assembly.arch == "arm";
                     need(inf != driver.files.end() && inf->second.inf_file &&
                              sw.read(branch, "") == reg_string(id.version) &&
                              sw.read(branch, id.version) == HiveValue{3, {1}} &&
-                             impl->disk.member_projects_to(root, driver.driver_inf, "/Windows/INF"),
+                             (wow_driver || impl->disk.member_projects_to(root, driver.driver_inf, "/Windows/INF")),
                          "shared active driver has no matching winner or INF projection");
                     verify_driver(driver);
                 }
@@ -8651,7 +9065,8 @@ void RegistryTransaction::stage_deployments(const CbsPayload &payload, const std
         // 733 peers, Containers-ApplicationGuard staged, c_usbfn shared). So does a
         // .NET Framework rollup (all 613 deployments of KB5137282).
         const bool language_pack = impl->superseded_components || by_component;
-        if (!catalogless && ((install && live && (impl->expand_store || impl->feature)) || language_pack) &&
+        if (!catalogless && !external_catalogless &&
+            ((install && live && (impl->expand_store || impl->feature)) || language_pack) &&
             edit.has_key("DerivedData\\VersionedIndex")) {
             const auto version = active_component_families(edit) + "\\" + id.family_name() + "\\v!" + id.version;
             const auto primary = ascii_sz(edit.read(key, "CatalogThumbprint"));
@@ -9874,15 +10289,16 @@ Json::Value RegistryTransaction::commit() {
         auto d = impl->deferred_external_modules.begin();
         const auto leaf = d->first, owner = d->second;
         impl->deferred_external_modules.erase(d);
+        const S path = (folded(leaf).ends_with(".sys") ? "/Windows/System32/drivers/" : "/Windows/System32/") + leaf;
         try {
-            verify_event_module(owner, leaf, impl->disk.read("/Windows/System32/" + leaf, 128U << 20));
+            verify_event_module(owner, leaf, impl->disk.read(path, 128U << 20), true);
         } catch (const std::runtime_error &e) {
             // The installed module may not carry this publisher at all: its own
             // component (wwansvc for wwanprotdim.dll) is serviced elsewhere, and
             // WwanSvcEtw-Events 8737 names it first. Windows registers the signed
             // declaration without reading the module; so do we, when no channel id
             // waits for the template. A template that exists must still match.
-            const auto image = impl->disk.read("/Windows/System32/" + leaf, 128U << 20);
+            const auto image = impl->disk.read(path, 128U << 20);
             auto pending = impl->pending_templates.find({owner, folded(leaf)});
             bool absent = pending != impl->pending_templates.end();
             if (absent) {
@@ -9893,6 +10309,7 @@ Json::Value RegistryTransaction::commit() {
                 }
                 for (const auto &[guid, _] : pending->second)
                     absent = absent && !impl->pending_publishers.contains({owner, guid}) &&
+                             !impl->prior_event_messages.contains({owner, guid}) &&
                              std::none_of(templ.begin(), templ.end(),
                                           [&](const auto &t) { return t.second.contains(guid); });
             }

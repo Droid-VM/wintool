@@ -46,6 +46,9 @@ void add_sysprep_hooks(ServicingDisk &disk, const CsiIdentity &id,
                        const std::map<std::string, SysprepHook> &hooks);
 void rebind_sysprep_hooks(ServicingDisk &disk, const CsiIdentity &old, const CsiIdentity &updated,
                           const std::map<std::string, SysprepHook> &hooks);
+void update_sysprep_hooks(ServicingDisk &disk, const CsiIdentity &old, const CsiIdentity &updated,
+                          const std::map<std::string, SysprepHook> &prior,
+                          const std::map<std::string, SysprepHook> &hooks);
 void verify_staged_sysprep(ServicingDisk &disk, const std::string &assembly,
                            const std::map<std::string, std::set<std::string>> &stages);
 void rebind_stack_specialize(ServicingDisk &disk, const std::set<std::string> &architectures,

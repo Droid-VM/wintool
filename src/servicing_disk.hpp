@@ -111,6 +111,9 @@ class ServicingDisk {
     bool driver_projection(const std::string &component, const std::string &member,
                            const std::string &repository, const std::string &live) const;
     std::vector<uint8_t> basis(const std::string &label, std::span<const uint8_t> hash) const;
+    std::optional<std::vector<uint8_t>> first_store_basis(const std::string &label) const;
+    bool visit_store_bases(const std::string &label,
+                           const std::function<bool(std::vector<uint8_t> &&)> &try_basis) const;
     void delta_resource(const std::string &component, const std::string &file, char kind,
                         std::span<const uint8_t> data);
     void delta_resource_blob(const std::string &component, const std::string &file, char kind,

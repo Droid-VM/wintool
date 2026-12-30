@@ -153,6 +153,24 @@ class UpdateMetadata final : public PackageMetadata {
     std::vector<uint8_t> read(const std::string &name, size_t limit) const override;
     std::vector<std::string> names(const std::string &suffix) const override;
 };
+// Bounded view of an LCU's metadata CAB (Windows 11 21H2 / Windows 10 express
+// LCU whose .mum, .cat, .manifest, and express.psf.cix.xml are packed in a
+// cabinet instead of a WIM). Reads the cabinet once in folder order into a
+// compressed SpillFile so random member reads stay fast with bounded RAM.
+class CabinetMetadata final : public PackageMetadata {
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+
+  public:
+    CabinetMetadata(int fd, std::shared_ptr<wt_spill::SpillFile> *express_cix_out = nullptr);
+    ~CabinetMetadata() override;
+    void release_all() const override;
+    std::string exact_manifest(const std::string &prefix) const override;
+    bool contains(const std::string &name) const override;
+    std::optional<uint64_t> member_size(const std::string &name) const override;
+    std::vector<uint8_t> read(const std::string &name, size_t limit) const override;
+    std::vector<std::string> names(const std::string &suffix) const override;
+};
 // SSU CIX members may reference another member as their basis. Expose only
 // verified results, with no temporary CAB expansion on the host filesystem.
 class StackContents final : public PackageMetadata {

@@ -53,7 +53,7 @@ void WmiBaseline::prove(const std::string &leaf, std::span<const uint8_t> signed
     require(!leaf.empty() && leaf.size() <= 255 && leaf.ends_with(".mof") && leaf != ".mof" &&
                 leaf.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789._-") == leaf.npos,
             "invalid MOF name");
-    require(digest(signed_source) == original(wbem + leaf, 1U << 20),
+    require(digest(signed_source) == original(wbem + leaf, 4U << 20),
             "MOF differs from canonical image: " + leaf);
     verify_store(target);
     retained_sources.insert(leaf);
@@ -63,6 +63,6 @@ void WmiBaseline::verify_reopened(const Read &target) {
         return;
     verify_store(target, true);
     for (const auto &leaf : retained_sources)
-        require(digest(target(wbem + leaf, 1U << 20)) == original(wbem + leaf, 1U << 20),
+        require(digest(target(wbem + leaf, 4U << 20)) == original(wbem + leaf, 4U << 20),
                 "reopened MOF differs: " + leaf);
 }

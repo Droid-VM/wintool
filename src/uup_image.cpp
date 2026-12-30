@@ -349,7 +349,7 @@ void UupImage::read_wbem_all(
         }
         std::string canonical;
         if (!c.repo) {
-            if (!low.ends_with(".mof") || low == ".mof" || r.uncompressed_size > (1U << 20))
+            if (!low.ends_with(".mof") || low == ".mof" || r.uncompressed_size > (4U << 20))
                 return 0;
             canonical = c.prefix + low;
         } else {

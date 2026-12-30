@@ -71,6 +71,7 @@ Json::Value stage_stack(ServicingDisk &disk, StackContents &archive, const Stack
              "missing current WCP component-family index");
     }
     report["shared_packages"] = Json::Value(Json::arrayValue);
+    std::set<S> handled_wrappers;
     for (auto &leaf : plan.payloads) {
         // Stack manifests in OnePackage are full XML and their file streams
         // have already been reconstructed, including all inter-file deltas.
@@ -170,6 +171,15 @@ Json::Value stage_stack(ServicingDisk &disk, StackContents &archive, const Stack
             progress("stage_servicing_stack", assemblies, 0);
         }
         registry.stage_deployments(pkg, {}, install);
+        if (auto it = plan.contents.find(leaf); it != plan.contents.end() && !it->second.empty()) {
+            if (install)
+                registry.register_installed_container(leaf, true, it->second, 3, false);
+            else
+                registry.register_staged_container(leaf, true, it->second, false);
+            handled_wrappers.insert(leaf);
+        } else if (std::find(plan.wrappers.begin(), plan.wrappers.end(), leaf) != plan.wrappers.end()) {
+            handled_wrappers.insert(leaf);
+        }
         if (install)
             registry.register_installed_leaf(pkg);
         else
@@ -189,7 +199,8 @@ Json::Value stage_stack(ServicingDisk &disk, StackContents &archive, const Stack
         report["container_packages"].append(reg.commit());
     };
     for (const auto &wrapper : plan.wrappers)
-        container(wrapper, wrapper);
+        if (!handled_wrappers.contains(wrapper))
+            container(wrapper, wrapper);
     container(plan.root, "update");
     // Drop open live libhivex handles before opening individual hives for
     // verification and version-index migration so only one hive lives in RAM.
